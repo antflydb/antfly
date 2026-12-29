@@ -7,7 +7,41 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Ordered catalog and graph work
+
+With b2feec4f7f, the authenticated document TRUNCATE fixture returned
+DDL PENDING on both engines. Neither job published within 45 seconds.
+Raft reported MembershipChangeFenced while forwarding the predecessor
+fence. The two scope retirement cases also failed. A job receipt is
+evidence of admission only. Poll that job and compare both physical
+IDs and their range groups. Require an empty result before writing the
+replacement row, then repeat the read after cold majority restart.
+
+On b2d337ceb8, graph activation made no visible progress for 120 seconds.
+The owner reported InvalidSourceAdmission on 112 activation attempts.
+The native batch validator treated a DAG control as a producer write.
+The activation regression must also test an ordered catalog refusal
+after the graph source was fenced or the plan was withdrawn. The
+subsequent multi-owner graph mutation and decision recovery need their
+own proof, independent of activation.
+
 ## Main run 2127m75
+
+The 45 public-simulation target tests passed, but the complete trace
+showed 159 merge and two split steps reporting UnexpectedHttpStatus.
+During native merges the simulation also issued ordinary receiver
+commands. Raft refused the second driver. During split preparation
+ReadUnavailable crossed the transition RPC as an internal error.
+c8e0c2bf3a checks driver ownership before the first recovered action
+and fails public scenarios on any internal transition 500.
+
+Seven independent QuePaxa runs of the cross-table coordinator-loss
+case passed in 19.9 to 34.4 seconds. All six disjoint-owner cases
+passed in 393.6 seconds total. Both direct-vector cold restarts passed,
+as did the first Raft and QuePaxa generated-vector refusal, crash
+and recopy in 113.6 and 74.7 seconds respectively. The two sorted cursor, two authorization and two typed
+first-page runs also passed. The encrypted-storage tests used the
+storage-only fixture, without an encrypted host volume requirement.
 
 On b2d337ceb8 all 270 storage, 167 ranked and 28 writer cases passed
 without skips or leaks. The server linked with `-Dstrip=true -j1` on

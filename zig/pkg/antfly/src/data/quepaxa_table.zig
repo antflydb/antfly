@@ -512,11 +512,14 @@ pub const TableHost = struct {
         descriptor: KernelOwner.LoadedDescriptor,
         fence: metadata.CatalogRouteFence,
         participant: ?[16]u8,
+        /// Only the isolated SQL group route admits predecessor controls.
+        sql_predecessor: bool = false,
         /// Internal owner-only controls authenticate the work assignment at
         /// the very prefix used for statement admission. Never sent on RPC.
         work: ?struct {
             token: WorkToken,
             receipt: ?*types.OrderedApplyReceipt,
+            predecessor: ?*const merge_write.OrderedAdmission = null,
         } = null,
         // Topology admission and receipt destination are local to one
         // submission. They never cross the consensus or RPC boundary.
@@ -2921,7 +2924,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (rows.relational_topology != null) {
                     if (self.binding.native_first or action.mutation.request_id != null or action.mutation.decision != null or read.participant != null)
                         return error.UnsupportedTableCommand;
-                    try commands.validateBackup(rows, &read.fence);
+                    if (read.sql_predecessor)
+                        try commands.validateSqlPredecessor(rows, &read.fence)
+                    else
+                        try commands.validateBackup(rows, &read.fence);
                 } else if (rows.transaction != null) {
                     try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.* == .purge else false);
                 } else try requireRows(rows);
@@ -3089,8 +3095,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             errdefer gate.deinit();
             if (check_owner) {
                 defer routing.deinit(alloc);
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, read.control != null);
-                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, purpose == .proposal and read.control == null) orelse return error.InvalidTimelineOwner;
+                const predecessor = if (read.work) |work| work.predecessor else null;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, read.control != null or predecessor != null);
+                if (predecessor) |private| {
+                    if (private.* != .rewrite or purpose != .proposal) return error.InvalidOnlineMergeCommand;
+                    // Resample the current durable plan under the same gate
+                    // on every certified prefix retry. Never log this handle.
+                    try requireRewriteAuthority(alloc, private.rewrite, .{
+                        .deadline_ns = deadline,
+                        .deadline_io = source.catalog.budget(null).io,
+                        .cancellation = read.cancellation,
+                    });
+                }
+                // The predecessor's own begin has closed the ordinary writer.
+                const preflight_write = purpose == .proposal and read.control == null and
+                    (rows.relational_topology == null or runtime.needsDenseRepairWritePreflight(rows));
+                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, preflight_write) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
                 var checked = target;
                 checked.descriptor = verified.view();
@@ -3099,7 +3119,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
                 const frozen_rows = rows.transaction == null and rows.prepared_enrichments_json != null;
-                if (read.control != null or frozen_rows) {
+                if (read.control != null or predecessor != null or frozen_rows) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
                     defer state.deinit(alloc);
@@ -4439,11 +4459,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        /// Artifact, context and LEANN work use the same ordered
+        /// Local maintenance and document retirement use the same ordered
         /// statement cut as ordinary writes. A local work lease is additional
         /// authority. Recapture both on a certified prefix rejection only.
         const LocalStatement = union(enum) {
-            maintenance: struct { req: types.BatchRequest, work: BatchWork },
+            maintenance: struct {
+                req: types.BatchRequest,
+                work: BatchWork,
+                predecessor: ?*const merge_write.OrderedAdmission,
+            },
             control: MountedControl,
         };
 
@@ -4485,7 +4509,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .descriptor = descriptor,
                     .fence = bound,
                     .participant = null,
-                    .work = if (input == .maintenance) .{ .token = input.maintenance.work.token, .receipt = input.maintenance.work.receipt } else null,
+                    .work = if (input == .maintenance) .{
+                        .token = input.maintenance.work.token,
+                        .receipt = input.maintenance.work.receipt,
+                        .predecessor = input.maintenance.predecessor,
+                    } else null,
                     .control = if (input == .control) input.control else null,
                     .deadline_ns = until_ns,
                     .cancellation = quorum.cancellation,
@@ -4515,10 +4543,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const req = input.maintenance.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
                 const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
-                const bytes = try commands.proposeRows(a, proposal, cut.proof, cut.observed.progress, now, .{
+                const bytes = try commands.proposeMutation(a, proposal, cut.proof, cut.observed.progress, now, prefix.cut.index, .{
                     .lineage = timeline.lineage,
                     .physical = physical,
-                }, request);
+                }, request, null, null);
                 defer a.free(bytes);
                 _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random) catch |err| switch (err) {
                     error.PrefixChanged => continue,
@@ -4540,9 +4568,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             try fence.requireStatementReady();
             const installed = fence.statement_timeline != null;
-            if (installed and (work_token == null or identity != null or generation_control or private_control != null or index_root_generation != null or
+            if (installed and (work_token == null or identity != null or generation_control or index_root_generation != null or
                 fence.protocol == metadata.CatalogRouteFence.decision_protocol)) return error.TopologyChanged;
-            if (installed or req.leann_record != null) try validateMaintenanceRoute(incoming, fence, assignment);
+            if (installed and private_control != null) {
+                const private = private_control.?;
+                if (private.* != .rewrite) return error.TopologyChanged;
+                const donor = private.rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
+                try validateGenerationPredecessor(a, incoming, fence, assignment, donor);
+            } else if (installed or req.leann_record != null) try validateMaintenanceRoute(incoming, fence, assignment);
             if (fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -4766,7 +4799,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             try self.apply.requireProposalJournalReaders(req);
 
-            if (installed) return self.submitLocalStatement(a, table, fence, .{ .maintenance = .{ .req = req, .work = assignment.? } }, quorum, required_protocol);
+            if (installed) return self.submitLocalStatement(a, table, fence, .{ .maintenance = .{
+                .req = req,
+                .work = assignment.?,
+                .predecessor = private_control,
+            } }, quorum, required_protocol);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
@@ -5054,15 +5091,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                     if (work.control) |private| switch (private.*) {
                         .merge => |*merge| try self.checkMergeAuthority(fence, &routing, req, merge, deadline, cancellation),
-                        .rewrite => |rewrite| {
-                            var proof = try rewrite.source.getRestoreStagingAuthority(a, rewrite.input, .{
-                                .deadline_ns = deadline,
-                                .deadline_io = source.catalog.budget(null).io,
-                                .cancellation = cancellation,
-                            });
-                            defer proof.deinit(a);
-                            try proof.validate(rewrite.input);
-                        },
+                        .rewrite => |rewrite| try requireRewriteAuthority(a, rewrite, .{
+                            .deadline_ns = deadline,
+                            .deadline_io = source.catalog.budget(null).io,
+                            .cancellation = cancellation,
+                        }),
                     };
                     // An isolated FK install is authorized by the ordered
                     // fence. The serving writer it replaces may still be
@@ -7305,11 +7338,30 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
 // Other installed writes must use the statement coordinator. Validate
 // isolated work before dispatch so a second control cannot select another arm.
 fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
-    if (req.leann_record == null and req.context_dependency == null) {
+    const retirement = if (req.relational_topology) |control| control.fence.role == .document_retirement_source else false;
+    if (!retirement and req.leann_record == null and req.context_dependency == null and req.dag_source_fence == null) {
         if (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)
             return error.TopologyChanged;
         return;
     }
+    try validateMaintenanceAssignment(req, fence, assignment);
+    if (retirement) return @import("statement_entry.zig").validateTopology(req, &fence);
+    if (req.dag_source_fence) |command| {
+        if (command.handoff_import != null or command.authority_handoff != null) return error.UnsupportedTableCommand;
+        try @TypeOf(command).validateRequest(req);
+        const ns = fence.route.identity_namespace;
+        if (!local.storage_db_artifact_publication.namespaceFromBytes(command.namespace).eql(.{
+            .table_id = ns.table_id,
+            .shard_id = ns.shard_id,
+            .range_id = ns.range_id,
+        })) return error.IdentityNamespaceMismatch;
+        return;
+    }
+    if (req.context_dependency != null) return types.validateContextDependencyCommand(req);
+    try types.validateLeannRecordCommand(req);
+}
+
+fn validateMaintenanceAssignment(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
     try fence.validate();
     try fence.requireStatementReady();
     const work = assignment orelse return error.ShardWorkChanged;
@@ -7317,8 +7369,24 @@ fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRout
     if (fence.statement_timeline != null and (work.mount_generation orelse 0) == 0) return error.InvalidTimelineOwner;
     if (fence.protocol == metadata.CatalogRouteFence.decision_protocol or req.sync_level != .write or
         (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
-    if (req.context_dependency != null) return types.validateContextDependencyCommand(req);
-    try types.validateLeannRecordCommand(req);
+}
+
+const RewriteDonor = @import("../metadata/restore_staging.zig").RewriteDonorAuthority;
+
+fn validateGenerationPredecessor(a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork, donor: RewriteDonor) !void {
+    try validateMaintenanceAssignment(req, fence, assignment);
+    const command = req.relational_topology orelse return error.InvalidOnlineMergeCommand;
+    if (command.fence.role != .rewrite_source or donor.scope != null or
+        !(try donor.fence()).eql(command.fence)) return error.InvalidOnlineMergeCommand;
+    try @import("statement_entry.zig").validateTopology(req, &fence);
+    const digest = donor.replacement_command orelse return error.InvalidOnlineMergeCommand;
+    if (!std.meta.eql(digest, try RewriteDonor.controlDigest(a, command))) return error.InvalidOnlineMergeCommand;
+}
+
+fn requireRewriteAuthority(a: std.mem.Allocator, rewrite: @FieldType(merge_write.OrderedAdmission, "rewrite"), context: operation.RequestContext) !void {
+    var proof = try rewrite.source.getRestoreStagingAuthority(a, rewrite.input, context);
+    defer proof.deinit(a);
+    try proof.validate(rewrite.input);
 }
 
 fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFence) !void {
@@ -7328,7 +7396,7 @@ fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFe
         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
 }
 
-test "QuePaxa installed maintenance admits only isolated LEANN under the selected mounted owner" {
+test "QuePaxa installed maintenance isolates commands under the selected mounted owner" {
     const realm: metadata.MetadataClusterIncarnation = @splat('a');
     var fence: metadata.CatalogRouteFence = .{
         .metadata_group_id = 1,
@@ -7345,6 +7413,62 @@ test "QuePaxa installed maintenance admits only isolated LEANN under the selecte
         .mount_generation = 8,
     };
     const req: types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
+    const dag: types.BatchRequest = .{ .dag_source_fence = .{
+        .namespace = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 2, .shard_id = 3, .range_id = 4 }),
+        .fence = .{ .activation = @splat(1), .snapshot = @splat(2) },
+        .action = .acquire,
+    } };
+    try validateMaintenanceRoute(dag, fence, work);
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(dag, fence, null));
+    var foreign = dag;
+    foreign.dag_source_fence.?.namespace[0] ^= 1;
+    try std.testing.expectError(error.IdentityNamespaceMismatch, validateMaintenanceRoute(foreign, fence, work));
+    foreign = dag;
+    foreign.leann_record = req.leann_record;
+    try std.testing.expectError(error.InvalidBatchRequest, validateMaintenanceRoute(foreign, fence, work));
+    const retirement: types.BatchRequest = .{ .relational_topology = .{
+        .fence = .{ .transition_id = 1, .attempt = 1, .owner_group_id = 3, .peer_group_id = 3, .role = .document_retirement_source, .namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 }, .catalog_digest = @splat(3) },
+        .action = .begin,
+        .sql_drop_control = true,
+        .document_schema_digest = @splat(4),
+    } };
+    {
+        const a = std.testing.allocator;
+        var command = TopologyCommand{
+            .action = .begin,
+            .fence = retirement.relational_topology.?.fence,
+            .generation_handoff = .{ .plan_id = try @import("../metadata/restore_staging.zig").idForAttempt(1, 1), .plan_digest = @splat(2) },
+        };
+        command.fence.role = .rewrite_source;
+        command.fence.peer_group_id = 5;
+        const input = types.BatchRequest{ .relational_topology = command };
+        var donor = RewriteDonor{
+            .worker = .{ .group = 1, .node = 7, .engine = .quepaxa, .incarnation = @splat(1), .generation = 2 },
+            .placement_version = 2,
+            .action = .begin_generation,
+            .replacement_fence = command.fence,
+            .replacement_command = try RewriteDonor.controlDigest(a, command),
+        };
+        try validateGenerationPredecessor(a, input, fence, work, donor);
+        try std.testing.expectError(error.TopologyChanged, validateMaintenanceRoute(input, fence, work));
+        try std.testing.expectError(error.ShardWorkChanged, validateGenerationPredecessor(a, input, fence, null, donor));
+        var altered = input;
+        altered.relational_topology.?.generation_handoff.?.plan_digest[0] ^= 1;
+        try std.testing.expectError(error.InvalidOnlineMergeCommand, validateGenerationPredecessor(a, altered, fence, work, donor));
+        altered = input;
+        altered.deletes = &.{"mixed"};
+        try std.testing.expectError(error.InvalidBatchRequest, validateGenerationPredecessor(a, altered, fence, work, donor));
+        donor.replacement_command = null;
+        try std.testing.expectError(error.InvalidOnlineMergeCommand, validateGenerationPredecessor(a, input, fence, work, donor));
+    }
+    try validateMaintenanceRoute(retirement, fence, work);
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(retirement, fence, null));
+    var stale = retirement;
+    stale.relational_topology.?.fence.namespace.shard_id += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(stale, fence, work));
+    stale = retirement;
+    stale.leann_record = req.leann_record;
+    try std.testing.expectError(error.InvalidBatchRequest, validateMaintenanceRoute(stale, fence, work));
     try validateMaintenanceRoute(req, fence, work);
     try std.testing.expectEqual(protocol.statement_version, writeProtocol(req, protocol.statement_version));
     const plan: types.BatchRequest = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
@@ -7365,6 +7489,7 @@ test "QuePaxa installed maintenance admits only isolated LEANN under the selecte
     try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(req, fence, work));
     work.token.group = 3;
     work.mount_generation = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(retirement, fence, work));
     try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(req, fence, work));
     try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(plan, fence, work));
     work.mount_generation = 9;

@@ -2809,7 +2809,17 @@ pub const RaftTableApplyStateMachine = struct {
 
     fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, table_id: u64, decoded: *const @import("statement_entry.zig").Owned) !void {
         if (decoded.control_rejection) |err| {
-            self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
+            // Only the durable control outcome is terminal. A graph error
+            // raised during catalog preflight must still retry the same slot.
+            const outcome: ?ExpectedApplyFailure = switch (err) {
+                error.GraphConstraintRevisionChanged => .GraphConstraintRevisionChanged,
+                error.GraphConstraintBusy => .GraphConstraintBusy,
+                else => if (decoded.rows) |batch|
+                    ExpectedApplyFailure.forRequest(err, batch.req)
+                else
+                    ExpectedApplyFailure.fromError(err),
+            };
+            self.recordApplyFailure(group_id, entry.index, entry.term, outcome orelse return err);
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
@@ -34846,6 +34856,7 @@ pub const DataServer = struct {
     const MountedAdmission = union(enum) {
         ordinary,
         forwarded_catalog,
+        sql_predecessor,
         recovery: struct {
             driver: *TimelineRecoveryDriver,
             deadline: u64,
@@ -34967,6 +34978,7 @@ pub const DataServer = struct {
                 .descriptor = desc,
                 .fence = candidate,
                 .participant = participant,
+                .sql_predecessor = authority == .sql_predecessor,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
             }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
@@ -38636,13 +38648,23 @@ pub const DataServer = struct {
         try fence.requireStatementReady();
         if (fence.route.execution != .replicated or fence.route.group_id != group_id) return error.TopologyChanged;
         if (route.write_identity != null or route.initial_child_bootstrap != null) return error.ShardWorkChanged;
-        // The destination deduplicates inbox notices by digest. Only this
-        // isolated form may be forwarded without the planning owner's lease.
+        // A remote source accepts only acquire/release. The accepting
+        // leader verifies the durable job and rechecks its term at append.
         const inbox = if (req.context_dependency) |command| command.isInbox() else false;
-        if (inbox != (route.required_local_work == null) or
-            (!inbox and (route.allow_remote_forward or route.received_forwarded_request))) return error.ShardWorkChanged;
+        const source = if (req.dag_source_fence) |command|
+            (command.action == .acquire or command.action == .release) and route.required_local_work == null
+        else
+            false;
+        if ((inbox or source) != (route.required_local_work == null) or
+            (!inbox and !source and (route.allow_remote_forward or route.received_forwarded_request))) return error.ShardWorkChanged;
         if (fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or req.sync_level != .write or
             (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+        if (req.dag_source_fence) |command| {
+            if (command.handoff_import != null or command.authority_handoff != null) return error.InvalidOnlineMergeCommand;
+            try DagAuthority.SourceFenceCommand.validateRequest(req);
+            if (!std.meta.eql(command.namespace, activationRouteForFence(fence).namespace)) return error.IdentityNamespaceMismatch;
+            return;
+        }
         if (req.context_dependency != null) return antfly.db.types.validateContextDependencyCommand(req);
         try antfly.db.types.validateLeannRecordCommand(req);
     }
@@ -38661,6 +38683,12 @@ pub const DataServer = struct {
     ) !void {
         if (incoming_req.leann_record != null or incoming_req.context_dependency != null)
             try requireMaintenanceWork(group_id, incoming_req, route);
+        if (incoming_req.dag_source_fence != null) {
+            if (route.write_route_fence) |fence| {
+                if (fence.requires_statement_timeline or fence.statement_timeline != null)
+                    try requireMaintenanceWork(group_id, incoming_req, route);
+            } else return error.InvalidCatalogRouteFence;
+        }
         // A group ID cannot authorize user rows before the timeline is installed.
         // Reject before owner selection, forwarding or protocol activation. Public
         // options such as direct enrichment do not confer private authority.
@@ -38702,9 +38730,16 @@ pub const DataServer = struct {
                 bounded.admission_deadline_io = budget.io;
                 if (bounded.statement_timeline != null) {
                     if (bounded.route.group_id != group_id or route.write_identity != null) return error.InvalidBatchRequest;
-                    if (incoming_req.transaction == null)
-                        try @import("statement_entry.zig").validateBackup(incoming_req, &bounded);
-                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, .ordinary));
+                    var admission: MountedAdmission = .ordinary;
+                    if (incoming_req.transaction == null) {
+                        const commands = @import("statement_entry.zig");
+                        if (topology_control and incoming_req.relational_topology.?.fence.role == .rewrite_source) {
+                            if (route.write_route_fence != null or incoming_req.timestamp_ns != 0) return error.InvalidBatchRequest;
+                            try commands.validateSqlPredecessor(incoming_req, &bounded);
+                            admission = .sql_predecessor;
+                        } else try commands.validateBackup(incoming_req, &bounded);
+                    }
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(mounted, alloc, bounded, table_name, incoming_req, budget.cancellation, null, admission));
                 }
                 return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);
             },
@@ -39049,33 +39084,40 @@ pub const DataServer = struct {
                     },
                 }
             }
-            // The backup fence authorizes only the exact topology control.
-            // Recover a timeline route for this leader attempt only. If we
-            // lose leadership, forward the original private authority and
-            // let the receiving leader perform its own catalog admission.
-            var backup_profile: ?DataRaftBatchProtocolPreflight = null;
-            var proposal_fence: ?antfly.metadata_api.CatalogRouteFence = backup: {
-                const control = req.relational_topology orelse break :backup route.write_route_fence;
-                if (control.fence.role != .backup_snapshot or !linked_storage or !preflighted_local_leader or
+            // Recover the timeline for this leader attempt only. Backup
+            // may be forwarded with its original authority. Retirement
+            // requires the captured work lease, checked again at append.
+            var topology_profile: ?DataRaftBatchProtocolPreflight = null;
+            var proposal_fence: ?antfly.metadata_api.CatalogRouteFence = topology_control: {
+                const control = req.relational_topology orelse break :topology_control route.write_route_fence;
+                const retirement = control.fence.role == .document_retirement_source;
+                if (retirement and (route.required_local_work == null or route.allow_remote_forward or route.received_forwarded_request or
+                    route.write_identity != null or route.initial_child_bootstrap != null or req.restore_staging_scope != null or req.timestamp_ns != 0))
+                    return error.ShardWorkChanged;
+                const predecessor = control.fence.role == .rewrite_source;
+                if ((!retirement and !predecessor and control.fence.role != .backup_snapshot) or !linked_storage or !preflighted_local_leader or
                     req.restore_staging_scope != null or route.initial_child_bootstrap != null)
-                    break :backup route.write_route_fence;
+                    break :topology_control route.write_route_fence;
                 const remaining = deadline_ns -| self.dataRaftMonotonicNs();
                 const until = platform_time.monotonicNs() +| remaining;
                 const fence = route.write_route_fence orelse try self.statementGroupFence(alloc, table_name, group_id, until);
                 try ensureDataRaftBatchRouteActive(route);
                 try fence.requireStatementReady();
-                if (fence.statement_timeline == null) break :backup route.write_route_fence;
-                try IntegrityTopology.validateBackupControlBatch(req);
-                if (control.fence.owner_group_id != group_id or !control.fence.namespace.eql(.{
-                    .table_id = fence.table_id,
-                    .shard_id = fence.route.identity_namespace.shard_id,
-                    .range_id = fence.route.identity_namespace.range_id,
-                })) return error.InvalidIntegrityTopologyFence;
-                // The group may have activated before backup stamps existed.
-                // Its numeric batch floor cannot certify this decoder.
-                backup_profile = try self.preflightStatementInstall(alloc, group_id, .init(until));
+                if (fence.statement_timeline == null) break :topology_control route.write_route_fence;
+                if (fence.route.group_id != group_id) return error.InvalidIntegrityTopologyFence;
+                // The private group transport retains the old generation's
+                // exact fence. Ordinary catalog writes cannot supply it.
+                if (predecessor and (route.write_route_fence != null or route.write_identity != null or req.timestamp_ns != 0))
+                    return error.InvalidBatchRequest;
+                @import("statement_entry.zig").validateTopology(req, &fence) catch |err| switch (err) {
+                    error.InvalidTimelineOwner => return error.InvalidIntegrityTopologyFence,
+                    else => return err,
+                };
+                // A batch floor cannot certify the roster after leadership
+                // or membership changes. Recheck this proof at append.
+                topology_profile = try self.preflightStatementInstall(alloc, group_id, .init(until));
                 try ensureDataRaftBatchRouteActive(route);
-                break :backup fence;
+                break :topology_control fence;
             };
             if (req.transaction) |control| {
                 if (control == .resolve and control.resolve.statement_abort_group != 0 and
@@ -39413,7 +39455,8 @@ pub const DataServer = struct {
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
                     (paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
-                        req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or req.context_dependency != null);
+                        req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
+                        req.context_dependency != null or req.dag_source_fence != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -39700,7 +39743,7 @@ pub const DataServer = struct {
                         // A change to any applying voter or learner invalidates
                         // the attempt before a protocol barrier or control append.
                         if (stamped != null and req.relational_topology != null) {
-                            const proof = backup_profile orelse return error.UnsupportedRaftBatchProtocolVersion;
+                            const proof = topology_profile orelse return error.UnsupportedRaftBatchProtocolVersion;
                             if (!proof.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state)))
                                 return error.UnsupportedRaftBatchProtocolVersion;
                         }
@@ -39785,6 +39828,10 @@ pub const DataServer = struct {
                             active_protocol_version,
                             proposal_time,
                         );
+                        // Topology controls carry no row time. Preserve the
+                        // submitted command if this attempt loses leadership
+                        // after sampling the local clock and has to forward.
+                        if (stamped != null and req.relational_topology != null) proposal_req.timestamp_ns = req.timestamp_ns;
                         if (dag_source_admission) |admission| {
                             proposal_req.dag_source_fence = admission.command;
                         }
@@ -89935,6 +89982,24 @@ fn implementationTests() type {
             route.write_route_fence.?.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 2, 1);
             try DataServer.requireMaintenanceWork(3, req, route);
             try DataServer.requireMaintenanceWork(3, plan, route);
+            var dag: antfly.db.types.BatchRequest = .{ .dag_source_fence = .{
+                .namespace = DataServer.activationRouteForFence(route.write_route_fence.?).namespace,
+                .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+                .action = .acquire,
+            } };
+            try DataServer.requireMaintenanceWork(3, dag, route);
+            var remote_source = route;
+            remote_source.required_local_work = null;
+            remote_source.received_forwarded_request = true;
+            try DataServer.requireMaintenanceWork(3, dag, remote_source);
+            dag.dag_source_fence.?.action = .release;
+            try DataServer.requireMaintenanceWork(3, dag, remote_source);
+            dag.dag_source_fence.?.action = .scan;
+            dag.dag_source_fence.?.scan = .{ .domain = @splat(3), .owner_epoch = 1, .root_count = 1 };
+            try DataServer.requireMaintenanceWork(3, dag, route);
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, dag, remote_source));
+            dag.dag_source_fence.?.namespace[0] ^= 1;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.requireMaintenanceWork(3, dag, route));
             try std.testing.expectError(error.TopologyChanged, DataServer.requireMaintenanceWork(9, req, route));
             try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, inbox, route));
             var injected = plan;

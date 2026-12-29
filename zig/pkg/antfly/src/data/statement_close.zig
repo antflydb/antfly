@@ -142,7 +142,7 @@ pub fn eligibleThrough(
 /// incarnations are replica-local, so the follower obtains its own binding
 /// under apply admission. No proposal may name a local root on its behalf.
 pub const Stamp = struct {
-    pub const Payload = union(enum) { rows: visibility.RowClock, close: Time, participant: [32]u8, seal: [32]u8, backup: [32]u8, owner_control: [32]u8, merge_copy: [32]u8 };
+    pub const Payload = union(enum) { rows: visibility.RowClock, close: Time, participant: [32]u8, seal: [32]u8, topology: [32]u8, owner_control: [32]u8, merge_copy: [32]u8 };
     pub const Bytes = [128]u8;
     const magic = "ATS1";
 
@@ -187,7 +187,7 @@ pub const Stamp = struct {
                 b[4] = 6;
                 @memcpy(b[88..120], &hash);
             },
-            .backup => |hash| {
+            .topology => |hash| {
                 b[4] = 5;
                 @memcpy(b[88..120], &hash);
             },
@@ -226,7 +226,7 @@ pub const Stamp = struct {
         if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
             return error.InvalidTimelineOwner;
         switch (payload) {
-            .participant, .seal, .backup, .owner_control, .merge_copy => return error.UnsupportedTimelineEffect,
+            .participant, .seal, .topology, .owner_control, .merge_copy => return error.UnsupportedTimelineEffect,
             .rows => |clock| return db.applyOrderedTimelineMutationWithAdmission(rows orelse return error.MissingTimelineRows, receipt, clock, bypass, worker),
             .close => |through| {
                 if (rows != null) return error.UnsupportedTimelineEffect;
@@ -252,7 +252,7 @@ pub const Stamp = struct {
             2 => .{ .close = logical },
             7 => .{ .merge_copy = bytes[88..120].* },
             6 => .{ .owner_control = bytes[88..120].* },
-            5 => .{ .backup = bytes[88..120].* },
+            5 => .{ .topology = bytes[88..120].* },
             4 => .{ .seal = bytes[88..120].* },
             3 => .{ .participant = bytes[88..120].* },
             else => return error.InvalidTimelineRecord,

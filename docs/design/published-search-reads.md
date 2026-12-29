@@ -54,13 +54,19 @@ cover split, restart, leader partition, remote median selection and merge.
 The [follow-up runs](published-search-reads-evidence.md#main-run-2127m73)
 cover two-table Raft recovery and expose a cold QuePaxa admission failure.
 [Retry and cleanup evidence](published-search-reads-evidence.md#main-run-2127m75)
-tracks the follow-up storage checks and the live cases still due.
+records seven QuePaxa coordinator-loss passes and the six disjoint-owner
+histories. The simulations still emitted internal errors on that build.
+[Control ownership and replay](published-search-reads-evidence.md#ordered-catalog-and-graph-work)
+lists the negative controls to reproduce with the corrected drivers.
 The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
 require a correctly labelled frozen packet and a follower with inference
 disabled. Recheck both live delivery and the complete public simulation
 target on the same build before release.
 
 Require the following on the complete candidate on both branches.
+
+- [ ] Use one transition driver per range. Fail public lifecycle, split and merge simulations on internal 500s even when a later request succeeds. Distinguish a busy applied prefix from an invalid ownership proof.
+- [ ] Complete scoped DROP and document TRUNCATE with a fresh physical owner. Reopen both quorums, preserve unrelated scopes, reject stale fences and replay a refused position with the same decision. Validate cycle rejection and successful reparenting after DAG activation and coordinator replacement.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.

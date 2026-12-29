@@ -17,7 +17,7 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Includes identity and replay journal failures from ordered copy and cleanup.
-pub const abi_version: u32 = 100;
+pub const abi_version: u32 = 101;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1184,6 +1184,14 @@ pub const Status = enum(u32) {
     invalid_visibility_deleted_chunk = 1229,
     invalid_visibility_manifest = 1230,
     corrupt_replay_metadata = 1231,
+    timeline_dag_cycle = 1232,
+    timeline_dag_capacity = 1233,
+    timeline_dag_not_ready = 1234,
+    timeline_dag_owner_changed = 1235,
+    timeline_dag_revision_changed = 1236,
+    timeline_dag_busy = 1237,
+    timeline_dag_attempt_conflict = 1238,
+    timeline_dag_invalid_mutation = 1239,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

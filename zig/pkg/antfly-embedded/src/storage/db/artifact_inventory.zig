@@ -921,6 +921,26 @@ pub fn pendingGraphRetirement(alloc: std.mem.Allocator, txn: anytype, command: C
 }
 
 pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !void {
+    return (try stageOrderedDecision(alloc, txn, command, applied_index)).requireApplied();
+}
+
+/// These two decisions come directly from the durable activation records.
+/// Errors from readers, local validation or staging are never decisions.
+pub const OrderedDecision = enum {
+    applied,
+    source_fenced,
+    activation_changed,
+
+    pub fn requireApplied(self: @This()) !void {
+        switch (self) {
+            .applied => {},
+            .source_fenced => return error.GraphConstraintBusy,
+            .activation_changed => return error.GraphConstraintRevisionChanged,
+        }
+    }
+};
+
+pub fn stageOrderedDecision(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !OrderedDecision {
     const raw = try prepareOrdered(alloc, txn, command, applied_index);
     defer if (raw) |value| alloc.free(value);
     if (raw) |value| {
@@ -940,7 +960,7 @@ pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, ap
             if (try Update.read(alloc, txn, fence.activation)) |job| {
                 if (job.phase != .publish or !std.meta.eql(job.fence, fence) or
                     job.catalog_epoch != command.binding.epoch or !std.meta.eql(job.catalog_digest, command.binding.digest))
-                    return error.GraphConstraintRevisionChanged;
+                    return .activation_changed;
                 var published = job;
                 published.phase = .release;
                 try (Update{ .expected = job, .next = published }).stage(alloc, txn, fence);
@@ -956,15 +976,14 @@ pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, ap
                 item.* = .{ .name = activation.index_name, .generation = declaration.generation, .config_digest = PendingProjection.digest(declaration.config) };
             }
             try trackDagProjections(txn, pending);
-        } else {
-            try SourceFence.requireWritable(txn);
-        }
+        } else if (try SourceFence.read(txn) != null) return .source_fenced;
         try txn.put(ordered_key, value);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         try @import("dag_graph_effects.zig").stageFieldPlan(scratch.allocator(), txn, command.namespace, command.catalogs.indexes);
     }
     try @import("artifact_catalog_activation.zig").stage(alloc, txn, command);
+    return .applied;
 }
 
 /// Publish the same declarations on a remote source before reopening its

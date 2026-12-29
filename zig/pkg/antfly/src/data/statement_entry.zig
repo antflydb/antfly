@@ -653,9 +653,8 @@ pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db
 
 pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !?[16]u8 {
     try checkOwner(fence, rows);
-    // Catalog commands perform their own ordered rejection check. Never
-    // reinterpret an older catalog decision as a user intent conflict.
-    if (rows == null or rows.?.artifact_catalog != null)
+    // Catalog and DAG controls consume their own durable, typed rejections.
+    if (rows == null or rows.?.artifact_catalog != null or rows.?.dag_source_fence != null)
         return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     const frozen = rows.?.prepared_enrichments_json != null;
@@ -801,39 +800,78 @@ pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt
     }, cmd.predecessor.term, cmd.action, cmd.seal);
 }
 
-/// Only an isolated backup command can take the non-row path without a
-/// transaction. Bind it to the same physical owner before proposal and at
-/// ordered replay, even when it crossed a mounted routing boundary.
+/// Only backup commands may arrive through the ordinary routed transport.
 pub fn validateBackup(req: Request, route: *const Fence) !void {
+    const control = req.relational_topology orelse return error.InvalidBatchRequest;
+    if (control.fence.role != .backup_snapshot) return error.InvalidBatchRequest;
+    try validateTopology(req, route);
+}
+
+pub fn validateTopology(req: Request, route: *const Fence) !void {
     try excludeMergeInputs(req);
-    if (req.sync_level != .write) return error.InvalidBatchRequest;
-    try BackupControl.topology.validateBackupControlBatch(req);
-    const backup = req.relational_topology.?.fence;
+    try TopologyControl.topology.validateTimelineTopologyBatch(req);
+    try validateTopologyOwner(req, route);
+}
+
+pub fn validateSqlPredecessor(req: Request, route: *const Fence) !void {
+    try excludeMergeInputs(req);
+    try TopologyControl.topology.validateSqlPredecessorBatch(req);
+    try validateTopologyOwner(req, route);
+}
+
+fn validateTopologyOwner(req: Request, route: *const Fence) !void {
+    const owner = req.relational_topology.?.fence;
     const ns = route.route.identity_namespace;
-    if (backup.owner_group_id != route.route.group_id or
-        !backup.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+    if (owner.owner_group_id != route.route.group_id or
+        !owner.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
         return error.InvalidTimelineOwner;
 }
 
-// A backup changes the topology fence and the ordered receipt, never
-// document visibility. Keep it out of the row projector and changefeed.
-const BackupControl = struct {
+// Isolated topology controls share one non-row stamp. Its digest binds
+// the owner fence and all command-specific proof fields.
+const TopologyControl = struct {
     const topology = local.storage_db_relational_integrity_topology_contract;
     fence: topology.Fence,
     action: @FieldType(topology.Command, "action"),
+    generation_handoff: @FieldType(topology.Command, "generation_handoff") = null,
+    generation_handoff_seal: @FieldType(topology.Command, "generation_handoff_seal") = null,
+    graph_retirement: @FieldType(topology.Command, "graph_retirement") = null,
+    retirement: ?struct {
+        sql_drop_control: bool,
+        document_schema_digest: [32]u8,
+    } = null,
 
     fn request(self: @This(), route: *const Fence) !Request {
-        const req = Request{ .relational_topology = .{ .fence = self.fence, .action = self.action } };
-        try validateBackup(req, route);
+        var command = topology.Command{
+            .fence = self.fence,
+            .action = self.action,
+            .generation_handoff = self.generation_handoff,
+            .generation_handoff_seal = self.generation_handoff_seal,
+            .graph_retirement = self.graph_retirement,
+        };
+        if (self.retirement) |proof| {
+            command.sql_drop_control = proof.sql_drop_control;
+            command.document_schema_digest = proof.document_schema_digest;
+        }
+        const req = Request{ .relational_topology = command };
+        try validateTopology(req, route);
         return req;
+    }
+
+    fn requireSchema(req: Request, schema: []const u8) !void {
+        if (req.relational_topology.?.document_schema_digest) |expected| {
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(schema, &actual, .{});
+            if (!std.meta.eql(actual, expected)) return error.IntegrityCatalogChanged;
+        }
     }
 
     fn encode(self: @This(), a: std.mem.Allocator, target: Target) ![]u8 {
         try target.validate();
-        _ = try self.request(target.fence);
-        const body = try std.json.Stringify.valueAlloc(a, self, .{});
+        try requireSchema(try self.request(target.fence), target.descriptor.schema_json);
+        const body = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = false });
         defer a.free(body);
-        return encodeBody(a, target, try Stamp.encode(target.fence, .{ .backup = Participant.digest(body) }), body, null);
+        return encodeBody(a, target, try Stamp.encode(target.fence, .{ .topology = Participant.digest(body) }), body, null);
     }
 
     fn parse(a: std.mem.Allocator, route: *const Fence, expected: [32]u8, body: []const u8) !Request {
@@ -911,12 +949,22 @@ pub fn applyOwnerControl(a: std.mem.Allocator, db: anytype, table: []const u8, f
     }
 }
 
-pub fn applyBackup(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, bypass: bool) !void {
+pub fn applyTopology(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, bypass: bool) !void {
     const payload = try Stamp.decode(stamp, fence);
-    if (payload != .backup) return error.UnsupportedTimelineEffect;
-    const req = try BackupControl.parse(a, fence, payload.backup, body);
+    if (payload != .topology) return error.UnsupportedTimelineEffect;
+    const req = try TopologyControl.parse(a, fence, payload.topology, body);
     const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
-    try db.applyOrderedTimelineBackup(req, receipt, timeline.lineage, bypass);
+    db.applyOrderedTimelineTopology(req, receipt, timeline.lineage, bypass) catch |err| {
+        // A delayed cancel cannot revoke a sealed handoff. Use the same
+        // ordered rejection as any other terminal topology reservation.
+        const control = req.relational_topology.?;
+        if (control.fence.role == .rewrite_source and err == error.StorageBusy)
+            return error.RaftApplyWriterUnavailable;
+        if (control.fence.role == .rewrite_source and control.action == .cancel and
+            (err == error.GenerationHandoffSealed or err == error.IntegrityTopologyCutoverRequired))
+            return error.IntegrityTopologyCompleted;
+        return err;
+    };
 }
 
 /// Only the native receiver can install or discard this copy. The ordered
@@ -1174,8 +1222,8 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    control_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } = null,
-    backup_body: ?[]u8 = null,
+    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error) = null,
+    topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
@@ -1221,7 +1269,7 @@ pub const Owned = struct {
             }
         }
         if (self.seal_body) |body| a.free(body);
-        if (self.backup_body) |body| a.free(body);
+        if (self.topology_body) |body| a.free(body);
         if (self.merge_copy_body) |body| a.free(body);
         if (self.owner_control_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
@@ -1277,7 +1325,7 @@ fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
-        .participant, .seal, .backup, .owner_control, .merge_copy => return error.UnsupportedTimelineEffect,
+        .participant, .seal, .topology, .owner_control, .merge_copy => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -1780,9 +1828,19 @@ pub fn transactionId(req: Request) !?[16]u8 {
 
 pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
     if (rows.relational_topology) |control| {
-        try validateBackup(rows, target.fence);
+        try validateTopology(rows, target.fence);
         try admitMutation(target, before, probe, now, last_index, clock);
-        return (BackupControl{ .fence = control.fence, .action = control.action }).encode(a, target);
+        return (TopologyControl{
+            .fence = control.fence,
+            .action = control.action,
+            .generation_handoff = control.generation_handoff,
+            .generation_handoff_seal = control.generation_handoff_seal,
+            .graph_retirement = control.graph_retirement,
+            .retirement = if (control.document_schema_digest) |digest| .{
+                .sql_drop_control = control.sql_drop_control,
+                .document_schema_digest = digest,
+            } else null,
+        }).encode(a, target);
     }
     const transaction = rows.transaction orelse {
         // Like a participant, a frozen packet depends on the observed
@@ -2007,11 +2065,12 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         defer control.deinit();
         return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
     }
-    if (payload == .backup) {
+    if (payload == .topology) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
-        _ = try BackupControl.parse(a, target.fence, payload.backup, body);
-        return .{ .stamp = wire.statement_v1, .rows = null, .backup_body = try a.dupe(u8, body) };
+        const control = try TopologyControl.parse(a, target.fence, payload.topology, body);
+        try TopologyControl.requireSchema(control, wire.catalog.schema_json);
+        return .{ .stamp = wire.statement_v1, .rows = null, .topology_body = try a.dupe(u8, body) };
     }
     if ((action != null) != (payload == .seal)) return error.InvalidTimelineRecord;
     if (payload == .seal) {
@@ -2053,7 +2112,7 @@ pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.s
     defer owned.deinit(a);
     if (owned.merge_copy_body) |body| return applyMergeCopy(a, db, target.fence, receipt, &owned.stamp, body, bypass, false);
     if (owned.owner_control_body) |body| return applyOwnerControl(a, db, target.table, target.fence, receipt, &owned.stamp, body, bypass);
-    if (owned.backup_body) |body| return applyBackup(a, db, target.fence, receipt, &owned.stamp, body, bypass);
+    if (owned.topology_body) |body| return applyTopology(a, db, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.seal_body) |body| return applySeal(a, db, target.fence, receipt, &owned.stamp, body);
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
@@ -2150,6 +2209,74 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const proof = Proof{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
     const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
+    {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(target.descriptor.schema_json, &digest, .{});
+        const retirement: Request = .{ .relational_topology = .{
+            .fence = .{ .transition_id = 1, .attempt = 2, .owner_group_id = 2, .peer_group_id = 2, .role = .document_retirement_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) },
+            .action = .begin,
+            .sql_drop_control = true,
+            .document_schema_digest = digest,
+        } };
+        try std.testing.expectError(error.InvalidBatchRequest, validateBackup(retirement, target.fence));
+        try std.testing.expectError(error.ReadUnavailable, proposeMutation(a, target, proof, probe, ready, 8, clock, retirement, null, null));
+        const bytes = try proposeMutation(a, target, proof, probe, ready, 7, clock, retirement, null, null);
+        defer a.free(bytes);
+        var decoded = try decode(a, target, bytes);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.rows == null and !decoded.independentStorageApply());
+        const control = try Stamp.decode(&decoded.stamp, target.fence);
+        const original = try TopologyControl.parse(a, target.fence, control.topology, decoded.topology_body.?);
+        try std.testing.expect(std.meta.eql(retirement.relational_topology, original.relational_topology));
+        const body = decoded.topology_body.?;
+        const marker = std.mem.indexOf(u8, body, "true") orelse return error.MissingMarker;
+        body[marker] = 'f';
+        try std.testing.expectError(error.InvalidTimelineRecord, TopologyControl.parse(a, target.fence, control.topology, body));
+        var wrong = retirement;
+        wrong.relational_topology.?.document_schema_digest.?[0] ^= 1;
+        try std.testing.expectError(error.IntegrityCatalogChanged, proposeMutation(a, target, proof, probe, ready, 7, clock, wrong, null, null));
+        wrong = retirement;
+        wrong.relational_topology.?.sql_drop_control = false;
+        try std.testing.expectError(error.InvalidBatchRequest, proposeMutation(a, target, proof, probe, ready, 7, clock, wrong, null, null));
+        wrong = retirement;
+        wrong.relational_topology.?.fence.namespace.range_id += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, proposeMutation(a, target, proof, probe, ready, 7, clock, wrong, null, null));
+    }
+    {
+        const topology = TopologyControl.topology;
+        var intent = topology.GenerationHandoffIntent{ .plan_id = undefined, .plan_digest = @splat(1) };
+        std.mem.writeInt(u64, intent.plan_id[0..8], 11, .little);
+        std.mem.writeInt(u64, intent.plan_id[8..16], 12, .little);
+        const owner: topology.Fence = .{ .transition_id = 11, .attempt = 12, .owner_group_id = 2, .peer_group_id = 4, .role = .rewrite_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) };
+        const graph: local.storage_db_graph_retirement_seal.Scope = .{ .fence = owner, .plan_id = intent.plan_id, .plan_digest = intent.plan_digest, .target_table_id = 5, .graph_config_digest = @splat(4) };
+        for ([_]topology.Command{
+            .{ .action = .begin, .fence = owner, .generation_handoff = intent },
+            .{ .action = .begin, .fence = owner, .generation_handoff = intent, .graph_retirement = graph },
+            .{ .action = .seal_generation_handoff, .fence = owner, .generation_handoff_seal = .{ .plan_digest = intent.plan_digest, .admissions_digest = @splat(2), .retired_digest = @splat(3), .retired_count = 9007199254740993 } },
+            .{ .action = .seal_graph_retirement, .fence = owner, .graph_retirement = graph },
+            .{ .action = .cancel, .fence = owner },
+        }) |command| {
+            const predecessor = Request{ .relational_topology = command };
+            try std.testing.expectError(error.InvalidBatchRequest, validateBackup(predecessor, target.fence));
+            if (command.graph_retirement != null)
+                try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessor(predecessor, target.fence))
+            else
+                try validateSqlPredecessor(predecessor, target.fence);
+            const bytes = try proposeMutation(a, target, proof, probe, ready, 7, clock, predecessor, null, null);
+            defer a.free(bytes);
+            var decoded = try decode(a, target, bytes);
+            defer decoded.deinit(a);
+            const control = try Stamp.decode(&decoded.stamp, target.fence);
+            const replay = try TopologyControl.parse(a, target.fence, control.topology, decoded.topology_body.?);
+            try std.testing.expect(decoded.rows == null and std.meta.eql(command, replay.relational_topology.?));
+        }
+        var mixed = Request{ .relational_topology = .{ .action = .begin, .fence = owner, .generation_handoff = intent, .graph_retirement = graph } };
+        mixed.relational_topology.?.graph_retirement.?.plan_digest[0] ^= 1;
+        try std.testing.expectError(error.InvalidBatchRequest, validateTopology(mixed, target.fence));
+        mixed.relational_topology.?.graph_retirement = null;
+        mixed.deletes = &.{"user"};
+        try std.testing.expectError(error.InvalidBatchRequest, validateTopology(mixed, target.fence));
+    }
     var observed = ParticipantProbe{ .phase = .begun, .count = 1, .timestamp = 10 };
     observed.groups[0] = 2;
     var req: Request = .{
@@ -2675,16 +2802,16 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         try std.testing.expectError(error.InvalidTimelineOwner, decode(a, indexed, entry));
     }
     const payload: Stamp.Payload = .{ .rows = .{ .lineage = timeline.lineage, .physical = 9007199254740993, .dependency = @fromBackingInt(1 << 98) } };
-    for ([_]@FieldType(BackupControl.topology.Command, "action"){ .begin, .release, .cancel }) |action| {
-        var backup = BackupControl{ .fence = .{ .transition_id = 1, .attempt = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) }, .action = action };
+    for ([_]@FieldType(TopologyControl.topology.Command, "action"){ .begin, .release, .cancel }) |action| {
+        var backup = TopologyControl{ .fence = .{ .transition_id = 1, .attempt = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) }, .action = action };
         const wire = try backup.encode(a, target);
         defer a.free(wire);
         var recovered = try decode(a, target, wire);
         defer recovered.deinit(a);
-        try std.testing.expect(recovered.rows == null and recovered.backup_body != null);
+        try std.testing.expect(recovered.rows == null and recovered.topology_body != null);
         try std.testing.expect(!recovered.independentStorageApply());
         const control = try Stamp.decode(&recovered.stamp, &fence);
-        const decoded = try BackupControl.parse(a, &fence, control.backup, recovered.backup_body.?);
+        const decoded = try TopologyControl.parse(a, &fence, control.topology, recovered.topology_body.?);
         try std.testing.expectEqual(action, decoded.relational_topology.?.action);
         var mixed = decoded;
         mixed.sync_level = .full_index;
@@ -2695,7 +2822,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         mixed = decoded;
         mixed.relational_topology.?.fence.role = .rewrite_source;
         try std.testing.expectError(error.InvalidBatchRequest, validateBackup(mixed, &fence));
-        try std.testing.expectError(error.InvalidTimelineRecord, BackupControl.parse(a, &fence, control.backup, "{}"));
+        try std.testing.expectError(error.InvalidTimelineRecord, TopologyControl.parse(a, &fence, control.topology, "{}"));
         backup.fence.owner_group_id = 7;
         backup.fence.peer_group_id = 7;
         try std.testing.expectError(error.InvalidTimelineOwner, backup.encode(a, target));
@@ -2745,6 +2872,45 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         injected.context_dependency.?.deletes = &.{"01"};
         try std.testing.expectError(error.InvalidContextDependencyCommand, encode(a, target, payload, injected));
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, plan));
+    }
+    {
+        const ns = fence.route.identity_namespace;
+        const activation: Request = .{ .dag_source_fence = .{
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = ns.table_id,
+                .shard_id = ns.shard_id,
+                .range_id = ns.range_id,
+            }),
+            .action = .activation_job,
+            .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            .activation_job = .{
+                .next = .{
+                    .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+                    .catalog_digest = @splat(4),
+                    .catalog_epoch = 5,
+                    .owner_epoch = 6,
+                },
+                .plan_json = "{}",
+            },
+        } };
+        const body = try encode(a, target, payload, activation);
+        defer a.free(body);
+        var recovered = try decode(a, target, body);
+        defer recovered.deinit(a);
+        try std.testing.expectEqualDeep(activation.dag_source_fence, recovered.rows.?.req.dag_source_fence);
+        var wrong = activation;
+        wrong.dag_source_fence.?.namespace[0] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, wrong));
+        wrong = activation;
+        wrong.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, wrong));
+        wrong = activation;
+        wrong.source_producer = .ordinary;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, wrong));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, activation));
+        const identified_dag = try identities.addToBatch(a, @splat(8), body);
+        defer a.free(identified_dag);
+        try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, identified_dag));
     }
     {
         const graph: Request = .{

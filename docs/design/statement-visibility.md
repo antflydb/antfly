@@ -1407,6 +1407,22 @@ future version or a snapshot capability alone cannot authorize the
 group. Reject a missing clock proof even if all replacement replicas
 omit it.
 
+An ordered control has two outcomes. Either the mutation and position
+become durable together, or the owner discards staged effects and
+atomically records the classified refusal with the applied position.
+Neither advances document time. Redelivery of a refused position must
+report the recorded cause even if the catalog has since changed.
+Temporary writer contention and local replay lag leave the slot pending.
+
+Backup, SQL retirement and replacement fences use one topology stamp.
+Only the backup command can enter by ordinary routing. The retirement
+worker binds the physical owner, work lease and exact schema digest.
+A replacement uses the predecessor namespace, command digest and
+current handoff authority. A repeated retirement preserves the first
+fence position. Once sealed, a handoff cannot be canceled. Refresh
+the leader's roster proof before append and never forward a sampled
+leader clock as part of a new control request.
+
 Fresh groups may lack a numeric native snapshot floor. Keep inspection
 read-only. After verifying the durable preparation, placement and replica
 capabilities, serialize a protocol barrier with the existing group upgrade
@@ -2263,8 +2279,8 @@ read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
 The named data-plane `statement_version` covers schema and index changes,
-drain, installation, persistent routes, ordered copies and successor
-publication on Raft and QuePaxa. An ordinary decoder vote cannot prove
+source retirement, replacement fences, drain, installation, persistent
+routes, ordered copies and successor publication on Raft and QuePaxa. An ordinary decoder vote cannot prove
 statement support. Each mounted peer answers a dedicated probe and the
 resulting barrier survives recovery. A voter verifies the same version
 on restart. Earlier drafts are invalid barriers. Existing Lite roots keep

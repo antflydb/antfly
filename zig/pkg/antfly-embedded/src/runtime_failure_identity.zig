@@ -440,6 +440,14 @@ const mappings = [_]Mapping{
     .{ .status = .timeline_artifact_epoch_changed, .err = error.TimelineArtifactEpochChanged },
     .{ .status = .timeline_artifact_scope_changed, .err = error.TimelineArtifactScopeChanged },
     .{ .status = .timeline_artifact_invalid_command, .err = error.TimelineArtifactInvalidCommand },
+    .{ .status = .timeline_dag_cycle, .err = error.TimelineDagCycle },
+    .{ .status = .timeline_dag_capacity, .err = error.TimelineDagCapacity },
+    .{ .status = .timeline_dag_not_ready, .err = error.TimelineDagNotReady },
+    .{ .status = .timeline_dag_owner_changed, .err = error.TimelineDagOwnerChanged },
+    .{ .status = .timeline_dag_revision_changed, .err = error.TimelineDagRevisionChanged },
+    .{ .status = .timeline_dag_busy, .err = error.TimelineDagBusy },
+    .{ .status = .timeline_dag_attempt_conflict, .err = error.TimelineDagAttemptConflict },
+    .{ .status = .timeline_dag_invalid_mutation, .err = error.TimelineDagInvalidMutation },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1776,8 +1784,28 @@ test "ordered merge identity failures survive owner callbacks without a generic 
     }
 }
 
+test "ordered DAG rejections retain distinct identities across the storage owner boundary" {
+    const errors = [_]anyerror{
+        error.TimelineDagCycle,
+        error.TimelineDagCapacity,
+        error.TimelineDagNotReady,
+        error.TimelineDagOwnerChanged,
+        error.TimelineDagRevisionChanged,
+        error.TimelineDagBusy,
+        error.TimelineDagAttemptConflict,
+        error.TimelineDagInvalidMutation,
+    };
+    for (errors, 1232..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 100), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 101), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));

@@ -2859,6 +2859,96 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         )
 
 
+@_replication_backends(auth_enabled=True)
+def test_distributed_document_truncate(three_by_three_backup_cluster):
+    """Publication replaces the owner and its timeline without copying old rows."""
+    cluster = three_by_three_backup_cluster
+    table = f"truncated_{uuid.uuid4().hex[:12]}"
+    schema = {
+        "storage_mode": "document",
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"title": {"type": "text"}},
+                    "additionalProperties": True,
+                }
+            }
+        },
+    }
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def topology():
+            return cluster.fully_replicated_topology(table, shard_count=1)
+
+        def replacement():
+            if not cluster.refresh_table_identity(table, session):
+                return None
+            if cluster.table_ids[table] == before[0]:
+                return None
+            return topology()
+
+        def rows(origin):
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                f"SELECT _id, title FROM {table} ORDER BY _id",
+                retry_precommit_read=True,
+            )["rows"]
+
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": schema}
+        )
+        before = wait_until(topology, timeout_s=60)
+        assert before, cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"a": {"title": "before"}, "b": {"title": "discarded"}},
+            sync_level="full_index",
+        )
+        assert rows(cluster.data_api_urls[1]) == [["a", "before"], ["b", "discarded"]]
+
+        # Both pending and admission_unknown carry a durable job identity.
+        # Resolve that job rather than submitting a second TRUNCATE.
+        statement = f"TRUNCATE TABLE {table}"
+        response = session.post(
+            cluster.data_api_urls[0] + "/sql", json={"statement": statement}, timeout=30
+        )
+        assert response.status_code in (202, 409), response.text
+        result = response.json()
+        assert result["command_tag"] == "DDL PENDING", result
+        receipt = result["ddl_receipt"]
+        assert receipt["state"] == (
+            "pending" if response.status_code == 202 else "admission_unknown"
+        ), receipt
+        wait_for_ddl_restore(cluster, session, statement, receipt)
+        after = wait_until(replacement, timeout_s=60)
+        assert after and before[1].isdisjoint(after[1]), (
+            before,
+            after,
+            cluster.debug_logs(),
+        )
+        assert rows(cluster.data_api_urls[2]) == []
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"a": {"title": "after"}},
+            sync_level="full_index",
+            api_url=cluster.data_api_urls[2],
+        )
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert wait_until(replacement, timeout_s=60) == after, cluster.debug_logs()
+        for origin in cluster.data_api_urls:
+            assert rows(origin) == [["a", "after"]]
+
+
 @both_replication_backends
 def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster

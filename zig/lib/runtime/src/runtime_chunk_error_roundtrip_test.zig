@@ -50,6 +50,14 @@ const statement_failures = [_]anyerror{
     error.DeadlineExceeded,
     error.PrefixChanged,
     error.PublishedOwnerDisplaced,
+    error.TimelineDagCycle,
+    error.TimelineDagCapacity,
+    error.TimelineDagNotReady,
+    error.TimelineDagOwnerChanged,
+    error.TimelineDagRevisionChanged,
+    error.TimelineDagBusy,
+    error.TimelineDagAttemptConflict,
+    error.TimelineDagInvalidMutation,
 };
 
 fn fail(index: u8) anyerror!u64 {

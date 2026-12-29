@@ -5108,8 +5108,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const descriptor = decoded.applyDescriptor(target.descriptor);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, rows != null or decoded.participant_body != null or decoded.merge_copy_body != null, position);
         defer lease.deinit();
-        decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
-            if (decoded.backup_body != null) switch (err) {
+        decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
+            if (decoded.topology_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.control_rejection = rejection;
                     lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5117,9 +5117,35 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
+            if (decoded.rows) |batch_rows| if (batch_rows.req.dag_source_fence != null) {
+                // Only the storage owner can attest that this exact slot
+                // and its rejected outcome have been persisted together.
+                decoded.control_rejection = switch (err) {
+                    error.TimelineDagCycle => error.GraphCycle,
+                    error.TimelineDagCapacity => error.GraphConstraintCapacity,
+                    error.TimelineDagNotReady => error.GraphConstraintNotReady,
+                    error.TimelineDagOwnerChanged => error.GraphConstraintOwnerChanged,
+                    error.TimelineDagRevisionChanged => error.GraphConstraintRevisionChanged,
+                    error.TimelineDagBusy => error.GraphConstraintBusy,
+                    error.TimelineDagAttemptConflict => error.GraphConstraintAttemptConflict,
+                    error.TimelineDagInvalidMutation => error.InvalidDagMutation,
+                    else => null,
+                };
+                if (decoded.control_rejection != null) {
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return;
+                }
+            };
             if (decoded.rows) |batch_rows| if (batch_rows.req.artifact_catalog != null) switch (err) {
                 // Only a rejection durably paired with this ordered receipt
                 // consumes the slot. Preflight errors have no such proof.
+                error.TimelineDagBusy, error.TimelineDagRevisionChanged => |rejection| {
+                    const activating = batch_rows.req.artifact_catalog.?.dag_activations != null;
+                    if (activating != (rejection == error.TimelineDagRevisionChanged)) return error.InvalidTimelineRecord;
+                    decoded.control_rejection = if (activating) error.GraphConstraintRevisionChanged else error.GraphConstraintBusy;
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return;
+                },
                 error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand => |rejection| {
                     decoded.control_rejection = if (rejection == error.TimelineArtifactEpochChanged)
                         error.ArtifactCatalogEpochChanged

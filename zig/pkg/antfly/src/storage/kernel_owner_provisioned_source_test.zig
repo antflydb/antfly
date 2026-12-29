@@ -4865,7 +4865,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             }
         };
         const abort_plan = try ordered.DecisionPlan.collect(@splat(81), false, 100, recovered_vote, NoPeers{});
-        const abort_entry = try abort_plan.encode(a, target);
+        const abort_entry = try abort_plan.encode(a, target, &recovered_vote);
         defer a.free(abort_entry);
         var decoded = try ordered.decode(a, target, abort_entry);
         defer decoded.deinit(a);

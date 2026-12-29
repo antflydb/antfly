@@ -40,6 +40,77 @@ pub const Rejection = enum(u8) {
     catalog_epoch_changed = 2,
     catalog_scope_changed = 3,
     invalid_catalog_command = 4,
+    dag_cycle = 5,
+    dag_capacity = 6,
+    dag_not_ready = 7,
+    dag_owner_changed = 8,
+    dag_revision_changed = 9,
+    dag_busy = 10,
+    dag_attempt_conflict = 11,
+    dag_invalid_mutation = 12,
+    topology_busy = 13,
+    topology_changed = 14,
+    topology_missing = 15,
+    topology_completed = 16,
+    topology_catalog_changed = 17,
+    handoff_sealed = 18,
+    cutover_required = 19,
+
+    pub fn topologyDecision(err: anyerror) ?Rejection {
+        return switch (err) {
+            error.IntegrityTopologyBusy => .topology_busy,
+            error.IntegrityTopologyChanged => .topology_changed,
+            error.IntegrityTopologyFenceMissing => .topology_missing,
+            error.IntegrityTopologyCompleted => .topology_completed,
+            error.IntegrityCatalogChanged => .topology_catalog_changed,
+            error.GenerationHandoffSealed => .handoff_sealed,
+            error.IntegrityTopologyCutoverRequired => .cutover_required,
+            else => null,
+        };
+    }
+
+    pub fn topologyFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .topology_busy => error.IntegrityTopologyBusy,
+            .topology_changed => error.IntegrityTopologyChanged,
+            .topology_missing => error.IntegrityTopologyFenceMissing,
+            .topology_completed => error.IntegrityTopologyCompleted,
+            .topology_catalog_changed => error.IntegrityCatalogChanged,
+            .handoff_sealed => error.GenerationHandoffSealed,
+            .cutover_required => error.IntegrityTopologyCutoverRequired,
+            else => error.InvalidTimelineRecord,
+        };
+    }
+
+    /// Only classify decisions from staging the validated fence against
+    /// the ordered state. Preflight and local storage errors must retry.
+    pub fn dagDecision(err: anyerror) ?Rejection {
+        return switch (err) {
+            error.GraphCycle => .dag_cycle,
+            error.GraphConstraintCapacity => .dag_capacity,
+            error.GraphConstraintNotReady => .dag_not_ready,
+            error.GraphConstraintOwnerChanged => .dag_owner_changed,
+            error.GraphConstraintRevisionChanged => .dag_revision_changed,
+            error.IntegrityTopologyBusy, error.GraphConstraintBusy => .dag_busy,
+            error.GraphConstraintAttemptConflict => .dag_attempt_conflict,
+            error.InvalidDagMutation => .dag_invalid_mutation,
+            else => null,
+        };
+    }
+
+    pub fn dagFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .dag_cycle => error.TimelineDagCycle,
+            .dag_capacity => error.TimelineDagCapacity,
+            .dag_not_ready => error.TimelineDagNotReady,
+            .dag_owner_changed => error.TimelineDagOwnerChanged,
+            .dag_revision_changed => error.TimelineDagRevisionChanged,
+            .dag_busy => error.TimelineDagBusy,
+            .dag_attempt_conflict => error.TimelineDagAttemptConflict,
+            .dag_invalid_mutation => error.TimelineDagInvalidMutation,
+            else => error.InvalidTimelineRecord,
+        };
+    }
 
     /// Only deterministic catalog decisions may advance the applied
     /// position. A missing local catalog or a worker stall must retry.
@@ -48,6 +119,7 @@ pub const Rejection = enum(u8) {
             .catalog_epoch_changed => error.TimelineArtifactEpochChanged,
             .catalog_scope_changed => error.TimelineArtifactScopeChanged,
             .invalid_catalog_command => error.TimelineArtifactInvalidCommand,
+            .dag_busy, .dag_revision_changed => self.dagFailure(),
             else => error.InvalidTimelineRecord,
         };
     }
@@ -71,6 +143,21 @@ pub const Rejection = enum(u8) {
             2 => .catalog_epoch_changed,
             3 => .catalog_scope_changed,
             4 => .invalid_catalog_command,
+            5 => .dag_cycle,
+            6 => .dag_capacity,
+            7 => .dag_not_ready,
+            8 => .dag_owner_changed,
+            9 => .dag_revision_changed,
+            10 => .dag_busy,
+            11 => .dag_attempt_conflict,
+            12 => .dag_invalid_mutation,
+            13 => .topology_busy,
+            14 => .topology_changed,
+            15 => .topology_missing,
+            16 => .topology_completed,
+            17 => .topology_catalog_changed,
+            18 => .handoff_sealed,
+            19 => .cutover_required,
             else => error.InvalidTimelineRecord,
         };
     }
@@ -239,6 +326,7 @@ pub const ArtifactEffect = struct {
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
+        if (req.dag_source_fence) |command| return command.namespace;
         if (req.artifact_catalog) |command| return command.namespace;
         if (req.artifact_publication) |command| return command.namespace;
         if (req.artifact_publication_transport) |command| return command.namespace;
@@ -248,8 +336,13 @@ pub const ArtifactEffect = struct {
     pub fn requireIsolated(alloc: std.mem.Allocator, req: Request, clock: RowClock) !void {
         if (clock.history_commit_ns != null or req.sync_level != .write or req.timestamp_ns != 0 or
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
-            req.merge_replication != null or req.merge_checkpoint != null or req.dag_source_fence != null)
+            req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.dag_source_fence) |command| {
+            // Online handoffs require their own topology admission.
+            if (command.handoff_import != null or command.authority_handoff != null) return error.UnsupportedTimelineEffect;
+            return @TypeOf(command).validateRequest(req);
+        }
         if (req.context_dependency) |command| {
             try @import("db/types.zig").validateContextDependencyCommand(req);
             return command.validateStampedEffects(alloc);

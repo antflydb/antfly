@@ -68,7 +68,7 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission retries a selected extraction field during a projection upgrade"
         "statement repair LEANN record commits its position without publishing a document revision"
         "storage.db snapshot admission sparse ranking keeps postings and rows together across replacement"
-        "QuePaxa installed maintenance admits only isolated LEANN under the selected mounted owner"
+        "QuePaxa installed maintenance isolates commands under the selected mounted owner"
         "Raft LEANN work requires the planned route, current marker and exclusive local dispatch"
         "retained read client search cohort replaces both range leaders after lost completion replies"
         "retained read client search cohort authenticates cross-table participant lineages"
@@ -211,6 +211,10 @@ if [[ "$stage" == release ]]; then
         "statement repair declines untrusted temporal progress even at the current row count"
         "statement repair pins readers through text preparation but never through publication"
         "storage.db snapshot admission recovers ordered history controls without assigning document time"
+        "storage.db snapshot admission orders document retirement and preserves the original source receipt after restart"
+        "storage.db snapshot admission orders document truncate cancellation and durable handoff seals"
+        "db ordered timeline DAG activation records stale plans and resumes without changing row visibility"
+        "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions"
         "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
         "time series projected batches preserve date-only UTC midnight before the epoch"
@@ -902,6 +906,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement sql-retire test_system_catalog 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate sql-truncate test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
         (
             export ANTFLY_E2E_QUEPAXA=1

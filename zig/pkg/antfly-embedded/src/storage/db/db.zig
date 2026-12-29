@@ -10213,16 +10213,23 @@ pub const DB = struct {
         });
     }
 
-    /// Ordered backup fences share ordinary topology admission and commit
-    /// their timeline position with the fence, without advancing visibility.
-    pub fn applyOrderedTimelineBackup(self: *DB, req: types.BatchRequest, receipt: OrderedApplyReceipt, lineage: [16]u8, bypass: bool) !void {
-        try @import("relational/integrity/topology_contract.zig").validateBackupControlBatch(req);
-        try self.batchInternalCommit(req, null, .{
+    /// Isolated backup and catalog controls commit their timeline position
+    /// with the fence, without advancing row visibility.
+    pub fn applyOrderedTimelineTopology(self: *DB, req: types.BatchRequest, receipt: OrderedApplyReceipt, lineage: [16]u8, bypass: bool) !void {
+        try @import("relational/integrity/topology_contract.zig").validateTimelineTopologyBatch(req);
+        if (try self.timelineRejection(receipt, lineage)) |prior| return prior.topologyFailure();
+        self.batchInternalCommit(req, null, .{
             .validate_range_ownership = false,
             .wait_for_sync_level = false,
             .bypass_replication_write_gate = bypass,
             .ordered_apply_receipt = receipt,
-        }, lineage);
+        }, lineage) catch |err| {
+            // The failed transaction has rolled back. Consume only the exact
+            // ordered decision. A resource wait still owns the same slot.
+            const reason = apply_receipts.visibility.Rejection.topologyDecision(err) orelse return err;
+            try self.recordTimelineRejectionWithAdmission(receipt, lineage, reason, false);
+            return err;
+        };
     }
 
     /// Internal ordered row command. The caller must validate the route,
@@ -14838,7 +14845,7 @@ pub const DB = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(a, state, .{}) };
     }
 
-    noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions, backup_lineage: ?[16]u8) anyerror!void {
+    noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions, topology_lineage: ?[16]u8) anyerror!void {
         const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.ingestion);
         defer saved_origin.leave();
         if (self.sql_persistence != null and opts.checked_native_atomic == null and req.transaction == null and req.reject_graph_transform_projections) {
@@ -15014,7 +15021,7 @@ pub const DB = struct {
         if (req.restore_staging != null) return self.commitRestoreStaging(req, profile, opts);
         if (req.relational_generation_gc != null) return self.applyGenerationGcBatch(req, opts);
         if (req.relational_topology != null or req.split_transition != null) {
-            return self.applyRelationalTopologyBatch(req, opts, backup_lineage);
+            return self.applyRelationalTopologyBatch(req, opts, topology_lineage);
         }
         if (opts.timeline_clock != null and req.merge_checkpoint != null)
             return self.applyTimelineMergeCheckpoint(req, opts);
@@ -42820,6 +42827,10 @@ pub const DB = struct {
         progress: ?visibility.Progress = null,
 
         fn prepare(self: *@This(), db: *DB, opts: BatchExecutionOptions, entry: OrderedApplyReceipt) !?[]const docstore_mod.KVPair {
+            return self.prepareFor(db, opts, entry, false);
+        }
+
+        fn prepareFor(self: *@This(), db: *DB, opts: BatchExecutionOptions, entry: OrderedApplyReceipt, dag_fence: bool) !?[]const docstore_mod.KVPair {
             if (opts.timeline_assignment != null) return error.InvalidTimelinePosition;
             const binding = db.statementBinding();
             {
@@ -42839,7 +42850,7 @@ pub const DB = struct {
                 });
                 if (try visibility.rejection(&read, entry)) |rejected| {
                     if (self.progress.?.position.index < entry.index) return error.InvalidTimelinePosition;
-                    return rejected.catalogFailure();
+                    return if (dag_fence) rejected.dagFailure() else rejected.catalogFailure();
                 }
             }
             return self.metadata.prepareAt(db.core.store, entry, .metadata, binding);
@@ -43755,16 +43766,20 @@ pub const DB = struct {
         {
             var admission = self.core.snapshot_admission.acquireMutation();
             defer admission.release();
-            try self.tryLockApplyForPortableRuntime();
+            try local_mutation.lockOrderedApply(self, opts.ordered_worker);
             defer self.core.unlockApply();
 
-            if (replication_lsn) |lsn| if (try self.replicationMutationAlreadyApplied(lsn)) return;
-            const persisted = try readOrderedApplyReceipt(self.alloc, self.core.store);
-            if (replication_lsn != null) {
-                if (persisted) |receipt| if (receipt.index > entry.index) return error.ConflictingOrderedApplyReceipt;
+            if (replication_lsn) |lsn| {
+                if (try self.replicationMutationAlreadyApplied(lsn)) return;
+                if (try readOrderedApplyReceipt(self.alloc, self.core.store)) |prior| {
+                    if (prior.index > entry.index) return error.ConflictingOrderedApplyReceipt;
+                }
             }
-            const disposition = try orderedApplyDisposition(persisted, entry);
-            if (disposition == .already_applied and replication_lsn == null) return;
+            // Staging, acquiring, scanning and releasing a DAG fence consume
+            // the ordered position without assigning a document version.
+            var receipt: ArtifactReceipt = .{};
+            const markers = try receipt.prepareFor(self, opts, entry, true);
+            if (markers == null and replication_lsn == null) return;
 
             const changes_catalog = command.action == .acquire or
                 (command.action == .release and (command.bindings != null or command.authority_handoff != null));
@@ -43772,15 +43787,21 @@ pub const DB = struct {
             if (changes_catalog) indexes.catalog_mutex.lockExclusive();
             defer if (changes_catalog) indexes.catalog_mutex.unlockExclusive();
             var txn = try self.core.store.beginWriteTxn();
-            errdefer txn.abort();
-            if (disposition == .apply) {
-                try self.stageDagSourceFenceTxn(&txn, command, entry.index);
+            var txn_open = true;
+            errdefer if (txn_open) txn.abort();
+            if (markers) |writes| {
+                self.stageDagSourceFenceTxn(&txn, command, entry.index) catch |err| {
+                    if (opts.timeline_clock == null) return err;
+                    const reason = apply_receipts.visibility.Rejection.dagDecision(err) orelse return err;
+                    txn.abort();
+                    txn_open = false;
+                    try self.storeRejectionAssumeApply(entry, reason, writes);
+                    return reason.dagFailure();
+                };
                 for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
                 for (opts.extra_store_deletes) |key| try txn.delete(key);
                 for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-                const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-                try txn.put(marker.key, marker.value);
+                for (writes) |marker| try txn.put(marker.key, marker.value);
                 try self.stageRestoreStagingReplicationOutbox(&txn, payload);
             }
             if (replication_lsn) |lsn| {
@@ -43903,12 +43924,20 @@ pub const DB = struct {
         return inherited;
     }
 
-    fn decideArtifactCatalog(alloc: Allocator, txn: anytype, command: @import("artifact_inventory.zig").Command, index: u64, retiring: bool) !void {
+    fn decideArtifactCatalog(alloc: Allocator, txn: anytype, command: @import("artifact_inventory.zig").Command, index: u64, retiring: bool, record_outcome: bool) !?apply_receipts.visibility.Rejection {
         const inventory = @import("artifact_inventory.zig");
-        if (!retiring) return inventory.stageOrdered(alloc, txn, command, index);
-        // During retirement only validate the proposed transition. The
-        // replacement catalog is installed after the old graph is gone.
-        if (try inventory.prepareOrdered(alloc, txn, command, index)) |bytes| alloc.free(bytes);
+        if (retiring) {
+            // Validate only. The new catalog waits for old graph retirement.
+            if (try inventory.prepareOrdered(alloc, txn, command, index)) |bytes| alloc.free(bytes);
+            return null;
+        }
+        const decision = try inventory.stageOrderedDecision(alloc, txn, command, index);
+        if (!record_outcome) try decision.requireApplied();
+        return switch (decision) {
+            .applied => null,
+            .source_fenced => .dag_busy,
+            .activation_changed => .dag_revision_changed,
+        };
     }
 
     fn applyArtifactCatalogBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
@@ -43956,19 +43985,22 @@ pub const DB = struct {
             // Only an authoritative inventory decision can reject this slot.
             // The same error names from preflight, a pending intent or a local
             // cleanup page must leave the original entry recoverable.
-            decideArtifactCatalog(self.alloc, &txn, command, entry.index, retirement != null) catch |err| {
-                if (opts.timeline_clock == null or resuming) return err;
-                const reason: apply_receipts.visibility.Rejection = switch (err) {
+            const record_outcome = opts.timeline_clock != null and !resuming;
+            const rejection: ?apply_receipts.visibility.Rejection = decideArtifactCatalog(self.alloc, &txn, command, entry.index, retirement != null, record_outcome) catch |err| rejected: {
+                if (!record_outcome) return err;
+                break :rejected switch (err) {
                     error.ArtifactCatalogEpochChanged => .catalog_epoch_changed,
                     error.ArtifactCatalogScopeChanged => .catalog_scope_changed,
                     error.InvalidArtifactCatalogCommand => .invalid_catalog_command,
                     else => return err,
                 };
+            };
+            if (rejection) |reason| {
                 txn.abort();
                 txn_open = false;
                 try self.storeRejectionAssumeApply(entry, reason, markers);
                 return reason.catalogFailure();
-            };
+            }
             if (retirement != null) {
                 context = try intents.stage(self.alloc, &txn, req, entry);
                 try txn.commit();
@@ -44120,7 +44152,7 @@ pub const DB = struct {
         if (payload != null) try self.flushDurableReplicationOutboxes();
     }
 
-    fn applyRelationalTopologyBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions, backup_lineage: ?[16]u8) !void {
+    fn applyRelationalTopologyBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions, topology_lineage: ?[16]u8) !void {
         if (req.relational_index_maintenance != null) return error.InvalidBatchRequest;
         const hidden_handoff_install = if (req.relational_topology) |control| control.action == .install_generation_handoff else false;
         if (hidden_handoff_install) {
@@ -44250,7 +44282,7 @@ pub const DB = struct {
             null;
         defer if (payload) |bytes| self.alloc.free(bytes);
         if (req.relational_topology) |command| {
-            try self.applyTopologyWithTimeline(command, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload, opts.native_fk_generation_entry, if (native_control) .{ .request = req, .replay = opts.native_topology_position, .mirror = mirror_control, .command_digest = if (opts.native_fk_generation_control) try @import("native_topology_receipt.zig").commandDigest(self.alloc, command) else null } else null, backup_lineage);
+            try self.applyTopologyWithTimeline(command, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload, opts.native_fk_generation_entry, if (native_control) .{ .request = req, .replay = opts.native_topology_position, .mirror = mirror_control, .command_digest = if (opts.native_fk_generation_control) try @import("native_topology_receipt.zig").commandDigest(self.alloc, command) else null } else null, topology_lineage);
         } else {
             try self.applyRangeFinalization(req.split_transition.?, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload);
         }
@@ -44284,7 +44316,7 @@ pub const DB = struct {
         replication_payload: ?[]const u8,
         native_receipt: ?OrderedApplyReceipt,
         native_control: ?NativeTopologyContext,
-        backup_lineage: ?[16]u8,
+        topology_lineage: ?[16]u8,
     ) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // The dedicated schema-job adapter must validate admission and join
@@ -44299,7 +44331,7 @@ pub const DB = struct {
         defer if (structural_held) self.local_execution.index_structural_mutation_mutex.unlock();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        if (backup_lineage == null) {
+        if (topology_lineage == null) {
             if (ordered_receipt) |entry| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
                 .already_applied => return,
                 .apply => {},
@@ -44315,7 +44347,7 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const backup_markers = if (backup_lineage) |lineage| markers: {
+        const topology_markers = if (topology_lineage) |lineage| markers: {
             const entry = ordered_receipt orelse return error.InvalidOrderedApplyReceipt;
             const writes = try metadata.prepareBoundControl(&txn, entry, self.statementBinding(), lineage) orelse {
                 txn.abort();
@@ -44376,7 +44408,8 @@ pub const DB = struct {
                     const loaded = (try self.core.index_manager.graphRetirementConfigDigestAssumeCatalogLock(self.alloc)) orelse return error.InvalidBatchRequest;
                     if (!std.mem.eql(u8, &loaded, &scope.graph_config_digest)) return error.InvalidBatchRequest;
                 }
-                if (try topology.current(&txn) == null) {
+                const existing_fence = try topology.current(&txn);
+                if (existing_fence == null) {
                     if (command.fence.role == .split_destination) {
                         const previous_manifest = txn.get(@import("relational/integrity/handoff.zig").manifest_key) catch |err| switch (err) {
                             error.NotFound => null,
@@ -44394,16 +44427,19 @@ pub const DB = struct {
                         // Each producer consumes its own indexed replay lane.
                         // A later output/derived-only record need not wake that
                         // producer and cannot be used as its drain frontier.
+                        // Local replay speed can differ between voters. It
+                        // cannot decide an ordered topology operation.
+                        const replay_wait = if (topology_lineage == null) error.IntegrityTopologyBusy else error.RaftApplyWriterUnavailable;
                         const source = self.core.replaySource();
                         const enrichment_target = try source.latestMatchingSequence(self.alloc, enrichment.applied_sequence, .enrichment);
                         if (enrichment.retrying or enrichment.worker_failed or enrichment.stalled or
-                            ((enrichment.enabled or self.core.hasGeneratedEnrichmentTargets() or self.core.index_manager.enrichments.items.len != 0) and enrichment.applied_sequence < @max(enrichment_target, enrichment.target_sequence))) return error.IntegrityTopologyBusy;
+                            ((enrichment.enabled or self.core.hasGeneratedEnrichmentTargets() or self.core.index_manager.enrichments.items.len != 0) and enrichment.applied_sequence < @max(enrichment_target, enrichment.target_sequence))) return replay_wait;
                         if (self.hasConfiguredResolvers()) {
                             const resolution = self.resolutionStageStats();
                             const promotion = self.promotionStageStats();
                             const resolution_target = try source.latestMatchingSequence(self.alloc, resolution.applied_sequence, .resolution);
                             const promotion_target = try source.latestMatchingSequence(self.alloc, promotion.applied_sequence, .promotion);
-                            if (!resolution.enabled or !promotion.enabled or resolution.blocked or promotion.blocked or resolution.catch_up_required or promotion.catch_up_required or resolution.applied_sequence < @max(resolution_target, resolution.target_sequence) or promotion.applied_sequence < @max(promotion_target, promotion.target_sequence)) return error.IntegrityTopologyBusy;
+                            if (!resolution.enabled or !promotion.enabled or resolution.blocked or promotion.blocked or resolution.catch_up_required or promotion.catch_up_required or resolution.applied_sequence < @max(resolution_target, resolution.target_sequence) or promotion.applied_sequence < @max(promotion_target, promotion.target_sequence)) return replay_wait;
                         }
                         // An old participant commit could enqueue a new
                         // primary-changing callback after this freeze. Drain
@@ -44443,8 +44479,17 @@ pub const DB = struct {
                     try @import("graph_retirement_seal.zig").stageBegin(&txn, scope);
                     close_graph_after_commit = true;
                 }
-                if (command.fence.role == .child_generation_source or command.fence.role == .child_generation_dual or command.fence.role == .document_retirement_source)
+                if (topology_markers != null and command.fence.role == .document_retirement_source and existing_fence != null) {
+                    // A new proposal after a lost reply consumes its own slot.
+                    // Preserve the first physical fence proof for the catalog.
+                    const admission = @import("relational/integrity/generation_admission.zig");
+                    const proof = (try admission.ownerStatus(&txn)).source_fence_receipt orelse return error.InvalidGenerationAdmission;
+                    if (proof.native_position != null or proof.term == 0 or proof.term > ordered_receipt.?.term or
+                        proof.index == 0 or proof.index >= ordered_receipt.?.index or
+                        !std.meta.eql(proof.digest, try admission.sourceFenceDigest(command.fence))) return error.InvalidGenerationAdmission;
+                } else if (command.fence.role == .child_generation_source or command.fence.role == .child_generation_dual or command.fence.role == .document_retirement_source) {
                     try @import("relational/integrity/generation_admission.zig").stageSourceFencedReceipt(&txn, command.fence, if (receipt_entry) |entry| entry.term else 0, if (receipt_entry) |entry| entry.index else 0);
+                }
             },
             .seal_graph_retirement => {
                 const scope = command.graph_retirement.?;
@@ -44689,7 +44734,7 @@ pub const DB = struct {
             .provision_initial_child, .release_initial_child, .cancel_initial_child => unreachable, // Handled before generic topology transaction.
             .prune => try @import("relational/integrity/handoff.zig").prune(self.alloc, &txn, command.fence, self.core.byteRange()),
         };
-        if (backup_markers) |markers| {
+        if (topology_markers) |markers| {
             for (markers) |marker| try txn.put(marker.key, marker.value);
         } else if (ordered_receipt) |entry| {
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
@@ -210228,50 +210273,219 @@ test "storage.db snapshot admission commits backup fences with timeline progress
     const identity = try db.relationalTopologyIdentity();
     const fence: @import("relational/integrity/topology_contract.zig").Fence = .{ .transition_id = 1, .attempt = 1, .admission_epoch = identity.next_epoch, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
     var req: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .begin } };
-    const begin: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const rejected: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const begin: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
     req.relational_topology.?.fence.catalog_digest[0] ^= 1;
-    try std.testing.expectError(error.IntegrityCatalogChanged, db.applyOrderedTimelineBackup(req, begin, owner.lineage, true));
-    try std.testing.expectEqualDeep(baseline.progress, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+    for (0..2) |_| try std.testing.expectError(error.IntegrityCatalogChanged, db.applyOrderedTimelineTopology(req, rejected, owner.lineage, true));
+    var refusal = baseline.progress;
+    refusal.position = rejected;
+    try std.testing.expectEqualDeep(refusal, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
     try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
     req.relational_topology.?.fence = fence;
-    try db.applyOrderedTimelineBackup(req, begin, owner.lineage, true);
-    try db.applyOrderedTimelineBackup(req, begin, owner.lineage, true);
+    try db.applyOrderedTimelineTopology(req, begin, owner.lineage, true);
+    try db.applyOrderedTimelineTopology(req, begin, owner.lineage, true);
     try std.testing.expect((try db.relationalTopologyStatus()).fence.?.eql(fence));
-    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineBackup(req, begin, @splat(2), true));
-    try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineBackup(req, .{ .term = 2, .index = 2 }, owner.lineage, true));
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineTopology(req, begin, @splat(2), true));
+    try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineTopology(req, .{ .term = 2, .index = 3 }, owner.lineage, true));
     var mixed = req;
     mixed.writes = &.{.{ .key = "mixed", .value = "{}" }};
-    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineBackup(mixed, begin, owner.lineage, true));
+    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineTopology(mixed, begin, owner.lineage, true));
     mixed = req;
     mixed.relational_topology.?.sql_drop_control = true;
-    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineBackup(mixed, begin, owner.lineage, true));
+    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineTopology(mixed, begin, owner.lineage, true));
     var expected = baseline.progress;
     expected.position = begin;
     try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
     req.relational_topology.?.action = .release;
-    expected.position.index = 3;
-    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    expected.position.index = 4;
+    try db.applyOrderedTimelineTopology(req, expected.position, owner.lineage, true);
     try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
     req.relational_topology.?.action = .begin;
     req.relational_topology.?.fence.admission_epoch = (try db.relationalTopologyIdentity()).next_epoch;
     req.relational_topology.?.fence.transition_id += 1;
-    expected.position.index = 4;
-    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
-    req.relational_topology.?.action = .cancel;
     expected.position.index = 5;
-    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    try db.applyOrderedTimelineTopology(req, expected.position, owner.lineage, true);
+    req.relational_topology.?.action = .cancel;
+    expected.position.index = 6;
+    try db.applyOrderedTimelineTopology(req, expected.position, owner.lineage, true);
     try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
     try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
 
     // A delayed proposal cannot reopen a canceled attempt or prevent a new owner.
     req.relational_topology.?.action = .begin;
-    try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineBackup(req, .{ .term = 2, .index = 6 }, owner.lineage, true));
+    expected.position = .{ .term = 2, .index = 7 };
+    try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineTopology(req, expected.position, owner.lineage, true));
     try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
     req.relational_topology.?.fence.admission_epoch = (try db.relationalTopologyIdentity()).next_epoch;
     req.relational_topology.?.fence.transition_id += 1;
-    expected.position = .{ .term = 2, .index = 7 };
-    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    expected.position.index = 8;
+    try db.applyOrderedTimelineTopology(req, expected.position, owner.lineage, true);
     try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+}
+
+test "storage.db snapshot admission orders document retirement and preserves the original source receipt after restart" {
+    const a = std.testing.allocator;
+    const admission = @import("relational/integrity/generation_admission.zig");
+    var directory = try TestDirectory.init("timeline-retirement");
+    defer directory.cleanup();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const lineage: [16]u8 = @splat(1);
+    const rejected: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const begin: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    const recovered = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const schema = "{\"version\":4}";
+        try db.setSchemaJson(a, schema);
+        const owner = apply_receipts.visibility.Owner{ .lineage = lineage, .incarnation = db.statementBinding().domain().? };
+        const active = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+        const baseline = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(7), bounds);
+        const identity = try db.relationalTopologyIdentity();
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(schema, &digest, .{});
+        const req: types.BatchRequest = .{ .relational_topology = .{
+            .fence = .{ .transition_id = 71, .attempt = 72, .admission_epoch = identity.next_epoch, .owner_group_id = 2, .peer_group_id = 2, .role = .document_retirement_source, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest },
+            .action = .begin,
+            .sql_drop_control = true,
+            .document_schema_digest = digest,
+        } };
+        var wrong = req;
+        wrong.relational_topology.?.document_schema_digest.?[0] ^= 1;
+        try std.testing.expectError(error.IntegrityCatalogChanged, db.applyOrderedTimelineTopology(wrong, rejected, lineage, true));
+        wrong = req;
+        wrong.relational_topology.?.remote_parent_loss = true;
+        try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineTopology(wrong, begin, lineage, true));
+        wrong = req;
+        wrong.deletes = &.{"mixed"};
+        try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineTopology(wrong, begin, lineage, true));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineTopology(req, begin, @splat(2), true));
+        var refusal = baseline.progress;
+        refusal.position = rejected;
+        try std.testing.expectEqualDeep(refusal, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
+
+        try db.applyOrderedTimelineTopology(req, begin, lineage, true);
+        try db.applyOrderedTimelineTopology(req, begin, lineage, true);
+        var expected = baseline.progress;
+        expected.position = begin;
+        try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        break :blk .{ .req = req, .bounds = bounds, .progress = expected };
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    const retry: OrderedApplyReceipt = .{ .term = 2, .index = 4 };
+    try std.testing.expectEqual(apply_receipts.visibility.Rejection.topology_catalog_changed, (try db.timelineRejection(rejected, lineage)).?);
+    var cancel = recovered.req;
+    cancel.relational_topology.?.action = .cancel;
+    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineTopology(cancel, retry, lineage, true));
+    try std.testing.expectEqualDeep(recovered.progress, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
+    try db.applyOrderedTimelineTopology(recovered.req, retry, lineage, true);
+    var expected = recovered.progress;
+    expected.position = retry;
+    try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
+    var read = try db.core.store.beginProbeTxn();
+    defer read.abort();
+    const status = try admission.ownerStatus(&read);
+    try std.testing.expect(status.fence.?.eql(recovered.req.relational_topology.?.fence));
+    const proof = status.source_fence_receipt.?;
+    try std.testing.expectEqualSlices(u8, &try admission.sourceFenceDigest(status.fence.?), &proof.digest);
+    try std.testing.expectEqual(begin.term, proof.term);
+    try std.testing.expectEqual(begin.index, proof.index);
+}
+
+test "storage.db snapshot admission orders document truncate cancellation and durable handoff seals" {
+    const a = std.testing.allocator;
+    const handoff = @import("empty_generation_handoff.zig");
+    const contract = @import("relational/integrity/topology_contract.zig");
+    var directory = try TestDirectory.init("timeline-truncate");
+    defer directory.cleanup();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const lineage: [16]u8 = @splat(1);
+    const sealed: OrderedApplyReceipt = .{ .term = 1, .index = 7 };
+    const recovered = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.setSchemaJson(a, "{\"version\":4}");
+        try db.addIndex(.{ .name = "links", .kind = .graph, .config_json = "{}" });
+        const owner = apply_receipts.visibility.Owner{ .lineage = lineage, .incarnation = db.statementBinding().domain().? };
+        const active = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+        const baseline = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(7), bounds);
+        const identity = try db.relationalTopologyIdentity();
+        var fence: contract.Fence = .{ .transition_id = 11, .attempt = 12, .admission_epoch = identity.next_epoch, .owner_group_id = 2, .peer_group_id = 4, .role = .rewrite_source, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+        var intent = contract.GenerationHandoffIntent{ .plan_id = undefined, .plan_digest = @splat(1) };
+        std.mem.writeInt(u64, intent.plan_id[0..8], fence.transition_id, .little);
+        std.mem.writeInt(u64, intent.plan_id[8..16], fence.attempt, .little);
+        const graph = @import("graph_retirement_seal.zig").Scope{
+            .fence = fence,
+            .plan_id = intent.plan_id,
+            .plan_digest = intent.plan_digest,
+            .target_table_id = 5,
+            .graph_config_digest = (try db.core.index_manager.graphRetirementConfigDigest(a)).?,
+        };
+        const begin: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent, .graph_retirement = graph } };
+        try db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 2 }, lineage, true);
+        try std.testing.expect(!db.core.index_manager.graphRetirementAdmissionOpen());
+        const canceled: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .cancel } }, canceled, lineage, true);
+        try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 4 }, lineage, true));
+        try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
+        try std.testing.expect(db.core.index_manager.graphRetirementAdmissionOpen());
+        var expected = baseline.progress;
+        expected.position = .{ .term = 1, .index = 4 };
+        try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+
+        fence.admission_epoch = (try db.relationalTopologyIdentity()).next_epoch;
+        fence.attempt += 1;
+        std.mem.writeInt(u64, intent.plan_id[8..16], fence.attempt, .little);
+        const started: OrderedApplyReceipt = .{ .term = 1, .index = 5 };
+        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent } }, started, lineage, true);
+        const seal: contract.GenerationHandoffSeal = preview: {
+            var read = try db.core.store.beginProbeTxn();
+            defer read.abort();
+            var image = try handoff.summaryAlloc(a, &read, fence.namespace);
+            defer image.deinit(a);
+            try std.testing.expectEqualDeep(intent, image.intent.?);
+            break :preview .{ .plan_digest = intent.plan_digest, .admissions_digest = image.admissions_digest, .retired_digest = image.retired_digest, .retired_count = image.retired_count };
+        };
+        const request: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .seal_generation_handoff, .generation_handoff_seal = seal } };
+        var wrong = request;
+        wrong.relational_topology.?.generation_handoff_seal.?.plan_digest[0] ^= 1;
+        expected.position = .{ .term = 1, .index = 6 };
+        try std.testing.expectError(error.IntegrityTopologyChanged, db.applyOrderedTimelineTopology(wrong, expected.position, lineage, true));
+        try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        try db.applyOrderedTimelineTopology(request, sealed, lineage, true);
+        try db.applyOrderedTimelineTopology(request, sealed, lineage, true);
+        expected.position = sealed;
+        break :blk .{ .fence = fence, .seal = seal, .bounds = bounds, .progress = expected };
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    const late: OrderedApplyReceipt = .{ .term = 2, .index = 8 };
+    try std.testing.expectError(error.GenerationHandoffSealed, db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = recovered.fence, .action = .cancel } }, late, lineage, true));
+    var refused = recovered.progress;
+    refused.position = late;
+    try std.testing.expectEqualDeep(refused, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
+    var read = try db.core.store.beginProbeTxn();
+    defer read.abort();
+    const proof = (try handoff.loadSeal(&read)).?;
+    try std.testing.expect(proof.fence.eql(recovered.fence));
+    try std.testing.expectEqualDeep(recovered.seal, proof.seal);
+    try std.testing.expectEqual(sealed.term, proof.term);
+    try std.testing.expectEqual(sealed.index, proof.index);
 }
 
 test "storage.db snapshot admission sees idle closes on cached text and dense publications" {
@@ -218455,6 +218669,171 @@ test "db standby DAG fence replays a durable ordered acquire and release" {
     defer view.abort();
     try std.testing.expectEqual(null, try dag.SourceFence.read(&view));
     try std.testing.expect(try release.dag_source_fence.?.alreadyReleased(&view));
+}
+
+test "db ordered timeline DAG activation records stale plans and resumes without changing row visibility" {
+    const a = std.testing.allocator;
+    const dag = @import("../../graph/dag_authority.zig");
+    const vis = apply_receipts.visibility;
+    const Time = @import("../statement_timeline.zig").Time;
+    var directory = try TestDirectory.init("dag-ordered-statement");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const first = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, Time.tick(1), bounds)).progress;
+    const fence: dag.SourceFence = .{ .activation = @splat(2), .snapshot = @splat(3) };
+    const job: dag.JobProgress = .{ .fence = fence, .catalog_digest = @splat(4), .catalog_epoch = 1, .owner_epoch = 1 };
+    var req: types.BatchRequest = .{ .dag_source_fence = .{
+        .namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace),
+        .action = .activation_job,
+        .fence = fence,
+        .activation_job = .{ .next = job, .plan_json = "{}" },
+    } };
+    const start: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 2 };
+    try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(req, start, true));
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(req, start, .{ .lineage = @splat(7), .physical = 2 }, true));
+    for (0..2) |_| try db.applyOrderedTimelineMutation(req, start, clock, true);
+    const stale: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    req.dag_source_fence.?.activation_job.?.plan_json = "[]";
+    for (0..2) |_| try std.testing.expectError(error.TimelineDagRevisionChanged, db.applyOrderedTimelineMutation(req, stale, clock, true));
+    try std.testing.expectEqual(vis.Rejection.dag_revision_changed, (try db.timelineRejection(stale, owner.lineage)).?);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const rejected = try vis.Progress.load(&read, owner);
+        try std.testing.expectEqual(stale, rejected.position);
+        try std.testing.expectEqual(first.last, rejected.last);
+        try std.testing.expectEqualStrings("{}", (try dag.ActivationJobUpdate.readPlan(&read, fence.activation)).?);
+        try std.testing.expectEqualDeep(job, (try dag.ActivationJobUpdate.read(a, &read, fence.activation)).?);
+    }
+    var next = job;
+    next.phase = .scan;
+    req.dag_source_fence.?.activation_job = .{ .expected = job, .next = next };
+    const resume_entry: OrderedApplyReceipt = .{ .term = 2, .index = 4 };
+    try db.applyOrderedTimelineMutation(req, resume_entry, clock, true);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const head = try vis.Progress.load(&read, owner);
+    try std.testing.expectEqual(resume_entry, head.position);
+    try std.testing.expectEqual(first.last, head.last);
+    try std.testing.expectEqual(first.closed, head.closed);
+    try std.testing.expectEqualDeep(next, (try dag.ActivationJobUpdate.read(a, &read, fence.activation)).?);
+}
+
+test "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const inventory = @import("artifact_inventory.zig");
+    const effects = @import("dag_activation_contract.zig");
+    const dag = effects.authority;
+    const vis = apply_receipts.visibility;
+    var dir = try TestDirectory.init("dag-statement-catalog-races");
+    defer dir.cleanup();
+    var db = try DB.open(alloc, dir.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    const ns = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+    const table: [16]u8 = @splat(2);
+    const ordinary = try db.artifactInventoryCommand(a);
+    const candidate = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk (try inventory.activationCandidate(a, &read, .{
+            .namespace = ns,
+            .index_name = "taxonomy",
+            .generation = 41,
+            .config_json =
+            \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
+            ,
+        })) orelse return error.TestUnexpectedResult;
+    };
+    const domain = try dag.domain(table, 41, "taxonomy", "broader");
+    const manifest = try effects.ScanManifest.init(&.{.{ .id = domain, .roots = &.{.{
+        .namespace = ns,
+        .index_name = "taxonomy",
+        .generation = 41,
+        .field_name = "parents",
+        .edge_type = "broader",
+    }} }}, ns, @splat(3));
+    const fence = manifest.fence;
+    const initial: dag.JobProgress = .{ .fence = fence, .catalog_digest = candidate.binding.digest, .catalog_epoch = candidate.binding.epoch, .owner_epoch = 1 };
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const first = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 2 };
+    var job: dag.SourceFenceCommand = .{
+        .namespace = ns,
+        .action = .activation_job,
+        .fence = fence,
+        .activation_job = .{ .next = initial, .plan_json = "{}" },
+    };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = job }, .{ .term = 1, .index = 2 }, clock, true);
+    var hold: dag.SourceFenceCommand = .{ .namespace = ns, .action = .acquire, .fence = fence };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = hold }, .{ .term = 1, .index = 3 }, clock, true);
+
+    // A competing catalog update cannot bypass the ordered source fence.
+    const busy: OrderedApplyReceipt = .{ .term = 1, .index = 4 };
+    for (0..2) |_| try std.testing.expectError(error.TimelineDagBusy, db.applyOrderedTimelineMutation(.{ .artifact_catalog = ordinary }, busy, clock, true));
+    try std.testing.expectEqual(vis.Rejection.dag_busy, (try db.timelineRejection(busy, owner.lineage)).?);
+
+    var scanning = initial;
+    scanning.phase = .scan;
+    job.activation_job = .{ .expected = initial, .next = scanning };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = job }, .{ .term = 1, .index = 5 }, clock, true);
+    var scan = try manifest.beginScanCommand(domain, 1);
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = scan }, .{ .term = 1, .index = 6 }, clock, true);
+    const terminal = try manifest.terminalCursor(domain);
+    scan.scan.?.root_count = null;
+    scan.scan.?.page = .{ .next = &terminal, .replacements = &.{} };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = scan }, .{ .term = 1, .index = 7 }, clock, true);
+    var publishing = scanning;
+    publishing.phase = .publish;
+    publishing.next_domain = 1;
+    job.activation_job = .{ .expected = scanning, .next = publishing };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = job }, .{ .term = 1, .index = 8 }, clock, true);
+    const certified = try inventory.planDagActivationPublication(a, manifest, candidate, &.{.{ .table_identity = table, .index_name = "taxonomy", .edge_types = &.{"broader"} }}, 1);
+
+    // A withdrawal wins before the previously certified proposal reaches storage.
+    var withdrawn = publishing;
+    withdrawn.phase = .abandon_catalog;
+    job.activation_job = .{ .expected = publishing, .next = withdrawn };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = job }, .{ .term = 2, .index = 9 }, clock, true);
+    const stale: OrderedApplyReceipt = .{ .term = 2, .index = 10 };
+    for (0..2) |_| try std.testing.expectError(error.TimelineDagRevisionChanged, db.applyOrderedTimelineMutation(.{ .artifact_catalog = certified }, stale, clock, true));
+    try std.testing.expectEqual(vis.Rejection.dag_revision_changed, (try db.timelineRejection(stale, owner.lineage)).?);
+    hold.action = .release;
+    const released: OrderedApplyReceipt = .{ .term = 2, .index = 11 };
+    try db.applyOrderedTimelineMutation(.{ .dag_source_fence = hold }, released, clock, true);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const head = try vis.Progress.load(&read, owner);
+    try std.testing.expectEqual(released, head.position);
+    try std.testing.expectEqual(first.last, head.last);
+    try std.testing.expectEqual(first.closed, head.closed);
+    try std.testing.expect((try inventory.status(a, &read, ns)).ordered == null);
+    try std.testing.expect((try dag.SourceFence.read(&read)) == null);
+    try std.testing.expectEqualDeep(withdrawn, (try dag.ActivationJobUpdate.read(a, &read, fence.activation)).?);
 }
 
 test "db ordered DAG source fence persists with the apply receipt" {

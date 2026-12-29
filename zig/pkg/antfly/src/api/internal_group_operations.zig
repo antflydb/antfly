@@ -526,11 +526,12 @@ pub const Operations = struct {
 
     test "transition observation preserves owner contention and failed storage proofs" {
         const expect = std.testing.expectEqual;
-        for ([_][]const u8{ "observe_split", "observe_merge", "finalize_merge" }) |action| {
+        for ([_][]const u8{ "observe_split", "prepare_split_source", "observe_merge", "finalize_merge" }) |action| {
             try expect(error.GroupLeaderUnavailable, transitionFailure(1, action, error.ApplyStoreGroupRetired));
             try expect(error.GroupLeaderUnavailable, transitionFailure(1, action, error.StorageBusy));
             try expect(error.SplitSourceProjectionNotReady, transitionFailure(1, action, error.SplitSourceProjectionNotReady));
-            try expect(error.TransitionOperationBusy, transitionFailure(1, action, error.TransitionOperationBusy));
+            for ([_]anyerror{ error.TransitionOperationBusy, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.RaftApplyWriterUnavailable }) |busy|
+                try expect(error.TransitionOperationBusy, transitionFailure(1, action, busy));
             try expect(error.DeadlineExceeded, transitionFailure(1, action, error.TimedOut));
             try expect(error.TopologyChanged, transitionFailure(1, action, error.TopologyChanged));
             try expect(error.Internal, transitionFailure(1, action, error.InvalidTableTransitionFence));
@@ -595,6 +596,13 @@ pub const Operations = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
+            // A source transition must capture a stable applied prefix.
+            // A concurrent apply can invalidate that observation before
+            // append. Keep proof failures distinct from admission pressure.
+            error.ReadUnavailable,
+            error.RaftApplyWriterUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            => return error.TransitionOperationBusy,
             error.TransitionOperationBusy,
             error.TransactionTopologyBusy,
             error.SplitSourceProjectionNotReady,

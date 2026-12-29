@@ -1113,6 +1113,11 @@ test "execution separates queue and serial waves including missing tail CPU" {
 
 const availability_messages = std.StaticStringMap([]const u8).initComptime(.{
     .{ "group leader unavailable", "group_leader_unavailable" },
+    .{ "TransitionOperationBusy", "transition_operation_busy" },
+    .{ "TransactionTopologyBusy", "transaction_topology_busy" },
+    .{ "SplitSourceProjectionNotReady", "split_source_projection_not_ready" },
+    .{ "SplitSourceProjectionAdvanced", "split_source_projection_advanced" },
+    .{ "DurableRootIncarnationUnavailable", "durable_root_incarnation_unavailable" },
     .{ "retained read source unavailable", "retained_source_unavailable" },
     .{ "retained read owner unavailable", "retained_owner_unavailable" },
     .{ "request body capacity exhausted", "request_capacity_exhausted" },
@@ -1183,6 +1188,8 @@ test "execution separates queue diagnostics from redacted availability causes" {
     try std.testing.expectEqualStrings("index_rebuilding", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding\",\"message\":\"untrusted\"}"));
     try std.testing.expectEqualStrings("query_timeout", availabilityCause(enum { index_rebuilding }, 504, "{\"code\":\"query_timeout\",\"retryable\":true}"));
     try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding_private\",\"query\":\"secret\"}"));
+    try std.testing.expectEqualStrings("transition_operation_busy", availabilityCause(enum { index_rebuilding }, 503, "TransitionOperationBusy"));
+    try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "TransitionOperationBusy: private"));
     try std.testing.expectEqualStrings("unclassified_timeout", availabilityCause(enum { index_rebuilding }, 504, "secret"));
     try std.testing.expectEqualStrings("statement_participant_busy", availabilityCause(enum { index_rebuilding }, 503, "statement participant busy"));
     try std.testing.expectEqualStrings("storage_read_unavailable", availabilityCause(enum { index_rebuilding }, 503, "storage read temporarily unavailable"));

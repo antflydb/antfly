@@ -97,9 +97,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 // One exact discriminator for ordered installation, handoff and mounted
 // work. Both engines advertise this independently of generic batch support.
 // This marker covers the complete ordered language including schema and
-// index changes. Reserve 127..134 for partial pre-release implementations.
+// index changes, owner retirement, predecessor and DAG fences. Earlier drafts
+// from 127 onward are not valid barriers.
 // It grants no permission to transfer a protected checkpoint.
-pub const statement_version: u16 = 135;
+pub const statement_version: u16 = 136;
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -475,7 +476,8 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     try testing.expect(isQuePaxaDirectoryMarker(statement_version));
     try testing.expect(isQuePaxaDirectoryMarker(quepaxa_portable_native_snapshot_protocol_version));
     try testing.expect(!isQuePaxaDirectoryMarker(quepaxa_generation_successor_decoder_version));
-    for ([_]u16{ 127, 128, 129, 130, 131, 132, 133, 134 }) |obsolete| {
+    for (127..statement_version) |draft| {
+        const obsolete: u16 = @intCast(draft);
         try testing.expect(!validBatchBarrier(obsolete));
         try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
     }

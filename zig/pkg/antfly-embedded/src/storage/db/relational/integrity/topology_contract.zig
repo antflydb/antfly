@@ -296,6 +296,12 @@ pub fn validateSqlDropBatch(request: anytype) !void {
 /// enter this lane. The owner checks the routed namespace and matches the
 /// seal or cancellation against its durable fence under the apply writer.
 pub fn validateSqlPredecessorBatch(request: anytype) !void {
+    try validatePredecessor(request, false);
+}
+
+// The restore worker also binds graph retirement to this generation's
+// existing handoff. A prepared SQL session may never attach graph work.
+fn validatePredecessor(request: anytype, allow_graph: bool) !void {
     const groups = @import("../../../../common/group_ids.zig");
     const command = request.relational_topology orelse return error.InvalidBatchRequest;
     const fence = command.fence;
@@ -306,14 +312,24 @@ pub fn validateSqlPredecessorBatch(request: anytype) !void {
         return error.InvalidBatchRequest;
     _ = fence.encode() catch return error.InvalidBatchRequest;
     var expected: Command = .{ .fence = fence, .action = command.action };
+    if (command.graph_retirement) |scope| {
+        if (!allow_graph or (command.action != .begin and command.action != .seal_graph_retirement) or
+            !scope.fence.eql(fence) or std.mem.readInt(u64, scope.plan_id[0..8], .little) != fence.transition_id or
+            std.mem.readInt(u64, scope.plan_id[8..16], .little) != fence.attempt) return error.InvalidBatchRequest;
+        scope.validate() catch return error.InvalidBatchRequest;
+        expected.graph_retirement = scope;
+    }
     switch (command.action) {
         .begin => {
             const intent = command.generation_handoff orelse return error.InvalidBatchRequest;
             if (std.mem.readInt(u64, intent.plan_id[0..8], .little) != fence.transition_id or
                 std.mem.readInt(u64, intent.plan_id[8..16], .little) != fence.attempt or
                 std.mem.allEqual(u8, &intent.plan_digest, 0)) return error.InvalidBatchRequest;
+            if (command.graph_retirement) |scope| if (!std.meta.eql(scope.plan_digest, intent.plan_digest))
+                return error.InvalidBatchRequest;
             expected.generation_handoff = intent;
         },
+        .seal_graph_retirement => if (command.graph_retirement == null) return error.InvalidBatchRequest,
         .seal_generation_handoff => {
             const seal = command.generation_handoff_seal orelse return error.InvalidBatchRequest;
             if (std.mem.allEqual(u8, &seal.plan_digest, 0) or std.mem.allEqual(u8, &seal.admissions_digest, 0) or
@@ -340,6 +356,27 @@ pub fn validateBackupControlBatch(request: anytype) !void {
         return error.InvalidBatchRequest;
     _ = try fence.encode();
     try validateIsolatedControlBatch(request);
+}
+
+/// A statement may carry only isolated owner fences. A document
+/// retirement is a single source begin. Its metadata reservation cannot be
+/// canceled once physical fencing has started.
+pub fn validateTimelineTopologyBatch(request: anytype) !void {
+    const command = request.relational_topology orelse return error.InvalidBatchRequest;
+    if (request.sync_level != .write) return error.InvalidBatchRequest;
+    if (command.fence.role == .backup_snapshot) return validateBackupControlBatch(request);
+    if (command.fence.role == .rewrite_source) return validatePredecessor(request, true);
+    const digest = command.document_schema_digest orelse return error.InvalidBatchRequest;
+    if (command.fence.role != .document_retirement_source or
+        command.fence.peer_group_id != command.fence.owner_group_id or
+        !std.meta.eql(command, Command{
+            .fence = command.fence,
+            .action = .begin,
+            .sql_drop_control = true,
+            .document_schema_digest = digest,
+        })) return error.InvalidBatchRequest;
+    _ = try command.fence.encode();
+    try validateSqlDropBatch(request);
 }
 
 /// Reject every other batch effect, including fields added in the future.

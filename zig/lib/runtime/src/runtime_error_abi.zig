@@ -1511,6 +1511,14 @@ pub const Detail = enum(c_int) {
     invalid_visibility_deleted_chunk = 1379,
     invalid_visibility_manifest = 1380,
     corrupt_replay_metadata = 1381,
+    timeline_dag_cycle = 1382,
+    timeline_dag_capacity = 1383,
+    timeline_dag_not_ready = 1384,
+    timeline_dag_owner_changed = 1385,
+    timeline_dag_revision_changed = 1386,
+    timeline_dag_busy = 1387,
+    timeline_dag_attempt_conflict = 1388,
+    timeline_dag_invalid_mutation = 1389,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2059,6 +2067,14 @@ pub fn statusFromError(err: anyerror) Status {
         error.TimelineArtifactEpochChanged => status(.conflict, .timeline_artifact_epoch_changed),
         error.TimelineArtifactScopeChanged => status(.conflict, .timeline_artifact_scope_changed),
         error.TimelineArtifactInvalidCommand => status(.conflict, .timeline_artifact_invalid_command),
+        error.TimelineDagCycle => status(.conflict, .timeline_dag_cycle),
+        error.TimelineDagCapacity => status(.conflict, .timeline_dag_capacity),
+        error.TimelineDagNotReady => status(.conflict, .timeline_dag_not_ready),
+        error.TimelineDagOwnerChanged => status(.conflict, .timeline_dag_owner_changed),
+        error.TimelineDagRevisionChanged => status(.conflict, .timeline_dag_revision_changed),
+        error.TimelineDagBusy => status(.conflict, .timeline_dag_busy),
+        error.TimelineDagAttemptConflict => status(.conflict, .timeline_dag_attempt_conflict),
+        error.TimelineDagInvalidMutation => status(.conflict, .timeline_dag_invalid_mutation),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -3596,6 +3612,14 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .timeline_artifact_epoch_changed => "TimelineArtifactEpochChanged",
         .timeline_artifact_scope_changed => "TimelineArtifactScopeChanged",
         .timeline_artifact_invalid_command => "TimelineArtifactInvalidCommand",
+        .timeline_dag_cycle => "TimelineDagCycle",
+        .timeline_dag_capacity => "TimelineDagCapacity",
+        .timeline_dag_not_ready => "TimelineDagNotReady",
+        .timeline_dag_owner_changed => "TimelineDagOwnerChanged",
+        .timeline_dag_revision_changed => "TimelineDagRevisionChanged",
+        .timeline_dag_busy => "TimelineDagBusy",
+        .timeline_dag_attempt_conflict => "TimelineDagAttemptConflict",
+        .timeline_dag_invalid_mutation => "TimelineDagInvalidMutation",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -4436,7 +4460,7 @@ test "transaction capacity rejection retains a permanent public status" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.TimelineDagCycle, error.TimelineDagCapacity, error.TimelineDagNotReady, error.TimelineDagOwnerChanged, error.TimelineDagRevisionChanged, error.TimelineDagBusy, error.TimelineDagAttemptConflict, error.TimelineDagInvalidMutation, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));
