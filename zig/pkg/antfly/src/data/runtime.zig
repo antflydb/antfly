@@ -14528,7 +14528,7 @@ pub const DataServer = struct {
 
         fn replay(self: *const @This(), route: DataRaftBatchRoute, req: antfly.db.types.BatchRequest) !StatementAdmission {
             const current = self.confirmed orelse return error.ReadUnavailable;
-            confirmDecisionReceipt(route.decision_receipt, self.fence, req, &current.participant);
+            confirmDecisionReceipt(route.decision_receipt, self.fence, req, &current.participant, null);
             return .{ .replayed = current.target };
         }
 
@@ -14883,25 +14883,27 @@ pub const DataServer = struct {
         slot: ?*?antfly.metadata_api.CatalogRouteFence.DecisionReceipt,
         fence: antfly.metadata_api.CatalogRouteFence,
         req: antfly.db.types.BatchRequest,
-        proof: anytype,
+        observed: *const @import("statement_entry.zig").ParticipantProbe,
+        plan: ?*const @import("statement_entry.zig").DecisionPlan,
     ) void {
         const out = slot orelse return;
         const txn = req.transaction orelse return;
         if (req.sync_level != .write or txn != .resolve or txn.resolve.status != .committed or
-            proof.ordinal != 0 or proof.timestamp != txn.resolve.commit_version or proof.count > proof.groups.len) return;
-        // A single-table receipt cannot name a cross-table decision.
-        if (comptime @hasField(@TypeOf(proof.*), "lineages"))
-            if (!std.mem.allEqual(u8, &proof.lineages[0], 0)) return;
-        if (comptime @hasField(@TypeOf(proof.*), "id")) {
-            if (!std.meta.eql(txn.resolve.txn_id, proof.id)) return;
-        } else if (proof.phase != .committed) return;
-        const logical: ?[16]u8 = proof.logical;
+            observed.ordinal != 0 or observed.count == 0 or observed.count > observed.groups.len or observed.crossTable()) return;
+        const id = txn.resolve.txn_id;
+        const version = txn.resolve.commit_version;
+        const logical = if (plan) |applied|
+            applied.appliedCoordinatorTime(id, version, observed) orelse return
+        else if (observed.phase == .committed and observed.timestamp == version)
+            observed.logical
+        else
+            return;
         out.* = antfly.metadata_api.CatalogRouteFence.DecisionReceipt.fromCommitted(
             fence,
-            txn.resolve.txn_id,
-            proof.timestamp,
-            proof.groups[0..proof.count],
-            logical orelse return,
+            id,
+            version,
+            observed.groups[0..observed.count],
+            logical,
         );
     }
 
@@ -34987,7 +34989,7 @@ pub const DataServer = struct {
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
                 const logical = if (input.decision) |*plan| resolved: {
                     if (plan.* != .resolve) break :resolved null;
-                    confirmDecisionReceipt(decision_receipt, candidate, req, &plan.resolve);
+                    if (input.participant) |*observed| confirmDecisionReceipt(decision_receipt, candidate, req, observed, plan);
                     break :resolved plan.resolve.logical;
                 } else null;
                 if (logical) |commit| self.statement_closes.committed(table, fence.table_id, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
@@ -40004,7 +40006,7 @@ pub const DataServer = struct {
                     if (route.local_write) |observed| observed.result = result;
                     _ = try result.requireSuccess();
                     if (stamped) |*write| if (write.decision) |*plan| {
-                        if (plan.* == .resolve) confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, &plan.resolve);
+                        if (write.participant) |*observed| confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, observed, plan);
                     };
                     self.reachDataRequestLifecycle(.{
                         .phase = .apply_confirmed,
@@ -81899,9 +81901,12 @@ fn consumerTests() type {
                     // before any second storage observation.
                     try std.testing.expectError(error.TopologyChanged, reader.observe(try peers.routeFor(group), id));
                 } else {
-                    const accepted = (try plan).resolve;
-                    try std.testing.expectEqual(group, accepted.groups[1]);
-                    const logical = accepted.logical orelse return error.TestUnexpectedResult;
+                    const accepted = try plan;
+                    const logical = accepted.appliedCoordinatorTime(id, 41, &here) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(accepted.appliedCoordinatorTime(id, 42, &here) == null);
+                    try std.testing.expect(accepted.appliedCoordinatorTime(@splat(0), 41, &here) == null);
+                    here.groups[1] = 22;
+                    try std.testing.expect(accepted.appliedCoordinatorTime(id, 41, &here) == null);
                     try std.testing.expectEqual(@as(u128, 37), std.mem.readInt(u128, &logical, .big));
                 }
                 try std.testing.expectEqual(1, reader.attempts);

@@ -1510,6 +1510,16 @@ pub const DecisionPlan = union(enum) {
         return result;
     }
 
+    /// Only after a successful apply. Use the observation that supplied
+    /// the roster at encode time, never a new owner or a second copy.
+    pub fn appliedCoordinatorTime(self: *const DecisionPlan, id: [16]u8, version: u64, observed: *const ParticipantProbe) ?[16]u8 {
+        if (self.* != .resolve or observed.ordinal != 0 or observed.phase != .prepared) return null;
+        const decision = &self.resolve;
+        if (decision.ordinal != 0 or decision.count != observed.count or decision.timestamp != version or
+            !std.meta.eql(decision.id, id) or decision.evidence != .votes or !decision.matches(observed)) return null;
+        return decision.logical;
+    }
+
     pub fn encode(self: *const DecisionPlan, a: std.mem.Allocator, target: Target, observed: *const ParticipantProbe) ![]u8 {
         if (self.* != .resolve) return error.InvalidTimelineDecision;
         const decision = &self.resolve;

@@ -46,13 +46,15 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main runs 2127m66 through 2127m68](published-search-reads-evidence.md#main-runs-2127m67-and-2127m68)
-include upstream through a41203f0dc. All 12 cold, interrupted, refused-page
-and receipt recovery cases passed on m66. All four public lifecycle and
-delayed split simulations passed on m67. Both snapshot transfer recovery
-checks, both split partitions and four merge recovery simulations passed
-on m68. Requalify the latest build for cross-table delivery,
-unpublished segment recovery and the stale-voter seed case before release.
+[Main recovery evidence](published-search-reads-evidence.md#main-run-2127m69)
+covers the 12 cold, interrupted, refused-page and lost-receipt cases,
+six disjoint QuePaxa cases and Raft coordinator replacement. The
+[public simulation reruns](published-search-reads-evidence.md#main-runs-2127m67-and-2127m68)
+cover split, restart, leader partition, remote median selection and merge.
+The current [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
+require a correctly labelled frozen packet and a follower with inference
+disabled. Recheck both live delivery and the complete public simulation
+target on the same build before release.
 
 Require the following on the complete candidate on both branches.
 

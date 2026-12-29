@@ -981,6 +981,7 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
             "test_changefeed_continues_after_manual_shard_split[$backend]" "owner-split-$backend" test_changefeed_cluster
     done
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
+    ANTFLY_E2E_QUEPAXA=1 run_case 'test_quepaxa_cross_table_batch_survives_coordinator_loss[three_by_three_backup_cluster0-transaction_resolve]' cross-table-loss-que test_hourly_participant_loss
     for cut in commit prepare proposal lost_ack unchanged index_ddl; do
         ANTFLY_E2E_QUEPAXA=1 run_case "test_disjoint_completion[$cut-three_by_three_backup_cluster0-transaction_resolve]" "disjoint-$cut" test_hourly_participant_loss
     done

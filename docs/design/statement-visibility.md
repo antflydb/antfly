@@ -1940,7 +1940,11 @@ empty donor still carries the high-water mark for deleted versions.
 
 The receiver keeps its old public bounds. An ordered checkpoint reserves
 the disjoint interval and clears abandoned private rows before accepting
-the first page. Each ordered page commits its last key with the rows.
+the first page. A retry can omit a previously copied document. Remove
+both references to its adopted single-output proof with the deletion
+itself, after verifying the current authority, both revision stamps,
+receipt and reference keys. Keep the primary and artifact tombstones.
+Each ordered page commits its last key with the rows.
 Reacquiring the same attempt resumes at that durable key. Before sealing
 the receiver, the storage owner checks the complete copy with one pinned
 read. The signed proof binds the source cut and receiver progress. Both

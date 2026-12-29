@@ -521,24 +521,57 @@ def test_seed_retirement_tracks_aborted_attempts(tmp_path):
         gate.seed_retired()
 
 
+@pytest.fixture
+def cross_table_hold(owner_link_fault, tmp_path, monkeypatch):
+    # Both the original processes and cold replacements inherit this barrier.
+    owner_link_fault.heal()
+    marker = tmp_path / "hold-cross-table-recovery"
+    monkeypatch.setenv("ANTFLY_HOURLY_RETIREMENT", "1")
+    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    return marker
+
+
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_cross_table_batch_survives_coordinator_loss(
-    request, owner_link_fault, tmp_path, monkeypatch
+    request, owner_link_fault, cross_table_hold
 ):
+    exercise_cross_table_loss(
+        request.getfixturevalue("debt_cluster"), owner_link_fault, cross_table_hold
+    )
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
+    or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the isolated QuePaxa qualification cluster",
+)
+@pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [{"backend": "quepaxa", "data_voters": 7}],
+    indirect=True,
+)
+def test_quepaxa_cross_table_batch_survives_coordinator_loss(
+    cross_table_hold, owner_link_fault, three_by_three_backup_cluster
+):
+    assert three_by_three_backup_cluster.data_backend == "quepaxa"
+    exercise_cross_table_loss(
+        three_by_three_backup_cluster, owner_link_fault, cross_table_hold, disjoint=True
+    )
+
+
+def exercise_cross_table_loss(cluster, owner_link_fault, marker, *, disjoint=False):
     from test_pinned_joins import PAIRS, orders, sellers
 
     left = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", left)
     right = left + "_sellers"
-    marker = tmp_path / "hold-cross-table-recovery"
-    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
-    cluster = request.getfixturevalue("debt_cluster")
     assert cluster.host == "127.0.0.1"
-    groups = set()
+    tables = {}
     with requests.Session() as session:
         for table in (left, right):
             backup._create_cluster_table_when_admitted(
@@ -546,17 +579,29 @@ def test_cross_table_batch_survives_coordinator_loss(
             )
             topology = wait_until(
                 lambda name=table: cluster.fully_replicated_topology(
-                    name, shard_count=1
+                    name, shard_count=1, replica_count=3
                 ),
                 timeout_s=90,
             )
             assert topology, activation_errors(cluster)
-            groups.update(topology[1])
+            (group,) = topology[1]
+            tables[group] = table
+    groups = set(tables)
     assert len(groups) == 2
-    for group in groups:
-        cluster.wait_for_group_leader(group)
-    # A metadata-only frontend cannot bypass the owner proxy locally.
-    frontend = cluster.metadata_leader_public_url()
+    snapshot = cluster.last_metadata_snapshots[0]
+    voters = backup._placement_rosters(snapshot, groups)
+    assert all(len(nodes) == 3 for nodes in voters.values()), voters
+    if disjoint:
+        first, second = voters.values()
+        assert first.isdisjoint(second), voters
+        (gateway,) = set(cluster.data_node_ids) - first - second
+        submitter = cluster.data_node_ids.index(gateway)
+        frontend = cluster.data_api_urls[submitter]
+    else:
+        for group in groups:
+            cluster.wait_for_group_leader(group)
+        # A metadata-only frontend cannot bypass the owner proxy locally.
+        frontend = cluster.metadata_leader_public_url()
 
     def replace(version, code, status):
         inserts = {left: orders(version), right: sellers(version)}
@@ -616,21 +661,59 @@ def test_cross_table_batch_survives_coordinator_loss(
     marker.touch()
     try:
         replace(1, 202, "committed_recovery_pending")
-        (coordinator,) = groups - {gate.participant()}
+        participant = gate.participant()
+        (coordinator,) = groups - {participant}
+        with owner_link_fault.lock:
+            (decision,) = owner_link_fault.committed_decisions
+            assert (
+                int(owner_link_fault.transaction_coordinators[decision]) == coordinator
+            )
         observed = wait_until(lambda: gate.terminals() - before, timeout_s=10)
         assert observed, gate.terminals()
         ((gate.debt, phase),) = observed
         assert phase == b"commit"
-        assert wait_until(
-            lambda: not gate.missing_commit(set(cluster.data_node_ids)), timeout_s=15
+        owners = voters[coordinator]
+        assert wait_until(lambda: not gate.missing_commit(owners), timeout_s=15), (
+            gate.missing_commit(owners)
         )
-        leader = cluster.wait_for_group_leader(coordinator)
-        victim = cluster.data_node_ids.index(int(leader["leader_store_id"]))
-        proc = cluster.data_procs[victim]
-        proc.kill()
-        proc.wait(timeout=10)
-        for group in groups:
-            cluster.wait_for_group_leader(group, catalog=0, excluded=victim)
+        assert (gate.debt, b"retire") not in gate.terminals()
+        if disjoint:
+            # Eliminate every process that could retain the commit in memory.
+            # Keep the submitter down until the recovered owners retire it.
+            cold = [cluster.data_node_ids.index(node) for node in sorted(owners)]
+            stopped = [cluster.data_procs[i] for i in [submitter, *cold]]
+            assert all(proc.poll() is None for proc in stopped)
+            for proc in stopped:
+                proc.kill()
+            for proc in stopped:
+                proc.wait(timeout=10)
+            assert (gate.debt, b"retire") not in gate.terminals()
+            cluster.restart_crashed_nodes(metadata=False, indices=cold)
+            # A ready HTTP listener alone does not prove that this precise
+            # coordinator roster has mounted its original application.
+            with requests.Session() as session:
+                assert wait_until(
+                    lambda: any(
+                        cluster.acquire_quepaxa_work(
+                            session, tables[coordinator], snapshot, coordinator, i
+                        )
+                        for i in cold
+                    ),
+                    timeout_s=30,
+                    interval_s=0.25,
+                )
+            observer = cluster.data_node_ids.index(min(voters[participant]))
+            reader = cluster.data_api_urls[observer]
+            victim = submitter
+        else:
+            leader = cluster.wait_for_group_leader(coordinator)
+            victim = cluster.data_node_ids.index(int(leader["leader_store_id"]))
+            proc = cluster.data_procs[victim]
+            proc.kill()
+            proc.wait(timeout=10)
+            for group in groups:
+                cluster.wait_for_group_leader(group, catalog=0, excluded=victim)
+            reader = frontend
         assert (gate.debt, b"retire") not in gate.terminals()
 
         def acquisitions():
@@ -645,7 +728,7 @@ def test_cross_table_batch_survives_coordinator_loss(
         # within its original deadline, without retrying the query or batch.
         baseline = acquisitions()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(joined, frontend)
+            pending = pool.submit(joined, reader)
             try:
                 assert wait_until(
                     lambda: pending.done() or acquisitions() > baseline,
@@ -662,7 +745,12 @@ def test_cross_table_batch_survives_coordinator_loss(
         assert wait_until(
             lambda: (gate.debt, b"retire") in gate.terminals(), timeout_s=90
         )
-        assert joined(frontend) == 1
+        if disjoint:
+            assert cluster.data_procs[submitter].poll() is not None
+            assert (gate.debt, b"retire") in cluster_terminal_events(
+                [cluster.data_log_paths[i] for i in cold]
+            )
+        assert joined(reader) == 1
         cluster.restart_crashed_node(metadata=False, index=victim)
         assert joined(cluster.data_api_urls[victim]) == 1
         assert gate.terminals() - before == {

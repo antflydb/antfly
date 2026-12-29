@@ -7,6 +7,31 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m71 and 2127m72
+
+Both include upstream through a41203f0dc. Use the stripped, serial
+commands from the release checklist.
+
+- On ef88f9c0e9 the two ranked suites passed 22 and 145 tests, including
+  the proposal-size bound, recovery with a fresh coordinator and rejection
+  after a roster change. The apply test now fails a charge and the final
+  stage in separate attempts and verifies the original intent, visibility
+  and document before retrying. A receiver lookup required the index
+  manager's existing mutable handle for a read under the catalog fence.
+- On a5207d1491 all 43 apply, admission and timeline checks passed. The
+  storage suite passed 268 of 269 cases. A cold receiver rejected the
+  second page's mismatched producer, reopened and cleared both abandoned
+  rows. The retry omitted one row and replaced the other. Both old proof
+  bodies were gone before the replacement write. The omitted row retained
+  the deletion stamp after reopen. A stale artifact or source revision in
+  a pinned image rejected transfer without changing ordinary apply errors.
+- The seed test reached the ordered envelope check with an unlabelled
+  request. Assert explicit rejection before the apply receipt moves.
+  Then test the labelled request against both the current and lagging plan.
+- The 236 Python checks for comparison accounting, recovery evidence and
+  hourly statement validation passed without a server. These validate
+  the harness independently of the end-to-end workload.
+
 ## Main run 2127m69
 
 On b06fd1042a, both split partition simulations, remote median selection,
@@ -15,8 +40,12 @@ transaction history suites passed. A fresh Raft coordinator completed
 a cross-table decision and retired it before its predecessor returned.
 The single-table participant loss test also passed. Encrypted Raft and
 QuePaxa clusters rejected an incompatible generated page and completed
-a fresh attempt.
-Both direct-vector restart and both source-grant cases passed.
+a fresh attempt. Both direct-vector restart and both source-grant cases
+passed. All 12 cold, interrupted, rollback and receipt checks passed.
+All six disjoint QuePaxa cases passed in 399 seconds. After losing the
+submitter and every coordinator voter before decision, the orphan test
+observed prepare, abort, seal and retirement on all three voters without
+a commit. The lost-acknowledgment case required the committed version.
 
 Three distinct failures require reruns on the corrected candidate.
 

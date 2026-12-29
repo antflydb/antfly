@@ -186045,6 +186045,9 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
         .sync_level = .write,
     };
     try std.testing.expectError(error.MissingTimelineClock, leader.batch(req));
+    // A frozen row needs the ordinary producer label in the ordered
+    // envelope. The seed packet on its own does not grant that authority.
+    req.source_producer = .ordinary;
     const packet = try leader.prepareSeedEnrichments(a, req);
     defer a.free(packet);
     try std.testing.expectEqual(@as(u64, 2), (try leader.orderedApplyReceipt()).?.index);
@@ -186052,6 +186055,12 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     req.prepared_enrichments_json = packet;
     const entry = OrderedApplyReceipt{ .term = 2, .index = 3 };
     const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };
+    var unlabelled = req;
+    unlabelled.source_producer = .unlabelled;
+    try std.testing.expectError(error.UnsupportedTimelineEffect, leader.applyOrderedTimelineMutationWithAdmission(unlabelled, entry, clock, false, true));
+    try std.testing.expectEqual(@as(u64, 2), (try leader.orderedApplyReceipt()).?.index);
+    try std.testing.expect(try leader.timelineRejection(entry, lineage) == null);
+    _ = try apply_receipts.visibility.MetadataReceipt.captureFrozenRow(req);
     const expected = (try leader.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true));
     try std.testing.expectEqual(@as(u64, 2), (try voter.orderedApplyReceipt()).?.index);
