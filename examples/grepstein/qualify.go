@@ -160,15 +160,16 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
-	V1Issue      string `json:"v1_issue,omitempty"`
-	SolidPanel   bool   `json:"solid_panel,omitempty"`
-	V1Labels     string `json:"v1_contact_labels,omitempty"`
-	V2Labels     string `json:"v2_contact_labels,omitempty"`
-	Interruption string `json:"recovery_interruption,omitempty"`
-	ID           string `json:"id"`
-	Page         int    `json:"original_page,omitempty"`
-	Generation   uint64 `json:"generation,omitempty"`
-	Reason       string `json:"reason"`
+	VerificationOnly bool   `json:"verification_only,omitempty"`
+	V1Issue          string `json:"v1_issue,omitempty"`
+	SolidPanel       bool   `json:"solid_panel,omitempty"`
+	V1Labels         string `json:"v1_contact_labels,omitempty"`
+	V2Labels         string `json:"v2_contact_labels,omitempty"`
+	Interruption     string `json:"recovery_interruption,omitempty"`
+	ID               string `json:"id"`
+	Page             int    `json:"original_page,omitempty"`
+	Generation       uint64 `json:"generation,omitempty"`
+	Reason           string `json:"reason"`
 }
 
 // Count original pages within a sealed source window, never reason
@@ -187,12 +188,13 @@ func (c *reviewQueueCounts) addWindow(window []literalIssue) {
 	if len(window) == 0 {
 		return
 	}
-	type flags struct{ failed, fresh, evidence bool }
+	type flags struct{ failed, fresh, evidence, verificationOnly bool }
 	pages := make(map[int]flags, len(window))
 	for _, issue := range window {
 		if issue.Page > 0 {
 			p := pages[issue.Page]
 			p.failed = p.failed || issue.Reason == "failed_ocr"
+			p.verificationOnly = p.verificationOnly || issue.VerificationOnly
 			switch issue.V1Issue {
 			case "new_ocr_failure":
 				p.fresh = true
@@ -202,7 +204,7 @@ func (c *reviewQueueCounts) addWindow(window []literalIssue) {
 			pages[issue.Page] = p
 		}
 	}
-	failures := 0
+	failures, waiting := 0, 0
 	for _, p := range pages {
 		if p.fresh {
 			c.NewFailures++
@@ -215,12 +217,14 @@ func (c *reviewQueueCounts) addWindow(window []literalIssue) {
 		}
 		if p.failed {
 			failures++
+		} else if !p.verificationOnly {
+			waiting++
 		}
 	}
 	c.Pages += len(pages)
 	c.Failed += failures
 	if failures != 0 {
-		c.Blocked += len(pages) - failures
+		c.Blocked += waiting
 	}
 }
 
@@ -768,7 +772,10 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	}
 	var visit literalVisitor
 	var comparisons comparisonSet
-	var panelFailures, pendingVerification int
+	var panelFailures, pendingVerification, firstIssue int
+	if diagnostic {
+		firstIssue = len(*issues)
+	}
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
@@ -840,6 +847,13 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if comparisons.primary != nil {
 		if err := comparisons.verify(ctx, client); err != nil {
 			return q, err
+		}
+		// Mark only after every failed page and both references were checked.
+		if diagnostic && comparisons.report.canVerifySibling {
+			for i := firstIssue; i < len(*issues); i++ {
+				issue := &(*issues)[i]
+				issue.VerificationOnly = !comparisons.report.includes(issue.Page - int(first) + 1)
+			}
 		}
 		q.Compared = *artifact.Units
 		if comparisons.secondary != nil {

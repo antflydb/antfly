@@ -41,6 +41,8 @@ func (r correctionReceipt) valid() bool {
 }
 
 type reviewProof struct {
+	Suggestions  *reviewCandidates `json:"-"`
+	Retained     *retainedReading  `json:"-"`
 	allowMissing bool
 	primaryIssue string
 	Detection    *reviewDetection   `json:"-"`
@@ -243,6 +245,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 			view.correction = proof.Correction
 			view.Detection = proof.Detection
 			if refs.secondary != nil {
+				view.Suggestions, view.Retained = proof.Suggestions, proof.Retained
 				view.Primary, view.Secondary = refs.primary.pages[n-1], refs.secondary.pages[n-1]
 			}
 		}
@@ -273,6 +276,11 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		view.Primary, view.Secondary = refs.primary.pages[page-first], refs.secondary.pages[page-first]
 		n := page - first + 1
 		if !report.includes(n) {
+			if report.canVerifySibling && binding != nil && !view.MissingFragment {
+				view.InheritedFailures = report.preview.FailedPages
+				view.Repair = nil
+				return binding, literal, nil
+			}
 			if !readOnly {
 				return nil, "", errors.New("candidate needs OCR repair")
 			}
@@ -458,8 +466,8 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 	return nil
 }
 
-// Only the selected failed page can receive a repair binding. Other pages
-// remain read-only until the whole window has converged without failures.
+// Only the selected failed page can receive a repair binding. An intact
+// sibling may receive a separate, journal-only verification binding.
 type repairPreview struct {
 	Binding     *pageVerification `json:"binding,omitempty"`
 	SolidPanel  bool              `json:"solid_panel,omitempty"`
@@ -474,12 +482,15 @@ type repairPreview struct {
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
-	Detection       *reviewDetection `json:"detection,omitempty"`
-	Repair          *repairPreview   `json:"-"`
-	correction      *correctionReceipt
-	Primary         string `json:"v1"`
-	Secondary       string `json:"v2"`
-	MissingFragment bool   `json:"missing_fragment"`
+	Suggestions       *reviewCandidates `json:"review_evidence,omitempty"`
+	Retained          *retainedReading  `json:"retained_literal,omitempty"`
+	InheritedFailures []int             `json:"inherited_failed_pages,omitempty"`
+	Detection         *reviewDetection  `json:"detection,omitempty"`
+	Repair            *repairPreview    `json:"-"`
+	correction        *correctionReceipt
+	Primary           string `json:"v1"`
+	Secondary         string `json:"v2"`
+	MissingFragment   bool   `json:"missing_fragment"`
 }
 
 // Submit the same artifact repair envelope as native page reviews. Keep

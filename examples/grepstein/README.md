@@ -1670,8 +1670,10 @@ or changed sources invalidate the entire window. Investigate
 summary with the publication hash means traversal finished. The summary
 counts distinct pages per record in `review.pages`. A page with multiple
 reasons contributes once. `review.failed_ocr_pages` counts failures to repair
-first. `review.waiting_for_sibling_repair_pages` counts other flagged pages
-in those same records. `unverified_records` counts records without a reliable
+first. `review.waiting_for_sibling_repair_pages` counts flagged pages
+that must wait for another page to be repaired. It excludes readable
+pages marked `verification_only` in windows with unchanged inherited
+failures. Open each page to check its current binding and review state. `unverified_records` counts records without a reliable
 page inventory and stays separate from the page totals. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
@@ -2047,8 +2049,12 @@ content. A solid panel hint only helps locate candidates.
 
 Each action records a private decision and republishes one transcript without
 inference. Reload after indexing. Other failed pages in that window still
-need their own repair, and successful siblings remain read-only until the
-window is complete. Then verify the republished generation separately.
+need their own repair. Verify the republished generation separately.
+While the window is incomplete, you can verify a readable page only if
+every failed page also failed in v1 and retains the same literal bytes
+without a conflicting review. You cannot edit the readable page until
+the failed pages are repaired. Verification applies only to the page
+and generation you inspected.
 
 The private queue preserves `failed_ocr` and adds `solid_panel: true` for
 candidates. Compare `failed_solid_panel_candidates` with

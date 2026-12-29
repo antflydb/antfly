@@ -262,6 +262,25 @@ function reviewControls(side, original, page, version, pipeline) {
         help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";
       }
       if (data.comparison) {
+        const evidence = data.comparison.review_evidence;
+        const displaced = data.comparison.retained_literal;
+        for (const [label, content] of [
+          ...(displaced ? [["Displaced reading", displaced.candidate_text]] : []),
+          ...(evidence?.candidates || []).map(item => {
+            const detail = item.detail;
+            const location = `box ${item.box.join(", ")} on ${evidence.width}×${evidence.height}`;
+            const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
+            const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
+            return [`Alternate reading · verify against the original · ${location}${angle}${barcode}`, item.text];
+          })
+        ]) {
+          const hint = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
+          summary.textContent = label;
+          value.style.whiteSpace = "pre-wrap";
+          value.textContent = content;
+          hint.append(summary, value);
+          verification.append(hint);
+        }
         const readings = document.createElement("div");
         readings.style.display = "grid";
         readings.style.gridTemplateColumns = "repeat(auto-fit, minmax(min(100%, 18rem), 1fr))";
@@ -305,7 +324,14 @@ function reviewControls(side, original, page, version, pipeline) {
           message.textContent = "Correction queued for indexing. Reload after the generation changes.";
           return;
         }
-        if (!data.verified) {
+        const inherited = data.comparison?.inherited_failed_pages;
+        if (inherited?.length) {
+          const note = document.createElement("p");
+          note.textContent = "OCR failed in both versions on original pages " + inherited.join(", ") +
+            ". You can verify this page independently. Transcript edits require repairing those pages first.";
+          verification.append(note);
+        }
+        if (!data.verified && !inherited?.length) {
           edit = document.createElement("textarea");
           edit.setAttribute("aria-label", "Complete literal page correction");
           edit.value = data.text;

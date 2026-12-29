@@ -416,6 +416,12 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			json.NewEncoder(w).Encode(map[string]any{"model": advisor.model, "advisor_page_sha256": cmd.AdvisorPage, "advice": note, "verification": candidate})
 			return
 		}
+		// A verification changes the journal only. A transcript rewrite
+		// would replace the manifest while other pages still need repair.
+		if len(comparison.InheritedFailures) > 0 && cmd.Action == "correct" {
+			conflict()
+			return
+		}
 		if comparison.Repair != nil && (cmd.Action != "correct" || !reflect.DeepEqual(cmd.Verification, candidate)) {
 			conflict()
 			return
