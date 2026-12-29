@@ -11312,19 +11312,37 @@ fn applyCanonicalGroupedMatchExpansion(
     }
 }
 
+/// Validate the complete object and decode only the selected marker. The
+/// returned string can borrow the response until the caller consumes it.
+fn hierarchyMarker(
+    alloc: std.mem.Allocator,
+    stored: []const u8,
+    field: []const u8,
+) !?std.json.Parsed([]const u8) {
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var fields: [1]?[]const u8 = undefined;
+    ant_json.objectFields(scratch, stored, &.{field}, &fields) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidDocumentExtractionState,
+        else => return err,
+    };
+    const raw = fields[0] orelse return null;
+    // The typed JSON decoder also accepts arrays of bytes. The storage
+    // contract accepts exactly a string, including escaped string values.
+    if (raw.len == 0 or raw[0] != '"') return error.InvalidDocumentExtractionState;
+    return try std.json.parseFromSlice([]const u8, scratch, raw, .{});
+}
+
 fn groupedUnitRevisionEnvelopeFingerprintAlloc(
     alloc: std.mem.Allocator,
     stored: []const u8,
 ) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
-    const fingerprint = parsed.value.object.get(hierarchy_navigation.grouped_unit_revision_envelope_field) orelse
-        return error.StorageReadTemporarilyUnavailable;
-    if (fingerprint != .string or fingerprint.string.len == 0) {
-        return error.StorageReadTemporarilyUnavailable;
-    }
-    return try alloc.dupe(u8, fingerprint.string);
+    const fingerprint = (hierarchyMarker(alloc, stored, hierarchy_navigation.grouped_unit_revision_envelope_field) catch |err| switch (err) {
+        error.InvalidDocumentExtractionState => return error.StorageReadTemporarilyUnavailable,
+        else => return err,
+    }) orelse return error.StorageReadTemporarilyUnavailable;
+    defer fingerprint.deinit();
+    if (fingerprint.value.len == 0) return error.StorageReadTemporarilyUnavailable;
+    return try alloc.dupe(u8, fingerprint.value);
 }
 
 fn takeGroupedUnitRevisionEnvelopeFingerprintAlloc(
@@ -11367,12 +11385,9 @@ fn hierarchyNavigationProjectedFingerprintStatus(
     artifact_name: []const u8,
     position: hierarchy_navigation.Position,
 ) !HierarchyNavigationFingerprintStatus {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    const value = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return .missing;
-    if (value != .string) return error.InvalidDocumentExtractionState;
-    return if (hierarchy_navigation.positionUnitFingerprintMatches(position, artifact_name, value.string)) .matches else .mismatch;
+    const marker = (try hierarchyMarker(alloc, stored, hierarchy_navigation_unit_fingerprint_field)) orelse return .missing;
+    defer marker.deinit();
+    return if (hierarchy_navigation.positionUnitFingerprintMatches(position, artifact_name, marker.value)) .matches else .mismatch;
 }
 
 fn groupedUnitProjectedFingerprintStatus(
@@ -11380,12 +11395,9 @@ fn groupedUnitProjectedFingerprintStatus(
     stored: []const u8,
     expected: []const u8,
 ) !HierarchyNavigationFingerprintStatus {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    const value = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return .missing;
-    if (value != .string) return error.InvalidDocumentExtractionState;
-    return if (std.mem.eql(u8, expected, value.string)) .matches else .mismatch;
+    const marker = (try hierarchyMarker(alloc, stored, hierarchy_navigation_unit_fingerprint_field)) orelse return .missing;
+    defer marker.deinit();
+    return if (std.mem.eql(u8, expected, marker.value)) .matches else .mismatch;
 }
 
 fn hierarchyNavigationFullPayloadMatchesFingerprint(
@@ -25625,6 +25637,27 @@ fn consumerTests() type {
                 error.InvalidQueryRequest,
                 query_contract.parsePublicQueryRequest(alloc, null, "docs", encoded),
             );
+        }
+
+        test "hierarchy navigation validates revisions without building a tree for every coordinate" {
+            const alloc = std.testing.allocator;
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(alloc);
+            try raw.appendSlice(alloc, "{\"_artifact_unit_finger\\u0070rint\":\"unit-\\u0031\",\"boxes\":[");
+            for (0..1024) |_| try raw.appendSlice(alloc, "[2,1,2,1],");
+            try raw.appendSlice(alloc, "null]}");
+
+            const work = @import("antfly_local_sources").graph_work_budget;
+            var budget = work.WorkBudget.initWithLimits(.{ .max_retained_state_bytes = 64 * 1024 });
+            var tracked = work.RetainedAllocator{ .backing = alloc, .budget = &budget };
+            var slot = std.heap.ArenaAllocator.init(tracked.allocator());
+            defer slot.deinit();
+            try std.testing.expectEqual(.matches, try groupedUnitProjectedFingerprintStatus(slot.allocator(), raw.items, "unit-1"));
+            try std.testing.expectEqual(.mismatch, try groupedUnitProjectedFingerprintStatus(slot.allocator(), raw.items, "unit-2"));
+            try std.testing.expectEqual(@as(usize, 0), tracked.live_bytes);
+            try std.testing.expectError(error.DuplicateField, groupedUnitProjectedFingerprintStatus(alloc, "{\"_artifact_unit_fingerprint\":\"unit-1\",\"unused\":{\"x\":1,\"\\u0078\":2}}", "unit-1"));
+            try std.testing.expectError(error.InvalidDocumentExtractionState, groupedUnitProjectedFingerprintStatus(alloc, "{\"_artifact_unit_fingerprint\":[49]}", "1"));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, groupedUnitRevisionEnvelopeFingerprintAlloc(alloc, "{\"_hierarchy_unit_revision_token\":5}"));
         }
 
         test "hierarchy navigation hydration validates the planned unit fingerprint" {
