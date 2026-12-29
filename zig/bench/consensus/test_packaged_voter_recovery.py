@@ -699,6 +699,63 @@ def test_receipt_header_requires_the_enrolled_format(tmp_path, protected):
             assert snapshot_receipt_bytes(path, predecessor=True) == (300, 76800)
 
 
+@pytest.mark.parametrize("protected", (False, True))
+def test_successor_snapshot_matches_installed_claim_without_raw_wal_markers(
+    tmp_path, protected
+):
+    from hosted_catalog_recovery import verify_successor_snapshot
+
+    wal = tmp_path / "wal"
+    wal.mkdir()
+    (wal / "4.tbl").write_bytes(b"compressed block")
+    if protected:
+        (wal / "wal.protection").touch()
+    cursor = bytearray(132)
+    cursor[:4] = b"QPC7"
+    cursor[4:12] = (17).to_bytes(8, "little")
+    cursor[12:20] = (18).to_bytes(8, "little")
+    cursor[20:28] = (5).to_bytes(8, "little")
+    cursor[28:60] = b"x" * 32
+    cursor[60:68] = (5).to_bytes(8, "big")
+    cursor[68:100] = b"t" * 32
+    checkpoint = tmp_path / "quepaxa-applied.v1"
+    checkpoint.write_bytes(cursor)
+    image = tmp_path / "quepaxa-compaction-snapshot.v1"
+    header = b"AFQASNP4" if protected else b"AFQASNP3"
+    header += b"".join(value.to_bytes(8, "big") for value in (17, 18, 5))
+    header += b"x" * 32
+    header += b"".join(value.to_bytes(8, "big") for value in (0, 4, 1))
+    package = header + b"data1" + b"t" * 32
+
+    def verify():
+        return verify_successor_snapshot(tmp_path, 17, 18, protected=protected)
+
+    image.write_bytes(package)
+    assert verify() == image
+    for offset in (0, 15, 23, 31, 32, 79, 87, -1):
+        corrupt = bytearray(package)
+        corrupt[offset] ^= 1
+        image.write_bytes(corrupt)
+        with pytest.raises(AssertionError):
+            verify()
+    image.write_bytes(package)
+    for offset in (0, 4, 12, 20, 28, 67, 68):
+        corrupt = cursor.copy()
+        corrupt[offset] ^= 1
+        checkpoint.write_bytes(corrupt)
+        with pytest.raises(AssertionError):
+            verify()
+    # Replaying past the installed cut advances the applied prefix only.
+    cursor[20:28] = (6).to_bytes(8, "little")
+    cursor[28:60] = b"y" * 32
+    checkpoint.write_bytes(cursor)
+    assert verify() == image
+    if protected:
+        (wal / "wal.protection").unlink()
+        with pytest.raises(AssertionError):
+            verify()
+
+
 def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_path):
     from hosted_agent_recovery import _private_keyring, _verify_staged_voter
 

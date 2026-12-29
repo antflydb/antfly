@@ -589,6 +589,54 @@ def compact_receipt_archive_bytes(path, cut):
     return actual
 
 
+def verify_successor_snapshot(root, group, application, *, protected):
+    """Match the installed snapshot to its durable application checkpoint."""
+    directory = selected_checkpoint_dir(root)
+    checkpoint = directory / "quepaxa-applied.v1"
+    cursor = checkpoint.read_bytes()
+    assert len(cursor) == 132 and cursor[:4] in (b"QPC3", b"QPC5", b"QPC7"), checkpoint
+    resident = directory / "quepaxa-compaction-snapshot.v1"
+    with resident.open("rb") as image:
+        header = image.read(88)
+        assert len(header) == 88, resident
+        if protected:
+            assert header[:8] == b"AFQASNP4", resident
+        else:
+            assert header[:8] in (b"AFQASNP3", b"AFQASNP4"), resident
+        for offset, identity in ((8, group), (16, application)):
+            assert int.from_bytes(header[offset : offset + 8], "big") == identity, (
+                resident
+            )
+            assert (
+                int.from_bytes(cursor[offset - 4 : offset + 4], "little") == identity
+            ), checkpoint
+        cut = int.from_bytes(header[24:32], "big")
+        applied = int.from_bytes(cursor[20:28], "little")
+        assert 0 < cut <= applied and cursor[60:68] == header[24:32], checkpoint
+        if cut == applied:
+            assert cursor[28:60] == header[32:64], checkpoint
+        prefix, native, receipts = (
+            int.from_bytes(header[i : i + 8], "big") for i in (64, 72, 80)
+        )
+        assert native and receipts, resident
+        assert image.seek(0, os.SEEK_END) == 88 + prefix + native + receipts + 32, (
+            resident
+        )
+        image.seek(-32, os.SEEK_END)
+        assert image.read(32) == cursor[68:100], checkpoint
+    wal = directory / "wal"
+    if protected:
+        assert (wal / "wal.protection").is_file(), wal
+    # WAL tables can compress the receipt and manifest markers into Snappy
+    # back-references. Check the actual receipts by retrying through each cold
+    # quorum, including a different payload with the same request identity.
+    assert any(
+        segment.suffix in (".log", ".tbl") and segment.stat().st_size > 0
+        for segment in wal.rglob("*")
+    ), wal
+    return resident
+
+
 def selected_checkpoint_dir(root):
     selector = root / "quepaxa-voter-wal.v1"
     if not selector.exists():
@@ -9008,7 +9056,9 @@ def assert_initial_placement(
             )
             assert status == 200 and json.loads(body) == document, key
 
-    def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
+    def assert_voter_replacement(
+        snapshot, placed, batch, write_headers, read_path, original_receipt
+    ):
         nonlocal node, snapshot_transfer_enabled
         split_after_replacement = voter_replacement == "split"
         outage_replacement = voter_replacement in ("outage", "split")
@@ -9086,7 +9136,7 @@ def assert_initial_placement(
             status, body = json_request(
                 writer + batch_path, "POST", batch, headers=write_headers
             )
-            assert status == 201 and json.loads(body)["status"] == "committed", (
+            assert status == 201 and json.loads(body) == original_receipt, (
                 status,
                 body,
             )
@@ -9173,7 +9223,7 @@ def assert_initial_placement(
                 )
                 time.sleep(0.1)
 
-        def compacted_image(voter, *, epoch=2):
+        def assert_compacted_checkpoint(voter, *, epoch=2):
             (replica,) = (
                 path
                 for path in (cluster.root / f"data-{voter}").rglob(
@@ -9181,51 +9231,12 @@ def assert_initial_placement(
                 )
                 if f"group-{group}" in path.parts and path.is_dir()
             )
-            checkpoint = selected_checkpoint_dir(replica) / "quepaxa-applied.v1"
-            assert checkpoint.read_bytes()[:4] in (b"QPC3", b"QPC5", b"QPC7"), (
-                checkpoint
+            return verify_successor_snapshot(
+                replica,
+                group,
+                application,
+                protected=verify_encrypted_replacement and protected_voter(voter),
             )
-            resident = checkpoint.parent / "quepaxa-compaction-snapshot.v1"
-            assert resident.is_file(), resident
-            return resident
-
-        def assert_compacted_checkpoint(voter, *, epoch=2, require_fingerprint=True):
-            resident = compacted_image(voter, epoch=epoch)
-            checkpoint = resident.parent / "quepaxa-applied.v1"
-            wal_root = checkpoint.parent / "wal"
-            if verify_encrypted_replacement and protected_voter(voter):
-                assert (wal_root / "wal.protection").is_file(), wal_root
-                with resident.open("rb") as image:
-                    assert image.read(8) == b"AFQASNP4", resident
-                return resident
-            frames = [
-                (segment.relative_to(wal_root), segment.read_bytes())
-                for segment in wal_root.rglob("*")
-                if segment.suffix in (".log", ".tbl")
-            ]
-            assert any(b"QHS2" in segment for _, segment in frames), (
-                checkpoint,
-                [(name, len(segment), b"QPL5" in segment) for name, segment in frames],
-                sorted(str(path.relative_to(wal_root)) for path in wal_root.rglob("*")),
-            )
-            content_tags = (
-                (b"QPC2", b"QPJ3", b"QPK2")
-                if require_fingerprint
-                else (
-                    b"QPC2",
-                    b"QPC3",
-                    b"QPC4",
-                    b"QPJ1",
-                    b"QPJ2",
-                    b"QPJ3",
-                    b"QPK1",
-                    b"QPK2",
-                )
-            )
-            assert any(
-                tag in segment for _, segment in frames for tag in content_tags
-            ), checkpoint
-            return resident
 
         enroll_voters(incarnation, predecessor)
 
@@ -10268,11 +10279,7 @@ def assert_initial_placement(
             else:
                 raise AssertionError("The late learner never published its local mount")
         if compacted_drain or manual_learner:
-            # Snappy can encode fingerprint markers as back-references in a
-            # sealed table. The learner checks the retained receipt below.
-            assert_compacted_checkpoint(
-                replacement, require_fingerprint=not manual_learner
-            )
+            assert_compacted_checkpoint(replacement)
             adopted = (
                 f"QuePaxa successor adopted learner checkpoint group_id={group} index="
             )
@@ -11982,7 +11989,9 @@ def assert_initial_placement(
                         )
                     quorum = (donor_voter, incoming)
                     stores = cold_open_data_majority(stores, quorum, read_path)
-                    checkpoint_dir = compacted_image(incoming, epoch=epoch + 1).parent
+                    checkpoint_dir = assert_compacted_checkpoint(
+                        incoming, epoch=epoch + 1
+                    ).parent
                     cursor = (checkpoint_dir / "quepaxa-applied.v1").read_bytes()
                     assert cursor[:4] == b"QPC7", checkpoint_dir
                     archived = int.from_bytes(cursor[60:68], "big")
@@ -12745,6 +12754,7 @@ def assert_initial_placement(
                         assert (
                             status == 201 and json.loads(body)["status"] == "committed"
                         ), (status, body)
+                        original_receipt = json.loads(body)
                         if disk_full_scope:
                             assert_public_data_disk_full(
                                 stores, next(iter(groups)), ids[1]
@@ -12810,7 +12820,12 @@ def assert_initial_placement(
                                 )
                             else:
                                 assert_voter_replacement(
-                                    last, intents, batch, write_headers, read_path
+                                    last,
+                                    intents,
+                                    batch,
+                                    write_headers,
+                                    read_path,
+                                    original_receipt,
                                 )
                             return intents
                         if mixed_keys:
