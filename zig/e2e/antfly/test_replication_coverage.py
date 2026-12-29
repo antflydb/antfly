@@ -592,7 +592,7 @@ def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
     full = list(matrix.node_ids(matrix.scenarios(True, include_loopback_s3=True)))
     assert full[: len(base)] == base
     added = full[len(base) :]
-    assert len(added) == 16
+    assert len(added) == 20
     for engine in ("raft", "quepaxa"):
         for backup_format in ("native", "portable"):
             for fault in (
@@ -600,6 +600,7 @@ def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
                 "aggregate",
                 "unavailable",
                 "decision_unavailable",
+                "cleanup_conflict",
             ):
                 assert (
                     "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"

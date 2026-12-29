@@ -696,6 +696,20 @@ pub const RemoteBackupStore = struct {
         content_type: []const u8,
         cancellation: CancellationToken,
     ) !bool {
+        return self.replaceReservation(alloc, suffix, .{ .owner = expected_owner }, body, content_type, cancellation);
+    }
+
+    const ReservationCondition = union(enum) { owner: []const u8, vacant };
+
+    fn replaceReservation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        suffix: []const u8,
+        condition: ReservationCondition,
+        body: []const u8,
+        content_type: []const u8,
+        cancellation: CancellationToken,
+    ) !bool {
         try cancellation.check();
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
@@ -709,8 +723,10 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer current.deinit(alloc);
-        if (!std.mem.eql(u8, reservationOwner(current.body), expected_owner))
-            return false;
+        switch (condition) {
+            .owner => |expected| if (!std.mem.eql(u8, reservationOwner(current.body), expected)) return false,
+            .vacant => if (!isVacantReservation(current.body)) return false,
+        }
         const etag = current.metadata.etag orelse
             return error.BackupReservationIdentityUnavailable;
         var result = self.client.putObject(self.bucket, key, body, .{
@@ -773,36 +789,57 @@ pub const RemoteBackupStore = struct {
         try self.deleteSuffixWithCancellation(alloc, suffix, cancellation);
     }
 
-    /// Delete a small mutable object only when its current contents still name
-    /// the expected owner. The ETag condition closes the GET/delete race.
-    pub fn deleteSuffixIfOwned(
+    /// A single location-wide slot serializes cluster backup publication.
+    pub const cluster_reservation_name = ".antfly-cluster-reservation";
+    const vacant_prefix = "afbr-";
+    const vacant_expiry = "\n1\n";
+    const VacantReservation = [vacant_prefix.len + 32 + vacant_expiry.len]u8;
+
+    // Some S3 stores ignore If-Match on DELETE. Keep the slot and change
+    // its ETag on *every* release, so even a delayed acquire from an earlier
+    // vacancy loses its conditional PUT. Older readers see an expired lease
+    // with its own attempt ID and no journal.
+    fn vacantReservation(self: *RemoteBackupStore) !VacantReservation {
+        var nonce: [16]u8 = undefined;
+        try self.io.randomSecure(&nonce);
+        return vacant_prefix.* ++ std.fmt.bytesToHex(nonce, .lower) ++ vacant_expiry.*;
+    }
+
+    pub fn isVacantReservation(body: []const u8) bool {
+        if (body.len != @sizeOf(VacantReservation) or !std.mem.startsWith(u8, body, vacant_prefix) or
+            !std.mem.endsWith(u8, body, vacant_expiry)) return false;
+        for (body[vacant_prefix.len..][0..32]) |byte| switch (byte) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    pub fn reserveClusterSlot(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        body: []const u8,
+        cancellation: CancellationToken,
+    ) !void {
+        self.writeBytesIfAbsentWithCancellation(alloc, cluster_reservation_name, body, "text/plain", cancellation) catch |err| switch (err) {
+            error.BackupAlreadyExists => {
+                if (!try self.replaceReservation(alloc, cluster_reservation_name, .vacant, body, "text/plain", cancellation))
+                    return error.BackupAlreadyExists;
+            },
+            else => return err,
+        };
+    }
+
+    /// Replace the observed owner's lease with a fresh vacancy. A failed
+    /// precondition leaves the new owner in control.
+    pub fn releaseReservationIfOwned(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         suffix: []const u8,
         expected_owner: []const u8,
     ) !bool {
-        const key = try self.keyAlloc(alloc, suffix);
-        defer alloc.free(key);
-        var result = self.client.getObject(self.bucket, key, .{
-            .range = .{ .offset = 0, .length = @intCast(expected_owner.len + 3) },
-            .skip_metadata_probe = true,
-            .max_response_bytes = expected_owner.len + 3,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        defer result.deinit(alloc);
-        const actual_owner = reservationOwner(result.body);
-        if (!std.mem.eql(u8, actual_owner, expected_owner)) return false;
-        const etag = result.metadata.etag orelse
-            return error.BackupReservationIdentityUnavailable;
-        self.client.deleteObject(self.bucket, key, .{
-            .if_match_etag = etag,
-        }) catch |err| switch (err) {
-            error.FileNotFound, error.PreconditionFailed => return false,
-            else => return err,
-        };
-        return true;
+        const vacant = try self.vacantReservation();
+        return self.replaceBytesIfOwned(alloc, suffix, expected_owner, &vacant, "text/plain");
     }
 
     pub fn suffixOwnerMatches(
@@ -839,10 +876,11 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer result.deinit(alloc);
+        if (std.mem.eql(u8, suffix, cluster_reservation_name) and isVacantReservation(result.body)) return null;
         return std.mem.eql(u8, reservationOwner(result.body), expected_owner);
     }
 
-    /// Atomically remove an expired lease and return its owner. The ETag
+    /// Atomically retire an expired lease and return its owner. The ETag
     /// protects a concurrent heartbeat or replacement from stale cleanup.
     pub fn takeExpiredReservation(
         self: *RemoteBackupStore,
@@ -876,7 +914,9 @@ pub const RemoteBackupStore = struct {
             return error.BackupReservationIdentityUnavailable;
         const owned_attempt_id = try alloc.dupe(u8, lease.attempt_id);
         errdefer alloc.free(owned_attempt_id);
-        self.client.deleteObject(self.bucket, key, .{
+        const vacant = try self.vacantReservation();
+        var released = self.client.putObject(self.bucket, key, &vacant, .{
+            .content_type = "text/plain",
             .if_match_etag = etag,
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => {
@@ -885,6 +925,7 @@ pub const RemoteBackupStore = struct {
             },
             else => return err,
         };
+        defer released.deinit(alloc);
         return owned_attempt_id;
     }
 
@@ -966,8 +1007,9 @@ pub const RemoteBackupStore = struct {
                 return .claimed;
             }
         }
-        if (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
-            !clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns))
+        const vacant = std.mem.eql(u8, suffix, cluster_reservation_name) and isVacantReservation(current.body);
+        if (!vacant and (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
+            !clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns)))
             return .active;
         const etag = current.metadata.etag orelse
             return error.BackupReservationIdentityUnavailable;

@@ -255,6 +255,7 @@ def scenarios(include_recovery=False, include_loopback_s3=False):
                 "aggregate",
                 "unavailable",
                 "decision_unavailable",
+                "cleanup_conflict",
             )
             for backup_format in ("native", "portable")
         )

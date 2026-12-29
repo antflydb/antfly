@@ -18,6 +18,7 @@
 import http.client
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -92,8 +93,100 @@ def test_publication_proxy_propagates_handler_assertions():
     assert "missing decision precondition" in str(failure)
 
 
+def _send_publication_reply(handler, status, headers, body):
+    # A restarting voter or a client that only needed the status can
+    # close before we finish writing the response.
+    # Limit disconnect handling to the downstream socket. An upstream loss
+    # or a failed precondition check must still fail the test at teardown.
+    handler.send_response_only(status)
+    for key, value in headers:
+        if key.lower() not in ("connection", "transfer-encoding"):
+            handler.send_header(key, value)
+    handler.send_header("Connection", "close")
+    try:
+        handler.end_headers()
+        handler.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        handler.close_connection = True
+
+
+@pytest.mark.parametrize("disconnect", [BrokenPipeError, ConnectionResetError])
+def test_publication_proxy_allows_disconnect_after_headers(disconnect):
+    class Handler(BaseHTTPRequestHandler):
+        def end_headers(self):
+            super().end_headers()
+
+            def lost_body(body):
+                assert body == b"absent"
+                raise disconnect()
+
+            # Force the write race without relying on socket timing.
+            self.wfile.write = lost_body
+
+        def do_GET(self):
+            _send_publication_reply(self, 404, [("Content-Length", "6")], b"absent")
+            assert self.close_connection
+
+    with publication_proxy(Handler) as endpoint, requests.Session() as session:
+        session.trust_env = False
+        with session.get(endpoint, stream=True, timeout=5) as response:
+            assert response.status_code == 404
+
+
+def test_publication_proxy_propagates_upstream_disconnect():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response_only(204)
+            self.end_headers()
+            raise BrokenPipeError("upstream disconnected")
+
+    with pytest.raises(ExceptionGroup) as caught:
+        with publication_proxy(Handler) as endpoint, requests.Session() as session:
+            session.trust_env = False
+            assert session.get(endpoint, timeout=5).status_code == 204
+    (failure,) = caught.value.exceptions
+    assert isinstance(failure, BrokenPipeError)
+    assert str(failure) == "upstream disconnected"
+
+
+def _seed_cleanup_fence(endpoint, location, tmp_path, owner):
+    """Model a cleaner that crashed after claiming a retired journal's slot."""
+    # Never seed control records in a configured external repository.
+    if os.environ.get("ANTFLY_E2E_LOOPBACK_S3") != "1":
+        pytest.skip("cleanup conflicts require a disposable loopback bucket")
+    repo = urlsplit(location)
+    lease = tmp_path / f"{owner}.lease"
+    lease.write_text(f"antfly-cleanup:{owner}\n{2**64 - 1}")
+    result = subprocess.run(
+        [
+            "aws",
+            "--endpoint-url",
+            endpoint,
+            "s3api",
+            "put-object",
+            "--bucket",
+            repo.netloc,
+            "--key",
+            f"{repo.path.lstrip('/')}/.antfly-cluster-reservation",
+            "--body",
+            str(lease),
+            "--query",
+            "ETag",
+            "--output",
+            "text",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+        text=True,
+    )
+    etag = result.stdout.strip().strip('"')
+    assert etag and etag != "None"
+    return etag
+
+
 @pytest.fixture
-def lost_publication_reply(monkeypatch, request, publication_endpoint):
+def lost_publication_reply(monkeypatch, request, publication_endpoint, tmp_path):
     target = request.param
     location = _remote_backup_location("s3")
     endpoint = urlsplit(publication_endpoint)
@@ -103,12 +196,35 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
     recovered = threading.Event()
     decision = []
     observed = []
+    cleanup_tags = []
+    if target == "cleanup_conflict":
+        cleanup_tags.append(
+            _seed_cleanup_fence(publication_endpoint, location, tmp_path, "retired")
+        )
 
     class Proxy(BaseHTTPRequestHandler):
         timeout = 30
 
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            cleanup = (
+                target == "cleanup_conflict"
+                and self.command == "PUT"
+                and self.path.endswith("/.antfly-cluster-reservation")
+                and body.startswith(b"afbr-")
+                and bool(cleanup_tags)
+            )
+            if cleanup:
+                # Replace the orphan *after* the gateway's GET. The real
+                # object store must reject its now-stale conditional PUT.
+                tag = cleanup_tags.pop()
+                assert self.headers.get("If-Match", "").strip('"') == tag
+                if not lost.is_set():
+                    replacement = _seed_cleanup_fence(
+                        publication_endpoint, location, tmp_path, "replacement"
+                    )
+                    assert replacement != tag
+                    cleanup_tags.append(replacement)
             if (
                 target == "decision_unavailable"
                 and self.command == "PUT"
@@ -118,7 +234,7 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
             ):
                 assert self.headers.get("If-Match")
                 lost.set()
-                self.send_error(503)
+                _send_publication_reply(self, 503, [("Content-Length", "0")], b"")
                 return
             if (
                 target == "unavailable"
@@ -128,7 +244,7 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
             ):
                 assert self.headers.get("If-None-Match") == "*"
                 lost.set()
-                self.send_error(503)
+                _send_publication_reply(self, 503, [("Content-Length", "0")], b"")
                 return
             upstream = http.client.HTTPConnection(
                 endpoint.hostname, endpoint.port, timeout=30
@@ -138,6 +254,12 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
                 upstream.request(self.command, self.path, body, dict(self.headers))
                 response = upstream.getresponse()
                 payload = response.read()
+                if cleanup:
+                    if lost.is_set():
+                        assert recovered.is_set() and response.status == 200
+                    else:
+                        assert response.status == 412
+                        lost.set()
                 if self.command == "PUT" and 200 <= response.status < 300:
                     if (
                         self.path.endswith("/.antfly-cluster-reservation")
@@ -157,13 +279,9 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
                             lost.set()
                             self.close_connection = True
                             return
-                self.send_response_only(response.status)
-                for key, value in response.getheaders():
-                    if key.lower() not in ("connection", "transfer-encoding"):
-                        self.send_header(key, value)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(payload)
+                _send_publication_reply(
+                    self, response.status, response.getheaders(), payload
+                )
             finally:
                 upstream.close()
 
@@ -172,6 +290,8 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint):
     with publication_proxy(Proxy) as endpoint_url:
         monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint_url)
         yield location, lost, decision, observed, target, recovered
+    if decision:
+        assert not cleanup_tags
 
 
 @pytest.mark.objectstore_integration
@@ -256,7 +376,13 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
 @pytest.mark.parametrize("backup_format", ["native", "portable"])
 @pytest.mark.parametrize(
     "lost_publication_reply",
-    ["decision", "aggregate", "unavailable", "decision_unavailable"],
+    [
+        "decision",
+        "aggregate",
+        "unavailable",
+        "decision_unavailable",
+        "cleanup_conflict",
+    ],
     indirect=True,
 )
 def test_distributed_s3_publication_after_cold_catalog(
@@ -292,12 +418,16 @@ def test_distributed_s3_publication_after_cold_catalog(
 
         result = submit(cluster.backup_url(timeout_s=30), "interrupted")
         assert lost.is_set(), (result.text, cluster.debug_logs())
-        authorized = target != "decision_unavailable"
+        authorized = target not in ("decision_unavailable", "cleanup_conflict")
         if authorized:
             assert decision and decision[0][0]
         else:
             assert decision == []
-        if target in ("unavailable", "decision_unavailable"):
+        if target == "cleanup_conflict":
+            assert result.status_code == 409, result.text
+            assert result.text == "backup repository is busy; retry later"
+            assert observed == []
+        elif target in ("unavailable", "decision_unavailable"):
             assert result.status_code >= 500, result.text
             assert observed == []
         else:
@@ -311,7 +441,7 @@ def test_distributed_s3_publication_after_cold_catalog(
         # A failed conditional decision may still be in flight. Use the
         # real lease and skew grace period, including after a catalog crash.
         # Only an explicit pre-execution refusal permits resubmission.
-        deadline = time.monotonic() + (10 if authorized else 480)
+        deadline = time.monotonic() + (480 if target == "decision_unavailable" else 10)
         blocked = False
         while True:
             successor = submit(gateway, "next")
@@ -323,12 +453,14 @@ def test_distributed_s3_publication_after_cold_catalog(
             blocked = True
             cluster.assert_processes_alive(offline_metadata=0)
             assert time.monotonic() < deadline, cluster.debug_logs()
-            time.sleep(0.25 if authorized else 10)
+            time.sleep(10 if target == "decision_unavailable" else 0.25)
         assert backups._check_response(successor)["status"] == "completed"
         if authorized:
             assert observed == [("*", decision[0][1])]
         else:
-            assert blocked and not observed
+            if target == "decision_unavailable":
+                assert blocked
+            assert not observed
             assert decision and decision[0][0]
             assert json.loads(decision[0][1])["backup_id"] == "next"
         listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
