@@ -804,6 +804,22 @@ fn digest(a: A, record: Record) ![32]u8 {
     std.crypto.hash.Blake3.hash(bytes, &result, .{});
     return result;
 }
+
+/// After the failed writer unwinds, read the command and its work marker
+/// together on a fresh journal cut. Only the exact expected record proves
+/// this control step is durable, including its revision, owner, ticket,
+/// request nonce and pending operation. This never grants a TAKE permit.
+fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
+    if ((expected.phase != .beginning and expected.phase != .finishing) or expected.recovery or expected.body_skipped) return false;
+    context.ensureActive() catch return false;
+    const a = store.alloc;
+    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return false) orelse return false;
+    defer observed.deinit();
+    const wanted = digest(a, expected) catch return false;
+    const actual = digest(a, observed.value) catch return false;
+    return std.mem.eql(u8, &wanted, &actual);
+}
+
 /// Only a staged or acknowledged renewal may race idle admission. Expiry in
 /// the native outcome journal can require a fresh admission nonce and head
 /// before delivery. Each refresh also advances the local revision. Compare
@@ -847,7 +863,10 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } }, context);
+    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } }, context) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown or prior.phase != .executing or next.phase != .finishing or
+            !observedPublication(store, next, context)) return err;
+    };
 }
 /// Persist the exact session owner before publishing even an empty namespace.
 /// The native source writer checks the logical connection and taken command
@@ -902,13 +921,17 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     next.phase = .beginning;
     next.pending = next.controlRequest(observed.value.head, nonce, .{ .begin = command });
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
+    change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
         .revision = prior.revision,
         .prior_digest = try digest(a, prior),
         .next = next,
         .now_ms = now_ms,
         .native_transaction = if (scope.transaction) |transaction| transaction.id else null,
-    } });
+    } }) catch |err| {
+        // A recovered reservation still has to reach READY and win its
+        // one-shot TAKE. Never infer permission from an executing record.
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, port.journalContext())) return err;
+    };
     return ticket;
 }
 /// Persist execution-start before returning authority. Neither retrying this
@@ -2040,6 +2063,58 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
         try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(found.arena.allocator(), baseline, .{}), try std.json.Stringify.valueAlloc(found.arena.allocator(), found.value, .{}));
         try std.testing.expectEqualStrings("", try txn.get(&key(work_prefix, connection)));
     };
+}
+
+test "SQL command producer native lost BEGIN and FINISH replies require the exact control record and work marker" {
+    const a = std.testing.allocator;
+    var backend = @import("antfly_local_sources").storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{ .name = "publication-receipt" });
+    defer runtime.deinit();
+    var store = transactions.DurableSessionStore.initRuntime(a, &runtime);
+    const ticket: Ticket = .{ .instance = @splat(1), .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(1) }, .body = @splat(6) };
+    for ([_]Phase{ .beginning, .finishing }) |phase| {
+        var record: Record = .{
+            .principal = "alice",
+            .instance = ticket.instance,
+            .actor = .{ .session_user = .bootstrap, .credential = "" },
+            .registration = .{ .connection = @splat('a'), .nonce = @splat(2), .standalone = true, .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 0, .database = 1, .principal = try authority.principalDigest(a, .bootstrap), .expires_at_ms = 1000 } },
+            .phase = phase,
+            .ticket = ticket,
+        };
+        record.pending = record.controlRequest(0, @splat(7), if (phase == .beginning) .{ .begin = ticket.command } else .{ .finish = ticket.command });
+        {
+            var writer = try runtime.beginWrite();
+            errdefer writer.abort();
+            try putTxn(a, &writer, record);
+            try writer.commit();
+        }
+        try std.testing.expect(observedPublication(&store, record, .{}));
+        try std.testing.expect(!observedPublication(&store, record, .{ .deadline_ns = 1 }));
+        var other = record;
+        other.ticket.?.body[0] ^= 1;
+        try std.testing.expect(!observedPublication(&store, other, .{}));
+        other = record;
+        other.registration.nonce[0] ^= 1;
+        try std.testing.expect(!observedPublication(&store, other, .{}));
+        other = record;
+        other.pending.?.admission.nonce[0] ^= 1;
+        try std.testing.expect(!observedPublication(&store, other, .{}));
+        other = record;
+        other.revision += 1;
+        try std.testing.expect(!observedPublication(&store, other, .{}));
+        other = record;
+        other.phase = .executing;
+        other.pending = null;
+        try std.testing.expect(!observedPublication(&store, other, .{}));
+        {
+            var writer = try runtime.beginWrite();
+            errdefer writer.abort();
+            try writer.delete(&key(work_prefix, record.registration.connection));
+            try writer.commit();
+        }
+        try std.testing.expect(!observedPublication(&store, record, .{}));
+    }
 }
 
 test "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership" {

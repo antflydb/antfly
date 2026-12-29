@@ -1391,6 +1391,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     for ([_][]const u8{
         "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup",
         "SQL command producer native idle renewal during admission grants exactly one command",
+        "SQL command producer native lost BEGIN and FINISH replies require the exact control record and work marker",
+        "SQL command producer native lost BEGIN and FINISH replies recover without replay or a second TAKE",
         "SQL command producer native cleanup preserves one bounded live budget and an expired fallback",
         "SQL command producer native failure cleanup requires the exact participant control receipt",
         "SQL command producer native upkeep resumes after a changed session cut",

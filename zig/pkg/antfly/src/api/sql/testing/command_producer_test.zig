@@ -1876,6 +1876,112 @@ const IngressRuntime = struct {
     }
 };
 
+test "SQL command producer native lost BEGIN and FINISH replies recover without replay or a second TAKE" {
+    const records = @import("../../../metadata/transaction_session_record.zig");
+    const Host = struct {
+        physical: *local.storage_backend_erased.Store,
+        fault: enum { none, before_apply, after_apply, read_unavailable } = .none,
+        proposals: usize = 0,
+        reads_blocked: bool = false,
+
+        fn read(ptr: *anyopaque, _: A, _: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.reads_blocked) return error.ReadUnavailable;
+            return self.physical.beginRead();
+        }
+        fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
+            return 1;
+        }
+        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.proposals += 1;
+            const fault = self.fault;
+            self.fault = .none;
+            submitted.* = true;
+            if (fault == .before_apply) return error.TestLostReply;
+            const applied = blk: {
+                var txn = try self.physical.beginWrite();
+                errdefer txn.abort();
+                const matched = try records.apply(&txn, a, group, bytes);
+                try txn.commit();
+                break :blk matched;
+            };
+            self.reads_blocked = fault == .read_unavailable;
+            if (fault != .none) return error.TestLostReply;
+            return applied;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/command-receipt", .{tmp.sub_path});
+    defer a.free(path);
+    var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+    defer metadata.deinit();
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "command-receipt" });
+    defer physical.deinit();
+    var host: Host = .{ .physical = &physical };
+    var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
+        .host = .{ .ptr = &host, .controlled_read = Host.read, .term = Host.term, .propose = Host.propose },
+        .group = group,
+    };
+    var logical = replicated.runtime(a);
+    defer logical.deinit();
+    var source = transactions.DurableSessionStore.initRuntime(a, &logical);
+    var native: Native = .{ .metadata = &metadata };
+    try setup(&metadata, &source, false, &native);
+    try native.until(&source, .idle, 2);
+    var hooks: IngressRuntime = .{ .native = &native };
+    const owner: @import("../session/command_execution.zig").Controller = .{
+        .store = &source,
+        .connection = connection,
+        .principal = "alice",
+        .actor = actor,
+        .instance = instance,
+        .node = 9,
+        .standalone = false,
+        .port = native.port(),
+        .runtime = hooks.runtime(),
+    };
+
+    const idle_count = host.proposals;
+    host.fault = .before_apply;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, owner.take(a, @splat(41)));
+    try std.testing.expectEqual(idle_count + 1, host.proposals);
+    try std.testing.expectEqual(.idle, try phase(&source));
+
+    host.fault = .after_apply;
+    var loan = try owner.take(a, @splat(42));
+    try std.testing.expectEqual(.executing, try phase(&source));
+    try std.testing.expectEqual(@as(u64, 1), loan.ticket.command.sequence);
+    const executing_count = host.proposals;
+    host.fault = .after_apply;
+    try loan.finish(a);
+    try loan.finish(a);
+    try std.testing.expectEqual(executing_count + 1, host.proposals);
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    try native.until(&source, .idle, 2);
+
+    var second = try owner.take(a, @splat(43));
+    const before_loss = host.proposals;
+    host.fault = .read_unavailable;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, second.finish(a));
+    try std.testing.expectEqual(before_loss + 1, host.proposals);
+    host.reads_blocked = false;
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    try native.until(&source, .idle, 2);
+
+    // Observing EXECUTING can never prove that this caller holds a permit.
+    const ticket = try begin(&native, &source, 50);
+    const before_take = host.proposals;
+    host.fault = .after_apply;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, execute(&source, ticket));
+    try std.testing.expectEqual(.executing, try phase(&source));
+    try std.testing.expectError(error.SqlConnectionBusy, execute(&source, ticket));
+    try std.testing.expectEqual(before_take + 1, host.proposals);
+}
+
 test "SQL command producer native idle renewal during admission grants exactly one command" {
     const Race = struct {
         native: *Native,
