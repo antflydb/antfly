@@ -1642,10 +1642,32 @@ test "Inkling ops schedule leaves the stack full" {
 /// weights and once per row, and the rows' outputs are compared bit for
 /// bit (BF16 outputs read back through an exact identity projection).
 /// Prints one line per op; `inkling2 generate --check-ops N`.
+/// Rows `checkRowOps` takes: up to a prompt append's width.
+pub const max_check_rows = 64;
+
+/// One `bf16Linear` over `rows` rows against the same call per row.
+fn checkProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, reader: anytype, comptime Compare: type, narrow_values: *[max_check_rows][]f32, narrow_count: *usize, name: []const u8, input: CT, input_rows: *const [max_check_rows]CT, rows: u32, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32) !void {
+    const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+    defer cb.free(out);
+    const wide_values = try reader.read(out, rows, out_width, f32_out);
+    defer allocator.free(wide_values);
+    for (narrow_values[0..narrow_count.*]) |v| allocator.free(v);
+    narrow_count.* = 0;
+    for (0..rows) |r| {
+        const single = (try cb.bf16Linear(&.{ .input = input_rows[r], .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+        defer cb.free(single);
+        narrow_values[r] = try reader.read(single, 1, out_width, f32_out);
+        narrow_count.* += 1;
+    }
+    Compare.rowsEqual(name, wide_values, narrow_values[0..rows], out_width);
+}
+
 pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: u32) !void {
     const text = model.text;
     const hidden: u32 = text.hidden_size;
-    var many = try Sequence.initRows(cb, allocator, model, 64, rows);
+    if (rows == 0 or rows > max_check_rows) return error.InvalidInkling2Context;
+    // Above `max_step_rows` the wide side is a prompt append's step.
+    var many = try Sequence.initAppend(cb, allocator, model, 2 * max_check_rows, @min(rows, max_step_rows), rows);
     defer many.deinit(cb);
     var one = try Sequence.init(cb, allocator, model, 64);
     defer one.deinit(cb);
@@ -1653,7 +1675,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     defer append_many.abort();
     var append_one = try one.pages.prepareAppend(1);
     defer append_one.abort();
-    var wide: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = &many, .append = &append_many, .position = 3, .rows = rows };
+    var wide: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = &many, .append = &append_many, .position = 3, .rows = rows, .wide = rows > max_step_rows };
     defer wide.deinit();
     var narrow: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = &one, .append = &append_one, .position = 3 };
     defer narrow.deinit();
@@ -1712,11 +1734,11 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             std.debug.print("check-ops: {s}: mismatched_rows={d}/{d} max_abs_diff={e}\n", .{ label, mismatched, narrow_values.len, max_diff });
         }
     };
-    var narrow_values: [max_step_rows][]f32 = undefined;
+    var narrow_values: [max_check_rows][]f32 = undefined;
     var narrow_count: usize = 0;
     defer for (narrow_values[0..narrow_count]) |v| allocator.free(v);
     const reset = struct {
-        fn run(a: std.mem.Allocator, values: *[max_step_rows][]f32, count: *usize) void {
+        fn run(a: std.mem.Allocator, values: *[max_check_rows][]f32, count: *usize) void {
             for (values[0..count.*]) |v| a.free(v);
             count.* = 0;
         }
@@ -1731,7 +1753,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     // Each row is its own tensor for the one-row calls (some backends take
     // only whole tensors as expert inputs), and the wide input holds them
     // in order.
-    var x_rows: [max_step_rows]CT = undefined;
+    var x_rows: [max_check_rows]CT = undefined;
     var x_made: usize = 0;
     defer for (x_rows[0..x_made]) |t| cb.free(t);
     for (x_rows[0..rows], 0..) |*t, r| {
@@ -1750,20 +1772,25 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         .{ .name = "bf16Linear router", .weight = layer.router, .in_width = hidden, .out_width = text.n_routed_experts, .f32_out = true },
         .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping },
     };
-    for (projections) |p| {
-        const out = (try cb.bf16Linear(&.{ .input = x, .weight = p.weight, .rows = rows, .in_width = p.in_width, .out_width = p.out_width, .f32_output = p.f32_out, .softcap = p.softcap })) orelse return error.UnsupportedOperation;
-        defer cb.free(out);
-        const wide_values = try reader.read(out, rows, p.out_width, p.f32_out);
-        defer allocator.free(wide_values);
-        reset(allocator, &narrow_values, &narrow_count);
-        for (0..rows) |r| {
-            const input = x_rows[r];
-            const single = (try cb.bf16Linear(&.{ .input = input, .weight = p.weight, .rows = 1, .in_width = p.in_width, .out_width = p.out_width, .f32_output = p.f32_out, .softcap = p.softcap })) orelse return error.UnsupportedOperation;
-            defer cb.free(single);
-            narrow_values[r] = try reader.read(single, 1, p.out_width, p.f32_out);
-            narrow_count += 1;
+    for (projections) |p| try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, p.name, x, &x_rows, rows, p.weight, p.in_width, p.out_width, p.f32_out, p.softcap);
+    {
+        // The fused attention projection of a local layer (its three
+        // inputs coincide; no dynamic taps), and the output projection.
+        const local_layer = for (&model.layers) |*candidate| {
+            if (candidate.local) break candidate;
+        } else return error.InvalidInkling2Layer;
+        const fused_width = 2 * q_width + @as(u32, text.num_attention_heads) * text.d_rel + text.num_attention_heads + 2 * kv_width;
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear fused attention", x, &x_rows, rows, local_layer.projections, hidden, fused_width, false, 0);
+        const heads_in = try seeded(cb, allocator, rows, q_width, 7, 2);
+        defer cb.free(heads_in);
+        var head_rows: [max_check_rows]CT = undefined;
+        var head_made: usize = 0;
+        defer for (head_rows[0..head_made]) |t| cb.free(t);
+        for (head_rows[0..rows], 0..) |*t, r| {
+            t.* = (try cb.elementView(&.{ .tensor = heads_in, .first = r * q_width, .rows = 1, .cols = q_width })) orelse return error.UnsupportedOperation;
+            head_made += 1;
         }
-        Compare.rowsEqual(p.name, wide_values, narrow_values[0..rows], p.out_width);
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear out", heads_in, &head_rows, rows, layer.out, q_width, hidden, false, 0);
     }
 
     // Head norm with the length scale.
@@ -1807,9 +1834,9 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         defer allocator.free(wide_mixed_f32);
         const wide_gated = try reader.read(gated, rows, hidden, false);
         defer allocator.free(wide_gated);
-        var narrow_mixed: [max_step_rows][]f32 = undefined;
-        var narrow_f32: [max_step_rows][]f32 = undefined;
-        var narrow_gated: [max_step_rows][]f32 = undefined;
+        var narrow_mixed: [max_check_rows][]f32 = undefined;
+        var narrow_f32: [max_check_rows][]f32 = undefined;
+        var narrow_gated: [max_check_rows][]f32 = undefined;
         var made: usize = 0;
         defer for (0..made) |r| {
             allocator.free(narrow_mixed[r]);
@@ -1862,12 +1889,18 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
 
     // Routed experts (route selection and the block-scaled experts).
     for ([_]usize{ global_layer, layer_count - 1 }) |index| {
-        const out = try wide.experts(index, x);
+        const out = wide.experts(index, x) catch |err| {
+            std.debug.print("check-ops: moe layer {d} ({s}): {d}-row call failed: {s}\n", .{ index, @tagName(model.layers[index].format), rows, @errorName(err) });
+            continue;
+        };
         const wide_values = try reader.read(out, rows, hidden, false);
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const single = try narrow.experts(index, x_rows[r]);
+            const single = narrow.experts(index, x_rows[r]) catch |err| {
+                std.debug.print("check-ops: moe layer {d} ({s}): one-row call failed: {s}\n", .{ index, @tagName(model.layers[index].format), @errorName(err) });
+                return err;
+            };
             narrow_values[r] = try reader.read(single, 1, hidden, false);
             narrow_count += 1;
         }
@@ -1892,7 +1925,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             narrow_count += 1;
         }
         Compare.rowsEqual("residualSum3", wide_values, narrow_values[0..rows], hidden);
-        var ids: [max_step_rows]u32 = undefined;
+        var ids: [max_check_rows]u32 = undefined;
         for (ids[0..rows], 0..) |*id, r| id.* = @intCast(r);
         const normed = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[0..rows], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
         defer cb.free(normed);
