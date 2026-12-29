@@ -90144,7 +90144,45 @@ fn implementationTests() type {
 
             server.hot_standby_cfg.seed_snapshot_provider = null;
             fake_status.include_extension = true;
-            var default_capture = try DataServer.captureHotStandbySeedCallback(
+            // The production provider checks maintenance with a bounded
+            // deadline under the write freeze. Mirror the HA client: only
+            // the explicit refusal before backup_start can be retried.
+            const Capture = struct {
+                fn whenIdle(
+                    node: *DataServer,
+                    a: std.mem.Allocator,
+                    slot_name: []const u8,
+                    generation: []const u8,
+                    binding: antfly.hot_standby.seed_artifact.LifecycleBinding,
+                ) !antfly.hot_standby.http_admin.Server.SeedCaptureResult {
+                    const source = node.hot_standby_cfg.admin_context.?.primary.?;
+                    const before = source.lastLsn();
+                    for (0..3) |attempt| {
+                        return DataServer.captureHotStandbySeedCallback(node, a, slot_name, generation, binding) catch |err| {
+                            if (err != error.HASeedSnapshotRuntimeBusy) return err;
+                            try std.testing.expectEqual(before, source.lastLsn());
+                            try std.testing.expect(source.slot(slot_name) == null);
+                            try std.testing.expect(!node.hot_standby_seed_capture_active.load(.acquire));
+                            if (attempt == 2) return err;
+                            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+                            continue;
+                        };
+                    }
+                    unreachable;
+                }
+            };
+            // The same slot and generation can be admitted once maintenance
+            // completes. Persistent pressure must still reach the caller.
+            server.lsm_maintenance_active.store(true, .release);
+            try std.testing.expectError(error.HASeedSnapshotRuntimeBusy, Capture.whenIdle(
+                &server,
+                alloc,
+                "standby-default-provider",
+                "seed-default-provider-4",
+                capture_binding,
+            ));
+            server.lsm_maintenance_active.store(false, .release);
+            var default_capture = try Capture.whenIdle(
                 &server,
                 alloc,
                 "standby-default-provider",
@@ -90250,7 +90288,7 @@ fn implementationTests() type {
             defer auth_key.deinit(alloc);
             server.api_server_cfg.auth_enabled = true;
             server.api_server_cfg.user_manager = &auth_manager;
-            var auth_capture = try DataServer.captureHotStandbySeedCallback(
+            var auth_capture = try Capture.whenIdle(
                 &server,
                 alloc,
                 "standby-auth-enabled",
@@ -90333,7 +90371,7 @@ fn implementationTests() type {
 
             // A store package absent from the catalog must not ride along in a seed.
             fake_status.include_extension = false;
-            try std.testing.expectError(error.HASeedExtensionCatalogMismatch, DataServer.captureHotStandbySeedCallback(
+            try std.testing.expectError(error.HASeedExtensionCatalogMismatch, Capture.whenIdle(
                 &server,
                 alloc,
                 "standby-unregistered-extension",
@@ -90346,7 +90384,7 @@ fn implementationTests() type {
             // Conversely, every catalog package must have an exact package-store
             // image. Missing binaries cannot yield a standby that only looks healthy.
             std.Io.Dir.cwd().deleteTree(io_impl.io(), extension_store_root) catch {};
-            try std.testing.expectError(error.HASeedExtensionCatalogMismatch, DataServer.captureHotStandbySeedCallback(
+            try std.testing.expectError(error.HASeedExtensionCatalogMismatch, Capture.whenIdle(
                 &server,
                 alloc,
                 "standby-missing-extension",
