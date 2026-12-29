@@ -23402,6 +23402,18 @@ pub const DB = struct {
         return false;
     }
 
+    /// The repair scan reads field contributions from committed rows and
+    /// projects generation-bound edge artifacts into the same shadow. TTL
+    /// and constrained edges need their own time or topology authority.
+    fn ordinaryReplicaAdjacency(graph: *const index_manager_mod.GraphConfig) bool {
+        if (graph.ttl_duration_ns != 0) return false;
+        for (graph.edge_type_configs) |edge| {
+            if (edge.topology != .graph) return false;
+            if (edge.field_name) |field| if (field.len == 0) return false;
+        }
+        return true;
+    }
+
     fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
         if (config.kind == .dense_vector or config.kind == .sparse_vector)
             return self.core.index_manager.isReplicaAuthoredVector(config);
@@ -23410,13 +23422,7 @@ pub const DB = struct {
         defer graph.deinit(alloc);
         if (graph.artifact_sources.len != 0 or graph.shorthand_asset != null or
             graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
-        // Ordinary adjacency projects committed rows and generation-bound
-        // artifacts. Constrained topologies require separate activation.
-        const ordinary = for (graph.edge_type_configs) |edge| {
-            if (edge.topology != .graph) break false;
-            if (edge.field_name) |field| if (field.len == 0) return false;
-        } else true;
-        if (ordinary) return true;
+        if (ordinaryReplicaAdjacency(&graph)) return true;
         for (graph.edge_type_configs) |edge| {
             if (edge.field_name == null or edge.topology != .dag) return false;
         }
@@ -23461,13 +23467,9 @@ pub const DB = struct {
             // The parser binds an inline asset to the same single named
             // source as a separately declared producer. Both require a
             // complete producer ledger before this replica can project.
-            // Extraction relations can supply their own edge types. With no
-            // declarations they use ordinary adjacency. A declared constraint
-            // or field still requires the topology or row projection path.
-            if (graph.artifact_sources.len == 0 or graph.ttl_duration_ns != 0) return false;
-            for (graph.edge_type_configs) |edge| {
-                if (edge.topology != .graph or edge.field_name != null) return false;
-            }
+            // Inferred, declared and mixed field/extraction adjacency all
+            // require the ordered source and generation checks below.
+            if (graph.artifact_sources.len == 0 or !ordinaryReplicaAdjacency(&graph)) return false;
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
@@ -108473,13 +108475,13 @@ test "ordered artifact inventory replica cannot substitute local vector counters
 }
 
 test "db query repair gate projects inline graph sources only after ordered activation and enrollment" {
-    inline for (.{ true, false }) |declared_types| {
-        try expectReplicaGraphSources(.catalog_admission, declared_types);
-        try expectReplicaGraphSources(.replay_artifact_unavailable, declared_types);
+    inline for (.{ .inferred, .declared, .mixed }) |shape| {
+        try expectReplicaGraphSources(.catalog_admission, shape);
+        try expectReplicaGraphSources(.replay_artifact_unavailable, shape);
     }
 }
 
-fn expectReplicaGraphSources(trigger: index_repair_state.Trigger, comptime declared_types: bool) !void {
+fn expectReplicaGraphSources(trigger: index_repair_state.Trigger, comptime shape: enum { inferred, declared, mixed }) !void {
     const alloc = std.testing.allocator;
     var directory = try TestDirectory.init("graph-follower");
     defer directory.cleanup();
@@ -108491,9 +108493,13 @@ fn expectReplicaGraphSources(trigger: index_repair_state.Trigger, comptime decla
         .start_optional_runtimes = false,
     });
     defer db.close();
-    // Source knowledge recipes take the edge type from each relation and
-    // omit edge_types. Both forms require the same activation evidence.
-    const edges = if (declared_types) "\"edge_types\":[{\"name\":\"uses\"}]," else "";
+    // All three shapes need an activated catalog and complete producer
+    // coverage. A field edge must not bypass either requirement.
+    const edges = switch (shape) {
+        .inferred => "",
+        .declared => "\"edge_types\":[{\"name\":\"uses\"}],",
+        .mixed => "\"edge_types\":[{\"name\":\"uses\"},{\"name\":\"link\",\"field\":\"ref\"}],",
+    };
     const config = "{" ++ edges ++
         \\  "source":{"artifact":"relations","path":"$.relations[*]","format":"extraction_relation"},
         \\  "artifact":{"name":"relations","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}
