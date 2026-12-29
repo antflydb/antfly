@@ -1036,10 +1036,9 @@
   {
     "family": "bf16_logit_heads",
     "file": "bf16_logit_heads.ptx",
-    "entry": "antfly_route_select_softmax_bf16_logits",
+    "entry": "antfly_softcap_bf16_logits_f32",
     "producer": "bf16_logit_heads.cu",
     "exports": [
-      "antfly_route_select_softmax_bf16_logits",
       "antfly_softcap_bf16_logits_f32"
     ],
     "nvcc_flags": [

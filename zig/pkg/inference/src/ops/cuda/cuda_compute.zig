@@ -31796,7 +31796,6 @@ fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffe
 /// otherwise `lib/tile` `route_select` (softmax or biased-sigmoid scoring,
 /// the per-expert scale folded into the route weights).
 fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
-    if (request.bf16_logits) return selectRoutesBf16Logits(ctx, request);
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
@@ -31830,35 +31829,6 @@ fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesT
         error.CudaKernelUnavailable => return null,
         else => return err,
     };
-    const ids_shape = try allocShape2(self.allocator, request.total, request.top_k);
-    errdefer self.allocator.free(ids_shape);
-    const weights_shape = try allocShape2(self.allocator, request.total, request.top_k);
-    errdefer self.allocator.free(weights_shape);
-    const ids_ct = try createTensorWithDType(self, ids, ids_shape, routes, .i32);
-    errdefer freeTensor(ctx, ids_ct);
-    return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
-}
-
-/// Softmax routes over logits read as BF16 values (`bf16_logit_heads`).
-fn selectRoutesBf16Logits(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.scoring != .softmax or request.route_bias != null or request.route_scale != 1.0 or request.total == 0 or
-        request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or !bf16_logit_heads_mod.supportsDevice(&self.ctx.info)) return null;
-    const logits = tensorFromCt(request.router_logits);
-    try ensureF32(logits);
-    try ensureCount(logits, try checkedMul(request.total, request.num_experts));
-    const scale: buffer_mod.DeviceBuffer = if (request.expert_scale) |scale_ct| blk: {
-        const tensor = tensorFromCt(scale_ct);
-        try ensureF32(tensor);
-        if (tensor.elem_count < request.num_experts) return error.InvalidShape;
-        break :blk tensor.buffer;
-    } else .{};
-    const routes = try checkedMul(request.total, request.top_k);
-    var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
-    errdefer discardUnpublishedDeviceBuffer(self, &ids);
-    var weights = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(f32)));
-    errdefer discardUnpublishedDeviceBuffer(self, &weights);
-    try self.bf16_logit_heads.select(&self.ctx, ids, weights, logits.buffer, scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
     const ids_shape = try allocShape2(self.allocator, request.total, request.top_k);
     errdefer self.allocator.free(ids_shape);
     const weights_shape = try allocShape2(self.allocator, request.total, request.top_k);

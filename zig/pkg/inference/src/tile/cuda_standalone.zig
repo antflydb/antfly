@@ -475,10 +475,11 @@ pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = 
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum" };
-/// Route selection and the final-logit softcap over logits rounded to BF16
-/// values (`lib/tile` `route_select.renderCudaBf16LogitsSelect`,
+/// The final-logit softcap over logits rounded to BF16 values (`lib/tile`
 /// `logit_softcap`): the BF16 runtimes' published logits, read in place.
-pub const bf16_logit_heads_entries = .{ .route_select = "antfly_route_select_softmax_bf16_logits", .softcap = "antfly_softcap_bf16_logits_f32" };
+/// (BF16-valued router logits are a selector of the shared `route_select`
+/// family.)
+pub const bf16_logit_heads_entries = .{ .softcap = "antfly_softcap_bf16_logits_f32" };
 pub const bf16_logit_heads = nativeProfile("bf16_logit_heads", "bf16_logit_heads.ptx", "bf16_logit_heads.cu", 80, bf16_logit_heads_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
