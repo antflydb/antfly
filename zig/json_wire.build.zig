@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
     root.addOptions("options", opts);
     if (reader) |variant| {
         opts.addOption(Reader, "reader", variant);
+        opts.addOption(bool, "responses", b.option(bool, "responses", "Use the small client response corpus") orelse false);
         const probe = b.createModule(.{ .root_source_file = b.path("lib/json/src/wire_probe.zig") });
         const client = b.createModule(.{ .root_source_file = b.path("pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig") });
         client.addImport("antfly-json", probe);

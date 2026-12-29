@@ -133,6 +133,7 @@ pub fn parseFromSliceLeaky(
 const record = @import("record_layout.zig");
 
 pub fn parseRecordLeaky(comptime T: type, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!T {
+    if (comptime !record.supports(T)) return json.parseFromSliceLeaky(T, allocator, input, options);
     var result: T = undefined;
     try decodeRecord(record.get(T), @ptrCast(&result), allocator, input, options);
     return result;

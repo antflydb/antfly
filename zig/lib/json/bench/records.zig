@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const client = @import("client");
 const probe = @import("antfly-json");
 const reader = @import("options").reader;
+const responses = @import("options").responses;
 const Allocator = std.mem.Allocator;
 const opts: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
 
@@ -81,7 +82,13 @@ fn makeCase(comptime T: type) Case {
 pub fn main() !void {
     @setEvalBranchQuota(12_000_000);
     const cases = comptime blk: {
-        const names = std.meta.declarations(client);
+        // Fixed sample of the six eligible types returned directly by client
+        // methods at 12b4ea2dec. Keep the small deployment case comparable
+        // when the larger schema corpus changes.
+        const names = if (responses) [_][]const u8{
+            "ChatGPTOutcome",              "DocumentArtifactReprocessResponse", "InferenceTranscriptionSession",
+            "StoreRootEnrollmentIdentity", "SuccessMessage",                    "TransactionSessionCleanupResponse",
+        } else std.meta.declarations(client);
         var all: [names.len]Case = undefined;
         var count = 0;
         for (names) |name| {
@@ -90,12 +97,13 @@ pub fn main() !void {
             all[count] = makeCase(T);
             count += 1;
         }
-        if (count < 100) @compileError("expected a representative record corpus");
+        if (count < (if (responses) 6 else 100)) @compileError("expected a representative record corpus");
         break :blk all[0..count].*;
     };
     var storage: [128 * 1024]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
-    const n = if (reader == .check) 1 else if (builtin.mode == .debug) 25 else 400;
+    const repetitions = if (builtin.mode == .debug) 25 else 400;
+    const n = if (reader == .check) 1 else repetitions * (if (responses) 40 else 1);
     const start = nowNs();
     for (0..n) |_| {
         for (&cases) |*case| {

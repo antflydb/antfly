@@ -54,6 +54,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
         *(["--cache-dir", cache] if cache else []),
         "-Dstrip=true",
         *([f"-Dreader={reader}"] if reader else []),
+        *(["-Dresponses=true"] if op == "responses" else []),
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
@@ -97,6 +98,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
             "corpus": 1,
             "components": 7,
             "records": 1,
+            "responses": 1,
         }[op]
     ):
         raise RuntimeError("incomplete JSON wire benchmark")
@@ -146,7 +148,15 @@ def main():
     parser.add_argument("--mode", choices=["debug", "fast"])
     parser.add_argument(
         "--operation",
-        choices=["read", "existing", "write", "corpus", "components", "records"],
+        choices=[
+            "read",
+            "existing",
+            "write",
+            "corpus",
+            "components",
+            "records",
+            "responses",
+        ],
     )
     parser.add_argument(
         "--quick",
@@ -198,9 +208,17 @@ def main():
         for op in (
             [args.operation]
             if args.operation
-            else ["read", "existing", "write", "corpus", "components", "records"]
+            else [
+                "read",
+                "existing",
+                "write",
+                "corpus",
+                "components",
+                "records",
+                "responses",
+            ]
         ):
-            if op == "records":
+            if op in ("records", "responses"):
                 if mode == (args.mode or "debug"):
                     # Run actual decoded value comparisons outside the timed binaries.
                     measure("debug", op, False, 1, None, "check")
@@ -221,7 +239,7 @@ def main():
                         summary(
                             args.summary,
                             mode,
-                            f"records {name} vs descriptor",
+                            f"{op} {name} vs descriptor",
                             variants[name],
                             variants["descriptor"],
                         )

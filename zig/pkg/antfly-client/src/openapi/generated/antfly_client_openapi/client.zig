@@ -5,7 +5,6 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("types.zig");
 
-const response_json = @import("antfly-json").openApi;
 pub fn ApiResponse(comptime T: type) type {
     return struct {
         status_code: u16,
@@ -29,7 +28,7 @@ pub fn ApiResponse(comptime T: type) type {
             if (resp.ok()) {
                 if (resp.status.code == 204 or resp.status.code == 205) return .{ .status_code = resp.status.code, .allocator = allocator };
                 if (resp.body) |body| {
-                    const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else response_json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+                    const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else std.json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
                     const parsed = parse_result catch |err| {
                         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;
                     };
@@ -177,8 +176,8 @@ pub const CreateDatabaseResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -195,8 +194,8 @@ pub const CreateNamespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -222,8 +221,8 @@ pub const CreateNamespaceTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.TableStatus, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.TableStatus, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -240,8 +239,8 @@ pub const BatchNamespaceTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -299,8 +298,8 @@ pub const UpdateNamespaceTableSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -317,8 +316,8 @@ pub const PatchNamespaceTableSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -335,8 +334,8 @@ pub const SetNamespaceTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -353,8 +352,8 @@ pub const ClearNamespaceTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.NamespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -371,8 +370,8 @@ pub const SetDatabaseTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -389,8 +388,8 @@ pub const ClearDatabaseTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.DatabaseCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -407,8 +406,8 @@ pub const CreateGraphResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -425,8 +424,8 @@ pub const UpdateGraphResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.GraphCatalogEntry, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -451,8 +450,8 @@ pub const CreateQuerySourceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.SavedQuerySource, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.SavedQuerySource, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -480,8 +479,8 @@ pub const CreateTableResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CommittedMutationOutcome, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -498,8 +497,8 @@ pub const ReplaceArtifactModelResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.DocumentArtifactReprocessJob, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.OpenApiReplaceArtifactModelResponse200, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.DocumentArtifactReprocessJob, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -517,9 +516,9 @@ pub const BatchWriteResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -596,8 +595,8 @@ pub const UpdateSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.OpenApiUpdateSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.OpenApiUpdateSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -619,8 +618,8 @@ pub const PatchSchemaResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            200 => .{ .status_200 = try response_json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.OpenApiPatchSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.Table, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.OpenApiPatchSchemaResponse202, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };
@@ -642,8 +641,8 @@ pub const CreateTablespaceResponse = union(enum) {
         arena.* = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const value: @This() = switch (status) {
-            201 => .{ .status_201 = try response_json.parseFromSliceLeaky(types.TablespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
-            202 => .{ .status_202 = try response_json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.TablespaceCatalogRecord, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.CatalogMutationVisibilityPending, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
             else => return error.InvalidApiResponse,
         };
         return .{ .arena = arena, .value = value };

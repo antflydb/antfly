@@ -146,10 +146,7 @@ pub const valueAlloc = Stringify.valueAlloc;
 pub const openApi = struct {
     pub const supportsRecord = @import("record_layout.zig").supports;
 
-    pub fn parseFromSliceLeaky(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!T {
-        if (comptime supportsRecord(T)) return simd_typed.parseRecordLeaky(T, allocator, input, options);
-        return std.json.parseFromSliceLeaky(T, allocator, input, options);
-    }
+    pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;
 
     pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
         if (comptime !supportsRecord(T)) return std.json.parseFromSlice(T, allocator, input, options);
