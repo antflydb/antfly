@@ -1863,6 +1863,30 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC encrypted split recovery
+
+During final shadow-index catch-up the database already owns the exclusive
+apply lock. Replay coverage now checks the remaining insert and delete
+proofs under that lock. An earlier split stalled trying to acquire the
+same lock twice. A regression exercises activation with the lock held and
+checks that incomplete or surplus coverage cannot advance the watermark.
+
+The [split fixture](../../e2e/antfly/test_encrypted_mixed_split.py) first
+checks postings directly on each shard and then checks rankings through
+each serving gateway. Both checks share the original 45-second deadline.
+Each gateway now has its own connection and starts its ranking checks
+concurrently, so an earlier gateway cannot consume the entire remaining
+budget before the last gateway sends a request.
+
+Four consecutive encrypted APFS runs on arm64 macOS passed the row-grant
+scenario on fresh QuePaxa clusters with stripped Debug CLI
+`89e89f5ef3984c65d821feb9b4252239de75d635c38fc348b80fe3b92ec1815a`
+and local inference disabled. The runs included a journal publication
+interruption, writes with one voter offline, cold quorums and offline
+index verification. An earlier run also timed out on direct generated
+and sparse index reads after a rebuild response. That timeout has not
+recurred in these runs and its cause remains unconfirmed.
+
 ### December 29 UTC encrypted merge and checkpoint recovery
 
 The [guarded merge test](../../e2e/antfly/test_encrypted_mixed_merge.py)

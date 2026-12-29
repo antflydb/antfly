@@ -19,6 +19,7 @@ import os
 import random
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
@@ -35,6 +36,77 @@ from test_encrypted_mixed_rejoin import (
     _recover_placement_indexes,
 )
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
+
+
+def _check_split_rankings(
+    cluster, session, table, voters, probes, owners, retired, seed, deadline
+):
+    # A slow gateway must not consume the entire shared deadline before the
+    # last voter gets its first request. Keep one connection and one request
+    # in flight per voter. The fixture's admin grant lives in its headers.
+    def check_voter(i):
+        with requests.Session() as client:
+            client.headers.update(session.headers)
+            for probe in probes:
+                name, _, winner = probe
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        pytest.fail("split ranking deadline elapsed before probe")
+                    backups._check_vector_probes(
+                        cluster,
+                        client,
+                        table,
+                        [probe],
+                        apis=[cluster.data_api_urls[i]],
+                        retired_sources=retired,
+                        fixture_seed=seed,
+                        timeout_s=remaining,
+                    )
+                except (AssertionError, pytest.fail.Exception) as exc:
+                    exc.add_note(
+                        f"routed node={cluster.data_node_ids[i]} index={name} "
+                        f"{owners.get(winner, 'expected absent')}"
+                    )
+                    raise
+
+    with ThreadPoolExecutor(max_workers=len(voters)) as pool:
+        for _ in pool.map(check_voter, voters):
+            pass
+
+
+def test_split_rankings_share_one_deadline_across_independent_voter_sessions(
+    monkeypatch,
+):
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    cluster = SimpleNamespace(data_api_urls=["a", "b", "c"], data_node_ids=[4, 5, 6])
+    started = Barrier(2, timeout=5)
+    clients = {}
+    probes = [("profiles", [1.0], "first"), ("terms", {}, None)]
+    seen = {"b": [], "c": []}
+
+    def check(_, client, table, selected, *, apis, timeout_s, **kwargs):
+        (api,) = apis
+        assert 0 < timeout_s <= 45
+        assert client.headers["Authorization"] == "test grant"
+        assert client is clients.setdefault(api, client)
+        if not seen[api]:
+            started.wait()
+        seen[api].extend(selected)
+
+    monkeypatch.setattr(backups, "_check_vector_probes", check)
+    with requests.Session() as session:
+        session.headers["Authorization"] = "test grant"
+        args = (cluster, session, "t", (1, 2), probes, {}, set(), 683)
+        _check_split_rankings(*args, time.monotonic() + 45)
+        assert clients["b"] is not clients["c"]
+        assert all(client is not session for client in clients.values())
+        with pytest.raises(pytest.fail.Exception, match="deadline elapsed") as caught:
+            _check_split_rankings(*args, 0)
+        assert "routed node=5 index=profiles" in caught.value.__notes__[0]
+    assert seen == {"b": probes, "c": probes}
 
 
 def _check_split_postings(
@@ -407,26 +479,9 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
                 retired,
                 deadline,
             )
-        for i, api in zip(voters, apis, strict=True):
-            for probe in probes:
-                name, _, winner = probe
-                try:
-                    backups._check_vector_probes(
-                        cluster,
-                        session,
-                        table,
-                        [probe],
-                        apis=[api],
-                        retired_sources=retired,
-                        fixture_seed=seed,
-                        timeout_s=deadline - time.monotonic(),
-                    )
-                except (AssertionError, pytest.fail.Exception) as exc:
-                    exc.add_note(
-                        f"routed node={cluster.data_node_ids[i]} index={name} "
-                        f"{owners.get(winner, 'expected absent')}"
-                    )
-                    raise
+        _check_split_rankings(
+            cluster, session, table, voters, probes, owners, retired, seed, deadline
+        )
         for group in placement[1]:
             for i in voters:
                 try:
