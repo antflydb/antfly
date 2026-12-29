@@ -81,7 +81,12 @@ def antfly_paged_causal_prefill_f16_d256(
 def generate(output):
     from producer_support import compile_program, emit, profiles, write_manifest
 
-    (spec,) = profiles("paged_causal_prefill_f16")
+    # The m128n64 schedule shares the family prefix but has its own producer.
+    (spec,) = [
+        p
+        for p in profiles("paged_causal_prefill_f16")
+        if p["producer"] == "paged_causal_prefill_f16.py"
+    ]
     signature = dict(
         output="*fp32",
         query="*fp32",
