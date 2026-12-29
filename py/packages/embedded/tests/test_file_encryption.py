@@ -984,6 +984,70 @@ def test_encrypted_directory_sql_search_reopens_at_published_terms(require_nativ
         assert db.sql(query, ["body:afterterm"])["rows"] == [["n1", "afterterm"]]
 
 
+@pytest.mark.parametrize(
+    ("profile", "sync_level"),
+    [
+        pytest.param(af.Profile.HOSTED, None, id="default"),
+        pytest.param(af.Profile.HOSTED, "write", id="write"),
+        pytest.param(af.Profile.HOSTED, "query", id="query"),
+        pytest.param(af.Profile.HOSTED, "full_index", id="full-index"),
+        pytest.param(af.Profile.NATIVE, "full_index", id="threaded-full-index"),
+    ],
+)
+def test_encrypted_directory_text_replacement_immediate_close(require_native, tmp_path, profile, sync_level):
+    root = tmp_path / "text"
+    options = DirectoryOptions(
+        storage=af.Storage.DIRECTORY,
+        profile=profile,
+        directory_owner="text",
+        directory_keyring=write_ring(tmp_path / "ring"),
+    )
+    name = "full_text_index_v0"
+
+    def matches(db, term):
+        result = db.search({"full_text_search": {"match": term, "field": "term"}, "limit": 2})
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    def text_status(db):
+        return next(i for i in db.status()["stats"]["indexes"] if i["name"] == name)
+
+    def verify_published(db, target):
+        index = text_status(db)
+        assert not index["replay_catch_up_required"], index
+        assert index["replay_applied_sequence"] >= target, index
+        assert matches(db, "beforeterm") == []
+        assert matches(db, "afterterm") == ["row"]
+
+    with af.open(root, **options) as db:
+        db.add_index({"name": name, "type": "full_text", "config_json": {"field": "term"}})
+        db.batch_json({"inserts": {"row": {"term": "beforeterm"}}, "sync_level": "full_index"})
+
+    with af.open(root, **options) as db:
+        assert matches(db, "beforeterm") == ["row"]
+        replacement: dict[str, object] = {"inserts": {"row": {"term": "afterterm"}}}
+        if sync_level is not None:
+            replacement["sync_level"] = sync_level
+        db.batch_json(replacement)
+        # Close directly after acknowledgement, without polling, searching or draining.
+
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        assert db.lookup("row")["term"] == "afterterm"
+        index = text_status(db)
+        target = index["replay_target_sequence"]
+        if sync_level in ("query", "full_index"):
+            verify_published(db, target)
+            return
+        # The hosted executor has no background thread. An ordinary write
+        # leaves work for the next writer, and a read-only mount cannot repair it.
+        assert index["replay_catch_up_required"], index
+        assert index["replay_applied_sequence"] < target, index
+
+    with af.open(root, **options) as db:
+        verify_published(db, target)
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        verify_published(db, target)
+
+
 def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
     root = tmp_path / "merged"
     options = DirectoryOptions(
