@@ -1880,11 +1880,13 @@ once. The paired run also passed session mutations across gateways, MCP
 creation with a foreign key and delayed drop delivery after name reuse
 and cold quorum recovery.
 
-Both previously failing AES-GCM relational cases in the
+Both previously failing relational cases in the
 [managed checkpoint suite](../../e2e/antfly/test_managed_enrollment.py)
-passed on encrypted APFS with strict post-quantum transport. They use a
-QuePaxa catalog and either Raft or QuePaxa for ordinary shards. The
-protected cohort uses Raft in both cases. A receipt probe can move past
+passed with AES-GCM file encryption and strict post-quantum transport.
+The `managed-checkpoints` run did not verify volume encryption.
+Both profiles use a QuePaxa catalog. Ordinary shards run on Raft in
+one profile and QuePaxa in the other. Protected files use a dedicated
+Raft cohort in both. A receipt probe can move past
 a stale voter while its caller still has time. Losing a response to the
 write does not authorize a new write identity.
 
