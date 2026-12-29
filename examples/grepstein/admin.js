@@ -145,6 +145,7 @@
               node(card,"strong",generation+" · "+(value.merge_status||"unavailable"));
               if (value.publication) node(card,"p",value.publication==="failed"?"Publication failed. The manifest may describe an older generation.":"Published pages · "+value.publication);
               if (value.generation) node(card,"p","Generation "+value.generation+" · retry "+(value.reprocess?.status||"none"));
+              if (value.reprocess?.status==="failed") node(card,"p","Refresh failed ("+(value.reprocess.error_code||"unknown")+"). The previous generation remains available for inspection and correction.");
               if (value.unit_count!==undefined) node(card,"p",value.unit_count+" units · "+(value.ocr_failed_count??"unknown")+" OCR failures");
               if (value.quality_counts) node(card,"p",Object.entries(value.quality_counts).filter(([k])=>k!=="version").map(([k,n])=>n+" "+k).join(" · "));
             }

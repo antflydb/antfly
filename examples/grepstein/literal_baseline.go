@@ -168,7 +168,7 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 	if _, err = current.baseline(); err != nil {
 		return err
 	}
-	if current.Name != ref.snapshot.Name || current.ID != ref.snapshot.ID || current.Generation != ref.snapshot.Generation || current.URL != ref.snapshot.URL || current.Raw != ref.snapshot.Raw {
+	if !current.Refresh.sameAttempt(ref.snapshot.Refresh) || current.Name != ref.snapshot.Name || current.ID != ref.snapshot.ID || current.Generation != ref.snapshot.Generation || current.URL != ref.snapshot.URL || current.Raw != ref.snapshot.Raw {
 		return fmt.Errorf("%s: baseline changed during qualification", ref.snapshot.ID)
 	}
 	return nil

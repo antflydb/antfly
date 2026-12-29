@@ -2,6 +2,7 @@ from enum import StrEnum
 
 
 class DocumentArtifactReprocessStatusStatus(StrEnum):
+    FAILED = "failed"
     PENDING = "pending"
     PUBLISHED = "published"
     SUPERSEDED = "superseded"

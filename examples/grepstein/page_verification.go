@@ -193,13 +193,25 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		return nil, "", err
 	}
 	record := corpusRecord{ID: id, unitsArtifact: artifact, Document: map[string]any{"url": doc.URL, "version": doc.Version, "metadata": map[string]any{"page_start": float64(first), "page_end": float64(doc.Metadata.Last)}}}
+	var snapshot ocrSnapshot
+	if err = json.Unmarshal(raw, &snapshot); err != nil {
+		return nil, "", err
+	}
+	refresh := snapshot.Refresh
+	rejected := artifact == correctedUnits && refresh.rejected(snapshot.Generation)
+	if rejected {
+		raw, err = retainedEnvelope(raw)
+		if err != nil {
+			return nil, "", err
+		}
+		snapshot.Refresh = nil
+	}
 	var failures []int
 	if err := validatePDFCoverage(raw, record, true, &failures); err != nil {
 		return nil, "", err
 	}
-	var snapshot ocrSnapshot
-	if err = json.Unmarshal(raw, &snapshot); err != nil {
-		return nil, "", err
+	if rejected && !slices.Contains(failures, page-first+1) {
+		return nil, "", errors.New("only a failed page can be corrected after a rejected refresh")
 	}
 	m, err := snapshot.inventory()
 	if err != nil || snapshot.Name != artifact || (artifact == correctedUnits && (snapshot.pinnedPDFDigest() == "" || snapshot.pinnedPDFDigest() != m.PDFDigest)) {
@@ -267,6 +279,12 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	var after ocrSnapshot
 	if json.Unmarshal(latest, &after) != nil || after.Fingerprint != snapshot.Fingerprint || after.Generation != snapshot.Generation || after.Raw != snapshot.Raw || after.ID != id || after.URL != doc.URL || after.Name != artifact {
 		return nil, "", errors.New("candidate changed during review")
+	}
+	if !refresh.sameAttempt(after.Refresh) {
+		return nil, "", errors.New("refresh changed during review")
+	}
+	if rejected {
+		after.Refresh = nil
 	}
 	if _, err := after.inventory(); err != nil {
 		return nil, "", err

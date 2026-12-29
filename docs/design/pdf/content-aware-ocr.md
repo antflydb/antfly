@@ -261,6 +261,23 @@ page before publication. The failed status can coexist with searchable text
 and tables. Reload that page by its descriptor after batched inference so
 the comparison holds only one previous payload at a time. If literal evidence
 is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
+When two terminal native fallbacks for the same PDF and geometry differ
+only in the placement of detached marks, keep the original failed page
+and its geometry. Never count that as a successful transcription.
+
+For local extraction, commit a terminal rejection with its repair debt in
+the accepted request's bounded receipt. A published generation can have
+failed pages. A `failed` request instead ended before it published. It
+carries the accepted sequence and a machine-readable `error_code`. A new
+request or guarded correction claims a fresh sequence. Late retries and
+publications cannot reopen the rejected attempt. Ordered publications
+remain subject to the replicated authority.
+
+On upgrade, an old incomplete retry can establish `OcrEvidenceRegression`
+only from the exact live repair issue, sequence, document, producer and
+both marker directions at the current ledger incarnation. Limit the search
+to one retirement page. Missing evidence leaves the request pending. A
+worker's progress or latest error cannot establish a request outcome.
 
 An explicit review retry reuses the published primary only after verifying
 the source bytes, position and geometry. Match the saved route, pinned

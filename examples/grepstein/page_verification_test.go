@@ -344,6 +344,22 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if err != nil || q.AdvisoryPages != 1 || q.VerifiedPages != 0 || q.Records != 1 || q.Compared != 1 || q.SecondaryCompared != 1 || journalReads != 4 || decisionReads != 0 {
 				t.Fatalf("unexpected available result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
 			}
+			var queue bytes.Buffer
+			result, err := scanPublication(t.Context(), client, table, state, 2, candidate, false, false, true, corpusUnits, json.NewEncoder(&queue))
+			if err != nil || result.Complete || result.AdvisoryPages != 1 || result.ReviewIssues != 0 || queue.Len() != 0 {
+				t.Fatalf("available diagnostics changed policy: %+v %s %v", result, queue.String(), err)
+			}
+			// The availability gate cannot return after the first bad record.
+			// A diagnostic scan and the actual promotion gate must agree.
+			blocked := t.TempDir()
+			writeAppendState(t, blocked, []corpusRecord{
+				{ID: "left", Document: map[string]any{"url": "private"}},
+				{ID: "right", Document: map[string]any{"url": "private"}},
+			}, corpusConfig{Profile: "pdf"})
+			all, err := inspectPublication(t.Context(), client, table, blocked, 2, candidate, false, false, true, corpusUnits)
+			if err == nil || all.Complete || all.ReviewIssues != 2 || all.Unverified != 2 || !strings.Contains(err.Error(), "2 unresolved issues") {
+				t.Fatalf("stopped before the last record %+v %v", all, err)
+			}
 			metadata := doc["metadata"].(map[string]any)
 			metadata["original_pages"] = 2.0
 			_, sourceErr := inspect(corpusUnits)

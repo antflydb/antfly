@@ -320,8 +320,10 @@ const ExtractionReceiptFence = struct {
     key: []const u8,
     sequence: u64,
 
+    rejected: bool = false,
+
     fn validate(self: @This(), txn: anytype) !void {
-        try reprocess_intent.requireSequence(txn, self.key, self.sequence);
+        try reprocess_intent.requireState(txn, self.key, self.sequence, self.rejected);
     }
 };
 
@@ -486,6 +488,54 @@ pub const RequestFailure = struct {
     attempts: u64,
     sequence: u64,
     media_proof: ?MediaFailureProof = null,
+    extraction_proof: ?struct {
+        accepted: u64,
+        producer: []const u8,
+        fence: ?GeneratedWriteFence,
+        clock: platform_clock.Clock,
+    } = null,
+
+    pub fn validateOwner(self: @This(), a: Allocator, txn: anytype) !void {
+        if (self.media_proof) |media| try media.validate(a, txn);
+        if (self.extraction_proof) |proof|
+            try validateEnrichmentWriteFenceTxn(a, txn, proof.fence, proof.clock);
+    }
+
+    /// Commit the terminal outcome in the same transaction as repair debt.
+    /// The replay cursor can move for unrelated work. Only the receipt we
+    /// actually ran may be closed, and only if publication did not win.
+    pub fn stageFailure(self: @This(), a: Allocator, txn: anytype) !void {
+        try self.validateOwner(a, txn);
+        const proof = self.extraction_proof orelse return;
+        const intent = reprocess_intent;
+        const key = try intent.keyAlloc(a, self.doc_key, self.artifact_name);
+        defer a.free(key);
+        const pair = try intent.readPair(a, txn, key, self.doc_key, self.artifact_name) orelse return error.EnrichmentSourceChanged;
+        const raw = pair.receipt orelse return error.EnrichmentSourceChanged;
+        if (intent.receiptSequence(raw, pair.target) != proof.accepted) return error.EnrichmentSourceChanged;
+        if (intent.terminalError(raw) != null) return;
+        if (intent.orderedDigest(raw) != null) return;
+        if (txn.get(ordered_publication.authority_key)) |_| return else |err| if (err != error.NotFound) return err;
+        const target = try intent.generationForConfig(pair.target, proof.producer);
+        if (target == 0) return error.EnrichmentSourceChanged;
+        const manifest_key = try internal_keys.artifactNamedPrefixAlloc(a, self.doc_key, "asset", self.artifact_name);
+        defer a.free(manifest_key);
+        const manifest = txn.get(manifest_key) catch |err| if (err == error.NotFound) null else return err;
+        if (manifest) |value| {
+            const published = extraction_completion.snapshot(a, value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return, // Never obscure an invalid manifest with a terminal receipt.
+            };
+            if (published.generation >= target) return;
+        }
+        const revision = try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, txn, self.doc_key);
+        if ((revision orelse 0) > proof.accepted) return;
+        var buf: intent.RetryBuffer = undefined;
+        const failed = intent.failedInto(&buf, raw, proof.accepted, self.error_name) orelse return;
+        const companion = try intent.receiptKeyAlloc(a, self.doc_key, self.artifact_name);
+        defer a.free(companion);
+        try txn.put(companion, failed);
+    }
 };
 pub const FailureRecorder = *const fn (ptr: *anyopaque, failure: RequestFailure) anyerror!void;
 pub const FailureIdentity = struct {
@@ -12503,6 +12553,12 @@ fn recordIsolatedRequestErrorGuarded(runtime: *EnrichmentRuntime, window: ?*Gene
                 .attempts = attempt_number,
                 .sequence = request.sequence,
                 .media_proof = details.proof,
+                .extraction_proof = if (request.kind == .asset and request.reprocess_generation != 0 and details.proof == null and runtime.artifact_publication_dispatcher == null) .{
+                    .accepted = request.reprocess_generation,
+                    .producer = request.producer_json,
+                    .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+                    .clock = runtime.clock,
+                } else null,
             });
         }
     }
@@ -23990,6 +24046,7 @@ const ExtractionReprocess = struct {
     repair_digest: ?[32]u8 = null,
     model: ?reprocess_intent.ModelSelection = null,
     local_primary: ?u64 = null,
+    rejected: bool = false,
     review_only: bool = false,
     review_mask: u8 = 0,
     only_incomplete: bool = false,
@@ -24044,6 +24101,10 @@ const ExtractionReplayRead = struct {
         const published = self.published orelse return .{ .sequence = reprocess_intent.receiptSequence(receipt.?, requested) orelse 0 };
         const sequence = try reprocess_intent.extractionSequence(requested, receipt) orelse return .{ .pending = target > published.generation };
         if (reprocess_intent.isPublished(sequence, target, published.reprocess_sequence, published.generation)) return .{};
+        if (reprocess_intent.terminalError(receipt.?) != null) {
+            const revision = try @import("../artifact_producer_readiness.zig").localPrimaryRevision(a, txn, self.doc_key);
+            return .{ .sequence = sequence, .rejected = true, .local_primary = revision };
+        }
         var result = ExtractionReprocess.fromReceipt(receipt.?, sequence);
         // Reuse the short-lived lease and the stack-sized revision key.
         // A concurrent replacement still invalidates the publication fence.
@@ -24243,6 +24304,7 @@ const ExtractionReuse = struct {
     header: *const extraction_completion.ManifestHeader,
     complete: bool,
     accepted_sequence: u64,
+    rejected: bool = false,
     publication: reprocess_intent.Publication,
     page_repair: PageRepairFence,
     window: *GeneratedReplayWindow,
@@ -24255,6 +24317,7 @@ const ExtractionReuse = struct {
         if (self.accepted_sequence != 0) guard.extraction = .{
             .key = try reprocess_intent.receiptKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request)),
             .sequence = self.accepted_sequence,
+            .rejected = self.rejected,
         };
         guard.page_repair = self.page_repair;
         return guard;
@@ -24828,6 +24891,11 @@ fn processDocumentExtractionAsset(
     const has_parent = existing_manifest != null or ExtractionPublication.hasParent(existing_state);
     const receipt_only = !force_reprocess and has_parent and
         receiptRequested(runtime, artifact_name);
+    // A wakeup cannot reopen a rejected request. Only a new accepted
+    // request or a new primary may replace the retained evidence. Consumers
+    // can still bind a receipt to a verified predecessor.
+    if (reprocess.rejected and (reprocess.local_primary orelse 0) <= reprocess.sequence and !receipt_only)
+        return false;
     const metadata_fingerprint = document_extraction_mod.metadataFingerprintAlloc(runtime.alloc, source_url, config_json, config) catch |err| {
         if (receipt_only and err == error.InvalidChecksumDigest) return error.ExtractionReprocessRequired;
         return err;
@@ -24844,6 +24912,7 @@ fn processDocumentExtractionAsset(
         .manifest = existing_manifest,
         .header = prior,
         .complete = published.complete(),
+        .rejected = reprocess.rejected,
         .accepted_sequence = if (reprocess.sequence != 0) reprocess.sequence else request.reprocess_generation,
         .publication = publication,
         .page_repair = .{ .key = repair_key, .revision = repair_revision },
@@ -33973,6 +34042,95 @@ fn preservesTranscript(a: Allocator, before: document_extraction_mod.Unit, after
     return !grid or next.next() == null;
 }
 
+/// A newer parser can place detached marks on their original rows instead
+/// of at the foot of the page. Two unsuccessful OCR reads cannot resolve
+/// that ordering. Keep the entire source-bound reading (including geometry)
+/// only when the literal lines and inventory of marks both agree.
+fn keepFailedNative(saved: document_extraction_mod.Unit, next: document_extraction_mod.Unit, digest: ?[64]u8) !bool {
+    if (!std.mem.eql(u8, saved.extraction_status orelse "", "failed_ocr") or
+        !std.mem.eql(u8, next.extraction_status orelse "", "failed_ocr") or
+        !next.ocr_attempted or next.ocr_used or next.ocr_failure_retryable != false or saved.ocr_failure_retryable != false or
+        !std.mem.eql(u8, next.method, "pdf_text") or std.mem.eql(u8, saved.text, next.text) or
+        saved.tables_json != null or next.tables_json != null or
+        (@hasField(document_extraction_mod.Unit, "page_review") and next.page_review != null)) return false;
+    if (!saved.ocr_attempted or saved.ocr_used or !std.mem.eql(u8, saved.method, "pdf_text") or
+        !std.mem.eql(u8, saved.source_sha256 orelse return false, &(digest orelse return false)) or
+        !std.mem.eql(u8, saved.unit_type, "page") or !std.mem.eql(u8, next.unit_type, "page") or
+        !std.mem.eql(u8, saved.unit_id, next.unit_id) or (saved.page_number orelse 0) == 0 or saved.page_number != next.page_number or
+        saved.page_bbox == null or !std.meta.eql(saved.page_bbox, next.page_bbox) or
+        !document_extraction_mod.sameRotation(saved.page_rotation, next.page_rotation) or
+        (@hasField(document_extraction_mod.Unit, "page_review") and saved.page_review != null)) return false;
+    if (next.source_sha256) |current| if (!std.mem.eql(u8, current, &digest.?)) return false;
+    const Lines = struct {
+        // Count only known list and form glyphs. Bytes from non-ASCII
+        // words, amounts or other symbols must never be freely reordered.
+        const glyphs = [_][]const u8{ "+", "•", "❑", "□", "☐", "☑", "☒", "✓" };
+        lines: std.mem.TokenIterator(u8, .any),
+        marks: [glyphs.len]usize = @splat(0),
+        fn literal(self: *@This()) ?[]const u8 {
+            while (self.lines.next()) |line| {
+                var rest = line;
+                var counts: [glyphs.len]usize = @splat(0);
+                while (rest.len != 0) {
+                    if (std.ascii.isWhitespace(rest[0])) {
+                        rest = rest[1..];
+                        continue;
+                    }
+                    for (glyphs, 0..) |glyph, index| {
+                        if (!std.mem.startsWith(u8, rest, glyph)) continue;
+                        counts[index] += 1;
+                        rest = rest[glyph.len..];
+                        break;
+                    } else return line;
+                }
+                for (&self.marks, counts) |*total, count| total.* += count;
+            }
+            return null;
+        }
+    };
+    var old = Lines{ .lines = std.mem.tokenizeAny(u8, saved.text, "\r\n") };
+    var fresh = Lines{ .lines = std.mem.tokenizeAny(u8, next.text, "\r\n") };
+    var matched = false;
+    while (old.literal()) |line| {
+        if (!std.mem.eql(u8, line, fresh.literal() orelse return false)) return false;
+        matched = true;
+    }
+    return matched and fresh.literal() == null and std.mem.eql(usize, &old.marks, &fresh.marks);
+}
+
+test "content aware OCR incomplete retry keeps detached marks only on a bound failed native page" {
+    const digest: [64]u8 = @splat('a');
+    const saved = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .page_number = 1,
+        .page_bbox = .{ 0, 0, 100, 100 },
+        .source_sha256 = @constCast(&digest),
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = @constCast("A.jpg\n+ +\nB.jpg\nID001\n❑+"),
+        .extraction_status = @constCast("failed_ocr"),
+        .ocr_attempted = true,
+        .ocr_failure_retryable = false,
+    };
+    var next = saved;
+    next.text = @constCast("A.jpg\n❑+ + +\nB.jpg\nID001");
+    try std.testing.expect(try keepFailedNative(saved, next, digest));
+    try std.testing.expect(!try keepFailedNative(saved, next, @as([64]u8, @splat('b'))));
+    next.ocr_failure_retryable = true;
+    try std.testing.expect(!try keepFailedNative(saved, next, digest));
+    next.ocr_failure_retryable = false;
+    next.text = @constCast("A.jpg\n❑+ + +\nID001");
+    try std.testing.expect(!try keepFailedNative(saved, next, digest));
+    next.text = @constCast("A.jpg\n+ + +\nB.jpg\nID001");
+    try std.testing.expect(!try keepFailedNative(saved, next, digest));
+    var non_ascii = saved;
+    non_ascii.text = @constCast("ID001\n甲乙\n+");
+    next.text = @constCast("ID001\n乙甲\n+");
+    try std.testing.expect(!try keepFailedNative(non_ascii, next, digest));
+    next.text = @constCast("ID001\n+\n甲乙");
+    try std.testing.expect(try keepFailedNative(non_ascii, next, digest));
+}
+
 fn checkRetriedPage(a: Allocator, saved: document_extraction_mod.Unit, candidate: document_extraction_mod.Unit) !void {
     if (!std.mem.eql(u8, saved.extraction_status orelse "", "failed_ocr") or
         saved.page_number == null or saved.page_number != candidate.page_number or
@@ -35337,10 +35495,22 @@ const RuntimeDocumentExtractionCollectContext = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         var copy = original.*;
-        const candidate = if (self.overlays.get(original.page_number orelse 0)) |seed| blk: {
+        const incoming = if (self.overlays.get(original.page_number orelse 0)) |seed| blk: {
             try @import("pdf_page_review.zig").replay(arena.allocator(), seed.review.?, seed.review_generation, &copy);
             break :blk &copy;
         } else original;
+        // Reload only the selected failed page. Resolve its literal before
+        // computing comparison receipts, offsets, chunks and the fingerprint.
+        var saved_retry: ?@import("document_unit_payload.zig").Owned = null;
+        defer if (saved_retry) |*page| page.deinit();
+        var candidate = incoming;
+        if (self.retry_literal and generated) {
+            const number = incoming.page_number orelse return error.OcrEvidenceRegression;
+            if (number == 0 or number > self.resume_units.len) return error.OcrEvidenceRegression;
+            saved_retry = try self.previousPage(self.resume_units[number - 1], incoming, true) orelse return error.OcrEvidenceRegression;
+            if (try keepFailedNative(saved_retry.?.unit, incoming.*, self.fresh_pdf_sha256))
+                candidate = &saved_retry.?.unit;
+        }
         var previous: ?@import("document_unit_payload.zig").Owned = null;
         defer if (previous) |*page| page.deinit();
         var retained: document_extraction_mod.Unit = undefined;
@@ -35435,16 +35605,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
             const carried = self.previous_binding != null and !generated and candidate == original;
             try self.comparePage(&resolved, if (carried) original else null);
         }
-        if (self.retry_literal and generated) {
-            // Only failed pages enter inference during an incomplete retry.
-            // Reload their bound evidence after batching, before staging the
-            // replacement. No retained text or second scan of successful pages.
-            const number = resolved.page_number orelse return error.OcrEvidenceRegression;
-            if (number == 0 or number > self.resume_units.len) return error.OcrEvidenceRegression;
-            var saved = try self.previousPage(self.resume_units[number - 1], &resolved, true) orelse return error.OcrEvidenceRegression;
-            defer saved.deinit();
-            try checkRetriedPage(self.alloc, saved.unit, resolved);
-        }
+        if (saved_retry) |*saved| try checkRetriedPage(self.alloc, saved.unit, resolved);
         self.quality_counts.record(resolved);
         try self.recordOcrSummary(resolved);
         if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
