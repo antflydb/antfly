@@ -2266,7 +2266,7 @@ const MergeFixture = struct {
         };
         const plan = try cut.prepare(a, Receipt.from(prior), prior);
         var result = MergeFixture{ .cut = cut, .plan = plan, .proofs = undefined, .keys = undefined };
-        for (routes, 0..) |route, i| {
+        for (0..routes.len) |i| {
             const owner = try signer(i);
             result.keys[i] = owner.public_key;
             result.proofs[i] = try result.freeze(i, owner, @splat(54), @splat(42));

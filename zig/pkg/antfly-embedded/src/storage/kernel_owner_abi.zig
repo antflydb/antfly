@@ -102,7 +102,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 158 includes timeline recovery and both split endpoints with their original bounds.
 // Version 159 optionally reports the owner-local journal position for an applied participant.
 // Version 160 returns the applied row timestamp to the local close scheduler.
-pub const abi_version: u32 = 160;
+// Version 161 returns pending parent work for either kind of range change.
+pub const abi_version: u32 = 161;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -918,7 +919,7 @@ pub const MetadataProjectionKind = enum(u32) {
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
     catalog_table_definition = 84,
-    next_active_split_transition = 85,
+    next_active_range_transition = 85,
     shard_placement_intents = 86,
     raft_snapshot_policy = 87,
 };

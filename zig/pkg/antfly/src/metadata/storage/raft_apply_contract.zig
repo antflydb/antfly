@@ -467,6 +467,18 @@ pub const PendingStatementPage = struct { after: u64, table: ?u64 };
 /// Read-only discovery for a pending activated split. Placement comes
 /// from the current voters. Neither this hint nor a route cache grants
 /// permission to mutate an owner.
+/// Only unresolved transitions from the transaction admission index. Ties
+/// are possible because split and merge identifiers have separate key spaces.
+pub const RangeWork = struct {
+    split: ?metadata.SplitTransitionRecord = null,
+    merge: ?metadata.MergeTransitionRecord = null,
+
+    pub fn deinit(self: @This(), a: std.mem.Allocator) void {
+        if (self.split) |row| metadata_table_manager.freeSplitTransitionRecord(a, row);
+        if (self.merge) |row| metadata_table_manager.freeMergeTransitionRecord(a, row);
+    }
+};
+
 pub const StatementSplitBase = struct {
     receipt: [124]u8,
     fence_generation: u64,

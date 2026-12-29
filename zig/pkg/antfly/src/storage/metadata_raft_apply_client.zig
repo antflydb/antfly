@@ -2013,7 +2013,11 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn nextActiveSplitTransition(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after: u64) !?metadata.SplitTransitionRecord {
-        return try self.projectionWithAllocator(?metadata.SplitTransitionRecord, alloc, .{ .kind = .next_active_split_transition, .group_id = group, .arg0 = after });
+        return (try self.nextActiveRangeTransition(alloc, group, after, false)).split;
+    }
+
+    pub fn nextActiveRangeTransition(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after: u64, include_merge: bool) !contract.RangeWork {
+        return try self.projectionWithAllocator(contract.RangeWork, alloc, .{ .kind = .next_active_range_transition, .group_id = group, .arg0 = after, .arg1 = @intFromBool(include_merge) });
     }
 
     pub fn listShardPlacementIntents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, shard: u64) ![]raft_reconciler.PlacementIntent {

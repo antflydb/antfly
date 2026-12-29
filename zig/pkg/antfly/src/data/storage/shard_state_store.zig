@@ -1851,7 +1851,7 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
             const interval_key = try groupRangeKeyAlloc(a, group);
             defer a.free(interval_key);
             const old = try range_state.decodeRangeBorrowed(try txn.get(interval_key));
-            const enlarged = next.descriptor.initial_range orelse .{};
+            const enlarged: AppliedDataRange = next.descriptor.initial_range orelse .{};
             if (!std.meta.eql(digest(old.start, old.end), before.value.bounds) or
                 !std.meta.eql(digest(enlarged.start, enlarged.end), next.bounds)) return error.InvalidTimelineOwner;
             expected.descriptor.initial_range = next.descriptor.initial_range;

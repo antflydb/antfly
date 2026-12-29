@@ -27361,10 +27361,18 @@ pub const ApplyStore = struct {
     /// indexed by table ID, or under the legacy prefix if its ID is absent.
     /// Ignore name aliases and fetch only the selected primary record.
     pub fn nextActiveSplitTransition(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, after: u64) !?metadata.SplitTransitionRecord {
+        return (try self.nextActiveRangeTransition(alloc, group, after, false)).split;
+    }
+
+    pub fn nextActiveRangeTransition(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, after: u64, include_merge: bool) !apply_contract.RangeWork {
         var txn = try self.beginIndexedReportRead(group);
         defer txn.abort();
-        var first: ?u64 = null;
-        var next: ?u64 = null;
+        const Pick = struct {
+            id: u64,
+            split: bool = false,
+            merge: bool = false,
+        };
+        var best: ?Pick = null;
         var buf: [160]u8 = undefined;
         {
             var cursor = try txn.openCursor();
@@ -27375,16 +27383,25 @@ pub const ApplyStore = struct {
                 while (entry) |row| : (entry = try cursor.next()) {
                     if (!std.mem.startsWith(u8, row.key, prefix)) break;
                     const suffix = row.key[(std.mem.lastIndexOfScalar(u8, row.key, ':') orelse return error.InvalidDerivedCatalogIndex) + 1 ..];
-                    if (!std.mem.startsWith(u8, suffix, "s")) continue;
+                    const merge = std.mem.startsWith(u8, suffix, "m");
+                    if (merge and !include_merge) continue;
+                    if (!merge and !std.mem.startsWith(u8, suffix, "s")) return error.InvalidDerivedCatalogIndex;
                     const id = std.fmt.parseInt(u64, suffix[1..], 10) catch return error.InvalidDerivedCatalogIndex;
-                    first = @min(first orelse id, id);
-                    if (id > after) next = @min(next orelse id, id);
+                    // Circular order by ID. One blocked transfer cannot starve another.
+                    if (best == null or (if ((id > after) != (best.?.id > after)) id > after else id < best.?.id))
+                        best = .{ .id = id };
+                    if (best.?.id == id) {
+                        if (merge) best.?.merge = true else best.?.split = true;
+                    }
                 }
             }
         }
-        const id = next orelse first orelse return null;
-        const value = try txn.get(try splitTransitionKeyForGroup(&buf, group, id));
-        return try decodeSplitTransitionRecord(alloc, value);
+        const pick = best orelse return .{};
+        var work: apply_contract.RangeWork = .{};
+        errdefer work.deinit(alloc);
+        if (pick.split) work.split = try decodeSplitTransitionRecord(alloc, try txn.get(try splitTransitionKeyForGroup(&buf, group, pick.id)));
+        if (pick.merge) work.merge = try decodeMergeTransitionRecord(alloc, try txn.get(try mergeTransitionKeyForGroup(&buf, group, pick.id)));
+        return work;
     }
 
     pub fn listSplitTransitions(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.SplitTransitionRecord {
