@@ -7330,7 +7330,12 @@ test "selected owner readiness compiled timeline preparation survives store repl
     var cursor: u64 = 0;
     // A direct upsert has no CREATE reservation. Its receipt is available
     // by ID, but cannot nominate the table for initialization.
+    // A prepared CREATE must resume after replacement, but must not start
+    // another preparation against the fenced route.
+    try std.testing.expectEqual(@as(?u64, 9), try reopened.nextFreshStatement(group, &cursor, .{}));
+    try std.testing.expectEqual(9, cursor);
     try std.testing.expect(try reopened.nextFreshStatement(group, &cursor, .{}) == null);
+    try std.testing.expectEqual(0, cursor);
 }
 
 test "selected owner readiness compiled projections retain independent query control versions" {
