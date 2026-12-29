@@ -226,15 +226,15 @@ fn abortedKey(fence: Fence) [abort_prefix.len + 9]u8 {
 // Both rollback forms must validate the actual mounted owner before
 // deleting its topology fence. A stale abort watermark can cover an
 // earlier attempt, but cannot reopen an unrelated or sealed graph.
-fn rollbackHandoff(txn: anytype, active: Fence) !bool {
-    if (active.role == .truncate_parent) {
-        try @import("generation_retirement.zig").stageCancel(txn, active);
+fn rollbackHandoff(txn: anytype, mounted: Fence) !bool {
+    if (mounted.role == .truncate_parent) {
+        try @import("generation_retirement.zig").stageCancel(txn, mounted);
         return false;
     }
     try @import("generation_retirement.zig").requireClear(txn);
-    if (active.role != .rewrite_source) return false;
-    try @import("../../empty_generation_handoff.zig").stageCancel(txn, active);
-    return @import("../../graph_retirement_seal.zig").stageCancel(txn, active);
+    if (mounted.role != .rewrite_source) return false;
+    try @import("../../empty_generation_handoff.zig").stageCancel(txn, mounted);
+    return @import("../../graph_retirement_seal.zig").stageCancel(txn, mounted);
 }
 
 /// A split rollback knows its durable transition/attempt even when a begin's
