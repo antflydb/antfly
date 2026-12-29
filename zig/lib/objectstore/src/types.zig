@@ -601,3 +601,32 @@ pub fn isStrongEtag(value: ?[]const u8) bool {
     for (tag[1 .. tag.len - 1]) |byte| if (byte < 0x21 or byte == 0x22 or byte == 0x7f) return false;
     return true;
 }
+
+// JSON exposes bare tags while HTTP can quote the same opaque value.
+// A weak tag, wildcard or malformed list cannot prove a strong match.
+fn entityTagValue(value: []const u8) ?[]const u8 {
+    if (isStrongEtag(value)) return value[1 .. value.len - 1];
+    if (value.len == 0 or std.mem.eql(u8, value, "*")) return null;
+    for (value) |c| if (c < 0x21 or c == 0x7f or c == '"' or c == ',') return null;
+    return value;
+}
+
+/// Match one opaque provider revision, whether quoted on the wire or
+/// supplied by a metadata API as a bare string. HTTP success is insufficient.
+pub fn sameEntityTag(expected: []const u8, actual: ?[]const u8) bool {
+    const left = entityTagValue(expected) orelse return false;
+    const right = entityTagValue(actual orelse return false) orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+test "conditional object revisions require a single matching entity tag" {
+    try std.testing.expect(sameEntityTag("x", "\"x\""));
+    try std.testing.expect(sameEntityTag("\"x\"", "x"));
+    try std.testing.expect(sameEntityTag("\"x,y\"", "\"x,y\""));
+    try std.testing.expect(!sameEntityTag("x", null));
+    try std.testing.expect(!sameEntityTag("x", "X"));
+    for ([_][]const u8{ "", "*", "x,y", "x y", "W/\"x\"", "\"x\", \"y\"", "\"x", "x\n" }) |invalid| {
+        try std.testing.expect(!sameEntityTag(invalid, invalid));
+        try std.testing.expect(!sameEntityTag("x", invalid));
+    }
+}

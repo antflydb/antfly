@@ -1267,6 +1267,11 @@ pub const Client = struct {
             else => return unexpectedStatusError(response.status),
         }
 
+        // A HEAD probe cannot stand in for the GET's response tag. A
+        // compatible endpoint might ignore the condition and return 206.
+        if (effective_if_match) |expected| {
+            if (!types.sameEntityTag(expected, response.etag)) return error.PreconditionFailed;
+        }
         meta.content_length = @intCast(response.body.len);
         if (response.etag) |value| {
             const next = try alloc.dupe(u8, stripQuotes(value));
@@ -1309,6 +1314,7 @@ pub const Client = struct {
         return .{
             .body = out_body,
             .metadata = meta,
+            .conditional_etag_verified = opts.if_match_etag != null,
             .response_status = response_status,
             .response_etag_strong = response_etag_strong,
             .response_range = response_range,
@@ -3796,12 +3802,19 @@ test "s3 exact reads reject contradictory response versions and retain qualified
     const a = std.testing.allocator;
     const State = struct {
         response_version: ?[]const u8 = "v2",
+        response_tag: ?[]const u8 = null,
         fn request(raw: ?*anyopaque, alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expect(std.mem.indexOf(u8, url, "versionId=v1") != null);
-            const body = try alloc.dupe(u8, if (method == .HEAD) "" else "x");
-            errdefer alloc.free(body);
-            return .{ .status = 200, .body = body, .content_length = 1, .version_id = if (method == .HEAD) null else if (self.response_version) |version| try alloc.dupe(u8, version) else null };
+            var reply = TransportResponse{ .status = 200, .body = try alloc.dupe(u8, if (method == .HEAD) "" else "x"), .content_length = 1 };
+            errdefer reply.deinit(alloc);
+            if (method == .HEAD) {
+                reply.etag = try alloc.dupe(u8, "\"pinned\"");
+            } else {
+                if (self.response_version) |version| reply.version_id = try alloc.dupe(u8, version);
+                if (self.response_tag) |tag| reply.etag = try alloc.dupe(u8, tag);
+            }
+            return reply;
         }
     };
     const cfg: Config = .{ .credentials = .{ .endpoint = try a.dupe(u8, "example.com"), .use_ssl = true, .access_key_id = try a.dupe(u8, "key"), .secret_access_key = try a.dupe(u8, "secret"), .region = try a.dupe(u8, "us-east-1") }, .addressing_style = .path };
@@ -3817,6 +3830,19 @@ test "s3 exact reads reject contradictory response versions and retain qualified
         defer result.deinit(a);
         try std.testing.expectEqualStrings("v1", result.metadata.version_id.?);
         try std.testing.expectEqualStrings("x", result.body);
+
+        // A probe's matching tag cannot make up for contradictory or
+        // missing evidence on the actual payload.
+        const opts: types.GetOptions = .{ .version_id = "v1", .if_match_etag = "pinned", .skip_metadata_probe = skip, .max_response_bytes = 1 };
+        for ([_]?[]const u8{ null, "\"another\"", "W/\"pinned\"" }) |bad| {
+            state.response_tag = bad;
+            try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "key", opts));
+        }
+        state.response_tag = "\"pinned\"";
+        var verified = try client.getObject("bucket", "key", opts);
+        defer verified.deinit(a);
+        try std.testing.expect(verified.conditional_etag_verified);
+        try std.testing.expectEqualStrings("pinned", verified.metadata.etag.?);
     }
 }
 
