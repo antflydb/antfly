@@ -6526,7 +6526,17 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )
         # A resumed spool can predate protected enrollment. Require a fresh
         # on-disk prefix check before any bytes can be appended.
+        # A donor may finish the last reply after the owner was canceled.
+        # Check even on an HTTP refusal that might trigger inline fallback.
+        call = function_flow(client, "call")
+        response = call.index("self.transport.execute(")
+        active = call.index("tryself.context.ensureActive();", response)
+        self.assertLess(active, call.index("if(response.status!=200)", response))
         chunks = function_flow(client, "downloadChunks")
+        self.assertLess(
+            chunks.index("tryself.context.ensureActive();"),
+            chunks.index("spool_state.load(io)"),
+        )
         before = chunks[: chunks.index("file.writePositionalAll(")]
         resume = before.index(
             "if(chunk.offset!=0andself.required_snapshot_prefix!=null)"
