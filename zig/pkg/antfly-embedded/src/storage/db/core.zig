@@ -469,6 +469,9 @@ pub const IdentityVisibilityState = struct {
     live_mutex: std.atomic.Mutex = .unlocked,
     live_generation: ?u64 = null,
     live_set: ?doc_set.ResolvedDocSet = null,
+    /// Built from visibility chunks for text search. Also guarded by `live_mutex`.
+    text_live_generation: ?u64 = null,
+    text_live_set: ?doc_set.ResolvedDocSet = null,
     nonvisible_mutex: std.atomic.Mutex = .unlocked,
     nonvisible_generation: ?u64 = null,
     nonvisible_set: ?doc_set.ResolvedDocSet = null,
@@ -481,6 +484,9 @@ pub const IdentityVisibilityState = struct {
         if (self.live_set) |*cached| cached.deinit(self.alloc);
         self.live_set = null;
         self.live_generation = null;
+        if (self.text_live_set) |*cached| cached.deinit(self.alloc);
+        self.text_live_set = null;
+        self.text_live_generation = null;
     }
 
     pub fn clearNonvisible(self: *@This()) void {
