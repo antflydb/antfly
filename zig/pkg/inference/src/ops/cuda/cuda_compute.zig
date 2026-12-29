@@ -32534,6 +32534,13 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
         return biased;
     }
     if (request.bias != null or (request.plane_ends.len != 0 and (request.softcap > 0 or request.activation != .none))) return null;
+    // Planes are for the row-count-invariant rows projection (decode and
+    // verify widths, where each plane keeps the unsplit call's schedule).
+    // A wide call projects on cuBLASLt either way, so the caller's
+    // per-part projections serve it: one plane-split call there cost a
+    // 2,063-row Inkling 2 image append 90 ms and 1.7 GB of peak device
+    // memory (2048x1536 planned, GB10).
+    if (request.plane_ends.len != 0 and !@import("bf16_rows_projection.zig").Module.admits(request.rows, request.in_width, tensorFromCt(request.input).buffer, tensorFromCt(request.weight).buffer)) return null;
     var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
