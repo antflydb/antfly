@@ -9732,6 +9732,74 @@ def pinned_managed_s3_receipt(audit, tmp_path):
     return pin, report, path
 
 
+@pytest.mark.parametrize(
+    "change", ["session", "account", "role", "independent", "invalid"]
+)
+@pytest.mark.parametrize("retained", [False, True])
+def test_s3_fleet_recovery_role_agrees_across_prefixes(
+    inventories, tmp_path, change, retained
+):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == "s3")
+    audit = reports["s3"]
+    if retained:
+        audit["status"] = evidence.DEPENDENCY
+        copy = audit["copies"][0]
+        copy["managed_tables"][0]["field_wrapping_key_id"] = "previous"
+        copy["required_retiring_keys"] = ["previous"]
+    pin, restored, path = pinned_managed_s3_receipt(audit, tmp_path)
+    child = deepcopy(parent)
+    child.update(id="nested", report="nested.json", inventory="nested.inventory")
+    plan["scopes"].append(child)
+    nested = reports["nested"] = deepcopy(audit)
+    inventory = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    inventory["prefix"] = child["scope"]["prefix"] = nested["prefix"] = "vault/b"
+    raw = json.dumps(inventory).encode()
+    (tmp_path / child["inventory"]).write_bytes(raw)
+    child["inventory_sha256"] = nested["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+
+    def attach(scope, report, path):
+        path.write_text(json.dumps(report))
+        scope["archive_recoveries"] = [
+            dict(
+                pin,
+                report=path.name,
+                report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+        ]
+
+    attach(parent, restored, path)
+    # A new STS session is valid. Independently pinned cross-account
+    # recovery can use another role even for the same retained ciphertext.
+    account = "222222222222" if change in ("account", "independent") else "111111111111"
+    role = "recovery" if change in ("session", "account") else "other"
+    principal = f"arn:aws:sts::{account}:assumed-role/{role}/"
+    nested["recovery_principal"] = (
+        "invalid" if change == "invalid" else principal + "listing"
+    )
+    if change == "independent":
+        nested["recovery_role_id"] = child["scope"]["recovery_role_id"] = "recovery2"
+    second = dict(
+        restored,
+        recovery_principal=principal + "restore",
+        recovery_role_id=nested["recovery_role_id"],
+    )
+    attach(child, second, tmp_path / "nested-restore.json")
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if change in ("session", "independent"):
+        assert result["status"] == (evidence.DEPENDENCY if retained else evidence.CLEAR)
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        expected = ["nested"] if change == "invalid" else ["s3", "nested"]
+        assert result["fleet"]["unverified_scopes"] == expected
+        assert "dependency_manifest" not in result
+    if retained:
+        key = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
+        assert {row["scope_id"] for row in key["dependencies"]} == {"s3", "nested"}
+
+
 def test_managed_archive_generation_manifest(inventories, tmp_path):
     _, reports, write, now = inventories
     pinned_managed_s3_receipt(reports["s3"], tmp_path)

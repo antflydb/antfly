@@ -2894,6 +2894,15 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
     return (*match_archive_payload(pin, report, copy), report)
 
 
+def s3_recovery_role(report):
+    """An assumed role stays fixed when the recovery job renews its session."""
+    principal = report.get("recovery_principal")
+    role = r"(arn:[^:]+:sts::[0-9]{12}:assumed-role/[^/]+)/[^/]+"
+    if not isinstance(principal, str) or not (match := re.fullmatch(role, principal)):
+        raise ValueError("invalid S3 recovery principal")
+    return match[1]
+
+
 def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     """Compare the archive observed during recovery with the independent S3 audit."""
     report = read_restore_receipt(pin, audit, sources, now, roster)
@@ -2933,12 +2942,7 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
         or report["verified_recovery_bytes"] != copy["size_bytes"]
     ):
         raise ValueError("S3 restore differs from audited version or role")
-    # The stable role ID is pinned by the plan. STS session names can change
-    # between the listing and the subsequent recovery job.
-    role = r"(arn:[^:]+:sts::[0-9]{12}:assumed-role/[^/]+)/[^/]+"
-    principal = re.fullmatch(role, report["recovery_principal"])
-    audited = re.fullmatch(role, audit["recovery_principal"])
-    if not principal or not audited or principal[1] != audited[1]:
+    if s3_recovery_role(report) != s3_recovery_role(audit):
         raise ValueError("S3 recovery principal differs from audited role")
     expected = dict(pin, archive_size=copy["size_bytes"], archive_sha256=copy["sha256"])
     if managed:
@@ -3871,6 +3875,18 @@ def reconcile(
                         result["tenant_backup_root_count"] = len(roots)
                         result["tenant_backup_count"] = len(entry["tenant_backups"])
             result["status"] = status
+            # Older inventory-only reports can omit the principal. Where
+            # observed, the same RoleId must identify one role across all
+            # audits. Keep known key dependencies if the principal is invalid.
+            if fleet and entry["audit"] == S3 and "recovery_principal" in report:
+                try:
+                    role = s3_recovery_role(report)
+                except ValueError as error:
+                    result.update(status=UNVERIFIED, reason=str(error))
+                else:
+                    fleet.envelope_bindings.append(
+                        (("s3_recovery_role", report["recovery_role_id"]), role)
+                    )
             if "archive_recoveries" in entry:
                 result["audit_status"] = report["status"]
                 match = (

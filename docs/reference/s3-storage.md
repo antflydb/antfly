@@ -2254,9 +2254,16 @@ checks](backup-preflight.md#verify-a-colony-native-backup-and-its-downloadable-z
 
 For S3, run `s3-retirement` first. Then run `s3-restore` for each Lite
 archive or `s3-managed-restore` for each managed archive using the same
-recovery role. A new STS session for that role is permitted. Keep each
-successful JSON report intact and pin its digest in the corresponding
-`s3-retirement` scope. The example shows two retained versions.
+recovery role. Keep each successful JSON report intact and pin its
+digest in the corresponding `s3-retirement` scope.
+
+Across all scopes, reports for a single pinned `RoleId` must agree on
+the AWS partition, account and role name. Each job may start a new STS
+session. If separate recovery roles verify the same archive, pin each
+role independently. A conflict blocks retirement and publication of the
+dependency manifest. The report still lists known key dependencies.
+
+The example shows two retained versions.
 
 ```json
 {
