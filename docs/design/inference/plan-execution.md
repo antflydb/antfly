@@ -17158,8 +17158,44 @@ the tile32_w5 gated pair shells, and the e4b attention and one-row down
 tiles. The kernel-cleanup branch deletes the Q6_K argmax dev candidates and
 the generated Metal decode-1x and RMSNorm kernels.
 
-Still quant-owned: the Metal runtime quant region (moving once the Metal
-deletions land), the standalone copies and the manifests.
+The Metal runtime quant region then moved too (tile region
+`quant_metal.runtime_region`), so quant-kernel-codegen owned no region.
+
+Retired (23bd35fbcf): the exe, `native_quant_kernel_codegen.zig`,
+`quant_kernel_model_catalog`, the 45 standalone `.cu`/`.metal` copies, the
+four `quant_kernel_*.json` manifests with their serializers, and
+`kernel_source_owner` (compact/expand of stored copies). Artifacts render in
+memory (`quant_kernel_compiler.renderArtifactSource`). Before the copies went,
+a Debug test checked the render against every checked-in copy byte for byte.
+It passed on all of them. The generator's other modes moved:
+
+| Was (quant-kernel-codegen) | Now |
+|---|---|
+| `--check` / `--write` | `tile-kernel-codegen` (the test step depends on its check) |
+| `--inventory` | `tile-kernel-codegen --inventory` (regions, whole files, Metal routes) |
+| `--check-metal` | `quant-kernel-metal-runtime-check --offline-compile` (27 artifacts + 25 schedule renders) |
+| `--emit-wgsl-fixtures` | `antfly-inference-dev wgsl-quant-fixtures` |
+| generated score-prework `.cu` for the paged-attention diff | `tile-kernel-codegen --emit-cuda-attention <kind> <path>` |
+| `--inspect-model` / `--check-model` | deleted |
+
+Follow-ups on the same branch:
+- 52d514fe5b: regen-cuda-artifacts no longer requires the deleted dev region.
+  Since 82aae6ff13 that requirement had failed every source-policy check and
+  regeneration.
+- e56d1b6d4f: the microkernel op kind is deleted. Promotion is
+  `production_enabled`, with a test that every production artifact carries
+  passing evidence. Stale test pins from the Q4_0 deletion are fixed.
+- 46c5229b4e: `attention.disentangled_rows_f32` loses its boundary mode. The
+  kernel takes 10 parameters now, so its images come from the image series'
+  next regeneration.
+- 75308957f3: model-explorer reads its Metal routes from the inventory.
+
+Not done:
+- The Q4_0 down q8_1 promotion evidence still records the source fingerprint
+  from before 9b95495660. Two Debug tests fail until the image series
+  remeasures or deletes it.
+- The committed CUDA images predate the boundary ABI change and the Q4_0 and
+  Q6_K dev deletions.
 
 ### E4B's 2560-wide Q6_K head, staged
 
