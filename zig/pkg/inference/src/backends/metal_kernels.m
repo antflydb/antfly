@@ -27608,7 +27608,6 @@ static NSString *antfly_metal_shader_source(void) {
 // Reuse an already populated Metal staging allocation rather than copying its
 // contents into a second shared upload buffer on discrete-memory devices.
 #define ANTFLY_METAL_ASYNC_PRIVATE_UPLOAD_BYTES ((size_t)1 << 20)
-#define ANTFLY_METAL_SHARED_SMALL_WEIGHT_BYTES ((size_t)64 << 10)
 static id<MTLBuffer> antfly_metal_make_private_buffer_from_staging(
     id<MTLDevice> device, id<MTLCommandQueue> queue,
     id<MTLBuffer> staging, size_t length
@@ -27647,14 +27646,6 @@ static id<MTLBuffer> antfly_metal_make_private_buffer_with_bytes(
 ) {
     if (device == nil || queue == nil || bytes == NULL || length == 0) return nil;
     @autoreleasepool {
-        // A small weight (a norm or scale row) stays in the shared buffer
-        // made from its bytes: on unified memory the device reads it as fast,
-        // and it needs no copy, command buffer or staging pair. A planned
-        // decode's first step prepares a few hundred of them (Gemma 4 E4B:
-        // 236, ~12 ms of host time as private copies).
-        if (length <= ANTFLY_METAL_SHARED_SMALL_WEIGHT_BYTES) {
-            return antfly_observe_metal_buffer_purpose([device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_MODEL_CACHE);
-        }
         id<MTLBuffer> staging = antfly_observe_metal_buffer_purpose([device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_COMMAND_WORKSPACE);
         return antfly_metal_make_private_buffer_from_staging(device, queue, staging, length);
     }
