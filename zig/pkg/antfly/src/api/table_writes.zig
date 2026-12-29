@@ -25076,7 +25076,11 @@ pub const ProvisionedTableWriteSource = struct {
         if (req.source_admission != null) return error.UnsupportedOperation;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), context.deadline_ns);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), .{
+            .deadline_ns = context.deadline_ns,
+            .io = context.deadline_io,
+            .cancellation = context.cancellation,
+        });
         if ((req.range_guards.len != 0 or req.dag_domains.len != 0) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         var guarded_admission: ?RoutedWriteAdmission = null;
         defer if (guarded_admission) |*admission| admission.deinit();

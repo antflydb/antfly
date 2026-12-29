@@ -33760,7 +33760,11 @@ pub const DataServer = struct {
         // document write to a table whose enrichments map fields to seeds.
         // Decided once, on the preflighted leader.
         var seed_preparation: ?bool = null;
-        try @import("../api/sql/execution/graph_vote.zig").require(alloc, self.write_source.catalog, table_name, req, platform_time.monotonicNs() +| leader_wait_ns);
+        const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
+        seeds.deadline_ns = deadline_ns;
+        var graph_budget = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline_ns, self.dataRaftIo());
+        if (route.cancellation) |signal| graph_budget.cancellation = signal.token();
+        try @import("../api/sql/execution/graph_vote.zig").require(alloc, self.write_source.catalog, table_name, req, graph_budget);
         try antfly.db.types.validateContextArtifactOutputBinding(req);
         try @import("antfly_local_sources").storage_db_artifact_publication.validateRequest(alloc, req);
         try @import("antfly_local_sources").storage_db_artifact_publication_transport.validateBatchRequest(req);
@@ -33807,8 +33811,6 @@ pub const DataServer = struct {
         var minimum_protocol_version = requirements.envelopeVersion();
         var required_protocol_version = minimum_protocol_version;
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
-        const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
-        seeds.deadline_ns = deadline_ns;
         const completion_command = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
         if (completion_command) {
             if (!linked_storage or req.restore_staging_scope != null or route.initial_child_bootstrap != null) return error.ChangefeedCapabilityUnsupported;

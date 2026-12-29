@@ -15013,7 +15013,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         descriptor: ?descriptor_contract.Descriptor,
         input_controls: ReadControls,
     ) !?void {
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, null);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, input_controls.catalogBudget(self.catalog));
         if (self.replication_write_gate) |gate| try gate.check();
         var replication_mutation = if (self.hot_standby_async_mirror) |mirror|
             if (mirror.mutation_barrier) |barrier| barrier.acquireShared() else null
@@ -15676,7 +15676,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn applyTransactionGroupLocalAdmitted(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_types.BatchRequest, context: request_operation.RequestContext, route: ?metadata_api.CatalogRouteFence, decision_epoch: u64) !void {
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, context.deadline_ns);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, self.catalog.requestBudget(context));
         var admitted_route = route;
         var native_admission: ?NativeControlAdmission = null;
         if (route) |fence| {
