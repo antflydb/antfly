@@ -115,6 +115,31 @@ expected 177 public functions. The SHA-256 prefixes were
   whether the metadata command committed. The earlier replacement pass
   above used the #2289 package.
 
+### Linux arm64 ownership and object storage
+
+The local Linux container checked the frozen package source manifest
+`b08c0d1ebb4c` and `build.zig` at `72c437a513be`. These inputs include the
+Linux arm64 Debug reservation for the mutation frame tests from
+`7bdb0a85a1`. The base revision was `e9ab31d6f5`. The results apply
+to that package snapshot, before the native return changes.
+
+With Zig 0.17.0, one job, stripping enabled, local inference disabled
+and no compiler memory overrides, the compiled image, PDF, shared
+lake, mutation frame and runtime I/O checks passed 145 steps. All
+112 image fixtures and four VP8 fixtures agreed between the native and
+source implementations. The source lake check passed another 41 steps.
+Both lake runs passed 34 cases and skipped the one that requires MinIO.
+
+The [local MinIO test](../../scripts/test-lake-s3-integration.sh)
+then passed 35 cases and all 62 build steps with
+`--no-local-inference`. The test ran with networking confined to the
+container. MinIO ran on loopback. A reader reopened snapshot 7 after
+the managed catalog advanced to 8. An absent head, a different
+incarnation and a retired generation all blocked access. Go 1.27.1
+built MinIO from `v0.0.0-20250422221226-0d7408fc9969`. Its binary
+SHA-256 starts with `a850c61f03ff`. This check does not qualify an
+AWS account, IAM policy, object retention rule or hosted KMS.
+
 ## Earlier qualification
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the

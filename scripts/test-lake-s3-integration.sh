@@ -48,6 +48,9 @@ done
 # Build the official fixed source through Go's checksum-verified module
 # resolver, recording both module and compiled-binary provenance.
 export GOCACHE="${cache_dir}/go-build" GOMODCACHE="${cache_dir}/go-mod" GOBIN="${cache_dir}/bin"
+# The module cache is private to this fixture. Keep its directories writable
+# so the worktree cache collector can reclaim even interrupted downloads.
+export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-modcacherw"
 export CGO_ENABLED=0 GOMAXPROCS=2
 if ! go mod download -json "github.com/minio/minio@${version}" > "${report_dir}/source-module.json"; then
   cat "${report_dir}/source-module.json" >&2
