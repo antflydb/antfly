@@ -757,6 +757,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "(#1095)",
         "db query drops full text hits whose stored document row was deleted directly from the store",
         "db native document filters preserve paged totals across representations",
+        "db artifact member navigation reads selected logical chunks without whole-source completion",
+        "db member literal uses a sealed substring generation and declines a stale source frontier",
         "db source visibility",
         "db text totals require presence",
         "db document extraction chunks units through source artifact enrichment",

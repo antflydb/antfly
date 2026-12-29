@@ -47255,10 +47255,14 @@ pub const DB = struct {
     /// ordinals; staging rows never enter this logical namespace. Publication
     /// admission owns that visibility, independently of producer completeness.
     fn artifactMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
-        if (kind == .asset) return self.core.store.scanPrefixKeysPage(alloc, prefix, after, limit);
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
-        var members = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(alloc, &txn, parent, artifact);
+        return artifactMemberKeysPageAt(alloc, req, parent, artifact, kind, prefix, after, limit, &txn);
+    }
+
+    fn artifactMemberKeysPageAt(alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, txn: *docstore_mod.DocStore.Txn) ![][]u8 {
+        if (kind == .asset) return docstore_mod.DocStore.scanPrefixKeysPageTxn(alloc, txn, prefix, after, limit);
+        var members = try @import("artifact_chunk_cursor.zig").KeyCursor(docstore_mod.DocStore.Txn).openNamed(alloc, txn, parent, artifact);
         defer members.close();
         if (after) |key| if (std.mem.startsWith(u8, key, prefix)) {
             members.seekAfter(key) catch |err| return if (err == error.InvalidBatchRequest) error.InvalidQueryRequest else err;
@@ -47280,7 +47284,7 @@ pub const DB = struct {
     // Sealed postings contain logical keys. Resolve each selected key through
     // the same published head that governs traversal, including shadowed legacy
     // rows. The authorized producer prefix and exclusive cursor still apply.
-    fn candidateMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
+    fn candidateMemberKeysPage(primary: *docstore_mod.DocStore.Txn, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
         var page: std.ArrayList([]u8) = .empty;
         errdefer {
             for (page.items) |key| alloc.free(key);
@@ -47298,7 +47302,7 @@ pub const DB = struct {
             if (!std.mem.startsWith(u8, key, prefix)) break;
             try checkHierarchyNavigationCancelled(req);
             // Each lookup may pin a large stored payload until the read closes.
-            var txn = try self.core.store.beginReadTxn();
+            var txn = try primary.forkRead();
             defer txn.abort();
             if (internal_keys.isChunkArtifactRecordKey(key)) {
                 if ((try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, key)) == null) continue;
@@ -47538,6 +47542,12 @@ pub const DB = struct {
             if (!std.mem.eql(u8, expected, req.search_after[0].string)) return error.HierarchyCursorStale;
         }
         if (candidates) |matches| if (matches.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        // The page's keys, member bodies and producer states must describe
+        // one publication. Fork short reads from the same primary so cursors
+        // and lookup buffers are released at the end of each batch.
+        var context: SearchResultContext = .{ .db = self };
+        defer context.deinit();
+        const primary = (try context.read()).txn;
         var hits = std.ArrayListUnmanaged(types.SearchHit).empty;
         errdefer {
             for (hits.items) |*hit| hit.deinit(alloc);
@@ -47551,9 +47561,9 @@ pub const DB = struct {
                 try checkHierarchyNavigationCancelled(req);
                 const remaining = @as(usize, req.limit) - hits.items.len;
                 const keys = if (candidates) |matches|
-                    try self.candidateMemberKeysPage(alloc, req, matches, prefix, cursor, remaining)
+                    try candidateMemberKeysPage(primary, alloc, req, matches, prefix, cursor, remaining)
                 else
-                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining);
+                    try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, primary);
                 defer freeOwnedKeySlice(alloc, keys);
                 if (keys.len == 0) break;
                 for (keys) |key| {
@@ -47579,32 +47589,50 @@ pub const DB = struct {
             }
         }
         const page = try hits.toOwnedSlice(alloc);
-        var full = req;
-        full.include_stored = true;
-        var result = try reshapeChunkBackedResult(self, alloc, full, .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte });
+        var result: types.SearchResult = .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte };
         errdefer result.deinit();
-        for (result.hits) |*hit| {
-            if (!req.include_stored) {
-                if (hit.stored_data) |value| alloc.free(value);
-                hit.stored_data = null;
-            } else if (hit.stored_data) |stored| {
-                var scratch = std.heap.ArenaAllocator.init(alloc);
-                defer scratch.deinit();
-                const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored, .{}) catch std.json.Value{ .string = stored };
-                // Query hits expose projected objects. A scalar artifact is a
-                // logical root value, represented by the reserved "$" selector;
-                // it must not turn _source into a scalar rejected by typed RPCs.
-                if (value != .object) {
-                    const projected = try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{});
-                    alloc.free(stored);
-                    hit.stored_data = projected;
-                } else if (!req.include_all_fields) {
-                    const projected = try projectLookupStoredBytes(self, alloc, hit.id, stored, .{ .fields = req.fields, .include_all_fields = false });
-                    alloc.free(stored);
-                    hit.stored_data = projected;
-                }
+        if (page.len == 0) return result;
+
+        // The public encoder owns deferred positional masks. Keep their
+        // containing arrays intact here, while discarding unrelated fields.
+        const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        var fields = try hierarchy_navigation.DeferredFields.init(scratch, req.fields, req.include_all_fields, req.include_stored and req.defer_stored_projection);
+        defer fields.deinit(scratch);
+        var member = req;
+        member.fields = if (fields.include_all) &.{} else fields.fields;
+        member.include_all_fields = fields.include_all;
+        member.defer_stored_projection = false;
+        var projection: ?@import("document_query.zig").SpanProjectionPlan = null;
+        defer if (projection) |*plan| plan.deinit();
+        if (member.include_stored and !fields.include_all) {
+            const opts = db_query_search.searchLookupOptions(member);
+            if (member.document_projection_plan == null or !member.document_projection_plan.?.matches(opts)) {
+                projection = try @import("document_query.zig").SpanProjectionPlan.init(scratch, opts);
+                if (projection) |*plan| member.document_projection_plan = .{ .plan = plan, .fields = member.fields, .include_all_fields = false };
             }
         }
+        var resolver = SourceResolver{
+            .db = self,
+            .read = try context.read(),
+            .special_projection = member.include_stored and db_query_projection.buildSearchFieldSelectionPlan(member).special.any(),
+        };
+        defer resolver.deinit();
+        try db_query_result_shape.hydrateDirectMemberPage(member, &result, .{
+            .ctx = &resolver,
+            .load_stored = SourceResolver.one,
+            .load_many_stored = SourceResolver.many,
+            .load_state_digests = SourceResolver.stateDigests,
+            .require_revisions = true,
+            .project = SourceResolver.projectNamed,
+        });
+        // Unmasked objects were read straight into the result allocator.
+        if (member.include_stored and fields.include_all) for (page) |*hit| {
+            const raw = hit.stored_data orelse continue;
+            if (try SourceResolver.isObject(scratch, raw)) continue;
+            hit.stored_data = try SourceResolver.wrapScalar(alloc, member, raw);
+            alloc.free(raw);
+        };
+        try checkHierarchyNavigationCancelled(req);
         return result;
     }
 
@@ -57617,6 +57645,107 @@ const PendingArtifactWriteIndex = execution_resources.PendingArtifactWriteIndex;
 
 const indexPendingArtifactWrites = local_mutation.indexPendingArtifactWrites;
 
+test "db source visibility named navigation retains only requested fields and applies array masks once" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("member-projection");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const key = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 0);
+    defer a.free(key);
+    const raw = "{\"tags\":[\"a\",\"b\"],\"body\":\"" ++ @as([256 * 1024]u8, @splat('x')) ++ "\"}";
+    try db.core.store.put(key, raw);
+
+    const contract = @import("../../api/query_contract.zig");
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"parent"},"level":"member","artifact":"chunks"}},
+        \\ "fields":["tags.1"],"order_by":[{"field":"_hierarchy.position"}],"limit":1}
+    );
+    defer parsed.deinit(a);
+    try std.testing.expect(parsed.req.defer_stored_projection);
+    var reference = try db.navigateArtifactMembers(a, parsed.req, "chunks");
+    defer reference.deinit();
+    try std.testing.expectEqual(1, reference.hits.len);
+    try externalizeSearchResultArtifactIds(a, &reference);
+    const revision = reference.hits[0].artifact_ref.?.revision.?;
+    var response = try contract.encodeQueryResponses(a, "docs", parsed.req, .{}, reference);
+    defer response.deinit(a);
+    var json = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+    defer json.deinit();
+    const source = json.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0].object.get("_source").?.object;
+    try std.testing.expectEqual(1, source.count());
+    const tags = source.get("tags") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(1, tags.array.items.len);
+    try std.testing.expectEqualStrings("b", tags.array.items[0].string);
+
+    for ([_]bool{ false, true }) |include| {
+        var output = std.heap.ArenaAllocator.init(a);
+        defer output.deinit();
+        var request = parsed.req;
+        request.include_stored = include;
+        request.defer_stored_projection = false;
+        var result = try db.navigateArtifactMembers(output.allocator(), request, "chunks");
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.hits.len);
+        const hit = result.hits[0];
+        try std.testing.expectEqualStrings(revision, hit.artifact_ref.?.revision.?);
+        if (include) {
+            try std.testing.expectEqualStrings("{\"tags\":[\"b\"]}", hit.stored_data.?);
+        } else try std.testing.expect(hit.stored_data == null);
+        try std.testing.expect(output.queryCapacity() < raw.len / 2);
+    }
+}
+
+test "db source visibility named navigation pins member and producer revision together" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("member-state");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const key = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 0);
+    defer a.free(key);
+    const state = try internal_keys.assetStateKeyAlloc(a, "parent", "chunks");
+    defer a.free(state);
+    try db.core.store.putBatch(&.{ .{ .key = key, .value = "{\"text\":\"before\"}" }, .{ .key = state, .value = "old" } }, &.{});
+    const req: types.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .artifact_name = "chunks" },
+        .return_mode = .member,
+        .include_stored = true,
+        .include_all_fields = false,
+        .fields = &.{"text"},
+        .limit = 1,
+    };
+    var before = try db.navigateArtifactMembers(a, req, "chunks");
+    defer before.deinit();
+    try std.testing.expectEqual(1, before.hits.len);
+    const Publisher = struct {
+        threadlocal var ran = false;
+        fn publish(owner: *DB, keys: []const []const u8) !void {
+            if (ran or keys.len == 0 or !internal_keys.isChunkArtifactRecordKey(keys[0])) return;
+            ran = true;
+            const tmp_state = try internal_keys.assetStateKeyAlloc(std.testing.allocator, "parent", "chunks");
+            defer std.testing.allocator.free(tmp_state);
+            try owner.core.store.putBatch(&.{ .{ .key = keys[0], .value = "{\"text\":\"after\"}" }, .{ .key = tmp_state, .value = "new" } }, &.{});
+        }
+    };
+    Publisher.ran = false;
+    test_stored_search_batch = Publisher.publish;
+    defer test_stored_search_batch = null;
+    var during = try db.navigateArtifactMembers(a, req, "chunks");
+    defer during.deinit();
+    try std.testing.expect(Publisher.ran);
+    try std.testing.expectEqual(1, during.hits.len);
+    try std.testing.expectEqualStrings(before.hits[0].stored_data.?, during.hits[0].stored_data.?);
+    try std.testing.expectEqualStrings(before.hits[0].artifact_ref.?.revision.?, during.hits[0].artifact_ref.?.revision.?);
+    try std.testing.expectEqualStrings(before.hits[0].artifact_ref.?.derivation_revision.?, during.hits[0].artifact_ref.?.derivation_revision.?);
+    var after = try db.navigateArtifactMembers(a, req, "chunks");
+    defer after.deinit();
+    try std.testing.expectEqualStrings("{\"text\":\"after\"}", after.hits[0].stored_data.?);
+    try std.testing.expect(!std.mem.eql(u8, before.hits[0].artifact_ref.?.derivation_revision.?, after.hits[0].artifact_ref.?.derivation_revision.?));
+}
+
 test "db artifact member navigation reads selected logical chunks without whole-source completion" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("db");
@@ -57650,7 +57779,11 @@ test "db artifact member navigation reads selected logical chunks without whole-
     }
     const prefix = try internal_keys.artifactNamedPrefixAlloc(a, "parent", "chunk", "chunks");
     defer a.free(prefix);
-    const candidates = try db.candidateMemberKeysPage(a, .{}, &.{ first, second, stale }, prefix, first, 3);
+    const candidates = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try DB.candidateMemberKeysPage(&read, a, .{}, &.{ first, second, stale }, prefix, first, 3);
+    };
     defer freeOwnedKeySlice(a, candidates);
     try std.testing.expectEqual(@as(usize, 1), candidates.len);
     try std.testing.expectEqualStrings(second, candidates[0]);
@@ -58885,6 +59018,39 @@ const SourceResolver = struct {
         return rows[0];
     }
 
+    // Scalar and legacy opaque members use the reserved "$" key on the
+    // object-only query wire. Keep the original bytes for revision hashing.
+    fn wrapScalar(a: Allocator, req: types.SearchRequest, raw: []const u8) ![]u8 {
+        _ = req;
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(a));
+        defer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => std.json.Value{ .string = raw },
+        };
+        return std.json.Stringify.valueAlloc(a, .{ .@"$" = value }, .{});
+    }
+
+    fn isObject(a: Allocator, raw: []const u8) !bool {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r\n"), "{")) return false;
+        ant_json.objectFields(@import("antfly_platform").allocator.reclaimingScratch(a), raw, &.{}, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        return true;
+    }
+
+    fn projectNamed(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, id: []const u8, raw: []const u8) ![]u8 {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r\n"), "{")) return wrapScalar(a, req, raw);
+        // The projector validates the object during its normal scan. Only
+        // check again on error to distinguish malformed text from a failure
+        // resolving a requested field on a valid object.
+        return project(ctx, a, req, id, raw) catch |err| {
+            if (err == error.OutOfMemory or try isObject(a, raw)) return err;
+            return wrapScalar(a, req, raw);
+        };
+    }
+
     fn project(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, id: []const u8, raw: []const u8) ![]u8 {
         const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
         // Plain fields use only raw. A special projection may open
@@ -59332,19 +59498,6 @@ fn isVisibleNonChunkSearchHitCallback(
 ) anyerror!bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     return !(try isExpiredDocumentKey(self, alloc, hit.id));
-}
-
-fn reshapeChunkBackedResult(self: *DB, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult) !types.SearchResult {
-    return try db_query_result_shape.reshapeChunkBackedResult(alloc, req, raw, .{
-        .ctx = self,
-        .resolve_parent_id = resolveChunkParentIdCallback,
-        .load_parent_stored = loadParentStoredForSearchCallback,
-        .load_parent_stored_many = loadParentStoredForSearchManyCallback,
-        .load_stored = loadStoredForHitCallback,
-        .load_many_stored = loadStoredSearchDocumentManyCallback,
-        .load_projected_stored = DB.loadProjectedSearchDocumentCallback,
-        .load_many_projected_stored = DB.loadProjectedSearchDocumentManyCallback,
-    });
 }
 
 const hierarchy_navigation_position_version = hierarchy_navigation.position_version;
