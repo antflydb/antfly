@@ -6472,6 +6472,35 @@ pub const SparseIndex = struct {
         try deferred.put(alloc, copy, {});
     }
 
+    /// An authored sparse payload and the forward record after its local
+    /// ordinal share the same count, indices and IEEE-754 words. Preserve
+    /// caller order and repeated terms. Never scan a legacy docmap to prove
+    /// absence during bounded completion.
+    pub fn matchesProjection(self: *SparseIndex, alloc: Allocator, doc_id: []const u8, expected: ?[]const u8) !bool {
+        var txn = try self.beginReadTxn();
+        defer txn.abort();
+        var scratch: [256]u8 = undefined;
+        const lookup = try fwdKeyWithScratch(alloc, &scratch, doc_id);
+        defer if (lookup.ptr != &scratch) alloc.free(lookup);
+        const raw = txnGet(&txn, self.dbi, lookup) catch |err| switch (err) {
+            error.NotFound => (try locatedForwardBytes(alloc, &txn, doc_id)) orelse {
+                if (expected != null) return false;
+                if (try completeLocatorMap(&txn)) return true;
+                // A fresh index can have no segments and no locator marker.
+                var cursor = try txn.openCursor();
+                defer cursor.close();
+                const first = (try cursor.seekAtOrAfter(taggedPrefix(key_docmap_segment))) orelse return true;
+                return !std.mem.startsWith(u8, first.key, taggedPrefix(key_docmap_segment));
+            },
+            else => return err,
+        };
+        const ordinal = try decodeFwdDocNum(raw);
+        // Compare the borrowed bytes before the tombstone lookup.
+        const matches = if (expected) |payload| std.mem.eql(u8, raw[8..], payload) else false;
+        if (try self.docNumDeletedChecked(&txn, ordinal)) return expected == null;
+        return matches;
+    }
+
     pub fn projectionHasCompleteLocatorMap(txn: anytype) !bool {
         return completeLocatorMap(txn);
     }
@@ -7805,6 +7834,39 @@ fn expectIncarnationSearch(index: *SparseIndex, term: u32, expected: []const str
         } else return error.TestUnexpectedResult;
         try std.testing.expectApproxEqAbs(item.score, score, @as(f32, 0.05));
     }
+}
+
+test "sparse incarnation projection matches exact live terms and weights in direct and segmented rows" {
+    const a = std.testing.allocator;
+    var pb: [256]u8 = undefined;
+    const path = tmpPath(&pb, "proof-forward");
+    defer cleanupTmp(path);
+    var index = try SparseIndex.open(a, path, .{ .backend = .lsm });
+    defer index.close();
+    const terms: SparseVector = .{ .indices = &.{ 3, 7 }, .values = &.{ 1.5, 2 } };
+    const expected = try encodeFwdEntry(a, 0, terms.indices, terms.values);
+    defer a.free(expected);
+    const changed_weight = try encodeFwdEntry(a, 0, terms.indices, &.{ 1.5, 3 });
+    defer a.free(changed_weight);
+    const changed_term = try encodeFwdEntry(a, 0, &.{ 3, 8 }, terms.values);
+    defer a.free(changed_term);
+    try std.testing.expect(try index.matchesProjection(a, "a", null));
+    try std.testing.expect(!try index.matchesProjection(a, "a", expected[8..]));
+    try index.batchWithOptions(&.{
+        .{ .doc_id = "a", .doc_num = 1, .vec = terms },
+    }, &.{}, .{ .backend_batch_options = .{ .mode = .bulk_ingest }, .prefer_bulk_build = true, .assume_new_doc_ids = true });
+    try index.batch(&.{.{ .doc_id = "b", .doc_num = 2, .vec = terms }}, &.{});
+    for ([_][]const u8{ "a", "b" }) |doc| {
+        try std.testing.expect(try index.matchesProjection(a, doc, expected[8..]));
+        try std.testing.expect(!try index.matchesProjection(a, doc, changed_weight[8..]));
+        try std.testing.expect(!try index.matchesProjection(a, doc, changed_term[8..]));
+        try std.testing.expect(!try index.matchesProjection(a, doc, null));
+    }
+    try index.batch(&.{.{ .doc_id = "a", .doc_num = 1, .vec = .{ .indices = terms.indices, .values = &.{ 1.5, 3 } } }}, &.{"b"});
+    try std.testing.expect(!try index.matchesProjection(a, "a", expected[8..]));
+    try std.testing.expect(try index.matchesProjection(a, "a", changed_weight[8..]));
+    try std.testing.expect(try index.matchesProjection(a, "b", null));
+    try std.testing.expect(!try index.matchesProjection(a, "b", expected[8..]));
 }
 
 test "sparse incarnation pinned search retains postings and ordinal bounds across update and delete" {

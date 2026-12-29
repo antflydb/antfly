@@ -135,6 +135,7 @@ fn catalogStamp(txn: anytype) !?[40]u8 {
 }
 
 pub const Limits = struct {
+    sparse_manager: ?*@import("catalog/index_manager.zig").IndexManager = null,
     group_producers: bool = false,
     resume_ordered: bool = false,
     trace_blocked: bool = false,
@@ -167,6 +168,7 @@ fn fingerprint(state: State) !publication.Digest {
 /// Other requirement classes must acquire their own verifier before this can
 /// drain a production document's complete plan.
 pub const StreamVerifier = struct {
+    sparse_manager: ?*@import("catalog/index_manager.zig").IndexManager = null,
     plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot,
     group_producers: bool = false,
     blocked_unit: ?*const @import("artifact_completion_plan.zig").Node = null,
@@ -175,7 +177,7 @@ pub const StreamVerifier = struct {
         root: u128,
         requirement: publication.Digest,
         observation: Observation,
-        value: union(enum) { prepared: @import("prepared_producer_acceptance.zig").Closure, skipped: Skipped, native: @import("artifact_native_stream.zig").Closure, document: streams.DocumentClosure, extraction: streams.ExtractionClosure, chunks: streams.Closure, units: @import("artifact_unit_progress.zig").Closure, projection: @import("artifact_projection_certificate.zig").Closure, graph: @import("artifact_graph_completion.zig").Closure },
+        value: union(enum) { prepared: @import("prepared_producer_acceptance.zig").Closure, skipped: Skipped, native: @import("artifact_native_stream.zig").Closure, document: streams.DocumentClosure, extraction: streams.ExtractionClosure, chunks: streams.Closure, units: @import("artifact_unit_progress.zig").Closure, projection: @import("artifact_projection_certificate.zig").Closure, sparse: @import("artifact_projection_certificate.zig").SparseClosure, graph: @import("artifact_graph_completion.zig").Closure },
         pub fn deinit(self: *@This()) void {
             switch (self.value) {
                 inline else => |*value| value.deinit(),
@@ -270,6 +272,14 @@ pub const StreamVerifier = struct {
                 else => return err,
             };
             return .{ .root = root, .requirement = current.id, .observation = closure.observation, .value = .{ .units = closure } };
+        }
+        if (node.kind == .index_projection and node.index_kind == .sparse_vector) {
+            const manager = self.sparse_manager orelse return null;
+            const closure = @import("artifact_projection_certificate.zig").prepareSparse(alloc, txn, root, document, node, manager) catch |err| switch (err) {
+                error.ArtifactPublicationPending, error.EnrichmentSourceChanged => return null,
+                else => return err,
+            };
+            return .{ .root = root, .requirement = node.id, .observation = closure.observation, .value = .{ .sparse = closure } };
         }
         if (node.kind == .index_projection and node.index_kind == .graph) {
             const closure = @import("artifact_graph_completion.zig").prepare(alloc, txn, root, document, node, self.plan) catch |err| switch (err) {
@@ -502,7 +512,7 @@ pub fn discover(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []
     const catalogs = try @import("artifact_inventory.zig").catalogs(txn);
     if (!snapshot.matchesArtifactInventory(catalogs) or !std.mem.eql(u8, &catalogs.digest(), &active.catalog_digest)) return error.ArtifactCatalogDrift;
     const plan = if (snapshot.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-    var verifier: StreamVerifier = .{ .plan = snapshot, .group_producers = limits.group_producers };
+    var verifier: StreamVerifier = .{ .plan = snapshot, .sparse_manager = limits.sparse_manager, .group_producers = limits.group_producers };
     return prepare(alloc, txn, root, plan, document, &verifier, limits);
 }
 
@@ -582,7 +592,7 @@ fn discoverNextControlOrBlocked(alloc: std.mem.Allocator, txn: anytype, root: u1
             return discoverNextControlOrBlocked(alloc, txn, root, document, snapshot, producer_limits, blocked_unit);
         }
     }
-    var verifier: StreamVerifier = .{ .plan = snapshot, .group_producers = limits.group_producers };
+    var verifier: StreamVerifier = .{ .plan = snapshot, .sparse_manager = limits.sparse_manager, .group_producers = limits.group_producers };
     if (try prepare(alloc, txn, root, plan, document, &verifier, limits)) |value| return .{ .completion = value };
     const blocked = verifier.blocked_unit orelse return null;
     blocked_unit.* = blocked;
@@ -670,6 +680,7 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
             if (visits != 0 and (visits >= limits.visits or bytes +| cost > limits.bytes)) break;
             visits += 1;
             bytes +|= cost;
+            // Sparse rows are checked in StreamVerifier against each document.
             if (node.kind != .index_projection or (node.index_kind != .full_text and node.index_kind != .dense_vector)) continue;
             const cached = certificates.load(&read, &certificates.key(node.name)) catch |err| switch (err) {
                 error.ArtifactCatalogCorrupt => null,
@@ -733,12 +744,16 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
 }
 
 pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, command: publication.Command, snapshot: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot) !Prepared(StreamVerifier.Witness) {
+    return prepareCommandForOwner(alloc, txn, root, command, snapshot, null);
+}
+
+pub fn prepareCommandForOwner(alloc: std.mem.Allocator, txn: anytype, root: u128, command: publication.Command, snapshot: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot, sparse_manager: ?*@import("catalog/index_manager.zig").IndexManager) !Prepared(StreamVerifier.Witness) {
     try command.validate(alloc);
     if (command.mode != .complete_streams) return error.InvalidBatchRequest;
     const active = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     if (active.epoch != command.authority_epoch or !std.mem.eql(u8, &active.namespace, &command.namespace) or !std.mem.eql(u8, &active.catalog_digest, &command.catalog_digest)) return error.ArtifactCatalogDrift;
     const claim = command.completion.?;
-    var prepared = (try discover(alloc, txn, root, claim.document_key, snapshot, .{ .group_producers = claim.group_producers, .visits = claim.visits, .bytes = claim.bytes, .time_budget_ns = null })) orelse return error.ArtifactPublicationPending;
+    var prepared = (try discover(alloc, txn, root, claim.document_key, snapshot, .{ .sparse_manager = sparse_manager, .group_producers = claim.group_producers, .visits = claim.visits, .bytes = claim.bytes, .time_budget_ns = null })) orelse return error.ArtifactPublicationPending;
     errdefer prepared.deinit();
     const actual = (try prepared.command()).completion.?;
     if (!std.mem.eql(u8, &actual.before, &claim.before)) return error.EnrichmentSourceChanged;
@@ -1014,6 +1029,105 @@ fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: e
     var read = try target.core.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqual(target.root_incarnation, ((try certificates.load(&read, &certificates.key(index_name))) orelse return error.TestMissingProjectionCertificate).root);
+    try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
+}
+
+test "ordered artifact inventory sparse projection checks every receiver row and revalidates under the writer" {
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    const certificates = @import("artifact_projection_certificate.zig");
+    const native = @import("artifact_native_stream.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/sparse-completion", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.setSchemaJson(alloc, "{}");
+    try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"terms\",\"external\":true}", .coverage_generation = 7 });
+    var catalog = try db.artifactInventoryCommand(alloc);
+    defer catalog.catalogs.deinit(alloc);
+    catalog.binding.effect_protocol = 15;
+    try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+    var activate: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activate.publication_digest = activate.digest();
+    try adapter.applyOrdered(&db, .{ .artifact_publication = activate }, .{ .term = 1, .index = 2 });
+    try adapter.applyOrdered(&db, .{ .writes = &.{
+        .{ .key = "doc", .value = "{\"body\":\"first\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,2]}}}" },
+        .{ .key = "plain", .value = "{\"body\":\"other\"}" },
+    }, .sync_level = .write, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+    try db.runUntilIdle();
+    const root = db.root_incarnation;
+    const manager = db.core.index_manager;
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const node = for (pin.plan().completion_plan.?.nodes) |*candidate| {
+        if (candidate.kind == .index_projection and candidate.index_kind == .sparse_vector) break candidate;
+    } else return error.TestExpectedProjectionRequirement;
+    var initial = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        var missing = try certificates.prepareSparse(alloc, &read, root, "plain", node, manager);
+        defer missing.deinit();
+        try missing.requireCurrent(&read, root);
+        const entry = manager.sparseIndex("terms").?;
+        {
+            try std.testing.expect(entry.apply_mutex.tryLock());
+            defer entry.apply_mutex.unlock();
+            try std.testing.expectError(error.ArtifactPublicationPending, certificates.prepareSparse(alloc, &read, root, "doc", node, manager));
+        }
+        break :blk try certificates.prepareSparse(alloc, &read, root, "doc", node, manager);
+    };
+    defer initial.deinit();
+    {
+        // An imported authored flag and a current physical row cannot
+        // substitute for receiver-owned evidence under the final writer.
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        const accepted = (try @import("artifact_authored_acceptance.zig").readCurrent(&write, root, "doc", initial.artifact_key)).?;
+        try write.delete(&accepted.reference);
+        try std.testing.expectError(error.EnrichmentSourceChanged, initial.requireCurrent(&write, root));
+    }
+    {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        try projection_epoch.revoke(&write);
+        try std.testing.expectError(error.EnrichmentSourceChanged, initial.requireCurrent(&write, root));
+    }
+    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"replacement\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,3]}}}" }}, .sync_level = .write, .timestamp_ns = 110 }, .{ .term = 1, .index = 4 });
+    try db.runUntilIdle();
+    var replacement = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.EnrichmentSourceChanged, initial.requireCurrent(&read, root));
+        break :blk try certificates.prepareSparse(alloc, &read, root, "doc", node, manager);
+    };
+    defer replacement.deinit();
+    try adapter.applyOrdered(&db, .{ .deletes = &.{"doc"}, .sync_level = .write, .timestamp_ns = 120 }, .{ .term = 1, .index = 5 });
+    try db.runUntilIdle();
+    for ([_][]const u8{ "doc", "plain" }, 6..) |document, position| {
+        for (0..16) |_| {
+            if (try native.advance(alloc, db.core.store, root, document, pin.plan()) == .closed) break;
+        } else return error.TestExpectedNativeClosure;
+        var proposal = blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.EnrichmentSourceChanged, replacement.requireCurrent(&read, root));
+            break :blk (try discover(alloc, &read, root, document, pin.plan(), .{ .sparse_manager = manager, .time_budget_ns = null })) orelse return error.TestMissingProjectionCompletion;
+        };
+        defer proposal.deinit();
+        try std.testing.expect(proposal.atEnd());
+        const command = try proposal.command();
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.ArtifactPublicationPending, prepareCommand(alloc, &read, root, command, pin.plan()));
+        }
+        try adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = position });
+    }
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
     try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
 }
 

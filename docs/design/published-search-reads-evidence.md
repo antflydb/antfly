@@ -7,6 +7,28 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m59 to 2127m61
+
+- `94c0802a22` passed encrypted direct-vector cold rejoin, mixed
+  Raft, progressive refusal on QuePaxa and atomic QuePaxa rejoin.
+  Both generated-page refusal tests stalled before exposing the
+  injected failure. The donor could have one native artifact left
+  without an accepted receipt. Sparse projection closure and restart
+  during guarded adoption also timed out. The two scoped sort cases
+  encountered an unprovisioned second voter. Masked sort aggregates
+  returned 422. These are distinct failures.
+- `c30168a50f` passed the two partitioned split cases, both forwarding
+  cases, 28 metadata admission tests, 264 storage tests and 163 ranked
+  tests. Three of four lifecycle cases passed. After losing an install
+  receipt, both leaders moved, a fresh coordinator recovered the same
+  decision and the donor retired. The non-host case still hit the
+  managed maintenance deadline following a private transition error.
+- `a8f342da4a` shares observation and transition error classification,
+  checks masked totals and page-local aggregates on the pinned
+  population and provisions the scoped grant on both processes.
+  Debug builds distinguish preparation, committed postimages and
+  certificate retirement without emitting keys or vectors.
+
 ## Main run 2127m57
 
 On `3c42f63662`, all four targeted recovery cases passed, including

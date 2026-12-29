@@ -12075,6 +12075,38 @@ pub const IndexManager = struct {
         return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .seal = seal, .checkpoint = checkpoint };
     }
 
+    /// Match a single external, document-owned sparse projection. Neither
+    /// a matching count nor a replay watermark authenticates a forward row.
+    /// All physical leases end before the caller enters the primary writer.
+    pub fn tryVerifySparseProjection(
+        self: *IndexManager,
+        alloc: Allocator,
+        root: u128,
+        name: []const u8,
+        generation: u64,
+        config_hash: u64,
+        document: []const u8,
+        payload: ?[]const u8,
+    ) !bool {
+        if (root == 0 or root != self.artifact_projection_root or !self.catalog_mutex.tryLockShared()) return false;
+        defer self.catalog_mutex.unlockShared();
+        const entry = self.sparseIndex(name) orelse return false;
+        if (!entry.external or entry.chunk_name != null or entry.embedding_names.len != 0 or
+            !std.mem.eql(u8, entry.embedding_name orelse entry.config.name, name) or !self.keyInRange(document) or
+            coverageGenerationForConfig(entry.config) != generation or types.indexConfigHash(entry.config) != config_hash) return false;
+        if (self.repair_unavailable_indexes.get(name)) |slot| if (slot.retained()) return false;
+        if (!self.managed_admission_mutex.tryLock()) return false;
+        const pending = self.managed_admission_indexes.contains(name);
+        self.managed_admission_mutex.unlock();
+        if (pending or !entry.apply_mutex.tryLock()) return false;
+        defer entry.apply_mutex.unlock();
+        if (entry.inline_writer.pending != 0 or self.index_publication_reopen_required.load(.acquire)) return false;
+        var rebuild = try self.rebuildState(.sparse_vector, entry.rebuild_root_path, entry.config).loadWithIo(alloc, self.checkpointIo());
+        defer rebuild.deinit(alloc);
+        if (rebuild != .absent) return false;
+        return entry.index.matchesProjection(alloc, document, payload);
+    }
+
     pub const DenseProjectionGuard = struct {
         alloc: Allocator,
         apply_guard: ManagedIndexApplyGuard,

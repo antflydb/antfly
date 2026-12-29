@@ -697,6 +697,7 @@ def test_distributed_sorted_first_page_uses_typed_statement_window(
             {
                 **predicate,
                 "order_by": [{"field": field}],
+                "profile": True,
                 "limit": 2,
                 "fields": [],
                 "aggregations": {

@@ -9196,6 +9196,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "LEANN statement reader ",
             "protected rebuild state binds ",
             "ordered artifact inventory completion checkpoint ",
+            "ordered artifact inventory sparse projection checks ",
             "statement reader ordered context work ",
             "stamped context effects ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",

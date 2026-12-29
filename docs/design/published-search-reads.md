@@ -46,12 +46,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m57](published-search-reads-evidence.md#main-run-2127m57)
-includes upstream through `a41203f0dc`. Four recovery cases, direct
-vector cold restart and Raft generated-page rollback passed. Two split
-cases failed. Require fresh coordinator recovery after losing both
-leaders, complete encrypted inventory after cold rejoin, and a successful
-retry after editing a rejected donor on the same candidate.
+[Main runs 2127m59–61](published-search-reads-evidence.md#main-runs-2127m59-to-2127m61)
+include upstream through `a41203f0dc`. Both partitioned splits and lost
+installation acknowledgment across coordinator and leader replacement
+passed on `c30168a50f`. The non-host forwarding case exceeded the
+maintenance bound. Direct and mixed-vector rejoin passed separately.
+Resolve the stalled producer census, sparse retirement and sorted page
+results, then repeat together on one build.
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.

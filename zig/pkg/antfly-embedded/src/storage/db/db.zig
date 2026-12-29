@@ -42991,7 +42991,7 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
             if (command.mode == .complete_streams) {
-                if (preparation_error == null) prepared_completion = completion.prepareCommand(census_alloc, &read, self.root_incarnation, command, plan.plan()) catch |err| blk: {
+                if (preparation_error == null) prepared_completion = completion.prepareCommandForOwner(census_alloc, &read, self.root_incarnation, command, plan.plan(), self.core.index_manager) catch |err| blk: {
                     if (err == error.OutOfMemory) if (census_budget) |*budget| if (budget.denied()) return error.ResourceBudgetExceeded;
                     preparation_error = err;
                     break :blk null;
@@ -51041,7 +51041,7 @@ pub const DB = struct {
             defer read.abort();
             const owner = (try @import("../source_authority.zig").publicationOwner(&read)) orelse return error.ArtifactCatalogDrift;
             if (owner.mode != .ordered) return;
-            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{ .resume_ordered = can_resume_locally, .trace_blocked = benchMetricsEnabled() })) orelse return;
+            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{ .sparse_manager = self.core.index_manager, .resume_ordered = can_resume_locally, .trace_blocked = benchMetricsEnabled() })) orelse return;
             switch (action.?) {
                 .control => |*prepared| {
                     const command = try prepared.command();
