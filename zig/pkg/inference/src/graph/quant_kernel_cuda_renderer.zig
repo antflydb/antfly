@@ -26,7 +26,7 @@ const kernel_reduction = @import("../ops/kernel_reduction.zig");
 const kernel_math = @import("antfly_tile").native_math;
 const quant_recipe = @import("quant_recipe.zig");
 const quant_matmul = @import("quant_matmul.zig");
-const quant_kernel_op = @import("quant_kernel_op.zig");
+const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const q4_0_projection_rows = @import("antfly_tile").q4_0_projection_rows;
 
 pub const EpilogueKind = quant_kernel_op.Epilogue;
@@ -789,42 +789,7 @@ pub const generated_flash_prefill_page_size_tokens: u16 = 16;
 pub const generated_flash_prefill_threads: u16 = 256;
 pub const generated_flash_prefill_format_f16: u32 = 2;
 
-pub const FlashPrefillQueryLengthPolicy = enum {
-    /// Qualified production buckets: q512 at prefixes 0/512/1024/1536 and the
-    /// final q3 tail at prefix 2048. q1 always remains on the decode route.
-    gemma4_q512_or_q3_v1,
-    /// Two-KV-head paged F16 chunks through 128K; q1 stays on decode.
-    paged_f16_q2_to_8192_128k_v2,
-    /// Sixteen-query-head paged F16 chunks through 256K on SM12.
-    paged_f16_q2_to_2048_256k,
-
-    pub fn maxQueryRows(self: FlashPrefillQueryLengthPolicy) usize {
-        return switch (self) {
-            .paged_f16_q2_to_2048_256k => 2048,
-            .paged_f16_q2_to_8192_128k_v2 => 8192,
-            .gemma4_q512_or_q3_v1 => 512,
-        };
-    }
-
-    pub fn maxContextTokens(self: FlashPrefillQueryLengthPolicy) usize {
-        return switch (self) {
-            .paged_f16_q2_to_2048_256k => 262144,
-            .paged_f16_q2_to_8192_128k_v2 => 131072,
-            .gemma4_q512_or_q3_v1 => 4096,
-        };
-    }
-
-    pub fn accepts(self: FlashPrefillQueryLengthPolicy, q_len: usize, query_position_offset: usize) bool {
-        return switch (self) {
-            .paged_f16_q2_to_2048_256k, .paged_f16_q2_to_8192_128k_v2 => q_len >= 2 and q_len <= self.maxQueryRows() and
-                query_position_offset <= self.maxContextTokens() - q_len,
-            .gemma4_q512_or_q3_v1 => (q_len == 512 and
-                (query_position_offset == 0 or query_position_offset == 512 or
-                    query_position_offset == 1024 or query_position_offset == 1536)) or
-                (q_len == 3 and query_position_offset == 2048),
-        };
-    }
-};
+pub const FlashPrefillQueryLengthPolicy = @import("antfly_tile").quant_kernel_schedule.FlashPrefillQueryLengthPolicy;
 
 pub fn generatedFlashPrefillDynamicSharedBytes(head_dim: u16) ?u32 {
     if (head_dim != 256 and head_dim != 512) return null;

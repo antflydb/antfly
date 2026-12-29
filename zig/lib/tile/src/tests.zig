@@ -332,6 +332,9 @@ test {
     _ = @import("quant_wgsl.zig");
     _ = @import("source_boundary.zig");
     _ = @import("metal_param_abi.zig");
+    _ = @import("quant_dispatch.zig");
+    _ = @import("quant_kernel_op.zig");
+    _ = @import("quant_kernel_schedule.zig");
     _ = @import("training_attention_replay.zig");
     _ = @import("metal_attention_phases.zig");
     _ = @import("native_math.zig");

@@ -19,7 +19,7 @@
 const std = @import("std");
 const compiler = @import("quant_kernel_compiler.zig");
 const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
-const op = @import("quant_kernel_op.zig");
+const op = @import("antfly_tile").quant_kernel_op;
 
 pub const cuda_sm89_target = compiler.cuda_sm89_promotion_target;
 

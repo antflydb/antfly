@@ -17,7 +17,7 @@
 //! backend renderers. ABI and schedule details belong to tagged render plans.
 
 const std = @import("std");
-const quant_matmul = @import("quant_matmul.zig");
+const quant_matmul = @import("quant_dispatch.zig");
 
 pub const OpKind = enum(u8) {
     small_batch_matmul,

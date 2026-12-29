@@ -29,7 +29,7 @@
 
 const std = @import("std");
 const compiler = @import("quant_kernel_compiler.zig");
-const quant_kernel_op = @import("quant_kernel_op.zig");
+const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const quant_matmul = @import("quant_matmul.zig");
 const attention_phases = @import("antfly_tile").metal_attention_phases;
 const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
