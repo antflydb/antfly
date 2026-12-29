@@ -1842,20 +1842,47 @@ fn filterParentFields(
     }
 }
 
+pub fn hasStoredSearchPatternFilters(req: *const types.SearchRequest) bool {
+    return req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.filter_doc_ids_positive or
+        req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.resolved_doc_filter != null;
+}
+
 pub fn applyStoredSearchPatternFilters(
     output_alloc: Allocator,
     req: types.SearchRequest,
     result: types.SearchResult,
     executor: StoredPatternFilterExecutor,
 ) !types.SearchResult {
+    if (!hasStoredSearchPatternFilters(&req)) return result;
     const alloc = @import("antfly_platform").allocator.reclaimingScratch(output_alloc);
+    const keep_hits = try alloc.alloc(bool, result.hits.len);
+    defer alloc.free(keep_hits);
+    @memset(keep_hits, true);
+    try filterStoredSearchPatternMask(alloc, req, result.hits, keep_hits, executor);
+    const kept_len = std.mem.count(bool, keep_hits, &.{true});
+    var owned = result;
+    try retainSearchHits(&owned, keep_hits, kept_len);
+    rewriteLocalTotal(&owned, result, result.hits.len, kept_len);
+    return owned;
+}
+
+/// Narrow a caller-owned visibility mask without taking ownership of
+/// any hit. Missing or expired rows must never trigger a payload read.
+pub fn filterStoredSearchPatternMask(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    hits: []const types.SearchHit,
+    keep_hits: []bool,
+    executor: StoredPatternFilterExecutor,
+) !void {
+    std.debug.assert(hits.len == keep_hits.len);
     const has_positive_doc_ids = req.filter_doc_ids_positive or req.filter_doc_ids.len > 0;
     const has_native_doc_ids = has_positive_doc_ids or req.exclude_doc_ids.len > 0;
     const resolved_filter = resolvedDocFilterFromRequest(req);
-    if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and !has_native_doc_ids and resolved_filter == null) return result;
 
-    const member_mode = req.return_mode == .member or req.return_mode == .chunk;
-    const parent_aware = member_mode and executor.resolve_parent_id != null and executor.load_parent_stored != null;
+    // The executor describes the input candidates. A grouped response
+    // still contains raw members until the grouping pass selects its page.
+    const parent_aware = executor.resolve_parent_id != null and executor.load_parent_stored != null;
 
     var parents: PatternParentMemo = .{};
     defer parents.deinit(alloc);
@@ -1873,13 +1900,10 @@ pub fn applyStoredSearchPatternFilters(
         exclude_keys = try patternKeyMembershipAlloc(alloc, &filter.legacy_exclude, control);
     }
 
-    const keep_hits = try alloc.alloc(bool, result.hits.len);
-    defer alloc.free(keep_hits);
-    @memset(keep_hits, true);
     if (has_native_doc_ids or resolved_filter != null) {
         // Keep hits in their original slots until all gates succeed. A
         // single mask also lets ordinal recovery skip every rejected hit.
-        var candidate_len = result.hits.len;
+        var candidate_len = std.mem.count(bool, keep_hits, &.{true});
         if ((has_positive_doc_ids and req.filter_doc_ids.len == 0) or
             (if (resolved_filter) |filter| filter.exclude == .all or (filter.include == .none and include_keys.count() == 0) else false))
         {
@@ -1924,12 +1948,12 @@ pub fn applyStoredSearchPatternFilters(
                 var resolved = if (cheap and !key_only)
                     ResolvedPatternDocIds{ .ordinals = operand }
                 else
-                    try resolvePatternDocIdsAlloc(alloc, operand, gate.legacy, result.hits, keep_hits, req.identity_read_generation, executor, if (gate.shared and parent_aware) &parents else null, &ordinals, control);
+                    try resolvePatternDocIdsAlloc(alloc, operand, gate.legacy, hits, keep_hits, req.identity_read_generation, executor, if (gate.shared and parent_aware) &parents else null, &ordinals, control);
                 defer resolved.deinit(alloc);
                 for (keep_hits, 0..) |*live, index| {
                     if (index % member_batch_size == 0) try control.check();
                     if (!live.*) continue;
-                    const hit = &result.hits[index];
+                    const hit = &hits[index];
                     // Legacy exclusions settle membership even when the hit
                     // has no ordinal and the gate also has an ordinal arm.
                     if (cheap and gate.exclude and gate.legacy.count() != 0 and hit.doc_ordinal == null) {
@@ -1961,16 +1985,16 @@ pub fn applyStoredSearchPatternFilters(
     defer local_value_work.deinit(alloc);
     const value_work = req.value_search_work orelse &local_value_work;
     if (patterns.logical and std.mem.indexOfScalar(bool, keep_hits, true) != null) {
-        try patterns.bind(value_work, req.value_search_execution, storedValueVerificationInput(req, result.hits, keep_hits));
+        try patterns.bind(value_work, req.value_search_execution, storedValueVerificationInput(req, hits, keep_hits));
     }
     if (patterns.needs_stored and parent_aware) {
-        try filterParentFields(alloc, req, executor, &parents, &patterns, value_work, result.hits, keep_hits, control);
+        try filterParentFields(alloc, req, executor, &parents, &patterns, value_work, hits, keep_hits, control);
     } else if (patterns.positive != null or patterns.negative != null) {
         // The bulk loader chooses one read view for all missing documents.
         var missing: std.ArrayListUnmanaged([]const u8) = .empty;
         defer missing.deinit(alloc);
         if (patterns.needs_stored and executor.load_many_stored != null) {
-            for (result.hits, keep_hits, 0..) |hit, live, i| {
+            for (hits, keep_hits, 0..) |hit, live, i| {
                 if (i % member_batch_size == 0) try control.check();
                 if (live and hit.stored_data == null) try missing.append(alloc, hit.id);
             }
@@ -1984,7 +2008,7 @@ pub fn applyStoredSearchPatternFilters(
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         var cursor: usize = 0;
-        for (result.hits, keep_hits, 0..) |hit, *live, i| {
+        for (hits, keep_hits, 0..) |hit, *live, i| {
             if (i % member_batch_size == 0) try control.check();
             if (!live.*) continue;
             // ID-only clauses on a member still address the source (#957).
@@ -2002,11 +2026,6 @@ pub fn applyStoredSearchPatternFilters(
     }
     // No candidate changes ownership until every load and match succeeds.
     try control.check();
-    const kept_len = std.mem.count(bool, keep_hits, &.{true});
-    var owned = result;
-    try retainSearchHits(&owned, keep_hits, kept_len);
-    rewriteLocalTotal(&owned, result, result.hits.len, kept_len);
-    return owned;
 }
 
 fn freeOptionalOwnedBytes(alloc: Allocator, values: []?[]u8) void {
@@ -2022,6 +2041,35 @@ fn stripCountOnlySearchHits(result: types.SearchResult) types.SearchResult {
     if (owned.hits.len > 0) owned.alloc.free(owned.hits);
     owned.hits = &.{};
     return owned;
+}
+
+fn candidateFilters(processor: SearchResultPostprocessor, chunk_backed: bool) StoredPatternFilterExecutor {
+    return .{
+        .ctx = processor.ctx,
+        .worker_stop = processor.worker_stop,
+        .load_stored = processor.load_stored,
+        .load_many_stored = processor.load_many_stored,
+        .resolve_doc_set_doc_ids = processor.resolve_doc_set_doc_ids,
+        .resolve_doc_ids_to_doc_set = processor.resolve_doc_ids_to_doc_set,
+        .resolve_parent_id = if (chunk_backed) processor.resolve_parent_id else null,
+        .load_parent_stored = if (chunk_backed) processor.load_parent_stored else null,
+        .load_parent_stored_many = if (chunk_backed) processor.load_many_parent_stored else null,
+    };
+}
+
+fn candidateShaper(processor: SearchResultPostprocessor) ChunkParentResultShaper {
+    return .{
+        .ctx = processor.ctx,
+        .resolve_parent_id = processor.resolve_parent_id,
+        .worker_stop = processor.worker_stop,
+        .load_parent_stored = processor.load_parent_stored,
+        .load_parent_stored_many = processor.load_many_parent_stored,
+        .load_stored = processor.load_stored,
+        .load_many_stored = processor.load_many_stored,
+        .artifact_derivation_digest = processor.artifact_derivation_digest,
+        .load_projected_stored = processor.load_projected_stored,
+        .load_many_projected_stored = processor.load_many_projected_stored,
+    };
 }
 
 pub fn postprocessTextSearchResult(
@@ -2046,17 +2094,7 @@ pub fn postprocessTextSearchResult(
     });
     var owns_filtered = true;
     errdefer if (owns_filtered) filtered.deinit();
-    filtered = try applyStoredSearchPatternFilters(alloc, req, filtered, .{
-        .ctx = processor.ctx,
-        .worker_stop = processor.worker_stop,
-        .load_stored = processor.load_stored,
-        .load_many_stored = processor.load_many_stored,
-        .resolve_doc_set_doc_ids = processor.resolve_doc_set_doc_ids,
-        .resolve_doc_ids_to_doc_set = processor.resolve_doc_ids_to_doc_set,
-        .resolve_parent_id = if (chunk_backed) processor.resolve_parent_id else null,
-        .load_parent_stored = if (chunk_backed) processor.load_parent_stored else null,
-        .load_parent_stored_many = if (chunk_backed) processor.load_many_parent_stored else null,
-    });
+    filtered = try applyStoredSearchPatternFilters(alloc, req, filtered, candidateFilters(processor, chunk_backed));
     try (@import("../../../search/query.zig").ExecutionControl{ .worker_stop = processor.worker_stop }).check();
     if (chunk_backed) {
         // Siblings can share an ordinal, and a literal primary key can
@@ -2074,18 +2112,7 @@ pub fn postprocessTextSearchResult(
             if (req.return_mode == .member or req.return_mode == .chunk) return stripCountOnlySearchHits(filtered);
             shape_req.limit = 0;
         }
-        return reshapeChunkBackedResult(alloc, shape_req, filtered, .{
-            .ctx = processor.ctx,
-            .resolve_parent_id = processor.resolve_parent_id,
-            .worker_stop = processor.worker_stop,
-            .load_parent_stored = processor.load_parent_stored,
-            .load_parent_stored_many = processor.load_many_parent_stored,
-            .load_stored = processor.load_stored,
-            .load_many_stored = processor.load_many_stored,
-            .artifact_derivation_digest = processor.artifact_derivation_digest,
-            .load_projected_stored = processor.load_projected_stored,
-            .load_many_projected_stored = processor.load_many_projected_stored,
-        });
+        return reshapeChunkBackedResult(alloc, shape_req, filtered, candidateShaper(processor));
     }
     if (req.count_only) return stripCountOnlySearchHits(filtered);
     return filtered;
@@ -2119,32 +2146,12 @@ pub fn postprocessVectorSearchResult(
     } else {
         try dedupeSearchHitsById(alloc, &filtered);
     }
+    filtered = try applyStoredSearchPatternFilters(alloc, req, filtered, candidateFilters(processor, chunk_backed));
     if (chunk_backed) {
         owns_filtered = false;
-        filtered = try reshapeChunkBackedResult(alloc, req, filtered, .{
-            .ctx = processor.ctx,
-            .resolve_parent_id = processor.resolve_parent_id,
-            .worker_stop = processor.worker_stop,
-            .load_parent_stored = processor.load_parent_stored,
-            .load_parent_stored_many = processor.load_many_parent_stored,
-            .load_stored = processor.load_stored,
-            .load_many_stored = processor.load_many_stored,
-            .artifact_derivation_digest = processor.artifact_derivation_digest,
-            .load_projected_stored = processor.load_projected_stored,
-            .load_many_projected_stored = processor.load_many_projected_stored,
-        });
-        owns_filtered = true;
+        return reshapeChunkBackedResult(alloc, req, filtered, candidateShaper(processor));
     }
-    return try applyStoredSearchPatternFilters(alloc, req, filtered, .{
-        .ctx = processor.ctx,
-        .load_stored = processor.load_stored,
-        .load_many_stored = processor.load_many_stored,
-        .resolve_doc_set_doc_ids = processor.resolve_doc_set_doc_ids,
-        .resolve_doc_ids_to_doc_set = processor.resolve_doc_ids_to_doc_set,
-        .resolve_parent_id = if (chunk_backed) processor.resolve_parent_id else null,
-        .load_parent_stored = if (chunk_backed) processor.load_parent_stored else null,
-        .load_parent_stored_many = if (chunk_backed) processor.load_many_parent_stored else null,
-    });
+    return filtered;
 }
 
 pub fn resolveChunkParentId(
@@ -3233,6 +3240,33 @@ test "applyStoredSearchPatternFilters matches member-mode chunk hits against the
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings("doc:a#0", result.hits[0].id);
     try std.testing.expectEqual(@as(usize, 0), loader.load_stored_calls);
+}
+
+test "db source visibility chooses a grouped vector page after testing the full parent" {
+    const a = std.testing.allocator;
+    var hits = try a.alloc(types.SearchHit, 3);
+    hits[0] = .{ .id = try a.dupe(u8, "doc:b#0"), .score = 0.9 };
+    hits[1] = .{ .id = try a.dupe(u8, "doc:a#0"), .score = 0.8 };
+    hits[2] = .{ .id = try a.dupe(u8, "doc:a#1"), .score = 0.7 };
+    var loader: TestParentFieldFilterLoader = .{};
+    var result = try postprocessVectorSearchResult(a, .{
+        .return_mode = .parent,
+        .limit = 1,
+        .include_stored = false,
+        .filter_query_json = "{\"term\":{\"category\":\"garden\"}}",
+    }, .{ .alloc = a, .hits = hits, .total_hits = 3 }, true, .{
+        .ctx = &loader,
+        .is_visible = TestPostprocessor.isVisible,
+        .load_stored = TestParentFieldFilterLoader.loadStored,
+        .resolve_parent_id = TestParentFieldFilterLoader.resolveParentId,
+        .load_parent_stored = TestParentFieldFilterLoader.loadParentStored,
+    });
+    defer result.deinit();
+    try std.testing.expectEqual(1, result.total_hits);
+    try std.testing.expectEqual(1, result.hits.len);
+    try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+    try std.testing.expectEqual(0, loader.load_stored_calls);
+    try std.testing.expectEqual(2, loader.load_parent_calls);
 }
 
 test "native member logical filters use parent values and shared verification budgets" {
