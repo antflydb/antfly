@@ -3797,6 +3797,7 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const RetainedSingleOwnerRead = struct {
+        pages: table_read_source.RelationalReadView.Controlled = undefined,
         alloc: std.mem.Allocator,
         prepared: PreparedSpanRead,
         view: @import("antfly_local_sources").api_table_read_source.RelationalReadView,
@@ -3805,9 +3806,9 @@ pub const ProvisionedTableReadSource = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.view.countRows();
         }
-        fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !@import("antfly_local_sources").api_table_read_source.RelationalReadView.Page {
+        fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const table_read_source.RelationalReadView.RequestContext) !table_read_source.RelationalReadView.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.next(alloc, limit);
+            return self.view.nextControlled(alloc, limit, request);
         }
         fn normalize(ptr: *anyopaque, alloc: std.mem.Allocator, writes: []const db_mod.types.BatchWrite) ![]db_mod.types.BatchWrite {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -3828,13 +3829,14 @@ pub const ProvisionedTableReadSource = struct {
             const Single = struct {
                 alloc: std.mem.Allocator,
                 statement: table_read_source.RelationalStatementRead,
+                pages: table_read_source.RelationalReadView.Controlled = undefined,
                 fn countRows(raw: *anyopaque) !?u64 {
                     const value: *@This() = @ptrCast(@alignCast(raw));
                     return value.statement.views[0].countRows();
                 }
-                fn next(raw: *anyopaque, page_alloc: std.mem.Allocator, limit: u32) !table_read_source.RelationalReadView.Page {
+                fn next(raw: *anyopaque, page_alloc: std.mem.Allocator, limit: u32, request: *const table_read_source.RelationalReadView.RequestContext) !table_read_source.RelationalReadView.Page {
                     const value: *@This() = @ptrCast(@alignCast(raw));
-                    return value.statement.views[0].next(page_alloc, limit);
+                    return value.statement.views[0].nextControlled(page_alloc, limit, request);
                 }
                 fn close(raw: *anyopaque) void {
                     const value: *@This() = @ptrCast(@alignCast(raw));
@@ -3849,7 +3851,7 @@ pub const ProvisionedTableReadSource = struct {
             const retained = try alloc.create(Single);
             errdefer alloc.destroy(retained);
             retained.* = .{ .alloc = alloc, .statement = try openRelationalStatement(ptr, alloc, &.{.{ .table = table, .from = from, .to = to, .opts = opts }}, consistency) };
-            return .{ .text_filter_digest = retained.statement.views[0].text_filter_digest, .required_indexes_digest = retained.statement.views[0].required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = Single.countRows, .next = Single.next, .close = Single.close, .normalize = Single.normalize } };
+            return retained.pages.bind(retained, &.{ .count_rows = Single.countRows, .next = Single.next, .close = Single.close, .normalize = Single.normalize }, retained.statement.views[0].text_filter_digest, retained.statement.views[0].required_indexes_digest);
         }
         if (self.local_read_source == null) return null;
         var prepared = try self.prepareRoutedSpanRead(alloc, table, from, to, .{ .scan = .{ .from_key = from, .to_key = to, .opts = opts } }, consistency, .general);
@@ -3863,7 +3865,7 @@ pub const ProvisionedTableReadSource = struct {
             const retained = try alloc.create(RetainedSingleOwnerRead);
             retained.* = .{ .alloc = alloc, .prepared = prepared, .view = combined };
             transferred = true;
-            return .{ .text_filter_digest = combined.text_filter_digest, .required_indexes_digest = combined.required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize } };
+            return retained.pages.bind(retained, &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize }, combined.text_filter_digest, combined.required_indexes_digest);
         }
         const local_source = self.groupLocalSourceWithFence(prepared.fenceAt(0, opts.execution_deadline_ns, opts.cancellation));
         const view = (try local_source.openRelationalReadGroupLocal(alloc, prepared.group_ids[0], table, from, to, opts, .stale)) orelse return null;
@@ -3871,7 +3873,7 @@ pub const ProvisionedTableReadSource = struct {
         const retained = try alloc.create(RetainedSingleOwnerRead);
         retained.* = .{ .alloc = alloc, .prepared = prepared, .view = view };
         transferred = true;
-        return .{ .text_filter_digest = view.text_filter_digest, .required_indexes_digest = view.required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize } };
+        return retained.pages.bind(retained, &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize }, view.text_filter_digest, view.required_indexes_digest);
     }
 
     fn openCoordinatedRelationalRead(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, prepared: *PreparedSpanRead, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
@@ -8367,9 +8369,10 @@ pub const HostedProvisionedTableReadSource = struct {
         const Owner = struct {
             alloc: std.mem.Allocator,
             statement: table_read_source.RelationalStatementRead,
-            fn next(raw: *anyopaque, page_alloc: std.mem.Allocator, limit: u32) !table_read_source.RelationalReadView.Page {
+            pages: table_read_source.RelationalReadView.Controlled = undefined,
+            fn next(raw: *anyopaque, page_alloc: std.mem.Allocator, limit: u32, request: *const table_read_source.RelationalReadView.RequestContext) !table_read_source.RelationalReadView.Page {
                 const owner: *@This() = @ptrCast(@alignCast(raw));
-                return owner.statement.views[0].next(page_alloc, limit);
+                return owner.statement.views[0].nextControlled(page_alloc, limit, request);
             }
             fn normalize(raw: *anyopaque, row_alloc: std.mem.Allocator, writes: []const db_mod.types.BatchWrite) ![]db_mod.types.BatchWrite {
                 const owner: *@This() = @ptrCast(@alignCast(raw));
@@ -8385,12 +8388,7 @@ pub const HostedProvisionedTableReadSource = struct {
         errdefer alloc.destroy(owner);
         owner.* = .{ .alloc = alloc, .statement = try openRelationalStatement(self, alloc, &.{.{ .table = table, .from = from, .to = to, .opts = opts }}, consistency) };
         const view = owner.statement.views[0];
-        return .{
-            .text_filter_digest = view.text_filter_digest,
-            .required_indexes_digest = view.required_indexes_digest,
-            .ptr = owner,
-            .vtable = &.{ .next = Owner.next, .close = Owner.close, .normalize = Owner.normalize },
-        };
+        return owner.pages.bind(owner, &.{ .next = Owner.next, .close = Owner.close, .normalize = Owner.normalize }, view.text_filter_digest, view.required_indexes_digest);
     }
 
     fn openRelationalRead(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?@import("antfly_local_sources").api_table_read_source.RelationalReadView {
