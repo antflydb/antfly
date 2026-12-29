@@ -30280,12 +30280,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                     // A donated read on this backend's own runtime with
                                     // no frame open (a plan's first, unrecorded forward)
                                     // takes the framed attention a recorded forward takes.
-                                    // A pipelined step's predecessor still in flight
-                                    // (a submitted frame) leaves it to the paths below.
                                     // The unframed slot path below took 3.5 s of GPU for
                                     // one Gemma 4 assistant global layer (HD512) over
                                     // 18,285 donor rows, once per unrecorded round.
-                                    if (self.provider_impl.raw_decode_runtime) |frame_runtime| if (@as(*anyopaque, @ptrCast(frame_runtime)) == layer_runtime_ptr and !metal_runtime.hasActiveFrame(frame_runtime) and !metal_runtime.hasSubmittedFrame(frame_runtime)) framed: {
+                                    if (self.provider_impl.raw_decode_runtime) |frame_runtime| if (@as(*anyopaque, @ptrCast(frame_runtime)) == layer_runtime_ptr and !metal_runtime.hasActiveFrame(frame_runtime)) framed: {
+                                        // An unrecorded forward is synchronous: a
+                                        // pipelined predecessor still submitted
+                                        // finishes first, as the plan waits for it.
+                                        try decoderRuntimeWaitSubmittedFrameOp(@ptrCast(self));
                                         metal_runtime.beginFrame(frame_runtime) catch break :framed;
                                         var settled = false;
                                         defer if (!settled) metal_runtime.cancelFrame(frame_runtime) catch {};
