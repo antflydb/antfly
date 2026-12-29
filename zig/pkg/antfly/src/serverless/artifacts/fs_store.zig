@@ -17,6 +17,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const protected = @import("protected_file.zig");
+const spool_mount = @import("spool_mount.zig");
+const Member = spool_mount.Member;
 const artifact_store = @import("store.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
@@ -59,6 +61,7 @@ pub const FsStore = struct {
     retention: @import("retained_closure.zig") = .{},
     alloc: Allocator,
     mount: ?*protected.Mount = null,
+    spool_pin: ?*spool_mount.Pin = null,
     root_dir: []u8,
     inventory_root: []u8,
     durable_dirs: @import("objectstore").durable_directory.Cache = .{},
@@ -165,16 +168,18 @@ pub const FsStore = struct {
         if (!std.crypto.timing_safe.eql([32]u8, mount.key, recovered)) return error.InvalidArtifactKey;
         const lock_path = try std.fs.path.join(self.alloc, &.{ self.root_dir, protected.lock_name });
         defer self.alloc.free(lock_path);
-        const lock = try std.Io.Dir.cwd().openFile(io, lock_path, .{ .mode = .read_write, .follow_symlinks = false });
+        const lock_target = try self.liveMember(io, lock_path);
+        const lock = try lock_target.dir.openFile(io, lock_target.path, .{ .mode = .read_write, .follow_symlinks = false });
         defer lock.close(io);
         try lock.lock(io, .exclusive);
         defer lock.unlock(io);
         const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, protected.marker });
         defer self.alloc.free(path);
-        const current = try std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(protected.max_envelope));
+        const target = try self.liveMember(io, path);
+        const current = try target.dir.readFileAlloc(io, target.path, self.alloc, .limited(protected.max_envelope));
         defer self.alloc.free(current);
         if (!std.mem.eql(u8, current, mount.encoded)) return error.StaleArtifactEnvelope;
-        try writeFileAtomically(path, encoded);
+        try writeAtomicMember(target, encoded, .none);
         self.alloc.free(mount.encoded);
         mount.encoded = encoded;
         mount.dependency = dependency;
@@ -195,14 +200,19 @@ pub const FsStore = struct {
         const io = io_impl.io();
         var scope_fence = try self.scopeWriteGuard(io, scope, cancellation);
         defer scope_fence.deinit();
-        try self.durable_dirs.ensure(self.alloc, io, path);
-        const attempt = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+        const attempt = try self.ensureAttemptDir(io, path);
         defer attempt.close(io);
         const journal = try self.uploadJournal(io, attempt, scope, checksum, null, cancellation);
         journal.close(io);
     }
 
     pub fn deinit(self: *FsStore) void {
+        if (self.spool_pin) |pin| {
+            var impl = threadedIo();
+            defer impl.deinit();
+            pin.close(impl.io());
+            self.alloc.destroy(pin);
+        }
         if (self.mount) |mount| {
             mount.deinit(self.alloc);
             self.alloc.destroy(mount);
@@ -225,6 +235,73 @@ pub const FsStore = struct {
             .ptr = self,
             .vtable = &vtable,
         };
+    }
+
+    pub fn requireSpoolMounted(self: *const FsStore, io: std.Io) !void {
+        if (self.spool_pin) |pin| try pin.check(io);
+    }
+
+    fn checkSpoolMount(raw: *anyopaque, io: std.Io, namespace: [32]u8) artifact_store.ArtifactStore.SpoolMountStatus {
+        const self: *FsStore = @ptrCast(@alignCast(raw));
+        if (self.spool_pin) |pin| if (!std.meta.eql(pin.logical, namespace)) return .unavailable;
+        self.requireSpoolMounted(io) catch |err| return if (err == error.Canceled) .canceled else .unavailable;
+        return .mounted;
+    }
+
+    fn member(self: *const FsStore, path: []const u8) !Member {
+        if (self.spool_pin) |pin| return pin.member(path);
+        return .{ .dir = .cwd(), .path = path };
+    }
+
+    pub fn liveMember(self: *const FsStore, io: std.Io, path: []const u8) !Member {
+        try self.requireSpoolMounted(io);
+        return self.member(path);
+    }
+
+    pub fn writeMember(self: *const FsStore, path: []const u8, contents: []const u8, cancellation: CancellationToken) !void {
+        return writeAtomicMember(try self.member(path), contents, cancellation);
+    }
+
+    pub fn ensurePath(self: *FsStore, io: std.Io, path: []const u8) !void {
+        const target = try self.liveMember(io, path);
+        try self.durable_dirs.ensureAt(self.alloc, io, target.dir, target.path, path);
+    }
+
+    fn ensureAttemptDir(self: *FsStore, io: std.Io, path: []const u8) !std.Io.Dir {
+        const target = try self.liveMember(io, path);
+        try self.durable_dirs.ensureAt(self.alloc, io, target.dir, target.path, path);
+        return target.dir.openDir(io, target.path, .{ .iterate = true, .follow_symlinks = false });
+    }
+
+    pub fn openMemberDir(self: *const FsStore, io: std.Io, path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {
+        const target = try self.liveMember(io, path);
+        return target.dir.openDir(io, target.path, options);
+    }
+
+    fn lockFile(self: *const FsStore, io: std.Io, path: []const u8) !std.Io.File {
+        const target = try self.member(path);
+        return target.dir.createFile(io, target.path, .{ .truncate = false });
+    }
+
+    /// All three barriers use the same admission and wait rules. The
+    /// directory check and lock creation share a pinned descriptor. Recheck
+    /// the mount after contention before the caller can use the barrier.
+    fn guardFile(self: *FsStore, io: std.Io, root: []const u8, stripe: usize, mode: std.Io.File.Lock, cancellation: CancellationToken) !std.Io.File {
+        try self.ensurePath(io, root);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/{x:0>2}", .{ root, stripe });
+        defer self.alloc.free(path);
+        const file = try self.lockFile(io, path);
+        errdefer file.close(io);
+        var waited = false;
+        while (!try file.tryLock(io, mode)) {
+            waited = true;
+            try cancellation.check();
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        errdefer file.unlock(io);
+        try cancellation.check();
+        if (waited) try self.requireSpoolMounted(io);
+        return file;
     }
 
     const LocalKeyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
@@ -332,6 +409,16 @@ pub const FsStore = struct {
         return self.openSpoolArtifactStore(expected, cancellation);
     }
 
+    fn pinSpool(self: *const FsStore, io: std.Io, expected: [32]u8, cancellation: CancellationToken) !spool_mount.Pin {
+        var marker: [68]u8 = undefined;
+        const logical = try self.spoolIdentity(io, expected, cancellation, false, &marker);
+        try cancellation.check();
+        return spool_mount.Pin.open(io, self.root_dir, self.mount, marker, expected, logical) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => return error.PgSpoolStorageUnsupported,
+        };
+    }
+
     fn openSpoolArtifactStore(self: *FsStore, expected: ?[32]u8, cancellation: CancellationToken) !artifact_store.ArtifactStore {
         const expected_inventory = try std.fs.path.join(self.alloc, &.{ self.root_dir, ".upload-inventory" });
         defer self.alloc.free(expected_inventory);
@@ -340,6 +427,29 @@ pub const FsStore = struct {
         var impl = threadedIo();
         defer impl.deinit();
         const io = impl.io();
+        // Shared activation is an exclusive initialization step. Pin the
+        // enrolled mount before any guard can create locks or directories.
+        if (expected) |physical| {
+            if (self.spool_pin) |pin| {
+                if (!std.meta.eql(pin.physical, physical)) return error.PgSpoolStorageUnsupported;
+                try pin.check(io);
+            } else {
+                const pin = try self.alloc.create(spool_mount.Pin);
+                errdefer self.alloc.destroy(pin);
+                pin.* = try self.pinSpool(io, physical, cancellation);
+                errdefer pin.close(io);
+                try cancellation.check();
+                // An owner can enroll locally before sharing this handle.
+                // Prove directories anew relative to the pinned bases.
+                self.durable_dirs.deinit(self.alloc);
+                self.spool_pin = pin;
+            }
+            var store = self.artifactStore();
+            store.namespace_identity = self.spool_pin.?.logical;
+            store.shared_across_owners = true;
+            return store;
+        }
+        if (self.spool_pin != null) return error.PgSpoolStorageUnsupported;
         var domain: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash("antfly:local-spool-root-identity:v1", &domain, .{});
         var guard = try self.scopeFenceGuard(io, domain, .exclusive, cancellation);
@@ -347,19 +457,26 @@ pub const FsStore = struct {
 
         // Keep the incarnation with the upload fence inventory. Recreating
         // the inventory, even if payload bytes survive, invalidates old slots.
-        try self.durable_dirs.ensure(self.alloc, io, self.inventory_root);
-        const id = try self.spoolIdentity(io, expected, cancellation, expected == null);
+        try self.ensurePath(io, self.inventory_root);
+        const id = try self.spoolIdentity(io, null, cancellation, true, null);
         try cancellation.check();
         var store = self.artifactStore();
         store.namespace_identity = id;
-        store.shared_across_owners = expected != null;
         return store;
     }
 
     /// Immutable recovery copies must not be repaired, fenced or created by
     /// an audit. A non-null expected incarnation disables provisioning.
     pub fn verifySpoolIdentity(self: *const FsStore, io: std.Io, expected: [32]u8) ![32]u8 {
-        return self.spoolIdentity(io, expected, .none, false);
+        if (self.spool_pin) |pin| {
+            if (!std.meta.eql(pin.physical, expected)) return error.PgSpoolStorageUnsupported;
+            try pin.check(io);
+            return pin.logical;
+        }
+        if (self.mount == null) return self.spoolIdentity(io, expected, .none, false, null);
+        const pin = try self.pinSpool(io, expected, .none);
+        defer pin.close(io);
+        return pin.logical;
     }
 
     /// Slot seals and upload scopes retain the logical identity across a
@@ -380,13 +497,17 @@ pub const FsStore = struct {
     /// A standalone document root can also host a local replication spool.
     /// Offline inspection must never provision an identity for an unused spool.
     pub fn existingSpoolIdentity(self: *const FsStore, io: std.Io) !?[32]u8 {
-        return self.spoolIdentity(io, null, .none, false) catch |err| switch (err) {
+        if (self.spool_pin) |pin| {
+            try pin.check(io);
+            return pin.logical;
+        }
+        return self.spoolIdentity(io, null, .none, false, null) catch |err| switch (err) {
             error.PgSpoolStorageUnsupported => null,
             else => return err,
         };
     }
 
-    fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken, provision: bool) ![32]u8 {
+    fn spoolIdentity(self: *const FsStore, io: std.Io, expected: ?[32]u8, cancellation: CancellationToken, provision: bool, marker: ?*[68]u8) ![32]u8 {
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, ".spool-identity-v1" });
         defer self.alloc.free(path);
         var id: [32]u8 = undefined;
@@ -396,6 +517,13 @@ pub const FsStore = struct {
             defer file.close(io);
             var encoded: [68]u8 = undefined;
             if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len) return error.ArtifactUploadFenceCorrupt;
+            if (marker) |out| {
+                out.* = encoded;
+            } else if (self.mount != null) {
+                // A protected document root can own a local spool. Once it
+                // has an enrollment, inspection and reopen are read-only.
+                try self.spoolFloors(io, .verify);
+            }
             id = encoded[4..36].*;
             if (self.mount != null and std.mem.eql(u8, encoded[0..4], "ASI3")) {
                 const authenticated = try self.successorIdentity(id);
@@ -410,6 +538,9 @@ pub const FsStore = struct {
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (!provision) return error.PgSpoolStorageUnsupported;
+                // Never interpret a missing protected floor directory as an
+                // empty history. Make it durable before publishing enrollment.
+                if (self.mount != null) try self.spoolFloors(io, .enroll);
                 while (true) {
                     try cancellation.check();
                     io.random(&id);
@@ -435,6 +566,22 @@ pub const FsStore = struct {
             if (!std.meta.eql(id, incarnation)) return error.PgSpoolStorageUnsupported;
         }
         return id;
+    }
+
+    pub fn spoolFloors(self: *const FsStore, io: std.Io, mode: enum { enroll, verify }) !void {
+        const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, ".upload-fences-v1", "floors" });
+        defer self.alloc.free(path);
+        if (mode == .verify) {
+            const dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return error.ArtifactUploadFenceCorrupt,
+                else => return err,
+            };
+            dir.close(io);
+            return;
+        }
+        var cache: @import("objectstore").durable_directory.Cache = .{};
+        defer cache.deinit(self.alloc);
+        try cache.ensure(self.alloc, io, path);
     }
 
     pub fn put(self: *FsStore, alloc: Allocator, contents: []const u8) !artifact_store.ArtifactMetadata {
@@ -467,12 +614,13 @@ pub const FsStore = struct {
         const path = try pathForArtifactIdAlloc(self.alloc, self.root_dir, artifact_id);
         defer self.alloc.free(path);
 
-        const existing_valid = if (fileExists(path)) blk: {
+        const target = try self.liveMember(write_io.io(), path);
+        const existing_valid = if (memberExists(target)) blk: {
             if (self.mount) |mount| {
-                try mount.verify(write_io.io(), path, artifact_id, contents.len, checksum, cancellation);
+                try mount.verifyAt(write_io.io(), target.dir, target.path, artifact_id, contents.len, checksum, cancellation);
                 break :blk true;
             }
-            verifyPathContent(path, @intCast(contents.len), checksum, cancellation) catch |err| switch (err) {
+            verifyPathContent(target, @intCast(contents.len), checksum, cancellation) catch |err| switch (err) {
                 error.ArtifactIntegrityMismatch, error.FileNotFound => break :blk false,
                 else => return err,
             };
@@ -481,29 +629,28 @@ pub const FsStore = struct {
         if (!existing_valid) {
             var directory_io = threadedIo();
             defer directory_io.deinit();
-            try self.durable_dirs.ensure(self.alloc, directory_io.io(), std.fs.path.dirname(path) orelse ".");
             if (scope != null) {
-                const attempt = try std.Io.Dir.cwd().openDir(directory_io.io(), std.fs.path.dirname(path).?, .{ .iterate = true, .follow_symlinks = false });
+                const attempt = try self.ensureAttemptDir(directory_io.io(), std.fs.path.dirname(path).?);
                 defer attempt.close(directory_io.io());
                 var journal = try self.uploadJournal(directory_io.io(), attempt, scope.?, checksum, null, cancellation);
                 journal.close(directory_io.io());
-            }
+            } else try self.ensurePath(directory_io.io(), std.fs.path.dirname(path) orelse ".");
             if (scope) |value| {
                 // The journal is durable before staging. A per-content lock
                 // permits one deterministic staging name, discoverable by the
                 // ordinary bounded journal sweep even after a process crash.
                 const lock_path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&value.domain, .lower), &std.fmt.bytesToHex(&value.attempt, .lower), checksum });
                 defer self.alloc.free(lock_path);
-                const lock = try std.Io.Dir.cwd().createFile(directory_io.io(), lock_path, .{ .truncate = false });
+                const lock = try self.lockFile(directory_io.io(), lock_path);
                 defer lock.close(directory_io.io());
                 try lock.lock(directory_io.io(), .exclusive);
                 defer lock.unlock(directory_io.io());
-                try publishFile(path, contents, cancellation, "pending-v2", self.alloc, self.mount, artifact_id);
+                try publishFile(target, contents, cancellation, "pending-v2", self.alloc, self.mount, artifact_id);
             } else {
                 var random: [16]u8 = undefined;
                 write_io.io().random(&random);
                 const suffix = "tmp-" ++ std.fmt.bytesToHex(&random, .lower);
-                try publishFile(path, contents, cancellation, suffix, self.alloc, self.mount, artifact_id);
+                try publishFile(target, contents, cancellation, suffix, self.alloc, self.mount, artifact_id);
             }
         }
 
@@ -530,9 +677,10 @@ pub const FsStore = struct {
         if (self.mount) |mount| {
             var impl = threadedIo();
             defer impl.deinit();
-            return mount.read(alloc, impl.io(), path, artifact_id, 0, null, null, null, cancellation);
+            const target = try self.liveMember(impl.io(), path);
+            return mount.readAt(alloc, impl.io(), target.dir, target.path, artifact_id, 0, null, null, null, cancellation);
         }
-        return try readFileAllocWithCancellation(alloc, path, cancellation);
+        return try readFileAllocWithCancellation(alloc, try self.member(path), cancellation);
     }
 
     pub fn getRangeAlloc(self: *FsStore, alloc: Allocator, artifact_id: []const u8, offset: u64, len: usize) ![]u8 {
@@ -553,9 +701,10 @@ pub const FsStore = struct {
         if (self.mount) |mount| {
             var impl = threadedIo();
             defer impl.deinit();
-            return mount.read(alloc, impl.io(), path, artifact_id, offset, len, null, null, cancellation);
+            const target = try self.liveMember(impl.io(), path);
+            return mount.readAt(alloc, impl.io(), target.dir, target.path, artifact_id, offset, len, null, null, cancellation);
         }
-        return try readFileRangeAllocWithCancellation(alloc, path, offset, len, cancellation);
+        return try readFileRangeAllocWithCancellation(alloc, try self.member(path), offset, len, cancellation);
     }
 
     pub fn getVerifiedRangeAllocWithCancellation(
@@ -593,11 +742,9 @@ pub const FsStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        if (self.mount) |mount| return mount.read(alloc, io, path, artifact_id, offset, len, expected_byte_len, remaining, cancellation);
-        const file = if (std.fs.path.isAbsolute(path))
-            try std.Io.Dir.openFileAbsolute(io, path, .{})
-        else
-            try std.Io.Dir.cwd().openFile(io, path, .{});
+        const target = try self.liveMember(io, path);
+        if (self.mount) |mount| return mount.readAt(alloc, io, target.dir, target.path, artifact_id, offset, len, expected_byte_len, remaining, cancellation);
+        const file = try target.dir.openFile(io, target.path, .{ .follow_symlinks = target.pin == null });
         defer file.close(io);
         const before = try file.stat(io);
         if (before.size != expected_byte_len) return error.ArtifactIntegrityMismatch;
@@ -638,13 +785,14 @@ pub const FsStore = struct {
 
         var io_impl = threadedIo();
         defer io_impl.deinit();
+        const target = try self.liveMember(io_impl.io(), path);
         const logical_size = if (self.mount) |mount| blk: {
-            const file = try std.Io.Dir.cwd().openFile(io_impl.io(), path, .{ .follow_symlinks = false });
+            const file = try target.dir.openFile(io_impl.io(), target.path, .{ .follow_symlinks = false });
             defer file.close(io_impl.io());
             var reader = try mount.reader(file, io_impl.io(), artifact_id, cancellation);
             defer reader.deinit();
             break :blk reader.length;
-        } else (try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{})).size;
+        } else (try target.dir.statFile(io_impl.io(), target.path, .{})).size;
         try cancellation.check();
 
         return .{
@@ -668,8 +816,9 @@ pub const FsStore = struct {
         defer self.alloc.free(path);
         var io_impl = threadedIo();
         defer io_impl.deinit();
-        if (self.mount) |mount| return mount.verify(io_impl.io(), path, artifact_id, expected_byte_len, checksum, cancellation);
-        const before = try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{});
+        const target = try self.liveMember(io_impl.io(), path);
+        if (self.mount) |mount| return mount.verifyAt(io_impl.io(), target.dir, target.path, artifact_id, expected_byte_len, checksum, cancellation);
+        const before = try target.dir.statFile(io_impl.io(), target.path, .{});
         if (before.size != expected_byte_len) return error.ArtifactIntegrityMismatch;
         const verified = VerifiedFile.fromStat(before);
         lockAtomic(&self.verified_mu);
@@ -681,8 +830,8 @@ pub const FsStore = struct {
         }
         self.verified_mu.unlock();
 
-        try verifyPathContent(path, expected_byte_len, expected_checksum, cancellation);
-        const after = try std.Io.Dir.cwd().statFile(io_impl.io(), path, .{});
+        try verifyPathContent(target, expected_byte_len, expected_checksum, cancellation);
+        const after = try target.dir.statFile(io_impl.io(), target.path, .{});
         if (!verified.matchesStat(after)) return error.ArtifactIntegrityMismatch;
         try self.rememberVerifiedFile(artifact_id, verified);
     }
@@ -721,7 +870,7 @@ pub const FsStore = struct {
         if (try artifact_store.uploadScopeFromArtifactId(artifact_id)) |scope| try @import("retained_closure.zig").invalidate(self, scope, .none);
         const path = try pathForArtifactIdAlloc(self.alloc, self.root_dir, artifact_id);
         defer self.alloc.free(path);
-        try deleteFile(path);
+        try deleteFile(try self.member(path));
         try @import("retained_closure.zig").forget(self, artifact_id);
         self.forgetVerifiedFile(artifact_id);
     }
@@ -788,17 +937,7 @@ pub const FsStore = struct {
         errdefer if (mode == .shared) lock.unlockShared(io) else lock.unlock(io);
         const root = try std.fs.path.join(self.alloc, &.{ self.inventory_root, ".publication-locks-v1" });
         defer self.alloc.free(root);
-        try self.durable_dirs.ensure(self.alloc, io, root);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/{x:0>2}", .{ root, stripe });
-        defer self.alloc.free(path);
-        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-        errdefer file.close(io);
-        while (!try file.tryLock(io, mode)) {
-            try cancellation.check();
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-        errdefer file.unlock(io);
-        try cancellation.check();
+        const file = try self.guardFile(io, root, stripe, mode, cancellation);
         return .{ .io = io, .lock = lock, .file = file, .mode = mode };
     }
     fn scopeFenceGuard(self: *FsStore, io: std.Io, domain: [32]u8, mode: std.Io.File.Lock, cancellation: CancellationToken) !PublicationGuard {
@@ -826,17 +965,7 @@ pub const FsStore = struct {
         errdefer if (mode == .shared) lock.unlockShared(io) else lock.unlock(io);
         const root = try std.fs.path.join(self.alloc, &.{ self.root_dir, ".upload-fences-v1", "locks" });
         defer self.alloc.free(root);
-        try self.durable_dirs.ensure(self.alloc, io, root);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/{x:0>2}", .{ root, stripe });
-        defer self.alloc.free(path);
-        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-        errdefer file.close(io);
-        while (!try file.tryLock(io, mode)) {
-            try cancellation.check();
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-        errdefer file.unlock(io);
-        try cancellation.check();
+        const file = try self.guardFile(io, root, stripe, mode, cancellation);
         return .{ .io = io, .lock = lock, .file = file, .mode = mode };
     }
     fn scopeFloorPath(self: *FsStore, domain: [32]u8) ![]u8 {
@@ -845,8 +974,14 @@ pub const FsStore = struct {
     fn readScopeFloor(self: *FsStore, io: std.Io, domain: [32]u8) !u64 {
         const path = try self.scopeFloorPath(domain);
         defer self.alloc.free(path);
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return 0,
+        const target = try self.member(path);
+        const file = target.dir.openFile(io, target.path, .{ .follow_symlinks = self.spool_pin == null }) catch |err| switch (err) {
+            error.FileNotFound => {
+                // A domain without a floor is legitimate only while the
+                // original, enrolled floor directory is still available.
+                try self.requireSpoolMounted(io);
+                return 0;
+            },
             else => return err,
         };
         defer file.close(io);
@@ -882,7 +1017,7 @@ pub const FsStore = struct {
         if (through <= try self.readScopeFloor(io, domain)) return;
         const path = try self.scopeFloorPath(domain);
         defer self.alloc.free(path);
-        try self.durable_dirs.ensure(self.alloc, io, std.fs.path.dirname(path).?);
+        try self.ensurePath(io, std.fs.path.dirname(path).?);
         var bytes: [76]u8 = undefined;
         @memcpy(bytes[0..4], "ASF1");
         @memcpy(bytes[4..36], &domain);
@@ -890,7 +1025,7 @@ pub const FsStore = struct {
         std.crypto.hash.sha2.Sha256.hash(bytes[0..44], bytes[44..76], .{});
         // One deterministic staging path under the cross-process barrier.
         // A crash leaves at most one staging record per domain.
-        try writeFileAtomicallyAt(path, &bytes, cancellation, "pending-v2");
+        try writeFileAtomicallyAt(try self.member(path), &bytes, cancellation, "pending-v2");
     }
     pub fn scopedUploadsReclaimed(self: *FsStore, scope: artifact_store.UploadScope, cancellation: CancellationToken) !bool {
         try scope.validate();
@@ -906,7 +1041,8 @@ pub const FsStore = struct {
         defer self.alloc.free(inventory);
         for ([_][]const u8{ payload, inventory }) |path| {
             try cancellation.check();
-            std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            const target = try self.liveMember(io, path);
+            target.dir.access(io, target.path, .{}) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
@@ -938,17 +1074,7 @@ pub const FsStore = struct {
         try cancellation.check();
         const root = try std.fs.path.join(self.alloc, &.{ self.inventory_root, ".journal-locks-v1" });
         defer self.alloc.free(root);
-        try self.durable_dirs.ensure(self.alloc, io, root);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/{x:0>2}", .{ root, stripe });
-        defer self.alloc.free(path);
-        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-        errdefer file.close(io);
-        while (!try file.tryLock(io, .exclusive)) {
-            try cancellation.check();
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-        errdefer file.unlock(io);
-        try cancellation.check();
+        const file = try self.guardFile(io, root, stripe, .exclusive, cancellation);
         return .{ .io = io, .mutex = mutex, .file = file };
     }
     fn legacyTemporary(name: []const u8) bool {
@@ -972,7 +1098,7 @@ pub const FsStore = struct {
         defer guard.deinit();
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
         defer self.alloc.free(path);
-        const dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+        const dir = self.openMemberDir(io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -995,7 +1121,7 @@ pub const FsStore = struct {
         defer guard.deinit();
         const payload_path = try std.fs.path.join(self.alloc, &.{ self.root_dir, "graph", &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
         defer self.alloc.free(payload_path);
-        const current = std.Io.Dir.cwd().openDir(io, payload_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const current = self.openMemberDir(io, payload_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return error.ArtifactUploadAttemptRetired,
             else => return err,
         };
@@ -1003,8 +1129,7 @@ pub const FsStore = struct {
         if ((try current.stat(io)).inode != (try payloads.stat(io)).inode) return error.ArtifactUploadAttemptRetired;
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
         defer self.alloc.free(path);
-        try self.durable_dirs.ensure(self.alloc, io, path);
-        const attempt = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+        const attempt = try self.ensureAttemptDir(io, path);
         defer attempt.close(io);
         if (attempt.access(io, ".retiring-v1", .{})) |_| return error.ArtifactUploadAttemptRetired else |err| switch (err) {
             error.FileNotFound => {},
@@ -1072,7 +1197,7 @@ pub const FsStore = struct {
         const io = io_impl.io();
         const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, "graph", &std.fmt.bytesToHex(&domain, .lower) });
         defer self.alloc.free(path);
-        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        const dir = self.openMemberDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -1239,7 +1364,7 @@ pub const FsStore = struct {
                                 // journal quantum, before checkpointing it.
                                 const lock_path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&domain, .lower), &name, suffix[33..97] });
                                 defer self.alloc.free(lock_path);
-                                const lock_dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(lock_path).?, .{});
+                                const lock_dir = try self.openMemberDir(io, std.fs.path.dirname(lock_path).?, .{});
                                 defer lock_dir.close(io);
                                 did_work = (try removeMaintenanceFile(io, lock_dir, suffix[33..97], visitor, cancellation)) or did_work;
                             },
@@ -1277,7 +1402,7 @@ pub const FsStore = struct {
         const io = io_impl.io();
         const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, "graph", &std.fmt.bytesToHex(&domain, .lower) });
         defer self.alloc.free(path);
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = self.openMemberDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -1345,7 +1470,7 @@ pub const FsStore = struct {
         const io = io_impl.io();
         const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, "graph", &std.fmt.bytesToHex(&domain, .lower) });
         defer self.alloc.free(path);
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = self.openMemberDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -1402,7 +1527,8 @@ pub const FsStore = struct {
     fn retirementPending(self: *FsStore, io: std.Io, scope: artifact_store.UploadScope) !bool {
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower), ".retiring-v1" });
         defer self.alloc.free(path);
-        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        const target = try self.liveMember(io, path);
+        target.dir.access(io, target.path, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
@@ -1419,7 +1545,7 @@ pub const FsStore = struct {
         try cancellation.check();
         const payload = try std.fs.path.join(self.alloc, &.{ self.root_dir, "graph", &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
         defer self.alloc.free(payload);
-        const directory = std.Io.Dir.cwd().openDir(io, payload, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        const directory = self.openMemberDir(io, payload, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -1434,7 +1560,7 @@ pub const FsStore = struct {
                     try admitMaintenance(visitor, .inspect);
                     const metadata_path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
                     defer self.alloc.free(metadata_path);
-                    const metadata = try std.Io.Dir.cwd().openDir(io, metadata_path, .{});
+                    const metadata = try self.openMemberDir(io, metadata_path, .{});
                     defer metadata.close(io);
                     var identity: [16]u8 = undefined;
                     io.random(&identity);
@@ -1449,7 +1575,7 @@ pub const FsStore = struct {
                 if (legacyTemporary(entry.name)) {
                     const inventory_path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
                     defer self.alloc.free(inventory_path);
-                    const metadata = try std.Io.Dir.cwd().openDir(io, inventory_path, .{});
+                    const metadata = try self.openMemberDir(io, inventory_path, .{});
                     defer metadata.close(io);
                     // Invalidating the identity alone forces a resumable
                     // rebuild; keep the old log until its replacement commits.
@@ -1465,7 +1591,7 @@ pub const FsStore = struct {
         // directory that enumeration can rediscover and backfill. Removing
         // the payload directory first would strand an invisible journal.
         try self.durable_dirs.invalidate(self.alloc, io, inventory);
-        const metadata = std.Io.Dir.cwd().openDir(io, inventory, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        const metadata = self.openMemberDir(io, inventory, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -1494,18 +1620,20 @@ pub const FsStore = struct {
             try @import("retained_closure.zig").forgetNamespace(self, scope);
             try dir.deleteFile(io, ".retiring-v1");
         }
-        std.Io.Dir.cwd().deleteDir(io, inventory) catch |err| switch (err) {
+        const inventory_target = try self.liveMember(io, inventory);
+        inventory_target.dir.deleteDir(io, inventory_target.path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
-        try fs_paths.syncDirPortable(io, std.fs.path.dirname(inventory).?);
+        try inventory_target.syncParent(io);
         try self.durable_dirs.invalidate(self.alloc, io, payload);
-        std.Io.Dir.cwd().deleteDir(io, payload) catch |err| switch (err) {
+        const payload_target = try self.liveMember(io, payload);
+        payload_target.dir.deleteDir(io, payload_target.path) catch |err| switch (err) {
             error.FileNotFound => {},
             error.DirNotEmpty => return false,
             else => return err,
         };
-        try fs_paths.syncDirPortable(io, std.fs.path.dirname(payload).?);
+        try payload_target.syncParent(io);
         return true;
     }
 
@@ -1516,7 +1644,7 @@ pub const FsStore = struct {
         const io = io_impl.io();
         const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, &std.fmt.bytesToHex(&domain, .lower) });
         defer self.alloc.free(path);
-        const inventory = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        const inventory = self.openMemberDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -1557,6 +1685,7 @@ pub const FsStore = struct {
     }
 
     const vtable: artifact_store.ArtifactStore.VTable = .{
+        .check_spool_mount = checkSpoolMount,
         .retention_witness = retentionWitness,
         .retained_closure = retainedClosure,
         .remember_closure = rememberClosure,
@@ -1659,14 +1788,11 @@ pub const FsStore = struct {
     }
 };
 
-fn verifyPathContent(path: []const u8, expected_byte_len: u64, expected_checksum: []const u8, cancellation: CancellationToken) !void {
+fn verifyPathContent(target: Member, expected_byte_len: u64, expected_checksum: []const u8, cancellation: CancellationToken) !void {
     try cancellation.check();
     var io_impl = threadedIo();
     defer io_impl.deinit();
-    var file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io_impl.io(), path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io_impl.io(), path, .{});
+    var file = try target.dir.openFile(io_impl.io(), target.path, .{ .follow_symlinks = target.pin == null });
     defer file.close(io_impl.io());
     return try verifyOpenFileContent(file, io_impl.io(), expected_byte_len, expected_checksum, cancellation);
 }
@@ -1701,21 +1827,23 @@ fn lockAtomic(mutex: *std.atomic.Mutex) void {
 }
 
 fn fileExists(path: []const u8) bool {
+    return memberExists(.{ .dir = .cwd(), .path = path });
+}
+
+fn memberExists(target: Member) bool {
     var io_impl = threadedIo();
     defer io_impl.deinit();
-    _ = std.Io.Dir.cwd().statFile(io_impl.io(), path, .{}) catch return false;
+    _ = target.dir.statFile(io_impl.io(), target.path, .{}) catch return false;
     return true;
 }
 
-fn readFileAllocWithCancellation(alloc: Allocator, path: []const u8, cancellation: CancellationToken) ![]u8 {
+fn readFileAllocWithCancellation(alloc: Allocator, target: Member, cancellation: CancellationToken) ![]u8 {
     try cancellation.check();
     var io_impl = threadedIo();
     defer io_impl.deinit();
     const io = io_impl.io();
-    const file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
+    if (target.pin) |pin| try pin.check(io);
+    const file = try target.dir.openFile(io, target.path, .{ .follow_symlinks = target.pin == null });
     defer file.close(io);
     const stat = try file.stat(io);
     const output_len = std.math.cast(usize, stat.size) orelse return error.ArtifactTooLarge;
@@ -1737,7 +1865,7 @@ fn readFileAllocWithCancellation(alloc: Allocator, path: []const u8, cancellatio
 
 fn readFileRangeAllocWithCancellation(
     alloc: Allocator,
-    path: []const u8,
+    target: Member,
     offset: u64,
     len: usize,
     cancellation: CancellationToken,
@@ -1745,10 +1873,8 @@ fn readFileRangeAllocWithCancellation(
     var io_impl = threadedIo();
     defer io_impl.deinit();
     const io = io_impl.io();
-    const file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
+    if (target.pin) |pin| try pin.check(io);
+    const file = try target.dir.openFile(io, target.path, .{ .follow_symlinks = target.pin == null });
     defer file.close(io);
     return try readOpenFileRangeAllocWithCancellation(alloc, file, io, offset, len, cancellation);
 }
@@ -1781,11 +1907,12 @@ fn readOpenFileRangeAllocWithCancellation(
     return out;
 }
 
-fn deleteFile(path: []const u8) !void {
+fn deleteFile(target: Member) !void {
     var io_impl = threadedIo();
     defer io_impl.deinit();
-    try std.Io.Dir.cwd().deleteFile(io_impl.io(), path);
-    try fs_paths.syncDirPortable(io_impl.io(), std.fs.path.dirname(path) orelse ".");
+    if (target.pin) |pin| try pin.check(io_impl.io());
+    try target.dir.deleteFile(io_impl.io(), target.path);
+    try target.syncParent(io_impl.io());
 }
 
 fn writeFileAtomically(path: []const u8, contents: []const u8) !void {
@@ -1793,36 +1920,41 @@ fn writeFileAtomically(path: []const u8, contents: []const u8) !void {
 }
 
 pub fn writeFileAtomicallyWithCancellation(path: []const u8, contents: []const u8, cancellation: CancellationToken) !void {
+    return writeAtomicMember(.{ .dir = .cwd(), .path = path }, contents, cancellation);
+}
+
+fn writeAtomicMember(target: Member, contents: []const u8, cancellation: CancellationToken) !void {
     var io_impl = threadedIo();
     defer io_impl.deinit();
     var nonce: [16]u8 = undefined;
     io_impl.io().random(&nonce);
     const suffix = try std.fmt.allocPrint(std.heap.page_allocator, "tmp-{s}", .{std.fmt.bytesToHex(&nonce, .lower)});
     defer std.heap.page_allocator.free(suffix);
-    return writeFileAtomicallyAt(path, contents, cancellation, suffix);
+    return writeFileAtomicallyAt(target, contents, cancellation, suffix);
 }
-fn writeFileAtomicallyAt(path: []const u8, contents: []const u8, cancellation: CancellationToken, suffix: []const u8) !void {
-    return publishFile(path, contents, cancellation, suffix, std.heap.page_allocator, null, "");
+fn writeFileAtomicallyAt(target: Member, contents: []const u8, cancellation: CancellationToken, suffix: []const u8) !void {
+    return publishFile(target, contents, cancellation, suffix, std.heap.page_allocator, null, "");
 }
 
-fn publishFile(path: []const u8, contents: []const u8, cancellation: CancellationToken, suffix: []const u8, alloc: Allocator, mount: ?*const protected.Mount, id: []const u8) !void {
+fn publishFile(target: Member, contents: []const u8, cancellation: CancellationToken, suffix: []const u8, alloc: Allocator, mount: ?*const protected.Mount, id: []const u8) !void {
     try cancellation.check();
     var io_impl = threadedIo();
     defer io_impl.deinit();
     const io = io_impl.io();
-    const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.{s}", .{ path, suffix });
+    if (target.pin) |pin| try pin.check(io);
+    const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.{s}", .{ target.path, suffix });
     defer std.heap.page_allocator.free(tmp_path);
-    if (std.mem.eql(u8, suffix, "pending-v2")) std.Io.Dir.cwd().deleteFile(io, tmp_path) catch |err| switch (err) {
+    if (std.mem.eql(u8, suffix, "pending-v2")) target.dir.deleteFile(io, tmp_path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
     var owns_temp = false;
     errdefer if (owns_temp) {
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        target.dir.deleteFile(io, tmp_path) catch {};
     };
 
     {
-        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .exclusive = true });
+        var file = try target.dir.createFile(io, tmp_path, .{ .exclusive = true });
         owns_temp = true;
         defer file.close(io);
 
@@ -1846,18 +1978,10 @@ fn publishFile(path: []const u8, contents: []const u8, cancellation: Cancellatio
 
     try cancellation.check();
 
-    if (std.fs.path.isAbsolute(path)) {
-        std.Io.Dir.renameAbsolute(tmp_path, path, io) catch |err| {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-            return err;
-        };
-    } else {
-        std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io) catch |err| {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-            return err;
-        };
-    }
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+    if (target.pin) |pin| try pin.check(io);
+    try std.Io.Dir.rename(target.dir, tmp_path, target.dir, target.path, io);
+    owns_temp = false;
+    try target.syncParent(io);
 }
 
 fn sha256StringAlloc(alloc: Allocator, contents: []const u8) ![]u8 {

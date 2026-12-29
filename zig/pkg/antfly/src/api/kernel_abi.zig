@@ -65,7 +65,9 @@ pub const StatusDetail = error_abi.Detail;
 // Version 59 carries one deadline-aware catalog observation through StatusSource.
 // Version 60 negotiates metadata ownership of changefeed pressure probes.
 // Version 61 imports the session mount's executor independently of the backend.
-pub const abi_version: u32 = 61;
+// Version 62 binds context statement membership to the source and row image.
+// Version 63 binds a statement audience to the whole page, including empty results.
+pub const abi_version: u32 = 63;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
@@ -256,18 +258,35 @@ pub const GeneratedDagPublicationInput = struct {
     source_binding_digest: ?[32]u8 = null,
 };
 
-/// A bound Cypher or SQL context request run as its sealed principal. The result
-/// is allocated with `allocator` and owned by the caller.
 pub const CatalogRecoveryInput = @import("catalog_recovery.zig").Task;
 
+/// A bound Cypher or SQL context request run as its sealed principal.
 pub const ContextStatementInput = struct {
     allocator: std.mem.Allocator,
     owner_table_id: u64,
+    source_table_id: u64,
+    source_table: []const u8,
+    limit: u32,
     request: []const u8,
 };
 
+/// The issuer attests each primary image and supplies any separately
+/// authorized generated inputs. All slices use the caller's allocator.
+pub const ContextStatementMember = struct {
+    key: []const u8,
+    source_digest: [32]u8,
+    statement_artifact_inputs_json: ?[]const u8 = null,
+};
+
+/// Both slices use the request allocator. Membership alone cannot prove
+/// which tables or graph contributed to an empty or filtered selection.
+pub const ContextStatementPage = struct {
+    members: []const ContextStatementMember,
+    audience: []const u8,
+};
+
 pub const ContextStatementOutput = struct {
-    result: []u8 = &.{},
+    result: ContextStatementPage = .{ .members = &.{}, .audience = "" },
 };
 
 /// The sole discovery point for the API-kernel ABI. Keeping the table itself

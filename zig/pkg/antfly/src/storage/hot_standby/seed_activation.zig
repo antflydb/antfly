@@ -499,7 +499,7 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
     var evidence_owned = false;
     defer if (evidence_owned) evidence.deinit(alloc);
     if (try directoryExists(io, live_root)) {
-        evidence = try seed_materialization.loadPublishedEvidence(alloc, live_root, request.expected.generation);
+        evidence = try seed_materialization.loadPublishedEvidence(alloc, raw_root, live_root, request.expected.generation);
         evidence_owned = true;
         try seed_materialization.validatePublishedBeforeRuntime(alloc, live_root, request.expected.generation, &evidence.receipt_sha256);
     } else {
@@ -675,6 +675,29 @@ fn renameDirectoryNoReplace(io: std.Io, source: []const u8, destination: []const
     };
 }
 
+/// A raw-only ACTIVE pointer cannot attest the reader required by a newer
+/// logical seed. Historical raw exports may predate TOPOLOGY.json entirely.
+fn requireLegacyRawTopology(alloc: Allocator, io: std.Io, root: []const u8) !void {
+    const path = try std.fs.path.join(alloc, &.{ root, seed_materialization.topology_name });
+    defer alloc.free(path);
+    const bytes = readFileAlloc(io, alloc, path, seed_materialization.max_topology_bytes) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    // Check the format header without requiring a historical catalog to
+    // decode as the current logical schema.
+    const Header = struct {
+        format_version: u16,
+        minimum_artifact_journal_reader: ?u32 = null,
+    };
+    var header = std.json.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSeedTopology;
+    defer header.deinit();
+    if (header.value.format_version == 0) return error.InvalidSeedTopology;
+    if (header.value.format_version > 4 or header.value.minimum_artifact_journal_reader != null)
+        return error.MaterializationTargetMissing;
+}
+
 fn activateWithOptions(alloc: Allocator, request: ActivateRequest, options: ActivateOptions) !ActivationResult {
     if (request.materialization != null) return activateMaterializedWithOptions(alloc, request, options);
     // A legacy pointer has no materialized receipt to pin the encrypted
@@ -689,6 +712,7 @@ fn activateWithOptions(alloc: Allocator, request: ActivateRequest, options: Acti
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const io = io_impl.io();
+    try requireLegacyRawTopology(alloc, io, request.staging_root);
 
     const staged_receipt_path = try std.fs.path.join(alloc, &.{ request.staging_root, seed_artifact.receipt_name });
     defer alloc.free(staged_receipt_path);
@@ -818,6 +842,7 @@ fn activateWithOptions(alloc: Allocator, request: ActivateRequest, options: Acti
         try copyFileDurably(io, staged_manifest_path, installed_manifest_path, installing_path);
 
         try seed_artifact.verifyStaged(alloc, installing_path, request.expected, request.limits);
+        try requireLegacyRawTopology(alloc, io, installing_path);
         try verifyGenerationReceipt(io, alloc, generation_receipt_path, activation_json, request.limits.max_receipt_bytes);
         try fs_paths.syncDirPortable(io, installing_path);
         try failAt(options, .generation_copied);
@@ -961,6 +986,7 @@ fn validatePublishedGeneration(alloc: Allocator, generation_path: []const u8, re
     seed_artifact.verifyStaged(alloc, generation_path, request.expected, request.limits) catch return error.SeedGenerationConflict;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
+    try requireLegacyRawTopology(alloc, io_impl.io(), generation_path);
     const marker_path = try std.fs.path.join(alloc, &.{ generation_path, generation_receipt_name });
     defer alloc.free(marker_path);
     try verifyGenerationReceipt(io_impl.io(), alloc, marker_path, activation_json, request.limits.max_receipt_bytes);
@@ -1424,6 +1450,8 @@ fn prepareMaterializedTestStaging(
     var snapshot_manifest_sha256: [Sha256.digest_length * 2]u8 = undefined;
     encodeHex(&snapshot_manifest_sha256, &snapshot_manifest_digest);
     const topology_json = try std.json.Stringify.valueAlloc(alloc, seed_materialization.Topology{
+        .format_version = seed_materialization.topology_format_version,
+        .minimum_artifact_journal_reader = @import("seed_topology.zig").minimum_artifact_journal_reader,
         .generation = generation,
         .catalog = .{
             .system_catalog = .{ .revision = 7, .next_id = 6, .resources = &.{
@@ -1938,6 +1966,30 @@ test "storage.hot_standby seed activation binds startup evidence and revalidates
     try std.testing.expectError(error.SeedGenerationConflict, validateActivatedGeneration(alloc, expectation));
 }
 
+test "storage.hot_standby raw activation preserves historical exports without a reader requirement" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    try requireLegacyRawTopology(t.allocator, t.io, root);
+    const path = seed_materialization.topology_name;
+    for ([_][]const u8{
+        "{\"format_version\":3,\"catalog\":{\"epoch\":1}}",
+        "{\"format_version\":4,\"catalog\":{\"epoch\":2}}",
+    }) |raw| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
+        try requireLegacyRawTopology(t.allocator, t.io, root);
+    }
+    for ([_][]const u8{
+        "{\"format_version\":4,\"minimum_artifact_journal_reader\":65}",
+        "{\"format_version\":5}",
+    }) |raw| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = raw });
+        try t.expectError(error.MaterializationTargetMissing, requireLegacyRawTopology(t.allocator, t.io, root));
+    }
+}
+
 test "storage.hot_standby bound activation keeps immutable transport separate from mutable live runtime" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1969,6 +2021,17 @@ test "storage.hot_standby bound activation keeps immutable transport separate fr
         .binding = binding,
         .capture_receipt_sha256 = &prepared.capture_receipt_sha256,
     };
+
+    // The owner API can omit materialization even when its artifact and
+    // capture bindings are otherwise valid. Refuse before touching the target.
+    try std.testing.expectError(error.MaterializationTargetMissing, activate(alloc, .{
+        .staging_root = prepared.root,
+        .target_root = target_root,
+        .expected = expected,
+        .binding = binding,
+        .pod_uid = "pod-materialize",
+    }));
+    try expectPathMissing(std.testing.io, target_root);
 
     var activated = try activate(alloc, .{
         .staging_root = prepared.root,
@@ -2089,6 +2152,25 @@ test "storage.hot_standby materialized activation recovers every raw live and AC
             try std.Io.Dir.cwd().access(std.testing.io, active_path, .{});
         } else {
             try expectPathMissing(std.testing.io, active_path);
+        }
+
+        if (boundary == .live_generation_published) {
+            // An interrupted install cannot publish ACTIVE after losing the
+            // seed's reader requirement, even with a valid file inventory.
+            const path = try std.fs.path.join(alloc, &.{ target_root, live_generations_dir_name, expected.generation, seed_materialization.materialized_receipt_name });
+            defer alloc.free(path);
+            const bytes = try readFileAlloc(std.testing.io, alloc, path, seed_materialization.max_materialized_receipt_bytes);
+            defer alloc.free(bytes);
+            var parsed = try std.json.parseFromSlice(seed_materialization.MaterializedReceipt, alloc, bytes, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(@import("seed_topology.zig").minimum_artifact_journal_reader, parsed.value.minimum_artifact_journal_reader.?);
+            parsed.value.minimum_artifact_journal_reader = null;
+            const missing = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
+            defer alloc.free(missing);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = missing });
+            try std.testing.expectError(error.MaterializedTopologyMismatch, activate(alloc, request));
+            try expectPathMissing(std.testing.io, active_path);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
         }
 
         var recovered = try activate(alloc, request);

@@ -91,6 +91,15 @@ pub const KmsMount = struct {
 };
 
 pub const Keyring = struct {
+    /// Retain the original mount point across changes of working directory.
+    /// Keep projected symlinks and their ".." components intact for rotation.
+    pub fn ownPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+        if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
+        return std.fs.path.join(allocator, &.{ cwd, path });
+    }
+
     kms_attempt: ?*KmsMount.Attempt = null,
     alloc: std.mem.Allocator,
     io: std.Io,

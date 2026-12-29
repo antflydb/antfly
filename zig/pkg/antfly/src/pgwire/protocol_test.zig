@@ -143,12 +143,12 @@ const Mock = struct {
     track_sql_connection_start: bool = false,
     setting_load_error: ?anyerror = null,
     setting_load_error_once: bool = false,
-    connection_start_error: ?anyerror = null,
+    bare_connection_start_error: ?anyerror = null,
     sql_connection_starts: usize = 0,
     sql_connection_start_delay_ms: u32 = 0,
     sql_connection_pid_conflicts: usize = 0,
     sql_connection_start_error: ?anyerror = null,
-    settings_error: ?anyerror = null,
+    sql_connection_receipt: ?[32]u8 = null,
     saw_distinct_owner_namespace: bool = false,
     expected_cursor_namespace: ?[]const u8 = null,
     setting_generation: u64 = 1,
@@ -217,13 +217,18 @@ const Mock = struct {
         if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
         try request.check();
         self.sql_connection_starts += 1;
-        if (self.connection_start_error) |err| return err;
+        if (self.bare_connection_start_error) |err| return err;
         const err = if (self.sql_connection_starts <= self.sql_connection_pid_conflicts) error.SqlBackendPidInUse else self.sql_connection_start_error orelse return;
-        // Match the native worker, which preserves any existing diagnostic.
+        // Match the native worker, including its ordinary SQL hint and any
+        // preexisting transaction receipt.
         const diagnostic = request.diagnostics.?;
         if (diagnostic.code == null) {
-            const safe = @import("antfly_local_sources").sql_errors.describe(err);
-            diagnostic.set(safe.code, safe.message, null, safe.retryable);
+            const errors = @import("antfly_local_sources").sql_errors;
+            const safe = errors.describe(err);
+            var buffer: [256]u8 = undefined;
+            if (self.sql_connection_receipt) |receipt| {
+                diagnostic.set("40003", "Reconcile the supplied enrollment receipt.", receipt, false);
+            } else diagnostic.set(safe.code, errors.message(err, &buffer), null, safe.retryable);
         }
         return err;
     }
@@ -338,7 +343,6 @@ const Mock = struct {
             if (self.setting_load_error_once) self.setting_load_error = null;
             return err;
         }
-        if (self.settings_error) |err| return err;
         const definitions = try alloc.alloc(@import("antfly_local_sources").sql_setting_catalog.Definition, if (self.role_timeout_default != null) 4 else 3);
         definitions[0] = .{ .identity = .{ .id = 1, .generation = self.setting_generation }, .name = "app.limit", .kind = .integer, .session_writable = true, .default = .{ .integer = 3 } };
         definitions[1] = .{ .identity = .{ .id = 2, .generation = 1 }, .name = "app.tenant", .kind = .string, .policy_sensitive = true, .default = .{ .string = "owner" } };
@@ -838,11 +842,13 @@ fn run(mock: *Mock, input: []const u8, limits: protocol.Limits) !std.Io.Writer.A
 test "pgwire admission distinguishes temporary quorum loss from uncertain writes and duplicate leases" {
     const Case = struct {
         err: anyerror,
+        mapped: ?anyerror = null,
         code: []const u8,
         detail: []const u8 = "D{\"retryable\":false}",
         settings: bool = false,
         collisions: usize = 0,
         unknown: bool = false,
+        receipt: ?[32]u8 = null,
     };
     const retry = "D{\"retryable\":true}";
     var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -850,13 +856,29 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
     try startup(&input.writer);
     try frame(&input.writer, 'Q', "BEGIN\x00");
     for ([_]Case{
-        .{ .err = error.QuorumUnavailable, .code = "C57P03", .detail = retry, .settings = true },
+        .{ .err = error.QuorumUnavailable, .mapped = error.SqlStatementReadUnavailable, .code = "C53300", .detail = retry, .settings = true },
         .{ .err = error.QuorumUnavailable, .code = "C57P03", .detail = retry },
         .{ .err = error.QuorumUnavailable, .code = "C57P03", .detail = retry, .collisions = 1 },
-        .{ .err = error.SessionWriteUnavailableBeforeProposal, .code = "C57P03", .detail = retry },
-        .{ .err = error.SessionWriteNotLeaderBeforeProposal, .code = "C57P03", .detail = retry },
-        .{ .err = error.SessionWriteOutcomeUnknown, .code = "C40003", .unknown = true },
-        .{ .err = error.MetadataMutationOutcomeUnknown, .code = "C40003", .unknown = true, .collisions = 1 },
+        .{ .err = error.SessionWriteUnavailableBeforeProposal, .mapped = error.SqlCommandAdmissionUnavailable, .code = "C53300", .detail = retry },
+        .{ .err = error.SessionWriteNotLeaderBeforeProposal, .mapped = error.SqlCommandAdmissionUnavailable, .code = "C53300", .detail = retry },
+        .{ .err = error.SqlCommandAdmissionUnavailable, .code = "C53300", .detail = retry },
+        .{ .err = error.SessionWriteOutcomeUnknown, .mapped = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true },
+        .{ .err = error.MetadataMutationOutcomeUnknown, .mapped = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true, .collisions = 1 },
+        .{ .err = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true },
+        .{
+            .err = error.SqlMutationOutcomeUnknown,
+            .code = "C40003",
+            .unknown = true,
+            .receipt = "0123456789abcdef0123456789abcdef".*,
+            .detail = "D{\"transaction_id\":\"0123456789abcdef0123456789abcdef\",\"retryable\":false}",
+        },
+        .{
+            .err = error.QuorumUnavailable,
+            .code = "C40003",
+            .unknown = true,
+            .receipt = "0123456789abcdef0123456789abcdef".*,
+            .detail = "D{\"transaction_id\":\"0123456789abcdef0123456789abcdef\",\"retryable\":false}",
+        },
         .{ .err = error.SourceOutcomeUnresolved, .code = "C40003", .unknown = true },
         .{ .err = error.SessionLeaseLost, .code = "C40003" },
         .{ .err = error.SqlConnectionAlreadyExists, .code = "C42P04" },
@@ -866,7 +888,8 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
             .track_sql_connection_start = true,
             .sql_connection_pid_conflicts = case.collisions,
             .sql_connection_start_error = case.err,
-            .settings_error = if (case.settings) case.err else null,
+            .setting_load_error = if (case.settings) case.err else null,
+            .sql_connection_receipt = case.receipt,
         };
         var reader = std.Io.Reader.fixed(input.written());
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -874,9 +897,14 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         {
             var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer, .limits = .{} };
             defer session.deinit();
-            try std.testing.expectError(case.err, session.run());
+            try std.testing.expectError(case.mapped orelse case.err, session.run());
             try std.testing.expectEqual(case.unknown, session.completion.unknown);
+            try std.testing.expectEqual(!case.unknown, session.completion_safe);
+            try std.testing.expectEqual(@as(usize, @intFromBool(case.receipt != null)), session.completion.outcomes.items.len);
+            if (case.receipt) |*receipt| try std.testing.expectEqualStrings(receipt, session.completion.outcomes.items[0].transaction_id.?);
         }
+        try std.testing.expectEqual(@as(usize, 1), mock.authentications);
+        try std.testing.expectEqual(@as(usize, if (case.settings) 3 else 1), mock.setting_snapshots);
         try std.testing.expectEqual(@as(usize, if (case.settings) 0 else case.collisions + 1), mock.sql_connection_starts);
         try std.testing.expectEqual(@as(usize, 0), mock.executions);
         try std.testing.expectEqual(@as(usize, 1), mock.disconnects);
@@ -892,7 +920,14 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         try std.testing.expectEqualStrings("SERROR", try body.string());
         try std.testing.expectEqualStrings(case.code, try body.string());
         const message = try body.string();
-        if (std.mem.eql(u8, case.detail, retry)) try std.testing.expectEqualStrings("MThe database is temporarily unavailable for new connections.", message);
+        if (case.unknown) {
+            try std.testing.expectEqualStrings(if (case.receipt != null) "MReconcile the supplied enrollment receipt." else "MThe connection enrollment outcome is unknown.", message);
+        } else if (std.mem.eql(u8, case.code, "C57P03")) {
+            try std.testing.expectEqualStrings("MThe database is temporarily unavailable for new connections.", message);
+        } else if (std.mem.eql(u8, case.code, "C53300")) {
+            const primary: []const u8 = if (case.settings) "MA consistent SQL statement read is temporarily unavailable." else "MThe metadata group could not admit the SQL command.";
+            try std.testing.expect(std.mem.startsWith(u8, message, primary));
+        }
         for ([_][]const u8{ "secret", "tester", @errorName(case.err) }) |sensitive| try std.testing.expect(std.mem.indexOf(u8, message, sensitive) == null);
         try std.testing.expectEqualStrings(case.detail, try body.string());
         try std.testing.expectEqualStrings("", try body.string());
@@ -3439,9 +3474,14 @@ test "pgwire startup separates catalog read refusals from uncertain connection e
     for ([_]struct { settings: ?anyerror = null, enrollment: ?anyerror = null, expected: anyerror, code: []const u8, retryable: bool }{
         .{ .settings = error.MetadataSnapshotUnavailable, .expected = error.SqlStatementReadUnavailable, .code = "53300", .retryable = true },
         .{ .settings = error.QuorumUnavailable, .expected = error.SqlStatementReadUnavailable, .code = "53300", .retryable = true },
+        .{ .settings = error.SessionWriteOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown, .code = "40003", .retryable = false },
         .{ .settings = error.Forbidden, .expected = error.Forbidden, .code = "42501", .retryable = false },
+        .{ .enrollment = error.QuorumUnavailable, .expected = error.QuorumUnavailable, .code = "57P03", .retryable = true },
         .{ .enrollment = error.SessionWriteNotLeaderBeforeProposal, .expected = error.SqlCommandAdmissionUnavailable, .code = "53300", .retryable = true },
+        .{ .enrollment = error.SqlCommandAdmissionUnavailable, .expected = error.SqlCommandAdmissionUnavailable, .code = "53300", .retryable = true },
         .{ .enrollment = error.SessionWriteOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown, .code = "40003", .retryable = false },
+        .{ .enrollment = error.MetadataMutationOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown, .code = "40003", .retryable = false },
+        .{ .enrollment = error.SqlMutationOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown, .code = "40003", .retryable = false },
     }) |case| {
         var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer input.deinit();
@@ -3449,15 +3489,20 @@ test "pgwire startup separates catalog read refusals from uncertain connection e
         var reader = std.Io.Reader.fixed(input.written());
         var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer output.deinit();
-        var mock: Mock = .{ .track_sql_connection_start = true, .setting_load_error = case.settings, .connection_start_error = case.enrollment };
+        var mock: Mock = .{ .track_sql_connection_start = true, .setting_load_error = case.settings, .bare_connection_start_error = case.enrollment };
         var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer };
         defer session.deinit();
         try std.testing.expectError(case.expected, session.run());
         try std.testing.expectEqual(@as(usize, 1), mock.authentications);
         try std.testing.expectEqual(@as(usize, if (case.expected == error.SqlStatementReadUnavailable) 3 else 1), mock.setting_snapshots);
         try std.testing.expectEqual(@as(usize, @intFromBool(case.enrollment != null)), mock.sql_connection_starts);
+        try std.testing.expectEqual(case.expected == error.SqlMutationOutcomeUnknown, session.completion.unknown);
         try std.testing.expect(std.mem.indexOf(u8, output.written(), case.code) != null);
         try std.testing.expectEqual(case.retryable, std.mem.indexOf(u8, output.written(), "\"retryable\":true") != null);
+        if (case.expected == error.SqlMutationOutcomeUnknown) {
+            try std.testing.expect(std.mem.indexOf(u8, output.written(), "MThe connection enrollment outcome is unknown.\x00D{\"retryable\":false}") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output.written(), "transaction receipt") == null);
+        }
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "XX000") == null);
     }
 }

@@ -93,7 +93,8 @@ pub fn Mutations(comptime Session: type) type {
             else
                 protocol.coordinated_lifecycle_version;
             const command: Command = .{ .create_restore_job_with_staging = .{ .key = key, .value = value, .plan_json = plan_json } };
-            var session = try beginCreate(ptr, generation, command, .{ .version = required });
+            const native = try @import("catalog_lifecycle.zig").nativeRestoreJobDecoder(a, command);
+            var session = try beginCreate(ptr, generation, command, .{ .version = @max(required, native orelse 0), .durable = native != null });
             defer session.end();
             try session.store.requireMetadataIncarnation(session.group_id, guard.expected_incarnation);
             try session.commit(command);

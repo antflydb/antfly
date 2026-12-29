@@ -20,6 +20,7 @@ const std = @import("std");
 const storage = @import("storage/leann_store.zig");
 const replicas = @import("storage/leann_replicated.zig");
 const WalProtection = @import("storage/lsm_backend/mod.zig").WalProtection;
+const directory_key = @import("common/directory_key.zig");
 
 const Allocator = std.mem.Allocator;
 const Mode = enum { plain, encrypted };
@@ -143,10 +144,12 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.cwd().deleteDir(io, dir) catch {};
     var data = try Dataset.init(a, rows, dims);
     defer a.free(data.data);
-    var key: [32]u8 = undefined;
-    try io.randomSecure(&key);
-    defer std.crypto.secureZero(u8, &key);
-    var parent = WalProtection.initForDirectory(io, &key, @splat(58));
+    // Exercise the same directory enrollment as a managed index. A
+    // primary-only key cannot authorize a graph or its retained generation.
+    var material = try directory_key.Material.create(io);
+    defer material.deinit();
+    material.index_format = directory_key.IndexFormat.current;
+    var parent = WalProtection.initForManaged(io, &material);
     defer parent.deinit();
     const options = storage.Options{
         .dims = dims,

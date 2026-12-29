@@ -320,43 +320,58 @@ fn addProducer(a: Allocator, names: *ProducerNames, value: std.json.Value) !void
 
 /// Authorization needs every source, including retained singular selectors
 /// and source arrays larger than the fixed-size index status preview.
-fn collectIndexProducers(a: Allocator, names: *ProducerNames, name: []const u8, config: std.json.Value) !void {
-    const kind = indexes.inferIndexType(name, config) orelse return;
-    if (kind == .algebraic or kind == .relational) return;
-    if (config != .object) return error.InvalidTableIndexMetadata;
-    var explicit = false;
-    if (config.object.get("sources")) |sources| {
-        if (sources != .array) return error.InvalidTableIndexMetadata;
-        for (sources.array.items) |source| {
-            if (source != .object) return error.InvalidTableIndexMetadata;
-            const artifact = source.object.get("artifact") orelse continue;
-            try addProducer(a, names, artifact);
-            explicit = true;
+const IndexInputs = struct {
+    catalog: std.json.Value,
+    names: *ProducerNames,
+    default_text: bool = false,
+
+    fn collect(self: *@This(), a: Allocator, name: []const u8, config: std.json.Value) !void {
+        const names = self.names;
+        const kind = indexes.inferIndexType(name, config) orelse return;
+        if (kind == .algebraic or kind == .relational) return;
+        if (config != .object) return error.InvalidTableIndexMetadata;
+        var explicit = false;
+        if (config.object.get("sources")) |sources| {
+            if (sources != .array) return error.InvalidTableIndexMetadata;
+            for (sources.array.items) |source| {
+                if (source != .object) return error.InvalidTableIndexMetadata;
+                const artifact = source.object.get("artifact") orelse continue;
+                try addProducer(a, names, artifact);
+                explicit = true;
+            }
+        }
+        switch (kind) {
+            .full_text => {
+                const aliases = local.api_index_metadata.aliases;
+                if (aliases.usesDefaultTextSources(config)) {
+                    // Count-only searches and membership tests also read the
+                    // postings of implicit producers. Expand once per catalog.
+                    if (!self.default_text) try aliases.addDefaultTextSources(a, self.catalog, names);
+                    self.default_text = true;
+                } else {
+                    if (config.object.get("artifact_name")) |artifact| if (artifact != .null) try addProducer(a, names, artifact);
+                    if (config.object.get("chunk_name")) |chunk| if (chunk != .null) try addProducer(a, names, chunk);
+                }
+            },
+            .graph => if (config.object.get("source")) |source| {
+                if (source != .object) return error.InvalidTableIndexMetadata;
+                if (source.object.get("artifact")) |artifact| try addProducer(a, names, artifact);
+            },
+            .embeddings => {
+                if (config.object.get("source_artifact_name")) |artifact| try addProducer(a, names, artifact);
+                if (config.object.get("embedding_name")) |artifact| {
+                    try addProducer(a, names, artifact);
+                } else if (!explicit) {
+                    // Reuse the catalog's inline versus external embedder policy.
+                    var implicit: [64][]const u8 = undefined;
+                    for (indexes.configuredArtifactSourceNames(name, config, kind, &implicit)) |producer|
+                        try names.put(a, producer, {});
+                }
+            },
+            else => unreachable,
         }
     }
-    switch (kind) {
-        .full_text => {
-            if (config.object.get("artifact_name")) |artifact| try addProducer(a, names, artifact);
-            if (config.object.get("chunk_name")) |chunk| try addProducer(a, names, chunk);
-        },
-        .graph => if (config.object.get("source")) |source| {
-            if (source != .object) return error.InvalidTableIndexMetadata;
-            if (source.object.get("artifact")) |artifact| try addProducer(a, names, artifact);
-        },
-        .embeddings => {
-            if (config.object.get("source_artifact_name")) |artifact| try addProducer(a, names, artifact);
-            if (config.object.get("embedding_name")) |artifact| {
-                try addProducer(a, names, artifact);
-            } else if (!explicit) {
-                // Reuse the catalog's inline versus external embedder policy.
-                var implicit: [64][]const u8 = undefined;
-                for (indexes.configuredArtifactSourceNames(name, config, kind, &implicit)) |producer|
-                    try names.put(a, producer, {});
-            }
-        },
-        else => unreachable,
-    }
-}
+};
 
 /// Root producers selected by the already bound public search request. The
 /// request's active text index and resolved physical alias names are used
@@ -386,12 +401,13 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
         const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
         for (declarations) |config| try roots.put(a, config.name, {});
     }
+    var selected_inputs: IndexInputs = .{ .catalog = catalog, .names = &roots };
     var configs = catalog.object.iterator();
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
         if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
-        try collectIndexProducers(a, &roots, name, config);
+        try selected_inputs.collect(a, name, config);
     }
     if (!all_artifacts and roots.count() == 0) return .{};
 
@@ -466,7 +482,8 @@ pub fn producerScopeAlloc(
             const config = catalog.object.get(graph) orelse return error.ContextSourceTableUnavailable;
             if (indexes.inferIndexType(graph, config) != .graph) return error.ContextSourceTableUnavailable;
             var inputs: ProducerNames = .empty;
-            try collectIndexProducers(self.alloc, &inputs, graph, config);
+            var selected: IndexInputs = .{ .catalog = catalog, .names = &inputs };
+            try selected.collect(self.alloc, graph, config);
             for (inputs.keys()) |name| try self.push(table.table_id, name);
         }
 
@@ -477,12 +494,13 @@ pub fn producerScopeAlloc(
         fn pushRanked(self: *@This(), table: context_host.TableInfo, search: ctx.SearchSpec) !void {
             const catalog = try self.indexCatalog(table);
             var inputs: ProducerNames = .empty;
+            var selected: IndexInputs = .{ .catalog = catalog, .names = &inputs };
             // The vector shorthand names one index. An alias or a removed
             // selector conservatively retains the vector family.
             if (search.vector_index.len != 0 and search.request.len == 0) {
                 if (catalog.object.getEntry(search.vector_index)) |entry| {
                     if (indexes.inferIndexType(entry.key_ptr.*, entry.value_ptr.*) == .embeddings) {
-                        try collectIndexProducers(self.alloc, &inputs, entry.key_ptr.*, entry.value_ptr.*);
+                        try selected.collect(self.alloc, entry.key_ptr.*, entry.value_ptr.*);
                         for (inputs.keys()) |name| try self.push(table.table_id, name);
                         return;
                     }
@@ -494,7 +512,7 @@ pub fn producerScopeAlloc(
             while (entries.next()) |entry| {
                 const index_type = indexes.inferIndexType(entry.key_ptr.*, entry.value_ptr.*) orelse continue;
                 if (kind == .text and index_type != .full_text or kind == .vector and index_type != .embeddings) continue;
-                try collectIndexProducers(self.alloc, &inputs, entry.key_ptr.*, entry.value_ptr.*);
+                try selected.collect(self.alloc, entry.key_ptr.*, entry.value_ptr.*);
             }
             for (inputs.keys()) |name| try self.push(table.table_id, name);
         }
@@ -545,6 +563,13 @@ pub fn producerScopeAlloc(
                 try source_tables.put(a, target.name, {});
                 if (!is_root) try upstream_source_tables.put(a, target.name, {});
                 for (source.artifact_names) |artifact| try walk.push(target_id, try a.dupe(u8, artifact));
+                if (source.kind == .search and source.search.request.len != 0) {
+                    // Stored SQL and Cypher requests are exclusive selectors.
+                    // They hydrate only the declared fields above. Release
+                    // separately checks the executed selector's audience.
+                    const shape = try ctx.boundRequestShape(a, source.search.request);
+                    if (shape.sql or shape.cypher) continue;
+                }
                 if (source.kind == .search or (source.kind == .graph and source.graph.include_generated)) {
                     if (source.kind == .graph)
                         try walk.pushGraph(target, source.graph.graph_index)
@@ -597,6 +622,75 @@ test "auth row filter search scopes compare the projected alias catalog" {
     try std.testing.expect(try matchesQueryCatalog(a, owner, query));
     try std.testing.expect(!try matchesQueryCatalog(a, owner, changed_alias));
     try std.testing.expect(!try matchesQueryCatalog(a, owner, changed_producer));
+}
+
+test "auth row filter search scopes follow implicit text producers without projecting documents" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const catalog = try std.fmt.allocPrint(a,
+        \\{{"full_text_index_v0":{{"type":"full_text","_index_incarnation":7}},
+        \\"other":{{"type":"full_text","sources":[]}},
+        \\"public":{{"type":"full_text","sources":[{{"artifact":"safe","field":"body"}}]}},
+        \\"enrichments":[{{"kind":"chunk","name":"parts","field":"body","chunk_size":64,"full_text_index":true,"source_artifact_name":"summary"}},
+        \\{{"name":"summary","kind":"asset","field":"body","context_sources_json":{f}}},
+        \\{{"name":"unrelated","kind":"asset","field":"private","full_text_index":false}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const table: context_host.TableInfo = .{ .table_id = 10, .name = "docs", .indexes_json = catalog };
+    const peer: context_host.TableInfo = .{ .table_id = 20, .name = "peers", .indexes_json = "{}" };
+    var query: db.SearchRequest = .{
+        .index_name = "full_text_index_v0",
+        .full_text = .{ .match = .{ .field = "body", .text = "example" } },
+        .fields = &.{},
+    };
+    for ([_]db.SearchRequest{
+        query,
+        .{
+            .primary_text_index_name = "full_text_index_v0",
+            .filter_query_json =
+            \\{"match":{"field":"body","text":"example"}}
+            ,
+        },
+    }) |request| {
+        const selected = try selectAlloc(a, catalog, request);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"parts"}), selected.roots);
+        try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "full_text_index_v0", .incarnation = 7 }}), selected.index_fences);
+        const scope = try producerScopeAlloc(a, &.{ table, peer }, table, selected.roots);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "parts", "summary" }), scope.owner_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), scope.upstream_source_tables);
+    }
+    query.index_name = "other";
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"parts"}), (try selectAlloc(a, catalog, query)).roots);
+    query.index_name = "public";
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"safe"}), (try selectAlloc(a, catalog, query)).roots);
+    query.index_name = "full_text_index_v0";
+    query.index_alias_fences = &.{.{ .name = "full_text_index_v0", .incarnation = 6 }};
+    try std.testing.expectError(error.CatalogGenerationChanged, selectAlloc(a, catalog, query));
+}
+
+test "auth row filter text routing shares implicit chunkers and skips opaque configurations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog =
+        \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","field":"body","chunker":{"full_text_index":{}}},
+        \\ "enrichments":[{"kind":"chunk","name":"legacy","chunker_json":"{\"full_text_index\":{}}"},
+        \\ {"kind":"asset","name":"summary","full_text_index":true},
+        \\ {"kind":"group","name":"events","full_text_index":true},
+        \\ {"kind":"chunk","name":"explicit","chunker":{"full_text_index":null}},
+        \\ {"kind":"asset","name":"hidden","config":{"enrichments":[{"kind":"asset","name":"private","full_text_index":true}]}}],
+        \\ "_privacy":{"enrichments":[{"kind":"asset","name":"opaque","full_text_index":true}]}}
+    ;
+    const result = try selectAlloc(a, catalog, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "body", .text = "example" } } });
+    const names = try a.dupe([]const u8, result.roots);
+    std.mem.sort([]const u8, names, {}, lessThan);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "events", "legacy", "semantic_chunks", "summary" }), names);
 }
 
 test "auth row filter search scopes follow registered artifact producer inputs" {
@@ -700,6 +794,53 @@ test "auth row filter search scopes retain historical producer names on upstream
     try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
     try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
+}
+
+test "auth row filter search scopes keep only explicit statement projections on the hydration table" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const peer: context_host.TableInfo = .{
+        .table_id = 20,
+        .name = "orgs",
+        .indexes_json =
+        \\{"terms":{"type":"full_text","artifact_name":"unrelated"},
+        \\ "enrichments":[{"name":"unrelated","kind":"asset","field":"body"},
+        \\                {"name":"summary","kind":"asset","field":"body","source_artifact_name":"prior"}]}
+        ,
+    };
+    const sql =
+        \\{"table":"orgs","sql":{"statement":"SELECT _id FROM orgs ORDER BY _id"}}
+    ;
+    const cypher =
+        \\{"table":"orgs","cypher":{"graph":"org_graph","query":"MATCH (o:Org) RETURN o"}}
+    ;
+    const ranked =
+        \\{"table":"orgs","full_text_search":{"match":{"$source":"/text"}},"limit":4}
+    ;
+    const Case = struct { query: []const u8, field: []const u8 = "title", expected: []const []const u8 = &.{} };
+    for ([_]Case{
+        .{ .query = sql },
+        .{ .query = cypher },
+        .{ .query = sql, .field = "_artifacts.summary.statement", .expected = &.{ "prior", "summary" } },
+        .{ .query = cypher, .field = "_artifacts.summary.statement", .expected = &.{ "prior", "summary" } },
+        .{ .query = ranked, .expected = &.{ "prior", "summary", "unrelated" } },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(a, "{{\"org\":{{\"query\":{s},\"fields\":[{f}]}}}}", .{ case.query, std.json.fmt(case.field, .{}) });
+        var declaration = try ctx.parsePublicJson(a, raw, "");
+        defer declaration.deinit();
+        @constCast(&declaration.sources[0]).table_id = "srv:20";
+        const stored = try declaration.canonicalJsonAlloc(a);
+        const owner: context_host.TableInfo = .{
+            .table_id = 10,
+            .name = "people",
+            .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"brief\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+        };
+        const scope = try producerScopeAlloc(a, &.{ owner, peer }, owner, &.{"brief"});
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"orgs"}), scope.source_tables);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.expected.len != 0)), scope.upstream.len);
+        if (case.expected.len != 0) try std.testing.expectEqualDeep(case.expected, scope.upstream[0].artifacts);
+    }
 }
 
 test "auth row filter search scopes retain remote index producers after declaration removal" {

@@ -1146,6 +1146,18 @@ pub const ApplyStore = struct {
 
     /// Authenticate once before staging either the native primary or its
     /// projection. An unconfigured legacy store borrows the supplied bytes.
+    /// A staged native primary can be closed only once its last projection
+    /// read has finished. Seal it before the projection becomes visible,
+    /// including on idempotent retries that reuse an existing projection.
+    pub const PrimarySeal = struct {
+        context: *anyopaque,
+        finish: *const fn (*anyopaque) anyerror!void,
+
+        fn run(self: PrimarySeal) !void {
+            try self.finish(self.context);
+        }
+    };
+
     pub const SnapshotInput = struct {
         owner: *ApplyStore,
         group_id: u64,
@@ -1159,37 +1171,27 @@ pub const ApplyStore = struct {
         }
 
         pub fn install(self: *const @This(), alloc: std.mem.Allocator, native_source: ?*docstore.DocStore) !void {
-            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
-            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, null, null);
-        }
-
-        pub const QuePaxaEnrollment = struct {
-            input: *const SnapshotInput,
-            managed_native: bool,
-
-            pub fn install(self: QuePaxaEnrollment, alloc: std.mem.Allocator, native_source: *docstore.DocStore) !void {
-                const input = self.input;
-                return input.owner.installSnapshotInternal(alloc, input.group_id, input.index, input.bytes, native_source, null, null);
-            }
-        };
-
-        pub fn admitQuePaxaEnrollment(self: *const SnapshotInput, alloc: std.mem.Allocator, witness: []const u8, committed_term: u64) !QuePaxaEnrollment {
-            if (self.owner.managed_keys == null or !self.owner.native_source_delegate or self.owner.no_sync or self.index == 0)
-                return error.WrongHandoffApplication;
-            const verified = self.protected orelse return error.ManagedApplySnapshotProtectionRequired;
-            const state = try shard_state_store.GroupStateSnapshotStream.init(self.bytes);
-            if (try state.batchProtocolVersion(self.group_id) < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version)
-                return error.UnsupportedSnapshotFormat;
-            const managed = try verified.verifyQuePaxaNativeWitness(alloc, witness, committed_term);
-            if (managed and try state.batchProtocolVersion(self.group_id) < @import("../../common/data_raft_protocol.zig").quepaxa_portable_native_snapshot_protocol_version)
-                return error.UnsupportedSnapshotFormat;
-            return .{ .input = self, .managed_native = managed };
+            return self.installProjection(alloc, native_source, null, null);
         }
 
         pub fn installNativeImport(self: *const @This(), alloc: std.mem.Allocator, native_source: *docstore.DocStore, origin: [32]u8) !void {
-            if (!self.owner.native_source_delegate or self.owner.no_sync or self.index == 0) return error.WrongHandoffApplication;
-            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
-            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, origin, null);
+            return self.installProjection(alloc, native_source, origin, null);
+        }
+
+        pub fn installStaged(self: *const @This(), alloc: std.mem.Allocator, source: *docstore.DocStore, origin: ?[32]u8, seal: PrimarySeal) !void {
+            return self.installProjection(alloc, source, origin, seal);
+        }
+
+        fn installProjection(self: *const @This(), alloc: std.mem.Allocator, native_source: ?*docstore.DocStore, origin: ?[32]u8, seal: ?PrimarySeal) !void {
+            if (origin != null and (!self.owner.native_source_delegate or self.owner.no_sync or self.index == 0)) return error.WrongHandoffApplication;
+            const state = try shard_state_store.GroupStateSnapshotStream.init(self.bytes);
+            if (self.protected) |verified| try verified.requireNativeIdentity(state);
+            return self.owner.installSnapshotState(alloc, self.group_id, self.index, state, .{
+                .source = native_source,
+                .origin = origin,
+                .seal = seal,
+                .manifest = try state.returnManifest(),
+            });
         }
     };
 
@@ -1204,6 +1206,41 @@ pub const ApplyStore = struct {
     }
 
     pub const RetainedEvidence = apply_snapshot.RetainedEvidence;
+
+    /// The receiver may inspect the range and controls during staging.
+    /// Only a completed extraction may publish the corresponding projection.
+    pub const NativeTransfer = struct {
+        owner: *ApplyStore,
+        reader: *apply_snapshot.NativeInput,
+        enrollment: bool,
+
+        pub fn deinit(self: *NativeTransfer) void {
+            self.reader.deinit();
+            self.* = undefined;
+        }
+
+        pub fn installStaged(self: *const NativeTransfer, alloc: std.mem.Allocator, source: *docstore.DocStore, seal: PrimarySeal) !void {
+            const state = try self.reader.verifiedProjection();
+            const identity = self.reader.expected;
+            return self.owner.installSnapshotState(alloc, identity.group_id, identity.through_index, state, .{
+                .source = source,
+                .seal = seal,
+                .manifest = self.reader.projection_summary.return_manifest,
+            });
+        }
+    };
+
+    pub fn openNativeTransfer(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, admission: apply_snapshot.NativeAdmission) !NativeTransfer {
+        try self.requireGroup(group_id);
+        if (admission == .quepaxa and (self.managed_keys == null or !self.native_source_delegate or self.no_sync or index == 0))
+            return error.WrongHandoffApplication;
+        const authority = self.snapshot_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+        return .{
+            .owner = self,
+            .reader = try apply_snapshot.NativeInput.begin(alloc, authority, group_id, index, encoded, admission),
+            .enrollment = admission == .quepaxa,
+        };
+    }
 
     /// The owner supplies a new private group store and publishes it with
     /// the staged primary after both are verified. Discard the private store
@@ -1242,17 +1279,6 @@ pub const ApplyStore = struct {
             .{ .key = try entryIdentityCoverageKeyForGroup(&coverage_key, group), .value = &coverage },
             .{ .key = try cohortProjectionCutKey(&cut_key, group), .value = &position },
         });
-    }
-
-    pub fn openRetainedSnapshotForInstall(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, evidence: RetainedEvidence) !SnapshotInput {
-        try self.requireGroup(group_id);
-        try evidence.requirePayload(index, encoded);
-        var input = try self.openSnapshotForInstall(alloc, group_id, index, encoded);
-        errdefer input.deinit(alloc);
-        const protected = input.protected orelse return error.ManagedApplySnapshotProtectionRequired;
-        var witness = try protected.verifiedNativeWitness(alloc, evidence.retained.application_manifest, evidence.expected_term);
-        witness.deinit();
-        return input;
     }
 
     pub fn installNativeRaftImport(
@@ -1404,20 +1430,41 @@ pub const ApplyStore = struct {
         receipts: ?[]const consensus_handoff.ReplayReceipt,
     ) !void {
         const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
-        if ((snapshot.native_primary != null) != (native_source != null)) return error.NativeSnapshotRequired;
-        var controls = snapshot.controls();
-        var manifest_bytes: ?[]const u8 = null;
-        var manifest: ?return_receipts.Manifest = null;
-        while (try controls.next()) |control| {
-            if (std.mem.eql(u8, control.key, return_receipts.manifest_key)) {
-                const incoming = try return_receipts.Manifest.decode(control.value);
-                if (receipts != null or incoming.cut > commit_index or
-                    (incoming.native_floor != null and native_source == null)) return error.ConflictingHandoff;
-                manifest_bytes = control.value;
-                manifest = incoming;
-                break;
-            }
-        }
+        return self.installSnapshotState(alloc, group_id, commit_index, snapshot, .{
+            .source = native_source,
+            .origin = handoff_hash,
+            .receipts = receipts,
+            .manifest = try snapshot.returnManifest(),
+        });
+    }
+
+    const ProjectionInstall = struct {
+        source: ?*docstore.DocStore,
+        origin: ?[32]u8 = null,
+        receipts: ?[]const consensus_handoff.ReplayReceipt = null,
+        manifest: ?return_receipts.Manifest,
+        seal: ?PrimarySeal = null,
+    };
+
+    fn installSnapshotState(
+        self: *ApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        commit_index: u64,
+        snapshot: shard_state_store.GroupStateSnapshotStream,
+        install: ProjectionInstall,
+    ) !void {
+        const native_source = install.source;
+        const receipts = install.receipts;
+        const manifest = install.manifest;
+        const handoff_hash = install.origin;
+        if (snapshot.hasNative() != (native_source != null)) return error.NativeSnapshotRequired;
+        var manifest_buf: [return_receipts.Manifest.max_encoded_len]u8 = undefined;
+        const manifest_bytes = if (manifest) |incoming| blk: {
+            if (receipts != null or incoming.cut > commit_index or
+                (incoming.native_floor != null and native_source == null)) return error.ConflictingHandoff;
+            break :blk incoming.encode(&manifest_buf);
+        } else null;
         const empty_batch = try replication_apply.encodeCommittedEntries(alloc, &.{});
         defer alloc.free(empty_batch);
         var key_buf: [128]u8 = undefined;
@@ -1432,7 +1479,10 @@ pub const ApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes, snapshot)) return;
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes, snapshot)) {
+            if (install.seal) |seal| try seal.run();
+            return;
+        }
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -1498,6 +1548,9 @@ pub const ApplyStore = struct {
             }
         }
         try staged.seal();
+        // Everything that can read the staged primary has finished. Avoid
+        // holding the shard mutex during the primary's close and tree sync.
+        if (install.seal) |seal| try seal.run();
 
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -4280,7 +4333,9 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     const marker = "private-raft-snapshot-document-9b21";
     const data = try a.alloc(u8, 600 * 1024);
     defer a.free(data);
-    @memset(data, 'x');
+    // A real incompressible run exceeds the receiver's allocation budget.
+    var random = std.Random.DefaultPrng.init(31);
+    random.random().bytes(data);
     @memcpy(data[240000..][0..marker.len], marker);
     try std.testing.expect(try sender.seedGroupSnapshotIfAbsent(a, 31, 1, .{ .start = "a", .end = "z" }, &.{.{ .key = "doc", .value = data }}));
     const direct = try sender.snapshotBuilder().buildSnapshot(a, 31);
@@ -4396,10 +4451,12 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     const logical = try shard_state_store.GroupStateSnapshotStream.init(native_input.bytes);
     try std.testing.expect(std.mem.startsWith(u8, logical.native_primary.?, wire_format.managed_magic));
     try std.testing.expectError(error.UnsupportedSnapshotFormat, native_input.install(a, null));
-    var receipt = try opened.verifiedNativeWitness(a, native_file.application_manifest, 2);
+    var clear_receipt = try opened.openWitness(a, native_file.application_manifest);
+    defer clear_receipt.deinit(a);
+    const receipt = try std.json.parseFromSlice(wire_format.MaterializationWitness, a, clear_receipt.bytes, .{});
     defer receipt.deinit();
     try std.testing.expectEqualDeep(capture.receipt.?, receipt.value.stream);
-    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, native_file.application_manifest, 1));
+    try std.testing.expectError(error.InvalidSnapshot, receipt.value.requireFor(31, cut, 1, opened.bytes.len));
     try std.testing.expectError(error.CorruptInput, admitted.protected.?.openWitness(a, native_file.application_manifest));
     const retained_ref: [32]u8 = @splat(0x41);
     const consensus = raft_storage_mod.snapshot_payload_store;
@@ -4420,31 +4477,22 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     var unactivated = try consensus.openRetainedWithKeyring(a, io, consensus_root, retained_ref, retained.identity, consensus_keys);
     defer unactivated.deinit();
     try std.testing.expectError(error.UnsupportedSnapshotFormat, authority.verifyRetainedWitness(a, 31, logical.byte_range, evidence, &unactivated, .{}));
-    try testActivatedSourceReceipt(a, io, base, authority, consensus_keys, opened.bytes, logical, receipt.value);
-    var retained_input = try receiver.openRetainedSnapshotForInstall(a, 31, cut, recovered, evidence);
-    defer retained_input.deinit(a);
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, receiver.openNativeTransfer(a, 31, cut, recovered, .{ .retained = evidence }));
+    try testActivatedSourceReceipt(a, io, base, &receiver, authority, consensus_keys, opened.bytes, logical, receipt.value);
+    const donor = try sender.managed_keys.?.directory(a, 31);
+    defer a.free(donor.owner);
+    try testLargeNativeProjection(a, io, base, &receiver, authority, logical, &capture.capture, donor);
     evidence.expected_reference[0] ^= 1;
-    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openNativeTransfer(a, 31, cut, wire, .{ .retained = evidence }));
     evidence.expected_reference = retained_ref;
     evidence.retained.digest[0] ^= 1;
-    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
-    // Even a receipt freshly sealed by the correct authority must describe the
-    // native stream inside this materialization before its origin can be used.
-    receipt.value.stream.footer_digest[0] ^= 1;
-    const false_receipt = try std.json.Stringify.valueAlloc(a, receipt.value, .{});
-    defer a.free(false_receipt);
-    const sealed_false = try authority.sealWitness(a, io, 31, cut, opened.materialization, false_receipt);
-    defer a.free(sealed_false);
-    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
-
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openNativeTransfer(a, 31, cut, wire, .{ .retained = evidence }));
     // A valid scoped payload alone does not qualify a donor-bound primary.
     const audit_options: apply_snapshot.RetainedCheckpoint.Options = .{
         .journal = recipient_key,
         .transfer = .{ .keyring = key_path, .scope = authority.scope },
     };
     try std.testing.expectError(error.CorruptInput, inspectTestTransfer(backend, audit_options, cut, wire, native_file.application_manifest));
-    const donor = try sender.managed_keys.?.directory(a, 31);
-    defer a.free(donor.owner);
     // Capture both physical stores under different historical transfer keys.
     // The payload and witness continue using the active key.
     const archive_root = try std.fs.path.join(a, &.{ base, "archive" });
@@ -4514,9 +4562,141 @@ fn testManagedSnapshotTransfer(backend: @import("../../storage/replica_protectio
     }
 }
 
+fn testLargeNativeProjection(a: std.mem.Allocator, io: std.Io, base: []const u8, receiver: *ApplyStore, authority: apply_snapshot.Authority, logical: shard_state_store.GroupStateSnapshotStream, capture: *@import("../../raft/storage/native_snapshot.zig").Capture, donor: lsm_backend.DirectoryKey) !void {
+    const receipts = @import("raft_return_receipts.zig");
+    const Fixture = struct {
+        fn write(w: *std.Io.Writer, key: []const u8, value: []const u8) !void {
+            try w.writeByte(1);
+            try w.writeInt(u32, @intCast(key.len), .little);
+            try w.writeAll(key);
+            try w.writeInt(u32, @intCast(value.len), .little);
+            try w.writeAll(value);
+        }
+
+        fn entry(id: usize, bytes: *[receipts.max_record_len]u8) []const u8 {
+            const record: receipts.Record = .{ .index = id, .value = id, .outcome = @splat(0), .request_digest = @splat(@truncate(id)) };
+            return record.encode(bytes);
+        }
+    };
+    const count = 16_384;
+    const cut = count + 1;
+    const group = capture.identity.group_id;
+    // Hold the captured primary fixed while the consensus cut advances.
+    const previous = capture.identity.through_index;
+    capture.identity.through_index = cut;
+    defer capture.identity.through_index = previous;
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var sealed = try authority.start(a, io, group, cut, &output.writer);
+    defer sealed.stream.deinit(a);
+    const w = &sealed.stream.interface;
+    try w.writeAll(logical.encoded[0..logical.controls_pos]);
+    const key = try shard_state_store.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(key);
+    var version: [2]u8 = undefined;
+    std.mem.writeInt(u16, &version, @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version, .little);
+    try Fixture.write(w, key, &version);
+    var hash = receipts.Stream.init();
+    var bytes: [receipts.max_record_len]u8 = undefined;
+    for (1..cut) |id| try hash.add(cut, &receipts.keyFor(id), Fixture.entry(id, &bytes));
+    const manifest: receipts.Manifest = .{ .plan = @splat(1), .cut = cut, .count = count, .identified = true, .digest = hash.finish() };
+    var raw: [receipts.Manifest.max_encoded_len]u8 = undefined;
+    try Fixture.write(w, receipts.manifest_key, manifest.encode(&raw));
+    for (1..cut) |id| try Fixture.write(w, &receipts.keyFor(id), Fixture.entry(id, &bytes));
+    try w.writeByte(0);
+    try w.writeInt(u64, try capture.encodedSize(), .little);
+    const offset = sealed.stream.plaintextSize();
+    const receipt = try capture.writeWithReceipt(w, .none);
+    try sealed.stream.finish();
+
+    const budget = try a.alloc(u8, 1024 * 1024);
+    defer a.free(budget);
+    try std.testing.expect(offset > 2 * budget.len);
+    var bounded = std.heap.FixedBufferAllocator.init(budget);
+    errdefer std.debug.print("receipt history reader used {d} of {d} bytes\n", .{ bounded.end_index, budget.len });
+    var transfer = try receiver.openNativeTransfer(bounded.allocator(), group, cut, output.written(), .live);
+    defer transfer.deinit();
+    const reader = transfer.reader;
+    try std.testing.expect(reader.state.control_replay != null);
+    try std.testing.expectEqual(logical.controls_pos, reader.state.encoded.len);
+    try std.testing.expectError(error.InvalidSnapshot, reader.verifiedProjection());
+    // Exercise the real recipient writer across the 256 KiB frame
+    // boundary. Its page batch and manifest use the staging allocator,
+    // separate from the capped transport reader.
+    const native = @import("../../raft/storage/native_snapshot.zig");
+    const local = @import("antfly_local_sources");
+    const stage = try std.fs.path.join(a, &.{ base, "replay-checkpoint" });
+    defer a.free(stage);
+    const recipient = try receiver.managed_keys.?.directory(a, group);
+    defer a.free(recipient.owner);
+    const mode: native.Extraction = .{ .managed = .{
+        .activated_protocol = try reader.state.batchProtocolVersion(group),
+        .keys = .{ .primary = donor },
+        .destination = .{ .primary = recipient },
+    } };
+    const digest = try native.extractStream(a, io, reader, stage, mode, .none);
+    try std.testing.expectEqualSlices(u8, &receipt.footer_digest, &digest);
+    const current = try std.fs.path.join(a, &.{ stage, local.storage_db_core.primary_lsm_checkpoint_directory_name });
+    defer a.free(current);
+    const report = try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(a, io, current, recipient, std.math.maxInt(u64));
+    defer a.free(report);
+    try std.testing.expect(report.len > 0);
+    try std.testing.expectError(error.CorruptInput, local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(a, io, current, donor, std.math.maxInt(u64)));
+    const state = try reader.verifiedProjection();
+    try std.testing.expectEqualDeep(manifest, reader.projection_summary.return_manifest.?);
+    try std.testing.expectEqual(try state.batchProtocolVersion(group), reader.projection_summary.protocol_version);
+    try shard_state_store.validateGroupStateSnapshotStream(a, group, state);
+    const target_path = try std.fmt.allocPrintSentinel(a, "{s}/replay-target", .{base}, 0);
+    defer a.free(target_path);
+    var target = try docstore.DocStore.open(a, target_path.ptr, .{});
+    defer target.close();
+    const primary_path = try std.fmt.allocPrintSentinel(a, "{s}/replay-source", .{base}, 0);
+    defer a.free(primary_path);
+    var primary = try docstore.DocStore.open(a, primary_path.ptr, .{});
+    defer primary.close();
+    // A primary sync error after staging the projection cannot expose the
+    // new cut. The transient preparation must release the old generation.
+    const RefuseSeal = struct {
+        fn fail(ctx: *anyopaque) !void {
+            const count_ptr: *usize = @ptrCast(@alignCast(ctx));
+            count_ptr.* += 1;
+            return error.InputOutput;
+        }
+    };
+    var attempts: usize = 0;
+    const original = try receiver.latestBatch(group);
+    try std.testing.expectError(error.InputOutput, transfer.installStaged(a, &primary, .{ .context = &attempts, .finish = RefuseSeal.fail }));
+    try std.testing.expectEqual(1, attempts);
+    try std.testing.expectEqualDeep(original, try receiver.latestBatch(group));
+
+    try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&target, a, group, state, &primary, &.{});
+    var txn = try target.beginReadTxn();
+    defer txn.abort();
+    var recovered = receipts.Stream.init();
+    for (1..cut) |id| {
+        const k = receipts.keyFor(id);
+        try recovered.add(cut, &k, try txn.get(&k));
+    }
+    try recovered.validate(manifest);
+}
+
+fn expectNativeBytes(reader: *apply_snapshot.NativeInput, expected: []const u8) !void {
+    try std.testing.expectEqual(expected.len, reader.size);
+    var bytes: [4093]u8 = undefined;
+    defer std.crypto.secureZero(u8, &bytes);
+    var offset: usize = 0;
+    while (offset < expected.len) {
+        // Split both the replayed identity and the underlying AEAD frames.
+        const n = @min(expected.len - offset, if (offset == 0) @as(usize, 7) else bytes.len);
+        try reader.read(bytes[0..n]);
+        try std.testing.expectEqualSlices(u8, expected[offset..][0..n], bytes[0..n]);
+        offset += n;
+    }
+}
+
 /// Model the activated peer format, which the current consensus command gate
 /// cannot create. Use the actual captured native bytes from the producer.
-fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness) !void {
+fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, receiver: *ApplyStore, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness) !void {
     const consensus = raft_storage_mod.snapshot_payload_store;
     const group = original.stream.identity.group_id;
     const cut = original.stream.identity.through_index;
@@ -4570,6 +4750,56 @@ fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8
     var verified = try authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{});
     defer verified.deinit();
     try std.testing.expectEqualDeep(witness, verified.value);
+    const native = logical.native_primary.?;
+    const budget = try a.alloc(u8, 512 * 1024);
+    defer a.free(budget);
+    // The complete cut cannot fit. This budget includes the 256 KiB frame,
+    // the replayed identity, range, controls and materialization witness.
+    try std.testing.expect(native.len > budget.len);
+    var bounded = std.heap.FixedBufferAllocator.init(budget);
+    errdefer std.debug.print("retained snapshot reader used {d} of {d} bytes\n", .{ bounded.end_index, budget.len });
+    var reader = try receiver.openNativeTransfer(bounded.allocator(), group, cut, source.bytes, .{ .retained = evidence });
+    defer reader.deinit();
+    try std.testing.expectError(error.InvalidSnapshot, reader.reader.verifiedProjection());
+    try std.testing.expectEqualDeep(original.stream.identity, reader.reader.expected);
+    try expectNativeBytes(reader.reader, native);
+    try std.testing.expectError(error.InvalidSnapshot, reader.reader.verifiedProjection());
+    try reader.reader.finish(original.stream.footer_digest);
+    const state = try reader.reader.verifiedProjection();
+    try std.testing.expect(state.native_primary == null and state.hasNative());
+    try std.testing.expectEqual(witness.native_offset, state.encoded.len);
+    try std.testing.expectEqualDeep(logical.byte_range, state.byte_range);
+    try std.testing.expectError(error.InvalidSnapshot, reader.reader.finish(original.stream.footer_digest));
+
+    // Even a freshly sealed witness must describe this exact stream.
+    var wrong_digest = witness;
+    wrong_digest.stream.footer_digest[0] ^= 1;
+    const mismatched = try std.json.Stringify.valueAlloc(a, wrong_digest, .{});
+    defer a.free(mismatched);
+    const sealed_false = try authority.sealWitness(a, io, group, cut, sealed.materialization, mismatched);
+    defer a.free(sealed_false);
+    var false_evidence = evidence;
+    false_evidence.retained.application_manifest = sealed_false;
+    var payload_hash = consensus.logicalHasher(cut, term, source.bytes.len, sealed_false);
+    payload_hash.update(source.bytes);
+    false_evidence.retained.digest = payload_hash.finalResult();
+    var rejected = try receiver.openNativeTransfer(a, group, cut, source.bytes, .{ .retained = false_evidence });
+    defer rejected.deinit();
+    try expectNativeBytes(rejected.reader, native);
+    try std.testing.expectError(error.InvalidSnapshot, rejected.reader.finish(original.stream.footer_digest));
+    try std.testing.expectError(error.InvalidSnapshot, rejected.reader.verifiedProjection());
+    try std.testing.expectError(error.InvalidSnapshot, rejected.reader.finish(wrong_digest.stream.footer_digest));
+
+    // The native bytes are intact, but an invalid final outer tag must
+    // never authorize a projection or admit a retry on this reader.
+    const damaged = try a.dupe(u8, source.bytes);
+    defer a.free(damaged);
+    damaged[damaged.len - 1] ^= 1;
+    var live = try receiver.openNativeTransfer(a, group, cut, damaged, .live);
+    defer live.deinit();
+    try expectNativeBytes(live.reader, native);
+    try std.testing.expectError(error.InvalidEncryptedBackup, live.reader.finish(original.stream.footer_digest));
+    try std.testing.expectError(error.InvalidSnapshot, live.reader.verifiedProjection());
     try std.testing.expectError(error.InvalidGroupStateSnapshot, authority.verifyRetainedWitness(a, group, .{ .start = "foreign", .end = "" }, evidence, &pinned, .{}));
     var wrong = authority;
     wrong.scope[0] ^= 1;
@@ -4651,13 +4881,20 @@ test "data raft apply store authenticates a QuePaxa plaintext enrollment witness
     var incoming = try target.openSnapshotForInstall(a, group, cut, output.written());
     defer incoming.deinit(a);
     try std.testing.expectError(error.UnsupportedSnapshotFormat, incoming.install(a, null));
-    try std.testing.expectError(error.InvalidSnapshot, incoming.admitQuePaxaEnrollment(a, witness, term - 1));
-    try std.testing.expectError(error.CorruptInput, incoming.admitQuePaxaEnrollment(a, "", term));
+    try std.testing.expectError(error.InvalidSnapshot, target.openNativeTransfer(a, group, cut, output.written(), .{ .quepaxa = .{ .witness = witness, .term = term - 1 } }));
+    try std.testing.expectError(error.CorruptInput, target.openNativeTransfer(a, group, cut, output.written(), .{ .quepaxa = .{ .witness = "", .term = term } }));
     const other_witness = try authority.sealWitness(a, io, group, cut, @splat(0x91), proof);
     defer a.free(other_witness);
-    try std.testing.expectError(error.CorruptInput, incoming.admitQuePaxaEnrollment(a, other_witness, term));
-    const admitted = try incoming.admitQuePaxaEnrollment(a, witness, term);
-    try std.testing.expect(admitted.input == &incoming);
+    try std.testing.expectError(error.CorruptInput, target.openNativeTransfer(a, group, cut, output.written(), .{ .quepaxa = .{ .witness = other_witness, .term = term } }));
+    var admitted = try target.openNativeTransfer(a, group, cut, output.written(), .{ .quepaxa = .{ .witness = witness, .term = term } });
+    defer admitted.deinit();
+    try std.testing.expect(admitted.enrollment and !admitted.reader.managed);
+    try std.testing.expectError(error.InvalidSnapshot, admitted.reader.verifiedProjection());
+    const plain = try shard_state_store.GroupStateSnapshotStream.init(incoming.bytes);
+    try expectNativeBytes(admitted.reader, plain.native_primary.?);
+    try admitted.reader.finish(stream.footer_digest);
+    try std.testing.expect((try admitted.reader.verifiedProjection()).hasNative());
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, target.openNativeTransfer(a, group, cut, output.written(), .live));
     try std.testing.expect((try target.latestBatch(group)) == null);
 }
 

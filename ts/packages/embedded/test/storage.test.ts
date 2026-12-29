@@ -28,12 +28,141 @@ import { join } from "node:path";
 import koffi from "koffi";
 import { expect, it, vi } from "vitest";
 import { createWithOptions, Database, openWithOptions } from "../src/database.js";
-import { InvalidArgumentError, UnsupportedError } from "../src/errors.js";
+import {
+  ErrorCode,
+  InvalidArgumentError,
+  NotFoundError,
+  OutcomeUnknownError,
+  UnsupportedError,
+} from "../src/errors.js";
 import { restore, restoreFile } from "../src/files.js";
 import { withArchive } from "../src/marshal.js";
 import { loadNative, type NativeLibrary } from "../src/native.js";
 import { OpenMode, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
+
+it("publishes legacy buffered backups only to new paths and wipes failed writes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "antfly-legacy-afb-"));
+  const file = join(dir, "new.afb");
+  const keys = join(dir, "keys.afb");
+  const buffers: Buffer[] = [];
+  const backup = (...args: unknown[]) => {
+    const bytes = Buffer.from("archive");
+    buffers.push(bytes);
+    Object.assign(args[1] as object, { ptr: koffi.address(bytes), len: bytes.length });
+    const done = args.at(-1) as (error: null, result: number) => void;
+    done(null, ErrorCode.OK);
+  };
+  const bufferFree = vi.fn();
+  const db = new Database(
+    { dbBackup: { async: backup }, bufferFree } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    writeFileSync(keys, "mounted keys");
+    await db.backupToFile(file);
+    expect(readFileSync(file, "utf8")).toBe("archive");
+    writeFileSync(file, "earlier backup");
+    for (const target of [file, keys]) {
+      await expect(db.backupToFile(target)).rejects.toThrow(UnsupportedError);
+    }
+    expect(readFileSync(file, "utf8")).toBe("earlier backup");
+    expect(readFileSync(keys, "utf8")).toBe("mounted keys");
+    expect(readdirSync(dir).sort()).toEqual(["keys.afb", "new.afb"]);
+    expect(bufferFree).toHaveBeenCalledTimes(3);
+    for (const bytes of buffers) expect(bytes).toEqual(Buffer.alloc(bytes.length));
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("rejects invalid encrypted paths and malformed backup scopes before dispatch", async () => {
+  const call = vi.fn();
+  const db = new Database(
+    {
+      dbBackupEncryptedFile: { async: call },
+      dbImportEncryptedFile: { async: call },
+      dbBackupFile: { async: call },
+    } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    for (const [path, keys] of [
+      ["plain.afb", "ring"],
+      ["bad\0.afe", "ring"],
+      ["copy.afe", ""],
+      ["copy.afe", "bad\0ring"],
+    ] as const) {
+      await expect(db.backupEncryptedFile(path, keys)).rejects.toThrow(InvalidArgumentError);
+      await expect(db.importEncryptedFile(path, keys)).rejects.toThrow(InvalidArgumentError);
+    }
+    for (const options of [{ tables: null }, { tables: [null] }, { table: ["orders"] }]) {
+      const scope = options as unknown as { tables: string[] };
+      await expect(db.backupToFile("copy.afb", scope)).rejects.toThrow(InvalidArgumentError);
+      await expect(db.backupEncryptedFile("copy.afe", "ring", scope)).rejects.toThrow(
+        InvalidArgumentError
+      );
+    }
+    expect(call).not.toHaveBeenCalled();
+  } finally {
+    await db.close();
+  }
+});
+
+it("requires native streaming support for plaintext file imports", async () => {
+  const fallback = vi.fn();
+  const db = new Database(
+    {
+      dbImportBackup: { async: fallback },
+      dbImportEncryptedFile: { async: fallback },
+    } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    for (const path of ["input.afe", "input.afb\0suffix.afb"]) {
+      await expect(db.importBackupFile(path)).rejects.toThrow(InvalidArgumentError);
+    }
+    for (const sourceSha256 of ["", "a".repeat(63), "a".repeat(65), "g".repeat(64)]) {
+      await expect(db.importBackupFile("input.afb", { sourceSha256 })).rejects.toThrow(
+        InvalidArgumentError
+      );
+    }
+    await expect(db.importBackupFile("input.afb")).rejects.toThrow(UnsupportedError);
+    await expect(
+      db.importBackupFile("input.afb", { sourceSha256: "a".repeat(64) })
+    ).rejects.toThrow(UnsupportedError);
+    expect(fallback).not.toHaveBeenCalled();
+  } finally {
+    await db.close();
+  }
+});
+
+it("passes the optional AFB file pin and never retries an uncertain publication", async () => {
+  let status = ErrorCode.OK;
+  const stream = vi.fn((...args: unknown[]) => {
+    const done = args.at(-1) as (error: null, result: number) => void;
+    done(null, status);
+  });
+  const db = new Database(
+    { dbImportBackupFile: { async: stream } } as unknown as NativeLibrary,
+    null
+  );
+  try {
+    await db.importBackupFile("input.afb");
+    const sourceSha256 = "AB12".repeat(16);
+    status = ErrorCode.OutcomeUnknown;
+    await expect(db.importBackupFile("input.afb", { sourceSha256 })).rejects.toThrow(
+      OutcomeUnknownError
+    );
+    expect(stream.mock.calls).toEqual([
+      [null, "input.afb", { ptr: null, len: 0 }, expect.any(Function)],
+      [null, "input.afb", { ptr: Buffer.from(sourceSha256), len: 64 }, expect.any(Function)],
+    ]);
+  } finally {
+    await db.close();
+  }
+});
 
 it("never falls back to unpinned import for an invalid or unsupported digest", async () => {
   const fallback = vi.fn();
@@ -257,6 +386,57 @@ describeWithLibrary("encrypted Lite storage", () => {
         await expect(source.backup({ tables: ["missing"] })).rejects.toThrow();
       } finally {
         await source.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams an AFB file into encrypted Lite and checks the pin before publication", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "antfly-import-afb-"));
+    const file = join(dir, "portable.afb");
+    const path = join(dir, "mounted.aflite");
+    const fileKeyring = join(dir, "destination-keys.afb");
+    try {
+      writeFileSync(
+        fileKeyring,
+        JSON.stringify({ active: "k", keys: [{ id: "k", key: randomBytes(32).toString("hex") }] }),
+        { mode: 0o600 }
+      );
+      const source = await createWithOptions(join(dir, "source.aflite"), {});
+      try {
+        await source.batch([{ key: "row", value: { n: 1 } }], 1);
+        await source.backupToFile(file);
+      } finally {
+        await source.close();
+      }
+      const target = await createWithOptions(path, { fileKeyring });
+      try {
+        const keys = readFileSync(fileKeyring);
+        await expect(target.backupToFile(fileKeyring)).rejects.toThrow(InvalidArgumentError);
+        expect(readFileSync(fileKeyring)).toEqual(keys);
+        await expect(
+          target.importBackupFile(file, { sourceSha256: "0".repeat(64) })
+        ).rejects.toThrow(InvalidArgumentError);
+        await expect(target.lookup("row")).rejects.toThrow(NotFoundError);
+        const sourceSha256 = createHash("sha256").update(readFileSync(file)).digest("hex");
+        await target.importBackupFile(file, { sourceSha256 });
+      } finally {
+        await target.close();
+      }
+      await expect(openWithOptions(path, {})).rejects.toThrow();
+      const reopened = await openWithOptions(path, { fileKeyring });
+      try {
+        expect(await reopened.lookup("row")).toEqual({ n: 1 });
+      } finally {
+        await reopened.close();
+      }
+      const unpinned = await createWithOptions(join(dir, "unpinned.aflite"), { fileKeyring });
+      try {
+        await unpinned.importBackupFile(file);
+        expect(await unpinned.lookup("row")).toEqual({ n: 1 });
+      } finally {
+        await unpinned.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

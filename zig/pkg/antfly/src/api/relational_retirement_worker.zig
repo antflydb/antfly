@@ -40,7 +40,7 @@ test "SQL catalog retirement permits only deletion of ordered indexes" {
     try std.testing.expect(!try retainedSchemaEqual(alloc, before, "{\"version\":2,\"storage_mode\":\"document\",\"relational_indexes\":[],\"unique_constraints\":[]}"));
 }
 
-fn retainedSchemaEqual(alloc: Allocator, source: []const u8, target: []const u8) !bool {
+pub fn retainedSchemaEqual(alloc: Allocator, source: []const u8, target: []const u8) !bool {
     var before = try std.json.parseFromSlice(std.json.Value, alloc, source, .{ .parse_numbers = false });
     defer before.deinit();
     var after = try std.json.parseFromSlice(std.json.Value, alloc, target, .{ .parse_numbers = false });
@@ -97,19 +97,68 @@ fn readStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8
 
 // Only admission may refresh this read. Background progress checks have
 // their own per-tick read budget and must yield to the next tick.
-fn admissionStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8, start: []const u8, control: Control) !std.json.Parsed(Status) {
+fn admissionPause(control: Control, attempt: usize, err: anyerror) !void {
     const time = @import("antfly_platform").time;
+    if (err != error.StorageBusy and err != error.GenerationTransitionActive and planner.preparationError(err) != error.IntegrityCatalogUnavailable) return err;
+    if (attempt == 3) return err;
+    const delay_ms = @as(u32, 10) << @intCast(attempt);
+    if (try control.remainingTimeoutMs()) |remaining| if (remaining <= delay_ms) return err;
+    time.sleepNs(delay_ms * std.time.ns_per_ms);
+}
+
+fn admissionStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8, start: []const u8, control: Control) !std.json.Parsed(Status) {
     for (0..4) |attempt| {
         return readStatus(alloc, reader, table, start, control, true) catch |err| {
-            if (err != error.StorageBusy and err != error.GenerationTransitionActive and planner.preparationError(err) != error.IntegrityCatalogUnavailable) return err;
-            if (attempt == 3) return err;
-            const delay_ms = @as(u32, 10) << @intCast(attempt);
-            if (try control.remainingTimeoutMs()) |remaining| if (remaining <= delay_ms) return err;
-            time.sleepNs(delay_ms * std.time.ns_per_ms);
+            try admissionPause(control, attempt, err);
             continue;
         };
     }
     unreachable;
+}
+
+const OwnerReads = @import("relational_index/plan_builder.zig").OwnerReads;
+const SqlAdmission = struct {
+    owner: OwnerReads,
+    metadata_group_id: u64,
+    metadata_incarnation: ?[32]u8,
+    schema_version: u32,
+
+    fn readCatalog(self: SqlAdmission, scratch: Allocator, table: records.TableRecord, ranges: []const records.RangeRecord, control: Control) ![]const u8 {
+        var selected: std.ArrayList(records.RangeRecord) = .empty;
+        for (ranges) |range| if (range.table_id == table.table_id) {
+            try selected.append(scratch, range);
+            if (range.start_key.len == 0 and selected.items.len > 1)
+                std.mem.swap(records.RangeRecord, &selected.items[0], &selected.items[selected.items.len - 1]);
+        };
+        const cut: OwnerReads.Cut = .{
+            .metadata_group_id = self.metadata_group_id,
+            .metadata_incarnation = self.metadata_incarnation,
+            .before = table,
+            .ranges = selected.items,
+        };
+        for (0..4) |attempt| {
+            var region: std.heap.ArenaAllocator = .init(scratch);
+            defer region.deinit();
+            const raw = self.owner.retirementCatalog(region.allocator(), cut, control, self.schema_version) catch |err| {
+                try admissionPause(control, attempt, err);
+                continue;
+            };
+            return scratch.dupe(u8, raw);
+        }
+        unreachable;
+    }
+};
+
+/// SQL retirement uses the same physical owner and private catalog read as
+/// CREATE UNIQUE INDEX. Neither an unbound row read nor a local fallback on
+/// the metadata voter can attest the predecessor generation.
+pub fn beginSql(alloc: Allocator, owner: OwnerReads, snapshot: *const @import("../metadata/api.zig").AdminSnapshot, table_name: []const u8, schema_version: u32, target_input: []const u8, control: Control) !Replacement {
+    return beginInternal(alloc, owner.source, snapshot.tables, snapshot.ranges, table_name, target_input, false, control, .{
+        .owner = owner,
+        .metadata_group_id = snapshot.status.metadata_group_id,
+        .metadata_incarnation = snapshot.status.metadata_incarnation,
+        .schema_version = schema_version,
+    });
 }
 
 pub const Replacement = struct {
@@ -129,6 +178,34 @@ pub fn begin(alloc: Allocator, reader: reads.TableReadSource, tables: []const re
 }
 
 pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table_name: []const u8, target_input: []const u8, drop: bool, control: Control) !Replacement {
+    return beginInternal(alloc, reader, tables, ranges, table_name, target_input, drop, control, null);
+}
+
+/// Return the exact ordered retirement delta in caller-owned arena storage.
+/// Native admission and the first physical fence independently recompute it.
+pub fn selectedGenerations(owned: Allocator, catalog: catalog_mod.Catalog, definitions: []const catalog_mod.Definition, unique_only: bool) ![]const [16]u8 {
+    for (definitions) |definition| {
+        const existing = catalog.find(definition.kind, definition.name) orelse return error.InvalidConstraintRetirement;
+        if (!std.mem.eql(u8, &existing.definition.fingerprint, &definition.fingerprint)) return error.InvalidConstraintRetirement;
+    }
+    var selected = std.ArrayList([16]u8).empty;
+    for (catalog.bindings) |binding| {
+        if (binding.retired) continue;
+        const retained = for (definitions) |definition| {
+            if (binding.definition.kind == definition.kind and std.mem.eql(u8, binding.definition.name, definition.name) and std.mem.eql(u8, &binding.definition.fingerprint, &definition.fingerprint)) break true;
+        } else false;
+        if (!retained) {
+            // A native TEMP or UNLOGGED retirement owns one local image.
+            // Removing an outgoing FK can require writes on other owners.
+            if (unique_only and binding.definition.kind != .unique) return error.InvalidConstraintRetirement;
+            try selected.append(owned, binding.generation);
+        }
+    }
+    if (selected.items.len == 0) return error.ConstraintNotFound;
+    return selected.items;
+}
+
+fn beginInternal(alloc: Allocator, reader: reads.TableReadSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table_name: []const u8, target_input: []const u8, drop: bool, control: Control, sql: ?SqlAdmission) !Replacement {
     try control.ensureActive();
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
@@ -136,6 +213,10 @@ pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: 
     const table = for (tables) |table| {
         if (std.mem.eql(u8, table.name, table_name)) break table;
     } else return error.TableNotFound;
+    // SQL owns a TEMP table's lifetime. A generic DROP request cannot
+    // present the creating connection's cleanup or loss evidence.
+    if (drop and table.sql_persistence != null and table.sql_persistence.?.kind != .unlogged)
+        return error.InvalidConstraintRetirement;
     if (table.relational_retirement_json.len != 0 or table.restore_backup_id.len != 0) return error.ConstraintRetirementInProgress;
     if (table.read_schema_json.len != 0) return error.TableTransitionActive;
     const normalized = try @import("tables.zig").applySchemaUpdateRecord(owned, &table, target_input);
@@ -157,22 +238,13 @@ pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: 
         }
     }.less);
     if (owners.items.len == 0 or owners.items.len > 4096) return error.TopologyChanged;
-    const first = try admissionStatus(owned, reader, table.name, owners.items[0].start, control);
-    const catalog = try catalog_mod.decode(owned, first.value.catalog);
+    const bytes = if (sql) |admitted|
+        try admitted.readCatalog(owned, table, ranges, control)
+    else
+        (try admissionStatus(owned, reader, table.name, owners.items[0].start, control)).value.catalog;
+    const catalog = try catalog_mod.decode(owned, bytes);
     if (!std.mem.eql(u8, &catalog.incarnation, &(try catalog_mod.incarnationFromTableId(table.table_id))) or target_runtime.version != std.math.add(u32, catalog.schema_version, 1) catch return error.PreparedGenerationChanged) return error.PreparedGenerationChanged;
-    for (definitions) |definition| {
-        const existing = catalog.find(definition.kind, definition.name) orelse return error.InvalidConstraintRetirement;
-        if (!std.mem.eql(u8, &existing.definition.fingerprint, &definition.fingerprint)) return error.InvalidConstraintRetirement;
-    }
-    var selected = std.ArrayList([16]u8).empty;
-    for (catalog.bindings) |binding| {
-        if (binding.retired) continue;
-        const retained = for (definitions) |definition| {
-            if (binding.definition.kind == definition.kind and std.mem.eql(u8, binding.definition.name, definition.name) and std.mem.eql(u8, &binding.definition.fingerprint, &definition.fingerprint)) break true;
-        } else false;
-        if (!retained) try selected.append(owned, binding.generation);
-    }
-    if (selected.items.len == 0) return error.ConstraintNotFound;
+    const selected = try selectedGenerations(owned, catalog, definitions, table.sql_persistence != null);
     if (drop and definitions.len != 0) return error.InvalidConstraintRetirement;
     const previous = try schema_api.parseValidatedTableSchema(owned, table.schema_json);
     // A retained FK owns references under one concrete UNIQUE generation;
@@ -185,7 +257,7 @@ pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: 
             if (!std.mem.eql(u8, fk.parent_table, table.name)) continue;
             if (previous.unique_constraints) |unique| for (unique.value) |definition| {
                 const binding = catalog.find(.unique, definition.name) orelse return error.IntegrityCatalogChanged;
-                const retiring = for (selected.items) |generation| {
+                const retiring = for (selected) |generation| {
                     if (std.mem.eql(u8, &generation, &binding.generation)) break true;
                 } else false;
                 const columns = definition.columns orelse continue;
@@ -210,11 +282,8 @@ pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: 
         };
     }
     const generation_set = activation.generationSet(catalog);
-    var identity: [64]u8 = undefined;
-    @memcpy(identity[0..32], &generation_set);
-    @memcpy(identity[32..64], &target_digest);
-    const id = metadata.digest(&identity)[0..16].*;
-    const job: metadata.Job = .{ .id = id, .source_schema_digest = metadata.digest(table.schema_json), .target_schema_digest = target_digest, .generation_set = generation_set, .generations = selected.items, .target_schema_json = target_json, .drop = drop, .owners = owners.items };
+    const id = metadata.jobIdentity(generation_set, target_digest);
+    const job: metadata.Job = .{ .id = id, .source_schema_digest = metadata.digest(table.schema_json), .target_schema_digest = target_digest, .generation_set = generation_set, .generations = selected, .target_schema_json = target_json, .drop = drop, .owners = owners.items };
     try job.validate();
     var replacement = table;
     replacement.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
@@ -356,6 +425,8 @@ fn runPageAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: write
     const state = try readStatus(owned, reader, table.name, owner_start, control, true);
     const catalog = try catalog_mod.decode(owned, state.value.catalog);
     if (!std.mem.eql(u8, &job.generation_set, &activation.generationSet(catalog))) return error.ConstraintRetirementChanged;
+    if (table.sql_persistence != null and state.value.progress == null)
+        try @import("native_relation_maintenance.zig").requireSelectedGenerations(owned, catalog, job);
     const expected_phase = metadata.phaseForOwner(job.phase);
     var progress: native.Progress = if (state.value.progress) |bytes| try native.Progress.decode(bytes) else .{
         .job_id = job.id,

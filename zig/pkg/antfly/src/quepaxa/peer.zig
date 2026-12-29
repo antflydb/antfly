@@ -1664,6 +1664,13 @@ pub fn Peer(comptime Log: type) type {
             _ = try self.readQuorumWithLocal(null, required, true);
         }
 
+        /// A storage callback may hold a lease needed by local apply. Never
+        /// wait on the replica mutex or apply a prefix from this path.
+        pub fn requireStorageReaders(self: *Self, required: u64) !void {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            _ = try self.runReadProbes(null, required, true, null, .storage);
+        }
+
         /// Query one member using the normal authenticated read probe. Its
         /// response is a liveness hint, never a quorum proof.
         pub fn probeVoter(self: *Self, node: u64) !u64 {
@@ -1829,7 +1836,7 @@ pub fn Peer(comptime Log: type) type {
             const through = batch.registered.load(.seq_cst);
             batch.rounds +|= 1;
             const preferred: ?*[n]bool = if (!all and required == 0 and n > 1) &batch.preferred else null;
-            const upper: ?u64 = self.runReadProbes(null, required, all, preferred) catch |err| blk: {
+            const upper: ?u64 = self.runReadProbes(null, required, all, preferred, .normal) catch |err| blk: {
                 // Cancellation and resource failures belong to the caller.
                 if (err != unavailable) return err;
                 if (preferred) |hint| hint.* = @splat(false);
@@ -1845,7 +1852,7 @@ pub fn Peer(comptime Log: type) type {
         // Even a reachable majority cannot speak for an older voter. Reuse
         // the normal parallel probes so there is no second round or cache.
         fn readQuorumWithLocal(self: *Self, local_bound: ?u64, required: u64, all: bool) !u64 {
-            return self.runReadProbes(local_bound, required, all, null);
+            return self.runReadProbes(local_bound, required, all, null, .normal);
         }
 
         const ReadReply = struct { voter: usize, upper: u64 };
@@ -1870,9 +1877,15 @@ pub fn Peer(comptime Log: type) type {
             return .{ .voter = voter, .upper = bound };
         }
 
-        fn runReadProbes(self: *Self, local_bound: ?u64, required: u64, all: bool, preferred: ?*[n]bool) !u64 {
+        fn runReadProbes(self: *Self, local_bound: ?u64, required: u64, all: bool, preferred: ?*[n]bool, caller: enum { normal, storage }) !u64 {
             if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
                 return error.ReadCapabilityUnavailable;
+            const local = if (caller == .storage) blk: {
+                if (!self.mutex.tryLock()) return error.ReadUnavailable;
+                defer self.mutex.unlock(self.io);
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                break :blk try self.log.readUpperBound();
+            } else local_bound;
             const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
@@ -1901,7 +1914,7 @@ pub fn Peer(comptime Log: type) type {
                     calls.start(.{ self, voter, nonce, required, null });
                 }
             }
-            var upper = local_bound orelse try self.probe(self.log.local, nonce, required);
+            var upper = local orelse try self.probe(self.log.local, nonce, required);
             var replies: usize = 1;
             var responders: [n]bool = @splat(false);
             for (0..calls.running + calls.count) |_| {

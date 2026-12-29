@@ -82,7 +82,7 @@ pub const Frame = struct {
     fn query(self: Frame, effect: ?ledger.Effect) authority.Query {
         return .{ .incarnation = self.fence.backend.incarnation, .standalone = self.fence.standalone, .actor = self.actor, .database = self.fence.database, .backend = self.fence.backend, .effect = effect };
     }
-    fn observe(self: Frame, a: A, port: producer.Port, effect: ?ledger.Effect, now_ms: u64) !std.json.Parsed(authority.Snapshot) {
+    pub fn observe(self: Frame, a: A, port: producer.Port, effect: ?ledger.Effect, now_ms: u64) !std.json.Parsed(authority.Snapshot) {
         const bytes = try port.call(port.ptr, a, .{ .sql_lock_read = self.query(effect) });
         defer a.free(bytes);
         if (bytes.len > 32768) return error.InvalidSqlBackendResponse;

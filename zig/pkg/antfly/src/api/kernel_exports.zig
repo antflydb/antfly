@@ -368,7 +368,7 @@ pub fn generatedDagPublication(context: *const CallContext) callconv(.c) abi.Sta
 pub fn contextStatement(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(abi.ContextStatementInput, abi.ContextStatementOutput, context)) |failure| return failure;
     const in = input(abi.ContextStatementInput, context);
-    output(abi.ContextStatementOutput, context).result = serverState(context).server.executeContextStatement(in.allocator, in.owner_table_id, in.request) catch |err| return fail(err);
+    output(abi.ContextStatementOutput, context).result = serverState(context).server.executeContextStatement(in.allocator, in.owner_table_id, in.source_table_id, in.source_table, in.limit, in.request) catch |err| return fail(err);
     return .ok;
 }
 
@@ -1361,6 +1361,22 @@ test "API kernel create enforces owner I/O capabilities and preserves their life
     cfg.session_directory_key = null;
     try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(create(&context)));
     try std.testing.expect(handle == null);
+}
+
+test "API kernel context statement rejects a member-only result contract before reading borrowed inputs" {
+    const MemberOnly = struct { result: []const abi.ContextStatementMember };
+    var legacy: MemberOnly = .{ .result = &.{} };
+    var call: CallContext = .{
+        .abi_version = 62,
+        .handle = @ptrFromInt(1),
+        .input = @ptrFromInt(1),
+        .input_contract = .of(abi.ContextStatementInput),
+        .output = &legacy,
+        .output_contract = .of(MemberOnly),
+    };
+    try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(function_table.context_statement(&call)));
+    call.abi_version = abi.abi_version;
+    try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(function_table.context_statement(&call)));
 }
 
 test "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs" {

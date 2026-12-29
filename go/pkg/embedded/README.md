@@ -269,7 +269,14 @@ table and `orders`. These file methods require a library exporting
 without publishing a partial target on failure; `RestoreOptions.Storage`
 selects a `.aflite` file (the default) or a directory, and a backup of either
 kind restores into either kind. `ImportBackup` imports into an empty open
-database.
+database. To stream a plaintext `.afb` into that handle, call
+`db.ImportBackupFilePinned(path, digest)` with a trusted 64-digit hexadecimal
+SHA-256 of the entire file. `db.ImportBackupFile(path)` omits the external
+digest. Both use the destination's mounted storage keys. Keep the archive
+and keyrings outside the destination directory because import replaces
+that directory. Older libraries without the streaming entry point return
+`Unsupported`.
+
 Use `CopyStableSnapshot` or `CopyStableSnapshotFile` when you want a physical
 `.aflite` database snapshot rather than a portable `.afb` backup archive.
 

@@ -315,10 +315,16 @@ pub fn executeBody(ctx: *fixture.Context, connection: ?[]const u8, body: []const
     // deadline, but only synthesize a statement budget for one-shot requests.
     var timeout_headers = if (connection == null) try TimeoutHeaders.init(ctx.alloc, ctx.headers) else null;
     defer if (timeout_headers) |*owned| owned.deinit(ctx.alloc);
+    var read_refusals: u32 = 0;
+    var ddl_refusals: u32 = 0;
+    var session_refusals: u32 = 0;
     while (true) {
         try ctx.checkDrivers();
         const remaining = deadline -| platform.time.monotonicNs();
-        if (remaining == 0) return error.SqlOwnerTestRequestTimeout;
+        if (remaining == 0) {
+            std.debug.print("SQL owner timeout retry={s} read_refusals={d} ddl_refusals={d} session_refusals={d}\n", .{ @tagName(retry), read_refusals, ddl_refusals, session_refusals });
+            return error.SqlOwnerTestRequestTimeout;
+        }
         const remaining_ms = @max(1, remaining / std.time.ns_per_ms);
         const headers = if (timeout_headers) |*owned| owned.forRemaining(remaining_ms) else ctx.headers;
         var response = try fixture.requestWithTimeout(ctx.alloc, ctx.transport, headers, ctx.base, "/db/v1/sql", .POST, body, @intCast(remaining_ms));
@@ -330,10 +336,13 @@ pub fn executeBody(ctx: *fixture.Context, connection: ?[]const u8, body: []const
                 return err;
             };
             defer diagnostic.deinit();
-            if (definiteReadAdmission(diagnostic.value) or
-                (retry == .write_admission and definiteDdlNonadmission(diagnostic.value)) or
-                (retry == .session_observation and connection != null and sessionObservationCapacity(diagnostic.value)))
-            {
+            const read = definiteReadAdmission(diagnostic.value);
+            const ddl = retry == .write_admission and definiteDdlNonadmission(diagnostic.value);
+            const session = retry == .session_observation and connection != null and sessionObservationCapacity(diagnostic.value);
+            if (read or ddl or session) {
+                read_refusals += @intFromBool(read);
+                ddl_refusals += @intFromBool(ddl);
+                session_refusals += @intFromBool(session);
                 response.deinit(ctx.alloc);
                 try ctx.io.sleep(.fromMilliseconds(20), .awake);
                 continue;
