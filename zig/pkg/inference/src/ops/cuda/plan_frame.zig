@@ -87,6 +87,15 @@ pub const Stats = struct {
     refused: u64 = 0,
     /// Relaunchable recordings that did something a relaunch cannot repeat.
     broken: u64 = 0,
+    /// Relaunchable recordings not kept: no results named, a graph node
+    /// that cannot be fingerprinted, or a result not made in the frame.
+    unkept_no_outputs: u64 = 0,
+    unkept_fingerprint: u64 = 0,
+    unkept_outputs: u64 = 0,
+    /// Kept recordings that were the first under their key and arena
+    /// state, and those that disagreed with the one before them.
+    recordings_first: u64 = 0,
+    recordings_disagreed: u64 = 0,
     /// Unframed segments run as their step's frame (`rehearse`).
     rehearsed: u64 = 0,
     /// Frames failed because a library plan (cuBLASLt) was not cached
@@ -647,8 +656,10 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
         if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
         entry.log.deinit(self.allocator);
         entry.* = .{ .log = owned, .used = state.clock };
+        state.stats.recordings_disagreed += 1;
         return null;
     }
+    state.stats.recordings_first += 1;
     if (state.relaunchable.count() >= max_relaunchable) evictOne(self);
     const exec = if (state.trust_first_recording) try self.ctx.instantiateGraph(graph) else null;
     errdefer if (exec != null) self.ctx.destroyGraphExec(exec);
@@ -807,9 +818,15 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
         return error.CudaGraphCaptureLibraryPlanMiss;
     }
     noteNodeKinds(self, graph);
-    if (log) |*open| if (outputs) |list| if (!open.broken) {
+    if (log) |*open| if (outputs == null) {
+        self.plan_frame.stats.unkept_no_outputs += 1;
+    } else if (!open.broken) {
+        const list = outputs.?;
         const launches = fingerprint(self, graph);
-        if (launches != null and (finishLog(self, open, list) catch false)) {
+        if (launches == null) self.plan_frame.stats.unkept_fingerprint += 1;
+        const finished = launches != null and (finishLog(self, open, list) catch false);
+        if (launches != null and !finished) self.plan_frame.stats.unkept_outputs += 1;
+        if (finished) {
             open.launches = launches.?;
             const kept = open.*;
             log = null;
@@ -1088,7 +1105,7 @@ pub fn deinit(self: *CudaCompute) void {
     dropLog(self);
     const stats = self.plan_frame.stats;
     if (stats.launched + stats.relaunched != 0) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
-        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated, {d} not replayable), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed ({d} for a library plan); {d} segments rehearsed", .{ stats.launched, stats.updated, stats.instantiated, stats.broken, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed, stats.library_plan_misses, stats.rehearsed });
+        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated, {d} not replayable), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed ({d} for a library plan); {d} segments rehearsed; recordings not kept: {d} without results, {d} unreadable graphs, {d} results not made in the frame; kept: {d} first, {d} disagreeing", .{ stats.launched, stats.updated, stats.instantiated, stats.broken, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed, stats.library_plan_misses, stats.rehearsed, stats.unkept_no_outputs, stats.unkept_fingerprint, stats.unkept_outputs, stats.recordings_first, stats.recordings_disagreed });
     };
     var it = self.plan_frame.relaunchable.valueIterator();
     while (it.next()) |entry| {

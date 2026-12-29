@@ -1944,6 +1944,8 @@ pub const PlanCompute = struct {
         return forward != 0 and self.stats.forwards == forward;
     }
 
+    var blocked_diag_logged: u8 = 0;
+
     fn relaunchDiagEnabled() bool {
         const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
         return std.mem.eql(u8, value, "1");
@@ -1966,6 +1968,10 @@ pub const PlanCompute = struct {
         for (nodes) |node| {
             if (node.done) continue;
             if (node.opaque_host or (node.steps and (self.step == null or !self.step_ops.contains(node.op)))) {
+                if (relaunchDiagEnabled() and self.relaunch_blocked != node.op and blocked_diag_logged < 8) {
+                    blocked_diag_logged += 1;
+                    std.log.info("plan: segment kept from relaunch by {s} ({s})", .{ @tagName(node.op), if (node.opaque_host) "host data" else if (self.step == null) "step values outside a step" else "step values, not a step op" });
+                }
                 self.relaunch_blocked = node.op;
                 return false;
             }
