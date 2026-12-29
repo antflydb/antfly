@@ -593,6 +593,17 @@ pub const GatedProduct = struct {
 };
 
 pub const bidirectional_delta_training_entries = .{
+    .thd_score_f32 = "antfly_thd_score_f32",
+    .thd_context_f32 = "antfly_thd_context_f32",
+    .thd_grouped_adjoint_f32 = "antfly_thd_grouped_adjoint_f32",
+    .scaled_gate_f32_vjp = "antfly_scaled_gate_f32_vjp",
+    .broadcast_product_f32_vjp = "antfly_broadcast_product_f32_vjp",
+    .reduce_blocks_f32 = "antfly_reduce_blocks_f32",
+    .strided_rows_f32_vjp = "antfly_strided_rows_f32_vjp",
+    .rotary_angles_thd_f32_vjp = "antfly_rotary_angles_thd_f32_vjp",
+    .causal_depthwise_dilated_f32_vjp = "antfly_causal_depthwise_dilated_f32_vjp",
+    .add_periodic_f32 = "antfly_add_periodic_f32",
+    .route_topk_rows_f32_vjp = "antfly_route_topk_rows_f32_vjp",
     .silu_pair = GatedProduct.silu,
     .add_round = GatedProduct.add,
     .add_residual = GatedProduct.residual,

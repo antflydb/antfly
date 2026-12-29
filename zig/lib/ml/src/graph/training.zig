@@ -77,6 +77,20 @@ pub const ReverseTape = struct {
             }
         }.apply });
     }
+    /// A freshly produced result has one owner. All downstream users
+    /// contribute before its producer runs in reverse. In-place operations
+    /// and borrowed views use save() and leave retirement to that owner.
+    pub fn saveResult(self: *ReverseTape, arena: std.mem.Allocator, result: anytype, data: anytype) !void {
+        const Owned = struct {
+            output: @TypeOf(result),
+            op: @TypeOf(data),
+            pub fn reverse(d: *@This()) !void {
+                try d.op.reverse();
+                try d.output.retireGradient();
+            }
+        };
+        try self.save(arena, Owned{ .output = result, .op = data });
+    }
     pub fn backward(self: *ReverseTape) !void {
         if (self.sealed) return error.ReverseTapeConsumed;
         self.sealed = true;
@@ -97,6 +111,34 @@ pub const ReverseTape = struct {
         }
     }
 };
+
+test "shared reverse tape retires a result after all sibling contributions and its producer" {
+    const State = struct {
+        value: usize = 0,
+        retired: bool = false,
+        pub fn retireGradient(state: *@This()) !void {
+            try std.testing.expect(!state.retired);
+            try std.testing.expectEqual(32, state.value);
+            state.retired = true;
+        }
+    };
+    const Op = struct {
+        result: *State,
+        digit: usize,
+        pub fn reverse(op: @This()) !void {
+            try std.testing.expect(!op.result.retired);
+            op.result.value = op.result.value * 10 + op.digit;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = State{};
+    var tape = ReverseTape{};
+    try tape.saveResult(arena.allocator(), &state, Op{ .result = &state, .digit = 2 });
+    try tape.save(arena.allocator(), Op{ .result = &state, .digit = 3 });
+    try tape.backward();
+    try std.testing.expect(state.retired);
+}
 
 test "dynamic reverse tape runs in dependency order and rejects replay" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -544,6 +586,31 @@ pub const Attention = struct {
         return std.EnumArray(Value, T);
     }
     pub const Schedule = enum { saved, reuse_query, replay_scores };
+
+    /// One token-major sequence. A query head reads one KV head. The
+    /// transposed products sum the query group into a single KV output.
+    pub const Grouped = struct {
+        shape: Attention,
+        heads: u32,
+        kv: u32,
+        causal: bool,
+        pub const Forward = enum { score, softmax, context };
+        pub const forward = [_]Forward{ .score, .softmax, .context };
+
+        pub fn init(q: usize, key: usize, value: usize, rows: usize, width: usize, causal: bool) !Grouped {
+            if (rows == 0 or width == 0 or q == 0 or key == 0 or key != value or q % key != 0 or key % rows != 0 or (key / rows) % width != 0 or q > std.math.maxInt(u32) or q / width > std.math.maxInt(u32) / rows) return error.InvalidShape;
+            return .{ .shape = .{ .rows = @intCast(rows), .width = @intCast(width) }, .heads = @intCast(q / rows / width), .kv = @intCast(key / rows / width), .causal = causal };
+        }
+        pub fn scores(p: Grouped) usize {
+            return @as(usize, p.shape.rows) * p.heads * p.shape.rows;
+        }
+    };
+    test "token major attention validates the KV group and score extent" {
+        const p = try Grouped.init(5 * 4 * 72, 5 * 2 * 72, 5 * 2 * 72, 5, 72, true);
+        try std.testing.expectEqual(100, p.scores());
+        try std.testing.expectError(error.InvalidShape, Grouped.init(5 * 3 * 72, 5 * 2 * 72, 5 * 2 * 72, 5, 72, false));
+        try std.testing.expectError(error.InvalidShape, Grouped.init(65536, 65536, 65536, 65536, 1, false));
+    }
     pub const Product = struct {
         left: Value,
         right: Value,

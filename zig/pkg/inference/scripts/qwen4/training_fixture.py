@@ -157,21 +157,33 @@ def prepare(destination, structured=False):
                         print(json.dumps({"messages": messages}), file=out)
 
 
-def documents(directory, source):
-    """Take two disjoint examples per class from the Decider field manifests."""
+def documents(directory, source, full=False):
+    """Select balanced, disjoint examples from the Decider field manifests."""
     labels = ("invoice", "form", "letter", "memo")
     prompt = (
         "Classify the document as invoice, form, letter or memo. Return only the label."
     )
+    if full:
+        labels = (
+            "advertisement", "budget", "email", "file folder", "form", "handwritten",
+            "invoice", "letter", "memo", "news article", "presentation",
+            "questionnaire", "resume", "scientific publication", "scientific report",
+            "specification",
+        )
+        prompt = (
+            "Choose one document type from " + ", ".join(labels)
+            + ". Return only the label."
+        )
     directory.mkdir(parents=True)
     seen = set()
     for split in ("train", "eval"):
+        count = 4 if full and split == "train" else 2
         groups = {label: [] for label in labels}
         for line in (source / f"{split}.jsonl").read_text().splitlines():
             item = json.loads(line)
             question = item["questions"][0]
             label = question["options"][question["target"]]["description"]
-            if label not in groups or len(groups[label]) >= 2:
+            if label not in groups or len(groups[label]) >= count:
                 continue
             [name] = item["image_paths"]
             path = (source / name).resolve()
@@ -192,10 +204,10 @@ def documents(directory, source):
                     ],
                 )
             )
-        if any(len(group) != 2 for group in groups.values()):
-            raise ValueError("Expected two documents per label")
+        if any(len(group) != count for group in groups.values()):
+            raise ValueError(f"Expected {count} documents per label in {split}")
         with (directory / f"{split}.jsonl").open("x") as out:
-            for i in range(2):
+            for i in range(count):
                 for label in labels:
                     print(json.dumps(groups[label][i]), file=out)
 
@@ -243,11 +255,15 @@ if __name__ == "__main__":
         help="Use RVL-CDIP train and eval manifests from qualify_decider_field.py",
     )
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
+    parser.add_argument("--full-documents", action="store_true",
+                        help="Use 16 classes with 64 training and 32 held-out scans")
     args = parser.parse_args()
+    if args.full_documents and not args.documents:
+        parser.error("--full-documents requires --documents")
     if args.documents:
         if args.structured or args.score_model:
             parser.error("--documents prepares a separate single-image chat fixture")
-        documents(args.directory, args.documents)
+        documents(args.directory, args.documents, args.full_documents)
     elif args.score_model:
         evaluate(args.directory, args.score_model, args.url)
     else:

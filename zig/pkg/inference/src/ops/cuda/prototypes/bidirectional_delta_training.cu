@@ -52,7 +52,8 @@ static __device__ float total(float x) {
 extern "C" __global__ void row_norm_f32_vjp(const float *x,const float *w,const float *b,
         const float *dy,float *out,int width,float epsilon,float offset,
         int narrow,int narrow_normalized) {
-    int row=blockIdx.x*width;
+    int row=(blockIdx.x*gridDim.y+blockIdx.y)*width;
+    w+=blockIdx.y*width;
     float mean=0, sq=0, dot=0, sum=0;
     if(b) {
         for(int i=threadIdx.x;i<width;i+=blockDim.x) mean+=x[row+i];
@@ -1450,3 +1451,220 @@ extern "C" __global__ void antfly_add_bf16_pair_residual(
     else static_cast<float2*>(out)[i] = __bfloat1622float2(sum);
 }
 // tile-codegen:end projection.gated_bf16 family
+
+// tile-codegen:begin training.token_rows_f32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ __launch_bounds__(256) void antfly_thd_score_f32(
+    float *out, const float *x, const float *y,
+    unsigned n, unsigned h, unsigned kv, unsigned d, unsigned causal) {
+    constexpr bool scores=true, trans=false;
+    const unsigned width = scores ? n : d, inner = scores ? d : n;
+    const unsigned xtiles=(width+15)/16, ytiles=(n+15)/16;
+    const unsigned head=blockIdx.x/(xtiles*ytiles), group=h/kv;
+    const unsigned tx=threadIdx.x%16, ty=threadIdx.x/16;
+    const unsigned i=blockIdx.x/xtiles%ytiles*16+ty, j=blockIdx.x%xtiles*16+tx;
+    __shared__ float a[16][17], b[16][17];
+    float sum=0;
+    for(unsigned r=0;r<(trans ? group : 1);++r) {
+        const unsigned qh=trans ? head*group+r : head;
+        for(unsigned t=0;t<inner;t+=16) {
+            const unsigned u=t+tx, v=t+ty;
+            a[ty][tx]=(i<n && u<inner) ? x[trans ? (u*h+qh)*n+i : (i*h+qh)*inner+u] : 0;
+            b[ty][tx]=(j<width && v<inner) ? y[scores ? (j*kv+head/group)*d+v :
+                (trans ? (v*h+qh)*d+j : (v*kv+head/group)*d+j)] : 0;
+            __syncthreads();
+            #pragma unroll
+            for(unsigned k=0;k<16;++k) sum=fmaf(a[ty][k],b[k][tx],sum);
+            __syncthreads();
+        }
+    }
+    if(i>=n || j>=width) return;
+    const unsigned index=(i*(trans ? kv : h)+head)*width+j;
+    if(trans) out[index]+=sum;
+    else out[index]=(scores && causal && j>i) ? -INFINITY : sum;
+}
+// tile-codegen:end training.token_rows_f32.0 family
+
+// tile-codegen:begin training.token_rows_f32.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ __launch_bounds__(256) void antfly_thd_context_f32(
+    float *out, const float *x, const float *y,
+    unsigned n, unsigned h, unsigned kv, unsigned d, unsigned causal) {
+    constexpr bool scores=false, trans=false;
+    const unsigned width = scores ? n : d, inner = scores ? d : n;
+    const unsigned xtiles=(width+15)/16, ytiles=(n+15)/16;
+    const unsigned head=blockIdx.x/(xtiles*ytiles), group=h/kv;
+    const unsigned tx=threadIdx.x%16, ty=threadIdx.x/16;
+    const unsigned i=blockIdx.x/xtiles%ytiles*16+ty, j=blockIdx.x%xtiles*16+tx;
+    __shared__ float a[16][17], b[16][17];
+    float sum=0;
+    for(unsigned r=0;r<(trans ? group : 1);++r) {
+        const unsigned qh=trans ? head*group+r : head;
+        for(unsigned t=0;t<inner;t+=16) {
+            const unsigned u=t+tx, v=t+ty;
+            a[ty][tx]=(i<n && u<inner) ? x[trans ? (u*h+qh)*n+i : (i*h+qh)*inner+u] : 0;
+            b[ty][tx]=(j<width && v<inner) ? y[scores ? (j*kv+head/group)*d+v :
+                (trans ? (v*h+qh)*d+j : (v*kv+head/group)*d+j)] : 0;
+            __syncthreads();
+            #pragma unroll
+            for(unsigned k=0;k<16;++k) sum=fmaf(a[ty][k],b[k][tx],sum);
+            __syncthreads();
+        }
+    }
+    if(i>=n || j>=width) return;
+    const unsigned index=(i*(trans ? kv : h)+head)*width+j;
+    if(trans) out[index]+=sum;
+    else out[index]=(scores && causal && j>i) ? -INFINITY : sum;
+}
+// tile-codegen:end training.token_rows_f32.1 family
+
+// tile-codegen:begin training.token_rows_f32.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ __launch_bounds__(256) void antfly_thd_grouped_adjoint_f32(
+    float *out, const float *x, const float *y,
+    unsigned n, unsigned h, unsigned kv, unsigned d, unsigned causal) {
+    constexpr bool scores=false, trans=true;
+    const unsigned width = scores ? n : d, inner = scores ? d : n;
+    const unsigned xtiles=(width+15)/16, ytiles=(n+15)/16;
+    const unsigned head=blockIdx.x/(xtiles*ytiles), group=h/kv;
+    const unsigned tx=threadIdx.x%16, ty=threadIdx.x/16;
+    const unsigned i=blockIdx.x/xtiles%ytiles*16+ty, j=blockIdx.x%xtiles*16+tx;
+    __shared__ float a[16][17], b[16][17];
+    float sum=0;
+    for(unsigned r=0;r<(trans ? group : 1);++r) {
+        const unsigned qh=trans ? head*group+r : head;
+        for(unsigned t=0;t<inner;t+=16) {
+            const unsigned u=t+tx, v=t+ty;
+            a[ty][tx]=(i<n && u<inner) ? x[trans ? (u*h+qh)*n+i : (i*h+qh)*inner+u] : 0;
+            b[ty][tx]=(j<width && v<inner) ? y[scores ? (j*kv+head/group)*d+v :
+                (trans ? (v*h+qh)*d+j : (v*kv+head/group)*d+j)] : 0;
+            __syncthreads();
+            #pragma unroll
+            for(unsigned k=0;k<16;++k) sum=fmaf(a[ty][k],b[k][tx],sum);
+            __syncthreads();
+        }
+    }
+    if(i>=n || j>=width) return;
+    const unsigned index=(i*(trans ? kv : h)+head)*width+j;
+    if(trans) out[index]+=sum;
+    else out[index]=(scores && causal && j>i) ? -INFINITY : sum;
+}
+// tile-codegen:end training.token_rows_f32.2 family
+
+// tile-codegen:begin training.token_rows_f32.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_scaled_gate_f32_vjp(
+    float *dst,const float *x,const float *dy,unsigned n,float scale,unsigned op) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    float z=x[i]*scale, y=z, d=1;
+    if(op==0 || op==1) {
+        float s=sigmoid(z);
+        y=op ? z*s : s;
+        d=op ? s*(1+z*(1-s)) : s*(1-s);
+    } else if(op==3) {
+        float a=sqrtf(fmaxf(fabsf(z),1e-6f));
+        y=copysignf(a,z);
+        d=fabsf(z)<1e-6f ? 0.f : .5f/a;
+    }
+    if(dy) dst[i]+=dy[i]*(scale*d);
+    else dst[i]=y;
+}
+// tile-codegen:end training.token_rows_f32.3 family
+
+// tile-codegen:begin training.token_rows_f32.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_broadcast_product_f32_vjp(
+    float *out,const float *a,const float *b,unsigned n,unsigned cols,unsigned k,unsigned block,unsigned reverse,float scale) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    float value=(a ? a[i] : scale)*b[(i/cols)*k+i%cols/block%k];
+    if(reverse) out[i]+=value;
+    else out[i]=value;
+}
+// tile-codegen:end training.token_rows_f32.4 family
+
+// tile-codegen:begin training.token_rows_f32.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_reduce_blocks_f32(
+    float *out,const float *x,const float *dy,unsigned n,unsigned cols,unsigned k,unsigned block,float scale) {
+    unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=n) return;
+    unsigned row=j/k*cols;
+    float sum=0.f;
+    for(unsigned i=row+j%k*block;i<row+cols;i+=block*k)
+        for(unsigned t=i;t<min(i+block,row+cols);++t) sum+=x[t]*(dy ? dy[t] : scale);
+    if(dy) out[j]+=sum;
+    else out[j]=sum;
+}
+// tile-codegen:end training.token_rows_f32.5 family
+
+// tile-codegen:begin training.token_rows_f32.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_strided_rows_f32_vjp(
+    float *dst,const float *src,unsigned n,unsigned cols,unsigned offset,unsigned width,unsigned reverse) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    unsigned j=i/width*cols+offset+i%width;
+    if(reverse) dst[j]+=src[i];
+    else dst[i]=src[j];
+}
+// tile-codegen:end training.token_rows_f32.6 family
+
+// tile-codegen:begin training.token_rows_f32.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_rotary_angles_thd_f32_vjp(
+    float *dst,const float *src,const float *angles,unsigned n,unsigned heads,unsigned dim,unsigned half_width,unsigned reverse) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    unsigned d=i%dim;
+    float z=src[i];
+    if(d<2*half_width) {
+        float s,c;
+        sincosf(angles[i/dim/heads*half_width+d%half_width],&s,&c);
+        if(reverse) s=-s;
+        z=z*c+(d<half_width ? -src[i+half_width] : src[i-half_width])*s;
+    }
+    if(reverse) dst[i]+=z;
+    else dst[i]=z;
+}
+// tile-codegen:end training.token_rows_f32.7 family
+
+// tile-codegen:begin training.token_rows_f32.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_causal_depthwise_dilated_f32_vjp(
+    float *dst,const float *src,const float *w,unsigned n,unsigned width,unsigned taps,unsigned dilation,unsigned reverse) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    float z=0.f;
+    for(unsigned t=0;t<taps;++t) {
+        unsigned tap=reverse ? taps-1-t : t;
+        unsigned shift=(taps-1-tap)*dilation*width;
+        unsigned j=reverse ? i+shift : i-shift;
+        if(j<n) z+=src[j]*w[i%width*taps+tap];
+    }
+    if(reverse) dst[i]+=z;
+    else dst[i]=z;
+}
+// tile-codegen:end training.token_rows_f32.8 family
+
+// tile-codegen:begin training.token_rows_f32.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_add_periodic_f32(
+    float *out,const float *a,const float *b,unsigned n,unsigned period,float scale) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n) out[i]=(a ? a[i] : 0.f)+scale*b[i%period];
+}
+// tile-codegen:end training.token_rows_f32.9 family
+
+// tile-codegen:begin training.token_rows_f32.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_route_topk_rows_f32_vjp(
+    unsigned *ids,float *out,const float *in,unsigned width,unsigned k,unsigned reverse) {
+    unsigned base=blockIdx.x*width, row=blockIdx.x*k;
+    if(reverse) {
+        for(unsigned i=threadIdx.x;i<k;i+=blockDim.x) out[base+ids[row+i]]+=in[row+i];
+        return;
+    }
+    __shared__ float scores[256];
+    unsigned t=threadIdx.x;
+    scores[t]=t<width ? in[base+t] : -INFINITY;
+    __syncthreads();
+    if(t==0) for(unsigned i=0;i<k;++i) {
+        unsigned best=0;
+        for(unsigned j=1;j<width;++j) if(scores[j]>scores[best]) best=j;
+        ids[row+i]=best;
+        out[row+i]=scores[best];
+        scores[best]=-INFINITY;
+    }
+}
+// tile-codegen:end training.token_rows_f32.10 family

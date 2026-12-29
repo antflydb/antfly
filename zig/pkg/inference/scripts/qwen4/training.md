@@ -235,20 +235,117 @@ and frozen layers as needed. MTP is outside the training plan.
 
 ### GPU residency on GB10
 
-The shared Zig training plan schedules LoRA forward and backward,
-routed experts, recurrent scans, frozen readout and the optimizer
-boundary. CUDA keeps FP32 factors, gradients and AdamW moments on
-device between updates. Frozen contractions use BF16 operands.
-Training reads back the per-label losses and input gradient from the
-vocabulary operation. It never downloads the vocabulary logits.
-The host reads one norm per factor for coverage and clipping.
+Both towers use the shared Zig training planner. The CUDA tape owns
+FP32 values and adjoints. Projection, adapter, bias, normalization,
+rotary, attention, activation, gating, convolution, expert and residual
+operations run on the CUDA stream in both directions. Frozen projection
+operands round to BF16. Training keeps logits, their adjoints, LoRA
+factors, gradients and AdamW moments on device.
 
-The tape still synchronizes at projection and region boundaries. Native
-host Zig handles attention, normalization, discrete top-k selection,
-some pointwise operations and scoring reductions. This is partial GPU
-residency. Allocation depends on the sequence and expert selection.
+There are still host boundaries. Zig prepares the input embeddings,
+image and position data. CUDA selects the top eight experts and returns
+their IDs once per decoder block so the host can bind the weight
+matrices. Training reads per-label losses and one norm per factor.
+Evaluation and generation read logits. The tape drains its stream at
+invocation end. No projection output crosses the host during training.
 
-#### Joint invoice check
+The generated token-major attention family uses 16×16 tiles. On SM121
+CUDA 13.0 reported 35 registers for each contraction. The grouped norm
+change increased register use from 27 to 28. The other 41 existing
+entries retained their register, stack and spill counts. None of the
+11 new entries spilled. The rotary kernel uses a 32-byte stack frame.
+
+#### Joint LoRA on document scans
+
+On one GB10, we fine-tuned the decoder and vision tower together on
+eight RVL-CDIP pages from four classes, twice through in file order.
+We scored eight disjoint pages before and after training. Each update
+used one 124-position input and supervised the label and turn end.
+All runs used the same RadixArk NVFP4 checkpoint, 704 rank-four targets,
+15,762,208 trainable FP32 values and the optimizer settings below. The
+comparison loads the initial A factors from a one-update native run.
+The initial zero B makes the first A gradient zero. B starts at zero
+again for the comparison.
+
+| Implementation | Mean s/update | Median s/update | Peak GiB | Held-out token NLL | Exact pages after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zig/CUDA with gradient reuse | 1.368 | 1.264 | 25.10 | 4.357 → 0.275 | 6/8 |
+| PyTorch, fused recurrence, retain experts | 3.891 | 3.707 | 58.43 | 4.063 → 0.377 | 5/8 |
+| PyTorch, fused recurrence, recompute experts | 6.261 | 6.240 | 27.41 | 4.063 → 0.379 | 5/8 |
+| PyTorch, fallback recurrence, recompute experts | 7.351 | 7.257 | 28.23 | 4.053 → 0.201 | 7/8 |
+
+Timings cover updates 2–16. We measured wall time between native step
+reports and timed synchronized PyTorch steps with batches prepared
+ahead of time. Native training includes image preparation. The separate
+native window including the first update and final optimizer drain took
+22.38 seconds. Both measures exclude model loading and validation.
+A second native run averaged 1.431 s per warm update with the same
+peak allocation and identical checkpoints. The two runs were 2.72–2.84×
+as fast as the fastest PyTorch run on this workload. The machine was
+shared during testing. Use these timings as estimates.
+
+Initial validation warms the model before the timed updates. In the
+one-step initialization run without validation, the first step took
+38.95 seconds inside the update window. The first report arrived
+65.02 seconds after process launch. The tape counted 31,882 projection
+calls and 41 device-to-host reads during that step. Forty returned the
+selected expert IDs and one returned label losses, totaling 158,728
+bytes. These counters exclude the optimizer's norm reads and checkpoint
+writes.
+
+Peak allocations use the native device ledger at the end of the training
+window and PyTorch's CUDA allocator high-water mark. The counters have
+different coverage and exclude host memory. Recycling gradients reduced
+the native peak from 29.10 to 25.10 GiB while preserving every adapter
+and optimizer checkpoint byte. Native training used 592 attention
+backward calls and 480 recurrent backward calls across the 16 updates.
+Resuming after step one reproduced every subsequent loss and gradient
+norm, the final adapter and the optimizer checkpoint byte for byte.
+
+PyTorch 2.13.0+cu130 with Transformers 5.22.1 used SDPA, grouped expert
+matmuls and fused AdamW. The fused runs used Flash Linear Attention
+0.5.2 and causal-conv1d 1.7.0. Precision and rounding differ between engines,
+including the starting scores. Exact match requires every teacher-forced
+token, including turn end. The small sample cannot establish a quality
+ranking.
+
+A separate native run used one pass over 64 different pages across 16
+classes, with 32 held out. Inputs had 152 or 153 positions. The synchronized update window took 84.73 s
+(1.324 s/update) and peaked at 28.48 GiB. Held-out token NLL fell from
+0.771 to 0.365, correct tokens rose from 63/78 to 69/78 and exact
+pages rose from 17/32 to 23/32. Reloading the adapter reproduced the
+final scores. The PyTorch timings above cover only the four-class task.
+
+Follow the [live build instructions](#run-a-live-plan) to set `trainer`.
+In `zig/pkg/inference`, use fresh directories with the RVL-CDIP scans
+available locally.
+Only the optional comparison commands require PyTorch.
+
+```sh
+python3 scripts/glide/qualify_decider_field.py prepare documents field-docs
+python3 scripts/qwen4/training_fixture.py scans --documents field-docs
+"$trainer" live "$MODEL_DIR" joint scans/train.jsonl seed --steps 1
+ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl joint16 \
+  --steps 16 --eval-dataset scans/eval.jsonl
+python3 scripts/qwen4/training_fixture.py full --documents field-docs --full-documents
+ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint full/train.jsonl joint64 \
+  --steps 64 --eval-dataset full/eval.jsonl
+
+# Optional comparison with the same one-step initialization
+compare_qwen4_joint() {
+  python3 scripts/qwen4/benchmark_live.py "$MODEL_DIR" seed \
+    scans/train.jsonl scans/eval.jsonl --steps 16 "$@"
+}
+compare_qwen4_joint --fused --retain-experts
+compare_qwen4_joint --fused
+compare_qwen4_joint
+```
+
+#### Invoice comparison across implementations
+
+The first four runs exposed projection outputs to the host. Their
+pools counted selected saved values. The current pool also holds the
+forward rows and their gradients.
 
 On GB10, the rank-4 run repeated a single invoice for three updates
 with seed 7 and learning rate 0.0001. The trainer ran with an empty
@@ -263,8 +360,19 @@ observations with different levels of contention.
 | CUDA optimizer, scan replay | 16.57 | 16.04 | 2.80206 → 1.99773 → 1.80648 |
 | CUDA optimizer, retained scan | 21.93 | 19.99 | 2.80206 → 1.99773 → 1.80648 |
 | Retained scan and shared inputs | 16.59 | 15.77 | 2.80206 → 1.99773 → 1.80648 |
+| CUDA device rows and gradient reuse | 4.15 | 4.89 | 1.80928 → 1.88996 → 1.81236 |
 
-The final run averaged 16.18 seconds for the two warm updates against
+The device-row run had 93,288 projection calls and 123 tape reads,
+all for routing and loss. The first report took 109.91 seconds including
+startup. The GPU was busy with another workload. The invoice, prompt,
+head and target weights matched the earlier run. The initial loss differs
+before any optimizer update. Moving reductions and nonlinear functions
+to CUDA changes rounding before the BF16 projections, and the runs
+visited different expert groups (29,604 vs 29,564 total visits).
+We have not isolated the first numerical discrepancy. Use this check
+for latency and transfer counts only.
+
+The earlier shared-input run averaged 16.18 seconds for the two warm updates against
 25.59 seconds for the control. The first report took 81.70 seconds
 including startup, versus 81.47 seconds for the control. Over all three
 updates, 29,564 active expert group visits required 240 routed stream
@@ -272,8 +380,8 @@ fences. The tape also counted 4,473 matrix fences. These counters cover
 the named operations only. Both LoRA factors received nonzero gradients
 at all 704 targets on the last update.
 
-GPU reduction order and optimizer arithmetic changed the training
-trajectory. At step one the loss differed by 0.00000054 and the
+In the earlier shared-input run, GPU reduction order and optimizer
+arithmetic changed the training trajectory. At step one the loss differed by 0.00000054 and the
 gradient norm by 0.027% from the host run. Subsequent losses diverged.
 An earlier CUDA activation implementation using device `expf` produced
 2.11384 on step one. A layer audit isolated BF16 midpoint changes in
@@ -342,10 +450,11 @@ optimizer checkpoint. Resume uses a total step count. Keep the same
 training records, rank, scope, learning rate and base. The identity
 covers the plan, head and target projection bytes, tokenized training
 inputs, images and optimizer settings. It does not hash every frozen
-expert. The resident AdamW path requires a fresh optimizer checkpoint.
-Earlier host-optimizer checkpoints fail the identity check. Adapter
-weights keep the same PEFT layout. A decoder run resumed at step one reproduced the uninterrupted
-two-step adapter byte for byte. A changed learning rate was rejected.
+expert. The device-row trainer uses optimizer identity v3. Start a
+fresh run when upgrading from either earlier implementation. Adapter
+weights keep the same PEFT layout. In the earlier decoder test, resuming
+after one step reproduced the uninterrupted two-step adapter byte for
+byte. A changed learning rate was rejected.
 
 For generation, omit the final assistant message from each prompt.
 The native CLI greedily recomputes the prefix at each step, up to 32

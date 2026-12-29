@@ -139,6 +139,9 @@ covers the native Zig/CUDA decoder and vision trainer, single-image chat
 records, optimizer resume, adapter scoring, greedy generation and BF16
 merging. The live trainer and the frozen vocabulary trainer below use
 the same Zig training planner. PyTorch is used for comparison only.
+See the [joint LoRA benchmark](training.md#joint-lora-on-document-scans)
+for warm update times, device allocations, held-out scores and the
+remaining host transfers.
 
 ## Fine-tune the vocabulary head on GB10
 

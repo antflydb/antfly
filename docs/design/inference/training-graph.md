@@ -63,12 +63,21 @@ Several lowerings share this contract.
 * `training.LowRank` schedules both forward products and the four
   adjoint products. The CUDA tape shares an immutable FP32 input
   across projections on the same tape. Each projection saves its
-  own rank values. Scoring never reuses training bindings.
+  own rank values. Frozen projections round the operand to BF16 on
+  the CUDA stream. Both branches accumulate into device gradient rows.
+* `training.Attention.Grouped` binds token-major queries and grouped
+  keys and values. The CUDA tape evaluates scores, softmax and context,
+  then follows `Attention.backward(.saved)`. The two transposed
+  contractions own the complete KV group reduction. P stays live across
+  both passes. The softmax VJP overwrites dP only after dV consumes P.
+  The same plan handles masked decoder and unmasked vision attention.
 * `training.RoutedFeedForward` groups active experts and orders
   gather, expansion, activation, projection and reduction in both
   directions. The planner validates the grouping before a device
   kernel indexes it. The backend owns the buffers and contraction
-  precision. There is one stream fence per routed block per direction.
+  precision. The CUDA router publishes only the selected IDs for
+  binding frozen expert weights. Route probabilities, expert values
+  and input adjoints stay on the device.
 * `training.regions.deltaCore` splits the recurrent region at the
   raw scan output. Backward reads the saved convolution, gates and
   innovation residual. A caller with fused output normalization can
@@ -79,6 +88,20 @@ Several lowerings share this contract.
   optimizer step. CUDA keeps factors, gradients and AdamW moments
   resident. The host reads per-factor norm scalars for clipping and
   coverage. Gemma vocabulary training uses the readout lowering.
+
+The CUDA tape borrows projection outputs, saved intermediates and
+adjoints from invocation-scoped device storage. A slice aliases both
+the value and gradient at the same offset. Every adjoint accumulates
+into the destination so a sibling path can contribute independently.
+The first contribution allocates and clears the entire gradient,
+including any prefix or suffix outside the contributing view.
+`ReverseTape.saveResult` retires that gradient after the producer's
+reverse operation consumes it. Views and in-place operations use
+`save` to leave retirement to the owner. CUDA reuses the smallest
+available buffer that fits, with all reads and clears on one stream.
+Scratch is ordered on the same stream. The executor drains outstanding
+copies on success and error before rewinding storage and releasing the
+input arena. Host reads within the tape are counted, including scoring.
 
 There is no Python execution dependency in these paths. See the
 [Qwen4 qualification](../../../zig/pkg/inference/scripts/qwen4/training.md#decoder-and-multimodal-lora-qualification)
