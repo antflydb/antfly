@@ -28305,10 +28305,15 @@ fn suppressedArgmaxRequiresEagerRetry(capture_active: bool, suppress_count: usiz
 
 test "CUDA wide row selection preserves the scalar sentinel and row offsets through the host boundary" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
+    // The 248,320-column vocabulary has a short final tile; 262,144 is
+    // whole tiles.
+    inline for (.{ 248320, 262144 }) |cols| try checkWideRowSelection(cols);
+}
+
+fn checkWideRowSelection(comptime cols: usize) !void {
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
-    const cols = 248320;
     if (compute.wideRowSelection(5, cols, 3) == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const values = try a.alloc(f32, 6 * cols);
