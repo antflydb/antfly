@@ -1570,14 +1570,26 @@ def test_generator_rotation_job_rejects_recreated_table(
     assert switch.status_code == 202, switch.text
     job = switch.json()
     job_path = path + f"/reprocess-jobs/{job['job_id']}"
-    assert "model_binding" not in job and "model_binding" not in api.get(job_path)
+    for visible in (job, api.get(job_path)):
+        assert "model_binding" not in visible and "owner_table_id" not in visible
+    # A range job carries no model binding. It still belongs to the
+    # original table, including if the next server runs a newer release.
+    marker = "original-table-private-cursor"
+    queued = api.post(path + "/reprocess-jobs", {"advance": False, "from_key": marker})
+    assert "owner_table_id" not in queued
+    range_path = path + f"/reprocess-jobs/{queued['job_id']}"
+    visible = api.get(range_path)
+    assert visible["from_key"] == marker and "owner_table_id" not in visible
     api.delete_table(table)
     _, _, _, _, _, _, rotate, _, insert = _rotation_generator(api, server, table)
     insert("new", "a")
     server.generator_model = model("b")
     assert rotate("b").status_code == 200
-    stale = api._request("POST", job_path + "/advance", {})
-    assert stale.status_code == 404, stale.text
+    for status in (job_path, range_path):
+        for method, action in (("GET", ""), ("POST", "/advance"), ("POST", "/cancel")):
+            stale = api._request(method, status + action, {} if action else None)
+            assert stale.status_code == 404, stale.text
+            assert marker not in stale.text and '"job_id"' not in stale.text
     assert calls() == [model("a")]
 
 

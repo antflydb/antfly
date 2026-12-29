@@ -10927,6 +10927,22 @@ pub const ApiHttpServer = struct {
         return self.source.tableRecord(alloc, table_name);
     }
 
+    // Capture the issuer's physical table identity. Catalog-less embedded
+    // owners have no authenticated table namespace to rebind.
+    fn catalogJobOwner(self: *ApiHttpServer, table_name: []const u8) !?u64 {
+        if (!self.cfg.auth_enabled and self.source.vtable.table_record == null and self.source.vtable.admin_snapshot == null) return null;
+        const table = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.NotFound;
+        defer metadata_table_manager.freeTable(self.alloc, table);
+        return table.table_id;
+    }
+
+    fn requireCatalogJobOwner(self: *ApiHttpServer, table_name: []const u8, owner_table_id: ?u64) !void {
+        // Legacy jobs retain the v0.3.x compatibility policy. Never
+        // infer a durable owner from the current holder of a table name.
+        const expected = owner_table_id orelse return;
+        if ((try self.catalogJobOwner(table_name)) != expected) return error.NotFound;
+    }
+
     pub fn docMatchesRowFilter(
         self: *ApiHttpServer,
         source: table_reads.TableReadSource,
@@ -25600,7 +25616,7 @@ pub const ApiHttpServer = struct {
         if (result.status != 201) return result;
         result.deinit(self.alloc);
         const job = update.job orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
-        const encoded = self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
+        const encoded = self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, before.table_id, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
         defer self.alloc.free(encoded);
         return self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
     }
@@ -25617,7 +25633,11 @@ pub const ApiHttpServer = struct {
         if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
         if (parsed.value.selection == .previous_model or parsed.value.model_binding != null) return publicOperationTextResponse(self.alloc, 400, "previous_model requires a model replacement");
         if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
-        const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
+        const owner = self.catalogJobOwner(table_name) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "table not found"),
+            else => return err,
+        };
+        const encoded = try self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, owner, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
             var parsed_state = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
@@ -25674,6 +25694,10 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, parsed.value.table_name, table_name) or !std.mem.eql(u8, parsed.value.artifact_name, artifact_name)) {
             return try publicOperationTextResponse(self.alloc, 404, "not found");
         }
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         if (artifact_reprocess_jobs.isTerminalPhase(parsed.value.phase)) {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
         }
@@ -25695,7 +25719,7 @@ pub const ApiHttpServer = struct {
 
         // Read the coordinator's projection once per page, before taking
         // the job lease. A transient metadata outage leaves it retryable.
-        const current = if (state.model_binding) |*binding| blk: {
+        const current = if (state.model_binding != null or state.owner_table_id != null) blk: {
             const table = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
                 if (!isTransientMetadataObservationError(err)) return err;
                 var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
@@ -25703,6 +25727,8 @@ pub const ApiHttpServer = struct {
                 return response;
             }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
             defer metadata_table_manager.freeTable(self.alloc, table);
+            if (state.owner_table_id) |owner| if (owner != table.table_id) return publicOperationTextResponse(self.alloc, 404, "not found");
+            const binding = if (state.model_binding) |*value| value else break :blk true;
             break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
         } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
@@ -25732,6 +25758,7 @@ pub const ApiHttpServer = struct {
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume|
             out_resume.* = .fromCursor(cursor);
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+            .owner_table_id = running_state.owner_table_id,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .defer_unassigned = true,
@@ -26850,6 +26877,11 @@ pub const ApiHttpServer = struct {
         const a = arena.allocator();
         var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
         if (comptime State == artifact_reprocess_jobs.JobState) {
+            self.requireCatalogJobOwner(state.table_name, state.owner_table_id) catch |err| switch (err) {
+                error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+                else => return err,
+            };
+            state.owner_table_id = null;
             state.model_binding = null;
             // This freshly parsed cursor array belongs to the response
             // arena. Keep deferred range markers in the durable job only.
