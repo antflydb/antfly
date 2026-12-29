@@ -241,11 +241,10 @@ before opening storage, and ignores the local engine's JIT environment
 setting. The option applies to native products, independently of the WASM
 bundle and standalone inference package.
 
-On native Apple Silicon with Zig 0.17.0, the stripped Debug server above
-can compile the API and storage archives concurrently. Use `-j6` on a
-36 GiB host to reproduce the [measured build](COMPILATION.md#stripped-debug-on-apple-silicon).
-Add `-Dcompact-debug=true` to omit unwind tables when you can do without
-reliable stack unwinding. Leave it off for profiling or crash diagnostics.
+With Zig 0.17.0, use `-Dstrip=true -j6` for the remote-only Debug server
+on Apple Silicon or x86-64 GNU/Linux. On Linux, also pass `-Dcpu=baseline`.
+The bounded wrapper permits overlapping storage compiles when the memory
+budget allows. See [compiler reservations](COMPILATION.md#stripped-remote-only-debug-builds).
 
 The inference runtime also has a package-local build file. From the repository root, use the
 delegated root steps when possible:

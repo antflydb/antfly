@@ -426,10 +426,11 @@ ambiguous, configuration lists the matching steps, groups identical descriptions
 with a count, and exits.
 `--maxrss` sets the aggregate compiler budget.
 
-### Stripped Debug on Apple Silicon
+### Stripped remote-only Debug builds
 
-From `zig/`, build the remote-only server on a native Apple Silicon host
-with Zig 0.17.0 and the default storage settings.
+From `zig/`, use Zig 0.17.0 with the default storage settings and libc.
+On x86-64 GNU/Linux add `-Dcpu=baseline` to the Apple Silicon command below.
+The build adds CX16 to the Linux baseline.
 
 ```sh
 python3 tools/run_bounded_zig_build.py -- build antfly -Doptimize=debug \
@@ -448,9 +449,8 @@ Other work was running on the machine. Timing varies with scheduling.
 | 2 | Smaller | 400 s | 819.4 MiB |
 | 6 | Previous | 353 s | 819.4 MiB |
 | 6 | Smaller | 222 s | 819.4 MiB |
-| 6 | Smaller, compact Debug | 245 s | 746.3 MiB |
 
-The four regular binaries had identical SHA-256 digests. At six jobs, the
+The four binaries had identical SHA-256 digests. At six jobs, the
 storage engine and adapter compiled together. The sampled sum of process
 RSS peaked at 14.3 GiB versus 10.6 GiB with the previous reservations.
 One-second samples can miss short peaks and count shared memory twice.
@@ -459,13 +459,19 @@ for API, 9.66 for storage adapter, 7.96 for storage engine, 7.67 for distributed
 and 4.00 for serverless. These compilers now reserve 14, 14, 14, 11 and 7 GiB
 respectively. The wrapper still controls the overall budget.
 
-`-Dcompact-debug=true` additionally omits unwind tables from Debug modules
-in the server link, including shared providers. This preserves safety checks
-but can impair crash reports, profilers and stack traces. Leave it off when
-diagnosing failures. This option requires the same native, stripped,
-remote-only Debug profile with libc, default storage settings and no
-ThreadSanitizer or TLA instrumentation. Release and unstripped builds
-retain their existing reservations and unwind settings.
+The [stripped Linux CPU CI job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
+used the baseline x86-64 GNU target and included local inference. Zig reported
+14G for the API, 12G for each storage compiler, 9G for distributed and 5G
+for serverless. Zig truncates these values to whole decimal GB. Allowing
+at least 10% above the next GB gives reservations of 16, 14, 14, 11 and
+7 GiB for these same server units in the remote-only build. The previous
+API reservation was 15 GiB. Two storage compilers can now fit together in
+28 GiB, down from 38 GiB. The 20 GiB CI budget still runs them separately.
+The Apple Silicon timings do not establish Linux wall time.
+
+Both profiles leave the generated code, unwinding and safety checks unchanged.
+Other targets, unstripped builds, ThreadSanitizer, TLA instrumentation,
+local inference and release profiles retain their previous reservations.
 
 ### Release reservations and symbols
 

@@ -84,7 +84,7 @@ test {
 
 test "stripped native Apple Silicon remote Debug permits two large server compilers" {
     if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
-    const policy = @import("build_support/compile_memory.zig").DarwinRemoteDebug;
+    const policy = @import("build_support/compile_memory.zig").StrippedRemoteDebug;
     const mac = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .linux });
     const measured = policy.matches(mac, mac, .debug, true, false, false);
@@ -95,13 +95,46 @@ test "stripped native Apple Silicon remote Debug permits two large server compil
     try std.testing.expect(!policy.matches(mac, mac, .fast, true, false, false));
     try std.testing.expect(!policy.matches(mac, linux, .debug, true, false, false));
     try std.testing.expect(!policy.matches(linux, mac, .debug, true, false, false));
-    var profile: runtime.CompileMemoryProfile = .{ .host = mac, .target = mac, .optimize = .debug, .strip = true, .cpu_inference = true, .darwin_remote_debug = measured };
+    var profile: runtime.CompileMemoryProfile = .{ .host = mac, .target = mac, .optimize = .debug, .strip = true, .cpu_inference = true, .stripped_remote_debug = measured };
     const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
     try std.testing.expectEqual(14 * gib, api);
     try std.testing.expectEqual(api, runtime.runtimeCompileMaxRss(.storage_kernel, profile));
-    try std.testing.expect(api + policy.large <= 36 * gib * 8 / 10);
+    try std.testing.expect(api + policy.storage <= 36 * gib * 8 / 10);
     try std.testing.expectEqual(11 * gib, runtime.runtimeCompileMaxRss(.distributed, profile));
     try std.testing.expectEqual(7 * gib, runtime.runtimeCompileMaxRss(.serverless, profile));
-    profile.darwin_remote_debug = false;
+    profile.stripped_remote_debug = false;
     try std.testing.expectEqual(28 * gib, runtime.runtimeCompileMaxRss(.api_kernel, profile));
+}
+
+test "stripped GNU Linux remote Debug covers CI peaks and admits both storage compilers in 28 GiB" {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
+    const policy = @import("build_support/compile_memory.zig").StrippedRemoteDebug;
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{
+        .cpu_arch = .x86_64,
+        .cpu_model = .baseline,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    var target = linux;
+    target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    const measured = policy.matches(linux, target, .debug, true, false, false);
+    try std.testing.expect(measured);
+    try std.testing.expect(!policy.matches(linux, target, .fast, true, false, false));
+    try std.testing.expect(!policy.matches(linux, target, .debug, false, false, false));
+    try std.testing.expect(!policy.matches(linux, target, .debug, true, true, false));
+    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, true));
+    const profile: runtime.CompileMemoryProfile = .{ .host = linux, .target = target, .optimize = .debug, .strip = true, .cpu_inference = true, .stripped_remote_debug = measured };
+    // MaxRSS is truncated to decimal GB. Use the next GB as an upper bound.
+    const adapter = runtime.runtimeCompileMaxRss(.storage_kernel, profile);
+    try std.testing.expect(adapter >= 13_000_000_000 * 11 / 10);
+    try std.testing.expect(policy.storage >= 13_000_000_000 * 11 / 10);
+    try std.testing.expect(adapter + policy.storage <= 28 * gib);
+    try std.testing.expect(runtime.runtimeCompileMaxRss(.api_kernel, profile) >= 15_000_000_000 * 11 / 10);
+    try std.testing.expect(runtime.runtimeCompileMaxRss(.distributed, profile) >= 10_000_000_000 * 11 / 10);
+    try std.testing.expect(runtime.runtimeCompileMaxRss(.serverless, profile) >= 6_000_000_000 * 11 / 10);
+    target.abi = .musl;
+    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, false));
+    target.abi = .gnu;
+    target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, false));
 }

@@ -324,8 +324,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         capi_mod.addOptions("storage_engine_options", owner_options);
         const storage_compile_rss = shared_library.storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
         const stage_storage = options.server_integration_tests and antfly_imports.linux_cpu_debug_archives and !strip;
-        const archive_rss = if (options.server_integration_tests and antfly_imports.darwin_remote_debug)
-            @import("../compile_memory.zig").DarwinRemoteDebug.large
+        const archive_rss = if (options.server_integration_tests and antfly_imports.stripped_remote_debug)
+            @import("../compile_memory.zig").StrippedRemoteDebug.storage
         else if (stage_storage)
             shared_library.linux_engine_archive_rss
         else

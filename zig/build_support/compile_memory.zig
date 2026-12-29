@@ -15,18 +15,31 @@
 
 const std = @import("std");
 
-/// Stripped remote-only server on a 36 GiB Apple Silicon host. Two 14 GiB
-/// claims fit the bounded wrapper's 28.8 GiB budget. Peak compiler RSS was
-/// 10.93 GiB for API, 9.66 for the storage adapter and 7.96 for the engine.
-pub const DarwinRemoteDebug = struct {
-    pub const large = 14 * 1024 * 1024 * 1024;
+pub fn linuxBaselineCx16(target: std.Target) bool {
+    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
+/// Stripped remote-only servers. Linux CI job 161941604148 reported 12G
+/// for each storage compiler (less than 13 decimal GB). On Apple Silicon
+/// the adapter and engine peaked at 9.66 and 7.96 GiB. Two 14 GiB claims
+/// fit the bounded wrapper's 28.8 GiB budget on a 36 GiB host.
+pub const StrippedRemoteDebug = struct {
+    pub const storage = 14 * 1024 * 1024 * 1024;
 
     pub fn matches(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, local_inference: bool, sanitize_thread: bool) bool {
-        return std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
-            host.os.tag == .macos and host.cpu.arch == .aarch64 and
-            target.os.tag == .macos and target.cpu.arch == .aarch64 and
-            target.cpu.model == host.cpu.model and target.cpu.features.eql(host.cpu.features) and
-            optimize == .debug and strip and !local_inference and !sanitize_thread;
+        if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") or
+            optimize != .debug or !strip or local_inference or sanitize_thread or
+            host.os.tag != target.os.tag or host.cpu.arch != target.cpu.arch) return false;
+        return switch (host.os.tag) {
+            .macos => host.cpu.arch == .aarch64 and target.cpu.model == host.cpu.model and
+                target.cpu.features.eql(host.cpu.features),
+            .linux => host.abi == .gnu and linuxBaselineCx16(target),
+            else => false,
+        };
     }
 };
 

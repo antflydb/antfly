@@ -43,7 +43,7 @@ pub const CompileMemoryProfile = struct {
     sanitize_thread: bool = false,
     // The builder verifies target, backend settings and any required SDK.
     linux_cpu_debug_archives: bool = false,
-    darwin_remote_debug: bool = false,
+    stripped_remote_debug: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
@@ -61,19 +61,20 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or
         profile.optimize != .debug or !profile.cpu_inference or profile.sanitize_thread or
         !std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return false;
-    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
-    var features = baseline.features;
-    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+    return @import("../../../build_support/compile_memory.zig").linuxBaselineCx16(target);
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
-    if (profile.darwin_remote_debug and profile.optimize == .debug) {
+    if (profile.stripped_remote_debug and profile.optimize == .debug and profile.strip and !profile.sanitize_thread) {
         const gib = 1024 * 1024 * 1024;
         switch (unit) {
-            .api_kernel, .storage_kernel => return @import("../../../build_support/compile_memory.zig").DarwinRemoteDebug.large,
-            .distributed => return 11 * gib, // measured 7.67 GiB
-            .serverless => return 7 * gib, // measured 4.00 GiB
+            // Linux job 161941604148 rounded down to 14G/9G/5G for API,
+            // distributed and serverless. Allow >=10% over the next decimal GB.
+            // Native Apple Silicon peaked at 10.93/7.67/4.00 GiB respectively.
+            .api_kernel => return if (profile.target.os.tag == .linux) 16 * gib else 14 * gib,
+            .storage_kernel => return @import("../../../build_support/compile_memory.zig").StrippedRemoteDebug.storage,
+            .distributed => return 11 * gib,
+            .serverless => return 7 * gib,
             else => {},
         }
     }

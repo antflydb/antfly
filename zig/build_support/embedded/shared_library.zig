@@ -128,13 +128,7 @@ test "staged Linux storage owners reserve headroom for bitcode and physical code
     try std.testing.expect(linux_engine_archive_rss < 19 * 1024 * 1024 * 1024);
 }
 
-pub fn linuxBaselineCx16(target: std.Target) bool {
-    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
-    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
-    var features = baseline.features;
-    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
-}
+pub const linuxBaselineCx16 = @import("../compile_memory.zig").linuxBaselineCx16;
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
     // The Linux to Darwin release with symbols peaked at 32,173,969,408 bytes.
