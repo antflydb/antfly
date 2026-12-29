@@ -146111,9 +146111,7 @@ test "db replay blocks and preserves corrupt dense embedding artifacts" {
     try std.testing.expect(!reopened.core.index_manager.repairUnavailable("dv_v1"));
 
     const serving = reopened.core.denseIndex("dv_v1").?;
-    if (serving.emptyServingRevision() == null) {
-        std.debug.print("empty proof checkpoint={any} native={any} certificate={any}\n", .{ index_manager_mod.IndexManager.denseProjectionCheckpointMetadataForEntry(serving), serving.index.nativeServingSnapshot(), serving.verified_serving_certificate });
-    }
+    try std.testing.expectEqual(@as(?u64, 0), serving.emptyServingRevision());
     const request: types.SearchRequest = .{
         .index_name = "dv_v1",
         .dense = .{
@@ -146137,6 +146135,20 @@ test "db replay blocks and preserves corrupt dense embedding artifacts" {
     var executing = false;
     try std.testing.expectError(error.IndexRebuilding, reopened.captureDenseStatement(alloc, newer, request.dense.?, false, &executing));
     try std.testing.expect(!executing);
+    {
+        // An empty live count by itself proves no prior publication.
+        while (!serving.serving_certificate_mutex.tryLock()) std.atomic.spinLoopHint();
+        const saved = serving.verified_serving_certificate;
+        serving.verified_serving_certificate = null;
+        serving.serving_certificate_mutex.unlock();
+        defer {
+            while (!serving.serving_certificate_mutex.tryLock()) std.atomic.spinLoopHint();
+            serving.verified_serving_certificate = saved;
+            serving.serving_certificate_mutex.unlock();
+        }
+        try std.testing.expectError(error.IndexRebuilding, reopened.captureDenseStatement(alloc, request, request.dense.?, false, &executing));
+        try std.testing.expect(!executing);
+    }
 
     const artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, "doc:a", "dv_v1");
     defer alloc.free(artifact_key);
@@ -187793,6 +187805,14 @@ test "db ordered timeline merge retains authenticated external siblings across s
     try Case.write(&db, 9, "{\"title\":\"last\"}");
     _ = try Case.verify(&db, f, 9, vectors[0..1]);
 
+    // An output-only edit leaves the primary document and its version
+    // untouched. Export must still prove the new output and its binding.
+    try Case.write(&db, 10, "{\"_embeddings\":{\"dense\":[7,9]}}");
+    vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 7, 9 });
+    _ = try Case.verify(&db, f, 9, vectors[0..1]);
+    try Case.write(&db, 11, "{\"title\":\"retained\"}");
+    _ = try Case.verify(&db, f, 11, vectors[0..1]);
+
     // A surviving authored flag cannot replace missing acceptance.
     const acceptance = @import("artifact_authored_acceptance.zig");
     const prior = prior: {
@@ -187801,7 +187821,7 @@ test "db ordered timeline merge retains authenticated external siblings across s
         break :prior (try acceptance.readCurrent(&txn, db.root_incarnation, "doc", vectors[0].key)).?;
     };
     try db.core.store.delete(&prior.reference);
-    try Case.write(&db, 10, "{\"title\":\"missing receipt\"}");
+    try Case.write(&db, 12, "{\"title\":\"missing receipt\"}");
     var txn = try db.core.store.beginReadTxn();
     defer txn.abort();
     try std.testing.expect(try acceptance.readCurrent(&txn, db.root_incarnation, "doc", vectors[0].key) == null);

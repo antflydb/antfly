@@ -3090,7 +3090,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 if (purpose == .graph_reservation and !routing.has_dag) return error.GraphConstraintNotReady;
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
+                _ = self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal) catch |err| {
+                    if (err == error.UnsupportedTableCommand)
+                        std.log.debug("QuePaxa statement route rejected purpose={s} graph={} transaction={} control={}", .{ @tagName(purpose), routing.has_dag, rows.transaction != null, ordered_control });
+                    return err;
+                };
                 if (predecessor) |private| {
                     if (private.* != .rewrite or purpose != .proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
@@ -7815,10 +7819,13 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
 
 fn requireRows(req: types.BatchRequest) !void {
     @setEvalBranchQuota(2000);
-    if (req.source_producer != .unlabelled and req.source_producer != .ordinary) return error.UnsupportedTableCommand;
-    if ((req.prepared_enrichments_json != null and req.commit_requires != .direct_enrichments) or
+    if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or
+        (req.prepared_enrichments_json != null and req.commit_requires != .direct_enrichments) or
         (req.writes.len == 0 and req.transforms.len == 0 and req.deletes.len == 0))
+    {
+        std.log.debug("QuePaxa ordinary command rejected producer={s} prepared={} writes={d} transforms={d} deletes={d}", .{ @tagName(req.source_producer), req.prepared_enrichments_json != null, req.writes.len, req.transforms.len, req.deletes.len });
         return error.UnsupportedTableCommand;
+    }
     // Internal row forwarding decodes an unmarked revision scheme as legacy.
     // encodeRows preserves that decision through the shared Raft row encoder.
     const defaults: types.BatchRequest = .{};

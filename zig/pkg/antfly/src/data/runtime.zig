@@ -28779,14 +28779,17 @@ pub const DataServer = struct {
             return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, signer) };
         }
         const lineage = (try prior.timeline()).lineage;
-        const point = if (!retire) try verifier.drainedParent(lineage, route.bounds) else try verifier.rollbackHead(lineage, route.bounds, binding);
         const observed = try store.observeMergeMembership(a, group);
         const head = observed.statement_head orelse return error.InvalidTimelineOwner;
-        if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or
-            !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
+        if (observed.applied_index != before.applied_index) return error.ReadUnavailable;
         if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
+        // A former leader can replay only a seal it already applied. It
+        // cannot drain unresolved work, and asking it to do so indefinitely
+        // hides the current leader. This response authorizes discovery only.
+        if (readback != null and head.seal == null) return error.TopologyChanged;
+        const point = if (!retire) try verifier.drainedParent(lineage, route.bounds) else try verifier.rollbackHead(lineage, route.bounds, binding);
+        if (!std.meta.eql(head.position, point.position) or !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
         const transfer = @import("statement_merge.zig");
-        if (readback != null and point.seal == null) return error.TopologyChanged;
         if (!retire and point.seal != null) {
             if (head.position.index > before.applied_index) return error.InvalidTimelinePosition;
             const sequence = try transfer.sealedSequence(a, verifier, authorization.frozen, &plan.?, route, point);

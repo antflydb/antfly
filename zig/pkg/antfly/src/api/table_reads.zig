@@ -4139,7 +4139,10 @@ pub const ProvisionedTableReadSource = struct {
                 std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} capture_failures={any} alignment_repins={d} interval_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, turn.capture_failures, turn.alignment_repins, turn.interval_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
         }
         defer turn.leave();
-        var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
+        // Sleeps run on the routing clock. Base their jitter on the same
+        // clock and stable table identity so a recorded retry never depends
+        // on a host timestamp or the allocator address of the request.
+        var jitter = std.Random.DefaultPrng.init(budget.nowNs() ^ prepared.table_id);
         var delay: u64 = std.time.ns_per_ms;
         var admission_error: anyerror = error.Timeout;
         var route_check: StatementRouteCheck = .{};

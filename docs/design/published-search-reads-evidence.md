@@ -7,6 +7,28 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m82 through 2127m84
+
+Main includes 3445339a1c. At 741319e32e both generated sparse cold
+restart cases passed, including the dropped Raft reply. Both graph
+authority-loss cases passed. The QuePaxa identified increment returned
+HTTP 500 before DAG activation. A locally overloaded Raft fixture timed
+out during enrollment, before its lost graph reply case. On Stinkbug
+the same candidate passed both scope retirement and both online restore
+merge cases, plus all four graph transaction delivery cases.
+
+The 284 storage checks passed. The join/split simulation diverged at
+transition 31,158 during exact replay. Five of the six runnable identities
+matched. Keep exact replay as a gate. Dense replay returned IndexRebuilding
+for a certified empty publication on cold reopen.
+
+At 59c0275ec9 the new external vector regression failed with an outdated
+input receipt after a document edit. At d841698038 all 285 checks passed.
+This includes a quarantined external index, explicit clearing and refusal
+to export without a receipt. All 42 dense replay checks passed, including
+the original cold repair and a request whose minimum exceeds the available
+publication. These are stripped Debug checks with serial compilation.
+
 ## Main run 2127m80
 
 At d76fb8b336 the stripped debug gates passed 281 storage checks,

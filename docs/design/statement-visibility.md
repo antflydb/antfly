@@ -849,6 +849,15 @@ before clearing admission. A crash before the proof leaves activation
 to the fenced repair worker. An ordinary index add or a caught-up
 cursor alone cannot authorize a new projection.
 
+Cold reopen may lose an in-memory pairing of primary rows and dense
+postings. An unscoped standalone dense search with no timeline may use
+a previously validated empty publication without reading any newer
+primary state. The clean checkpoint, root-local validation, configuration,
+generation and native zero-count snapshot must agree on the exact revision.
+The minimum and lag limits still apply. Return the observed revision
+and current target separately. This never advances replay or repairs
+a corrupt artifact.
+
 The threaded executor can apply document-only algebraic replay during a
 statement capture when storage supplies snapshot isolation and atomic
 batches. Each effect transaction commits the prior-fact removal, replacement
@@ -2046,6 +2055,14 @@ the pinned inventory attests a self-owned output. Validate the raw field,
 its primary revision and the acceptance record together. Preserve the
 authored value even on a replica without the inference provider. An
 absent or damaged generated receipt never qualifies as an override.
+
+An edit to a source row can retain an external vector. Validate the
+existing receipt, source version, catalog and output bytes on the writing
+owner, including when the local reader is quarantined. Revalidate the
+receipt and output revision at commit before binding it to the actual
+source postimage. An explicit replacement or deletion wins. The header
+alone never confers authorship. A generated vector still requires the
+producer proof for its exact input.
 
 Each row carries the exact authored vector bytes and, for a generated
 base vector, a producer proof bound to that source revision, definition,
