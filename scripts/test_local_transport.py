@@ -1891,6 +1891,108 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         )
 
 
+def test_retirement_quorum_inventory_matches_collection():
+    selector = f"test_managed_retirement_quorum.py::{local.RECLAIM_TEST}"
+    cases = collected_ids(selector)
+    assert len(cases) == 2 and cases == sorted(local.RECLAIM_CASES)
+    assert cases == sorted(local.expected_cases(local.FOCUSED[local.RECLAIM_FOCUS]))
+
+
+@pytest.mark.parametrize("change", ["none", "missing", "ambient", "replaced"])
+def test_retirement_quorum_binds_library(tools, monkeypatch, tmp_path, change):
+    binary = tools[0]
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"embedded")
+    monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+
+    def run(directory, matrix, env):
+        assert directory == local.E2E and matrix is local.FOCUSED[local.RECLAIM_FOCUS]
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_E2E_QUEPAXA"] == env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["ANTFLY_BIN"] == str(binary.resolve())
+        if change == "replaced":
+            library.write_bytes(b"changed")
+        return sorted(local.expected_cases(matrix)), {}
+
+    monkeypatch.setattr(local, "run_suite", run)
+    if change == "ambient":
+        library = None
+    elif change == "missing":
+        library.unlink()
+    if change != "none":
+        with pytest.raises(
+            ValueError, match="requires --embedded-library|changed during qualification"
+        ):
+            local.qualify_focused(binary, local.RECLAIM_FOCUS, embedded_library=library)
+        return
+    report = local.qualify_focused(
+        binary, local.RECLAIM_FOCUS, embedded_library=library
+    )
+    assert set(report["sha256"]) == {"antfly", "embedded"}
+    assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
+    assert report["passed"] == sorted(local.RECLAIM_CASES)
+    assert "volume_recovery" not in report
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "backend",
+        "cut",
+        "negative",
+        "missing",
+        "duplicate",
+        "misplaced",
+        "early",
+        "omitted",
+    ],
+)
+def test_retirement_quorum_rejects_incomplete_retry(tmp_path, change):
+    matrix = local.FOCUSED[local.RECLAIM_FOCUS]
+    report = tmp_path / "reclaim.xml"
+    suite = ET.Element("testsuite")
+    expected = {}
+    for name, backend in local.RECLAIM_CASES.items():
+        module, test = name.split(".py::")
+        case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        data = dict(
+            backend=backend,
+            cut=32,
+            events="approved inventory lost lost retained approved approved removed approved approved absent".split(),
+        )
+        expected[backend] = data
+        parent = ET.SubElement(case, "properties")
+        if backend == "raft":
+            if change == "backend":
+                data["backend"] = "quepaxa"
+            elif change == "cut":
+                data["cut"] = True
+            elif change == "negative":
+                data["cut"] = -1
+            elif change == "missing":
+                continue
+            elif change == "misplaced":
+                parent = ET.SubElement(suite, "properties")
+            elif change == "early":
+                data["events"][2] = "removed"
+            elif change == "omitted":
+                data["events"].pop(-2)
+        for _ in range(2 if change == "duplicate" and backend == "raft" else 1):
+            ET.SubElement(
+                parent, "property", name="reclaim_quorum", value=json.dumps(data)
+            )
+    ET.ElementTree(suite).write(report)
+    if change != "none":
+        with pytest.raises(ValueError, match="retirement quorum"):
+            local.verify_results(report, matrix)
+        return
+    assert local.verify_results(report, matrix) == (
+        sorted(local.RECLAIM_CASES),
+        {"retirement_quorum": expected},
+    )
+
+
 @pytest.mark.parametrize("replace", [False, True])
 def test_sdk_recovery_requires_stable_library(
     tools, monkeypatch, tmp_path, replace, libcrypto

@@ -15713,6 +15713,24 @@ It checks the staged file and parent directory after sync, before publishing.
 A rolling report creates a new name. A managed operation can replace its
 locked cursor only after confirming the prior generation.
 
+Use the following check to exercise the operator's retirement gate with
+local Raft and QuePaxa catalogs. The runner records the CLI and embedded
+library digests, the approved catalog cut and the ordered checks around
+the unlink. Supply the corresponding shared library on other platforms.
+
+```sh
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-retirement-quorum --binary zig/zig-out/bin/antfly \
+  --embedded-library zig/zig-out/lib/libantfly.dylib
+```
+
+The [test](e2e/antfly/test_managed_retirement_quorum.py) removes a retired
+file from a separate offline directory. Losing two metadata voters during
+the final inventory read must leave the file intact. A retry after a lost
+unlink reply must revalidate quorum before counting the missing file as
+reclaimed. Deployments still need to fence membership and lease changes
+through the unlink.
+
 The [offline fleet tests](../scripts/test_managed_lifecycle.py) pair a
 current Lite member with a released v0.3.10 document or relational export.
 They resume after a lost migration reply with the plaintext source removed,

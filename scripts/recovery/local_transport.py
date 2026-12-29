@@ -264,6 +264,12 @@ SIGNED_NATIVE = {
     },
 }
 ROTATION_FOCUS = "encrypted-managed-rotation"
+RECLAIM_FOCUS = "encrypted-retirement-quorum"
+RECLAIM_TEST = "test_operator_reclaim_rechecks_catalog_quorum"
+RECLAIM_CASES = {
+    f"test_managed_retirement_quorum.py::{RECLAIM_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
@@ -707,6 +713,9 @@ FOCUSED = {
             "test_standby_promotion_preserves_statement_grants": (None,),
             "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
+    },
+    RECLAIM_FOCUS: {
+        "test_managed_retirement_quorum": {RECLAIM_TEST: ("raft", "quepaxa")},
     },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
@@ -1793,6 +1802,36 @@ def release_observation(case, field, unmatched, error):
     return row
 
 
+def reclaim_quorum(case, backend, unmatched):
+    error = f"invalid retirement quorum evidence: {backend}"
+    row = release_observation(case, "reclaim_quorum", unmatched, error)
+    cut = row.get("cut")
+    if (
+        type(cut) is not int
+        or not 0 < cut < 2**64
+        or row
+        != dict(
+            backend=backend,
+            cut=cut,
+            events=[
+                "approved",
+                "inventory",
+                "lost",
+                "lost",
+                "retained",
+                "approved",
+                "approved",
+                "removed",
+                "approved",
+                "approved",
+                "absent",
+            ],
+        )
+    ):
+        raise ValueError(error)
+    return row
+
+
 def released_roll(case, name, unmatched):
     """Check all restarts, the actual write route and mixed-version admission."""
     error = f"invalid released roll evidence: {name}"
@@ -2268,6 +2307,7 @@ CASE_EVIDENCE = {
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
     "managed_sql_grant": "managed SQL grant",
+    "reclaim_quorum": "retirement quorum",
     "maintenance_job_recovery": "maintenance job recovery",
     "mixed_index_recovery": "mixed index recovery",
     "quepaxa_restore": "QuePaxa restore",
@@ -2529,6 +2569,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                     case, catalog, pending["managed_checkpoint_supersession"]
                 )
             )
+        if backend := RECLAIM_CASES.get(name):
+            timings.setdefault("retirement_quorum", {})[backend] = reclaim_quorum(
+                case, backend, pending["reclaim_quorum"]
+            )
         if expected_marker and name in MANAGED_SQL_CASES:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, pending["managed_sql_grant"]
@@ -2760,6 +2804,7 @@ def qualify_focused(
     proxy=None,
     client_binary=None,
     openssl_library=None,
+    embedded_library=None,
     selection=None,
 ):
     matrix = FOCUSED[focus]
@@ -2789,6 +2834,12 @@ def qualify_focused(
         required = (("openssl", "ANTFLY_PQ_OPENSSL"),)
     elif openssl_library is not None:
         raise ValueError("unexpected --openssl-library for this focus")
+    if focus == RECLAIM_FOCUS:
+        if embedded_library is None or not embedded_library.is_file():
+            raise ValueError("retirement quorum requires --embedded-library")
+        tools["embedded"] = embedded_library.resolve(strict=True)
+    elif embedded_library is not None:
+        raise ValueError("unexpected --embedded-library for this focus")
     if focus in (
         TENANT_FOCUS,
         TENANT_STORAGE_FOCUS,
@@ -2831,6 +2882,7 @@ def qualify_focused(
         env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         ROTATION_FOCUS,
+        RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
         SECONDARY_FOCUS,
@@ -2852,6 +2904,12 @@ def qualify_focused(
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus == RECLAIM_FOCUS:
+        env.update(
+            ANTFLY_LIBRARY=str(tools["embedded"]),
+            ANTFLY_LITE_REQUIRE_LIBRARY="1",
+            PYTHONPATH=str(EMBEDDED.parent / "src"),
+        )
     if focus == MANAGED_SQL_FOCUS:
         env.update(
             ANTFLY_MANAGED_WIDE_JOIN="1",
@@ -3010,7 +3068,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Require strict KMS recovery and rotation through this native Python SDK library",
+        help="Native Python SDK library for full KMS recovery or encrypted-retirement-quorum",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
@@ -3031,7 +3089,7 @@ def main():
                 (
                     args.proxy and args.focus not in PROXY_FOCUSES,
                     args.openssl_library and args.focus != SIGNED_NATIVE_FOCUS,
-                    args.embedded_library,
+                    args.embedded_library and args.focus != RECLAIM_FOCUS,
                 )
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
@@ -3045,6 +3103,8 @@ def main():
                 }
             elif args.released is not None or args.released_sha256 is not None:
                 parser.error("unexpected released writer for this focus")
+            if args.focus == RECLAIM_FOCUS:
+                writer["embedded_library"] = args.embedded_library
             if args.focus == SIGNED_NATIVE_FOCUS:
                 writer["openssl_library"] = args.openssl_library
             if args.client_binary is not None:

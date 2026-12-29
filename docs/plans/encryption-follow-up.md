@@ -501,9 +501,19 @@ joint-roster test the outgoing majority disappears during that read.
 The retry stops both before a first deletion and after a lost reply.
 Restoring quorum permits completion with one physical deletion.
 
-The role and quorum changes in these cases are simulated. The operator
-must still serialize its lease and membership changes with deletion.
-These runs did not contact a cloud provider.
+The role and joint-roster changes above are simulated. In a separate
+[live quorum test](../../zig/e2e/antfly/test_managed_retirement_quorum.py)
+with the same CLI and library, both Raft and QuePaxa passed on local
+three-metadata, three-data clusters in 16 seconds. Two metadata voters
+stopped during the final inventory read. The original file and retirement
+intent survived both the lost approval and an outage retry. After voters
+caught up to the approved catalog cut, a lost reply after unlink required
+fresh approvals before the operator could record completion. Each backend
+removed the predecessor exactly once.
+
+The file belonged to a separate, exclusively mounted offline directory.
+This tests the catalog gate. The operator must still serialize its lease
+and membership changes with deletion. These runs used no cloud resources.
 
 ### Released metadata voters and index publication
 
