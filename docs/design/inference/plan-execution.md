@@ -17837,8 +17837,22 @@ vision tower layers follow the F32 reference", Metal (laptop, the tower without 
 
 The error grows smoothly over the 23 layers (BF16 rounding), with no layer
 where padding, position interpolation, rotary pairing or the merge order
-would show as a jump. vLLM's own BF16 tower against the same reference, and
-both at 2048x1536 and 4096x4096 on CUDA, are pending.
+would show as a jump.
+
+vLLM 0.35's own BF16 tower (GB10, the BF16 SDPA shim in place of its
+varlen flash attention, which does not load there) against the same
+reference (`scripts/inkling2/vision_reference_vllm.py`):
+
+| Image | Rows rel. L2 | Rows worst cosine | Rows max diff | Worst layer rel. L2 |
+|---|---|---|---|---|
+| 57x62 | 0.0084 | 0.99986 | 0.059 | 0.0114 |
+| 201x123 | 0.0128 | 0.99920 | 0.027 | 0.0142 |
+| 2048x1536 | 0.0276 | 0.96182 | 0.141 | 0.0344 |
+| 4096x4096 | 0.0138 | 0.99097 | 0.093 | 0.0169 |
+
+Ours matches vLLM's drift at the two sizes measured on Metal (0.0084 and
+0.0128 against 0.0084 and 0.0128). Ours at 2048x1536 and 4096x4096 on CUDA
+is pending.
 
 ### Not done
 
