@@ -96,6 +96,7 @@ const index_manager_mod = @import("antfly_local_sources").storage_db_catalog_ind
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_state_mod = @import("antfly_local_sources").storage_db_range_state;
 const data_raft_batch = @import("raft_batch.zig");
+const context_reader_admission = @import("context_reader_admission.zig");
 const platform_clock = @import("antfly_platform").clock;
 const process_memory_mod = @import("antfly_platform").process_memory;
 const platform_time = @import("antfly_platform").time;
@@ -5065,6 +5066,7 @@ const DataRaftProtocolActivationEntry = struct {
 };
 
 const DataRaftBatchProtocolPreflight = struct {
+    statement_pin: ?context_reader_admission.Pin = null,
     conf_state_fingerprint: u64 = 0,
     activatable_version: u16 = 0,
     /// Unknown capability is retryable, not confirmed decoder incompatibility.
@@ -5084,6 +5086,7 @@ const DataRaftProtocolPeer = struct {
 };
 
 const DataRaftProtocolProbePlan = struct {
+    statement_scope: ?context_reader_admission.Scope = null,
     conf_state_fingerprint: u64 = 0,
     routes_complete: bool = false,
     peers: []const DataRaftProtocolPeer = &.{},
@@ -14969,9 +14972,8 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return self.standaloneContextReady(format);
         const floor = protocol.batch_context_inherited_rows_protocol_version;
         if (protocol.batch_protocol_version < floor or protocol.artifact_reader_protocol < protocol.statement_audience_protocol) return false;
-        // Unchanged subscriptions have no registration proposal to activate
-        // the batch floor. Check both decoders on this exact membership now.
-        // The intent proposal still has to establish its own durable barrier.
+        // Unchanged subscriptions may have no new registration proposal.
+        // Probe this roster before the provider call and again on the intent.
         // Never wait on local apply from a storage callback.
         const deadline = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s;
         var term: u64 = undefined;
@@ -14982,10 +14984,12 @@ pub const DataServer = struct {
             const status = host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
             if (!host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
             term = status.hard.current_term;
-            break :blk try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            var captured = try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            captured.statement_scope = statementReaderScope(host, group_id);
+            break :blk captured;
         };
         defer plan.deinit(a);
-        _ = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
+        const checked = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
@@ -14995,6 +14999,7 @@ pub const DataServer = struct {
         const current = raft.host.http_host.host;
         const status = current.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
         try validateHistoryProposalAuthority(term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state), current.isLocalLeader(group_id));
+        if (checked.statement_pin) |pin| if (!pin.current(current)) return error.TopologyChanged;
         return true;
     }
 
@@ -33795,12 +33800,11 @@ pub const DataServer = struct {
         }
     }
 
-    // Probe on catalog installation and statement intent. Do not infer support from a
-    // snapshot barrier or reuse a quorum after its membership has changed.
     fn requireArtifactReaders(
         self: *DataServer,
         alloc: std.mem.Allocator,
         group_id: u64,
+        context_intent: bool,
         minimum_version: u16,
         minimum_effect: u16,
         deadline_ns: u64,
@@ -33810,11 +33814,46 @@ pub const DataServer = struct {
         var plan = blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
-            const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
-            break :blk try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, raft.host.http_host.host.cfg.local_node_id);
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+            var captured = try self.dataRaftProtocolProbePlanLocked(alloc, raft, group_id, status.conf_state, host.cfg.local_node_id);
+            if (context_intent) captured.statement_scope = statementReaderScope(host, group_id);
+            break :blk captured;
         };
         defer plan.deinit(alloc);
         return self.probeArtifactReaders(alloc, plan, minimum_version, minimum_effect, deadline_ns, cancellation);
+    }
+
+    fn statementReaderScope(host: anytype, group: u64) ?context_reader_admission.Scope {
+        const history = context_reader_admission.History.capture(host, group) orelse return null;
+        return history.scope();
+    }
+
+    // Only an existing decoder obligation on this unchanged roster can
+    // cover an offline reader. The projection and envelope are checked
+    // outside Raft. The caller rechecks the pin before rendering/proposing.
+    fn retainedStatementReader(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        scope: context_reader_admission.Scope,
+    ) !context_reader_admission.Pin {
+        if (comptime !linked_storage) return error.LeaderUnavailable;
+        const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
+        const store = raft.host.owned_data_store orelse return error.LeaderUnavailable;
+        const pin = blk: {
+            if (!self.data_raft_mutex.tryLock()) return error.LeaderUnavailable;
+            defer self.data_raft_mutex.unlock();
+            const history = context_reader_admission.History.capture(raft.host.http_host.host, scope.group) orelse return error.LeaderUnavailable;
+            break :blk history.candidate(scope) orelse return error.LeaderUnavailable;
+        };
+        const durable = try self.durableDataRaftBatchProtocolVersion(scope.group);
+        var retained = store.committedNormalEntry(scope.group, pin.term, pin.index, context_reader_admission.max_intent_bytes) catch |err| switch (err) {
+            error.NotFound => return error.LeaderUnavailable,
+            else => return err,
+        };
+        defer retained.deinit();
+        if (!try pin.verify(alloc, durable, retained.bytes())) return error.LeaderUnavailable;
+        return pin;
     }
 
     fn probeArtifactReaders(
@@ -33826,19 +33865,37 @@ pub const DataServer = struct {
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !DataRaftBatchProtocolPreflight {
-        if (!plan.routes_complete) return error.LeaderUnavailable;
+        if (!plan.routes_complete and plan.statement_scope == null) return error.LeaderUnavailable;
         const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
         var client = antfly.public_api.ApiHttpClient.init(alloc, raft.host.http_host.request_executor);
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
         // One response covers both capabilities. Keep the peer minimum
         // for any pending batch barrier, scoped to this exact proposal.
         var ceiling: u16 = std.math.maxInt(u16);
+        var affirmative: usize = 0;
         for (plan.peers) |peer| {
-            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch return error.LeaderUnavailable;
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch |err| switch (err) {
+                // Still probe every reachable voter. A negative response,
+                // non-success status or malformed payload cannot be waived.
+                error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream, error.Timeout => {
+                    if (plan.statement_scope == null or !self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+                    continue;
+                },
+                else => return error.LeaderUnavailable,
+            };
             if (caps.data_raft_batch_protocol_version < minimum_version or
                 caps.artifact_effect_protocol < minimum_effect)
                 return error.TableTopologyProtocolUpgradeRequired;
+            affirmative += 1;
             ceiling = @min(ceiling, caps.data_raft_batch_protocol_version);
+        }
+        if (!plan.routes_complete or affirmative != plan.peers.len) {
+            const scope = plan.statement_scope orelse return error.LeaderUnavailable;
+            if (!scope.eligible(minimum_version, minimum_effect, affirmative) or
+                !self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            const pin = try self.retainedStatementReader(alloc, scope);
+            if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.LeaderUnavailable;
+            return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = minimum_version, .statement_pin = pin };
         }
         return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .activatable_version = ceiling };
     }
@@ -34107,7 +34164,8 @@ pub const DataServer = struct {
                     }
                 }
                 if (requirements.artifact_reader) |reader| {
-                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
+                    const context_intent = if (req.context_dependency) |command| command.carries_statement_audience else false;
+                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, context_intent, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
@@ -34499,6 +34557,7 @@ pub const DataServer = struct {
                         }
                         if (artifact_preflight) |checked| {
                             if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TopologyChanged;
+                            if (checked.statement_pin) |pin| if (!pin.current(raft.host.http_host.host)) return error.TopologyChanged;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
@@ -74624,10 +74683,14 @@ fn consumerTests() type {
                 repair: bool = false,
                 statement: bool = false,
                 lower_batch: bool = false,
+                missing: bool = false,
+                unavailable_status: bool = false,
                 probes: usize = 0,
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.probes += 1;
+                    if (self.unavailable_status) return .{ .status = 503, .body = try allocator.dupe(u8, "unavailable") };
+                    if (self.missing and std.mem.startsWith(u8, request.uri, "http://peer-2/")) return error.ConnectionRefused;
                     const old = !self.upgraded and std.mem.startsWith(u8, request.uri, "http://peer-3/");
                     const response = if (old)
                         \\{"data_raft_batch_protocol_version":122}
@@ -74693,6 +74756,19 @@ fn consumerTests() type {
             const admitted = try server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null);
             try std.testing.expectEqual(plan.conf_state_fingerprint, admitted.conf_state_fingerprint);
             try std.testing.expectEqual(@as(u16, 123), admitted.activatable_version);
+
+            // Stopping one voter cannot hide a later live rejection or
+            // waive a malformed or unsuccessful response from that voter.
+            fake.missing = true;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            plan.statement_scope = .{ .group = 7, .leader_term = 4, .incarnation = 2, .voters = 3, .roster = @splat(1) };
+            fake.lower_batch = true;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.lower_batch = false;
+            fake.statement = false;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.unavailable_status = true;
+            try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {
