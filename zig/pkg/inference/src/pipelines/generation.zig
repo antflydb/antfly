@@ -4500,7 +4500,6 @@ pub const NativeGenerationPipeline = struct {
                 // round and plain-step times; a draft length of 0 runs
                 // pipelined planned greedy steps until the next probe.
                 var deferred_k: ?usize = null;
-                var seeded_once = false;
                 var planned_policy: ?speculative_round.Adaptive = if (planned_mtp != null and speculation_policy == .auto)
                     speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
                 else
@@ -4525,13 +4524,8 @@ pub const NativeGenerationPipeline = struct {
                         policy.choose(remaining)
                     else
                         0;
-                    // The request's first round seeds too: plain steps begin
-                    // from a round's committed rows, not from the prefill's.
-                    const seeding = planned_policy != null and (chosen_k > 0 or !seeded_once) and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
-                    if (seeding) {
-                        seeded_once = true;
-                        if (chosen_k > 0) deferred_k = chosen_k;
-                    }
+                    const seeding = planned_policy != null and chosen_k > 0 and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
+                    if (seeding) deferred_k = chosen_k;
                     const step_k = if (planned_policy != null)
                         (if (seeding) 0 else chosen_k)
                     else if (use_gemma4_mtp)
@@ -4543,6 +4537,7 @@ pub const NativeGenerationPipeline = struct {
                         // The rounds' frames are finished and the plan steps
                         // unpipelined, as the plain steps begin from it.
                         if (self.plain_kv) |plain| try plain.plan.setPipelined(false);
+                        try accountNewestForPlainSteps(decode_state, seq_len);
                         const plain_tokens = @min(remaining, policy.probe_after);
                         const plain_started_at = mtpProfileTimestamp(true, self.io);
                         var plain_prefill_logits: ?[]f32 = null;
@@ -8012,6 +8007,17 @@ pub const NativeGenerationPipeline = struct {
         return PlainKvDecode.pipelines(cb, false) and !config.speculation_unpipelined;
     }
 
+    /// Plain planned steps inside speculative decode: the newest token
+    /// (`token_ids[seq_len - 1]`, chosen by the prefill or a round) is in the
+    /// sequence but, straight after the prefill, not yet accounted in its KV;
+    /// a round accounts it before it writes the row, and plain steps, which
+    /// account the token after each one they choose, would otherwise run one
+    /// row past the sequence's reserved capacity (KvCapacityTooSmall).
+    fn accountNewestForPlainSteps(decode_state: *NativeDecodeState, seq_len: usize) !void {
+        if (decode_state.total_tokens + 1 == seq_len) try decode_state.appendGeneratedToken();
+        if (decode_state.total_tokens != seq_len) return error.InvalidSpeculativeState;
+    }
+
     const PendingRound = struct {
         round: planned_speculation.Round,
         k: usize,
@@ -9963,6 +9969,24 @@ test "completed streaming fallback emits full text exactly once when callback st
     try std.testing.expect(!emitCompletedStreamingText(&ctx, CallbackContext.onToken, ctx.expected));
     try std.testing.expectEqual(@as(usize, 1), ctx.calls);
     try std.testing.expect(ctx.matched);
+}
+
+test "plain steps after a speculative prefill account the newest token once" {
+    var manager = runtime.kv.manager.KvManager.init(std.testing.allocator);
+    defer manager.deinit();
+    const pool = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 4, .num_kv_heads = 1, .head_dim = 2 });
+    var state = NativeDecodeState.initPaged(std.testing.allocator, &manager, pool, null);
+    defer state.deinit();
+    // The prefill accounts the prompt; its chosen token makes the sequence
+    // one longer, unaccounted.
+    try state.notePrefill(5);
+    try NativeGenerationPipeline.accountNewestForPlainSteps(&state, 6);
+    try std.testing.expectEqual(@as(usize, 6), state.total_tokens);
+    try std.testing.expect(try manager.reservedTokenCapacity(state.sequence_id.?) >= 6);
+    // After a round the newest token is accounted already: nothing changes.
+    try NativeGenerationPipeline.accountNewestForPlainSteps(&state, 6);
+    try std.testing.expectEqual(@as(usize, 6), state.total_tokens);
+    try std.testing.expectError(error.InvalidSpeculativeState, NativeGenerationPipeline.accountNewestForPlainSteps(&state, 9));
 }
 
 test "first token callback cancellation prevents speculative entry" {
