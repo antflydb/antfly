@@ -1247,6 +1247,7 @@ pub const RuntimeStats = struct {
     a4b_router_f32_prefill_calls: u64 = 0,
     a4b_compact_down_hits: u64 = 0,
     a4b_compact_down_fallbacks: u64 = 0,
+    a4b_record_down_calls: u64 = 0,
     a4b_exact_lm_head_hits: u64 = 0,
     a4b_exact_lm_head_fallbacks: u64 = 0,
     bf16_mirror_weight_count: usize = 0,

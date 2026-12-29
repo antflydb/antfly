@@ -29,6 +29,7 @@ const driver_mod = @import("../../driver.zig");
 const gpt_arch = @import("../../../../architectures/gpt.zig");
 const gpt_model = @import("../../../../models/gpt.zig");
 const kernels_mod = @import("../../kernels.zig");
+const dense_q4_0_i8_tiles_mod = @import("../../dense_q4_0_i8_tiles.zig");
 const kv_block_mod = @import("../../../../runtime/kv/block.zig");
 const load_plan = @import("../../load_plan.zig");
 const native_compute_mod = @import("../../../native_compute.zig");
@@ -84,6 +85,7 @@ const f32ToBf16BitsRoundNearestEven = cuda_compute.f32ToBf16BitsRoundNearestEven
 const linearNoBiasArgmaxRowsSuppressDevice = cuda_compute.linearNoBiasArgmaxRowsSuppressDevice;
 const max_a4b_prefill_rows = cuda_compute.max_a4b_prefill_rows;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
+const allocOperationScratch = cuda_compute.allocOperationScratch;
 const releaseDeviceBufferLease = cuda_compute.releaseDeviceBufferLease;
 const setenv = cuda_compute.setenv;
 const synchronizeAndDrainDeferredDeviceFrees = cuda_compute.synchronizeAndDrainDeferredDeviceFrees;
@@ -1968,6 +1970,18 @@ pub fn a4bScheduleRoutedExperts(ctx: *anyopaque, request: *const ops.MoeRoutedEx
     return try a4bRoutedExperts(self, runtime, shape, request.input, ids.buffer, weights.buffer);
 }
 
+/// Rows from which the A4B down projection reads gathered q8_1 records.
+/// GB10, 26B-A4B, uniform routes, ms with the gather against the GGUF block
+/// projection: 768 rows 1.57 / 1.47, 896 1.65 / 1.61, 1,024 1.72-1.77 /
+/// 1.76-1.78, 1,280 1.88 / 2.31, 1,536 2.01-2.11 / 2.89, 2,048 2.33 / 4.13.
+/// Below it the block projection stays.
+pub const a4b_record_down_min_rows: usize = 1024;
+
+fn a4bRecordDown(self: *CudaCompute, routes: kernels_mod.KernelModule.RoutedQ4Q8Rows, request: A4bRequestShape) bool {
+    return routes.blocks == .wide and routes.tile_count != null and routes.planes.scope == .off and request.total >= a4b_record_down_min_rows and
+        request.top_k == 8 and request.inter_size == 704 and request.hidden_size == 2816 and dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info);
+}
+
 fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRequestShape, input_ct: CT, route_ids: buffer_mod.DeviceBuffer, route_weights: buffer_mod.DeviceBuffer) !?CT {
     const layer = runtime.layers[request.layer_index] orelse return error.A4bCudaLayerUnavailable;
     const input = tensorFromCt(input_ct);
@@ -2045,6 +2059,16 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
                 request.hidden_size,
             );
         }
+    } else if (a4bRecordDown(self, projection_routes, request)) {
+        // The routes' q8_1 rows gathered into int8 fragment records: the
+        // block projection's sums, bit for bit, with each record read once
+        // per 128 output columns instead of once per weight fragment.
+        const tile_count = projection_routes.tile_count.?;
+        var records = try allocOperationScratch(self, try dense_q4_0_i8_tiles_mod.routedRecordBytes(tile_count, request.inter_size));
+        defer releaseDeviceBuffer(self, &records);
+        try self.dense_q4_0_i8_tiles.routedRecords(&self.ctx, records, runtime.scratch.encoded, projection_routes.ids, tile_count, request.inter_size, request.top_k, false);
+        try self.dense_q4_0_i8_tiles.routedProject(&self.ctx, runtime.scratch.dense, records, down, projection_routes.ids, layer.down.expert_stride, tile_count, request.inter_size, request.hidden_size);
+        self.stats.a4b_record_down_calls +|= 1;
     } else {
         try self.kernels.launchRoutedDownQ4_0Q8_1F32(
             &self.ctx,
@@ -2109,6 +2133,93 @@ test "cuda A4B packed projection layout preserves fused source offsets" {
         error.InvalidPackedExpertTensor,
         a4bPackedProjectionLayout(&truncated, 2, 32, 4),
     );
+}
+
+test "CUDA A4B record down projection gives the GGUF block projection's bits" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or !compute.kernels.supportsRoutedBlocks()) return error.SkipZigTest;
+    const experts = 128;
+    const top_k = 8;
+    const inter = 704;
+    const hidden = 2816;
+    const blocks = inter / 32;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    const bank = try a.alloc(u8, experts * hidden * blocks * 18);
+    defer a.free(bank);
+    for (0..bank.len / 18) |b| {
+        const block = bank[b * 18 ..][0..18];
+        std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, @floatCast(0.001 + random.float(f32) * 0.01))), .little);
+        random.bytes(block[2..]);
+    }
+    var bank_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, bank.len);
+    defer bank_dev.free(&compute.ctx);
+    try bank_dev.copyFromHost(&compute.ctx, bank);
+    // One token count at the threshold and one past a 16,384-route group.
+    for ([_]usize{ a4b_record_down_min_rows, 2085 }) |rows| {
+        const routes = rows * top_k;
+        const ids = try a.alloc(u32, routes);
+        defer a.free(ids);
+        for (0..rows) |token| {
+            var chosen: [top_k]u32 = undefined;
+            var count: usize = 0;
+            while (count < top_k) {
+                const e = random.uintLessThan(u32, experts);
+                if (std.mem.indexOfScalar(u32, chosen[0..count], e) == null) {
+                    chosen[count] = e;
+                    count += 1;
+                }
+            }
+            @memcpy(ids[token * top_k ..][0..top_k], &chosen);
+        }
+        const q8 = try a.alloc(u8, routes * blocks * 36);
+        defer a.free(q8);
+        for (0..q8.len / 36) |b| {
+            const block = q8[b * 36 ..][0..36];
+            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, @floatCast(0.002 + random.float(f32) * 0.01))), .little);
+            std.mem.writeInt(u16, block[2..4], 0, .little);
+            random.bytes(block[4..]);
+        }
+        var ids_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * 4);
+        defer ids_dev.free(&compute.ctx);
+        try ids_dev.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(ids));
+        var q8_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q8.len);
+        defer q8_dev.free(&compute.ctx);
+        try q8_dev.copyFromHost(&compute.ctx, q8);
+        const tag_bytes = (routes + (routes / 16384 + 1) * experts * 63 + 63) / 64 * 4 * 16 * 4;
+        var tags_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, tag_bytes);
+        defer tags_dev.free(&compute.ctx);
+        const layout = try compute.kernels.prepareRoutedQ4Q8Tiles(&compute.ctx, ids_dev, tags_dev, rows, experts, top_k, hidden, inter, .wide);
+        if (layout.tile_count == null or layout.blocks != .wide) return error.SkipZigTest;
+        const tile_count = layout.tile_count.?;
+        var expected_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * hidden * 4);
+        defer expected_dev.free(&compute.ctx);
+        var actual_dev = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, routes * hidden * 4);
+        defer actual_dev.free(&compute.ctx);
+        try compute.kernels.launchRoutedDownQ4_0Q8_1F32(&compute.ctx, expected_dev, q8_dev, bank_dev, layout, hidden * blocks * 18, rows, top_k, inter, hidden);
+        var records = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, try dense_q4_0_i8_tiles_mod.routedRecordBytes(tile_count, inter));
+        defer records.free(&compute.ctx);
+        try compute.dense_q4_0_i8_tiles.routedRecords(&compute.ctx, records, q8_dev, layout.ids, tile_count, inter, top_k, false);
+        try compute.dense_q4_0_i8_tiles.routedProject(&compute.ctx, actual_dev, records, bank_dev, layout.ids, hidden * blocks * 18, tile_count, inter, hidden);
+        const expected = try a.alloc(u32, routes * hidden);
+        defer a.free(expected);
+        const actual = try a.alloc(u32, routes * hidden);
+        defer a.free(actual);
+        try expected_dev.copyToHost(&compute.ctx, std.mem.sliceAsBytes(expected));
+        try actual_dev.copyToHost(&compute.ctx, std.mem.sliceAsBytes(actual));
+        var differing: usize = 0;
+        var nonzero: usize = 0;
+        for (expected, actual) |x, y| {
+            differing += @intFromBool(x != y);
+            nonzero += @intFromBool(x != 0);
+        }
+        std.debug.print("a4b_record_down rows={d} tiles={d} differing={d} nonzero={d}\n", .{ rows, tile_count, differing, nonzero });
+        try std.testing.expectEqual(@as(usize, 0), differing);
+        try std.testing.expect(nonzero > routes * hidden / 2);
+    }
 }
 
 test "CUDA A4B pipeline notification observes ready slots and stop" {

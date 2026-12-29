@@ -513,6 +513,8 @@ pub const dense_q4_0_i8_projection_entries = .{
     .m80n32 = "antfly_dense_q4_0_i8_projection_m80n32",
     .gated_pair_m16 = "antfly_gated_pair_q4_0_i8_row_tiles_m16",
     .gated_pair_m64 = "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+    .routed_records = "antfly_routed_q8_1_records",
+    .routed_m32n128 = "antfly_routed_q4_0_q8_1_records_m32n128",
 };
 pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "dense_q4_0_i8_projection.ptx", "dense_q4_0_i8_projection.cu", 80, dense_q4_0_i8_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 

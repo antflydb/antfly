@@ -47,6 +47,8 @@
 //! | `antfly_quantize_f32_i8_row_tiles` | F32 rows to tiles, one warp a record | ceil(records / 8); 256 |
 //! | `antfly_dense_q4_0_i8_projection_m{16R}n{8C}` | a warp owns `16R x 8C` outputs | (ceil(tiles / R), ceil(ceil(N / 8C) / warps)); 32 warps |
 //! | `antfly_gated_pair_q4_0_i8_row_tiles_m{16R}` | two projections of one input, `activation(gate) * up` quantized into the next projection's tiles | (ceil(tiles / R), ceil((N / 32) / warps)); 32 warps |
+//! | `antfly_routed_q8_1_records` | GGUF q8_1 rows gathered by route tile into records, one warp a record | ceil(records / 8); 256 |
+//! | `antfly_routed_q4_0_q8_1_records_m{16R}n{8C}` | a warp owns `16R` routes of one expert by `8C` outputs | (route tiles / R, ceil(ceil(N / 8C) / warps)); 32 warps |
 //!
 //! Buffers: `dst[rows, N]` F32 (the pair writes `ceil(rows / 16) * (N /
 //! 32)` records instead); `tiles` as above; `weight` the `N * (K / 32)`
@@ -56,6 +58,18 @@
 //! blocks are read as nine aligned words), `N` at least the tile's columns
 //! (a ragged last column tile recomputes the columns before it; the pair
 //! needs `N` a multiple of 32).
+//!
+//! **Routed records.** A mixture's routes arrive grouped by expert as
+//! 16-route tiles of tags `route << 8 | expert` (all ones for padding), with
+//! each expert's run padded to a multiple of 64 routes. `rows_q8_1` holds the
+//! GGUF q8_1 blocks (F16 scale, F16 sum, 32 int8 values) of one row per route
+//! (or per token, `route / top_k`, with `per_token`). A record takes a tile's
+//! sixteen rows of one block in the layout above, with the q8_1 scales as its
+//! F32 input scales, so the routed tiles compute the chain above with the
+//! q8_1 values and scales: the sums of the GGUF routed q8_1 block projection,
+//! bit for bit. Routed tile `R` divides 4, so its route tiles share one
+//! expert, whose weight starts at `weight + expert * expert_stride`; output
+//! rows are routes (`dst[route, N]`) and padding writes nothing.
 
 const std = @import("std");
 const source_template = @import("source_template.zig");
@@ -108,6 +122,17 @@ pub const gated_pair_tiles = [_]Tile{
     .{ .name = "antfly_gated_pair_q4_0_i8_row_tiles_m16", .row_tiles = 1, .column_tiles = 4, .warps = 4 },
     .{ .name = "antfly_gated_pair_q4_0_i8_row_tiles_m64", .row_tiles = 4, .column_tiles = 4, .warps = 4 },
 };
+
+/// Routed record tiles. GB10, the 26B-A4B down projection (704 -> 2,816,
+/// 128 experts, top 8), milliseconds with the record gather, against the
+/// GGUF block projection (64 routes by 128 columns a block): 2.33 against
+/// 4.13 at 2,048 tokens, 1.88 against 2.31 at 1,280, 1.72-1.77 against
+/// 1.76-1.78 at 1,024, 1.57 against 1.47 at 768.
+pub const routed_tiles = [_]Tile{
+    .{ .name = "antfly_routed_q4_0_q8_1_records_m32n128", .row_tiles = 2, .column_tiles = 16, .warps = 8 },
+};
+pub const routed_records_entry = "antfly_routed_q8_1_records";
+pub const q8_1_block_bytes = 36;
 
 /// The projection tile for a shape: the row tiles a short packet has, else
 /// the widest tile the weight's aspect was measured to favour.
@@ -353,6 +378,99 @@ const cuda_body =
     \\        }
     \\    }
     \\}
+    \\// One warp a record: route tile t, block k. Lane (n, s) takes words s and
+    \\// s + 4 of rows n and n + 8 of the tile and the scales of row n (s = 0).
+    \\extern "C" __global__ void antfly_routed_q8_1_records(unsigned char *records, const unsigned char *rows_q8_1, const unsigned *tags,
+    \\                                                      unsigned tile_count, unsigned blocks, unsigned top_k, unsigned per_token) {
+    \\    const unsigned lane = threadIdx.x & 31, record = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    \\    const unsigned t = record / blocks, k = record - t * blocks;
+    \\    if (t >= tile_count) return;
+    \\    const unsigned low = tags[t * 16 + lane / 4], high = tags[t * 16 + lane / 4 + 8], s = lane & 3;
+    \\    uint4 w = make_uint4(0u, 0u, 0u, 0u);
+    \\    float scale_low = 0.0f, scale_high = 0.0f;
+    \\    if (low != 0xffffffffu) {
+    \\        const unsigned row = per_token ? (low >> 8) / top_k : (low >> 8);
+    \\        const unsigned char *b = rows_q8_1 + ((size_t)row * blocks + k) * 36;
+    \\        w.x = reinterpret_cast<const unsigned *>(b + 4)[s];
+    \\        w.z = reinterpret_cast<const unsigned *>(b + 4)[s + 4];
+    \\        scale_low = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(b)));
+    \\    }
+    \\    if (high != 0xffffffffu) {
+    \\        const unsigned row = per_token ? (high >> 8) / top_k : (high >> 8);
+    \\        const unsigned char *b = rows_q8_1 + ((size_t)row * blocks + k) * 36;
+    \\        w.y = reinterpret_cast<const unsigned *>(b + 4)[s];
+    \\        w.w = reinterpret_cast<const unsigned *>(b + 4)[s + 4];
+    \\        scale_high = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short *>(b)));
+    \\    }
+    \\    unsigned char *out = records + ((size_t)t * blocks + k) * 576;
+    \\    reinterpret_cast<uint4 *>(out)[lane] = w;
+    \\    if (s == 0) reinterpret_cast<float2 *>(out + 512)[lane / 4] = make_float2(scale_low, scale_high);
+    \\}
+    \\
+    \\// A warp owns R route tiles of one expert by 8C columns. All-padding
+    \\// tiles take no products.
+    \\template <unsigned R, unsigned C>
+    \\static __device__ __forceinline__ void antfly_routed_q4_0_q8_1_records_tile(
+    \\    float *dst, const unsigned char *records, const unsigned char *weight, const unsigned *tags, size_t expert_stride, unsigned blocks, unsigned out_dim) {
+    \\    const unsigned lane = threadIdx.x & 31, n = lane >> 2, s = lane & 3;
+    \\    const unsigned col0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 8 * C;
+    \\    const unsigned tile0 = blockIdx.x * R, first = tags[tile0 * 16];
+    \\    if (col0 >= out_dim || first == 0xffffffffu) return;
+    \\    const unsigned char *bank = weight + (size_t)(first & 255u) * expert_stride;
+    \\    bool live[R];
+    \\    const unsigned char *rec[R];
+    \\#pragma unroll
+    \\    for (unsigned r = 0; r < R; ++r) {
+    \\        live[r] = tags[(tile0 + r) * 16] != 0xffffffffu;
+    \\        rec[r] = records + (size_t)(tile0 + r) * blocks * 576;
+    \\    }
+    \\    const unsigned *columns[C];
+    \\#pragma unroll
+    \\    for (unsigned c = 0; c < C; ++c) columns[c] = reinterpret_cast<const unsigned *>(bank + (size_t)(col0 + c * 8 + n) * blocks * 18);
+    \\    float acc[R][C][4] = {};
+    \\    for (unsigned kb = 0; kb < blocks; kb += 2) {
+    \\        uint4 a[2][R];
+    \\        float2 input_scale[2][R];
+    \\#pragma unroll
+    \\        for (unsigned step = 0; step < 2; ++step)
+    \\#pragma unroll
+    \\            for (unsigned r = 0; r < R; ++r) {
+    \\                const unsigned char *record = rec[r] + (size_t)(kb + step) * 576;
+    \\                a[step][r] = live[r] ? reinterpret_cast<const uint4 *>(record)[lane] : make_uint4(0u, 0u, 0u, 0u);
+    \\                input_scale[step][r] = live[r] ? reinterpret_cast<const float2 *>(record + 512)[n] : make_float2(0.0f, 0.0f);
+    \\            }
+    \\#pragma unroll
+    \\        for (unsigned c = 0; c < C; ++c) {
+    \\            const AntflyQ4BlockPair w = antfly_dense_q4_0_block_pair(columns[c] + (size_t)(kb / 2) * 9, s);
+    \\#pragma unroll
+    \\            for (unsigned step = 0; step < 2; ++step)
+    \\#pragma unroll
+    \\                for (unsigned r = 0; r < R; ++r)
+    \\                    if (live[r]) antfly_dense_q4_0_i8_step(acc[r][c], a[step][r], input_scale[step][r], w.lo[step], w.hi[step], w.scale[step]);
+    \\        }
+    \\    }
+    \\#pragma unroll
+    \\    for (unsigned r = 0; r < R; ++r)
+    \\#pragma unroll
+    \\        for (unsigned half = 0; half < 2; ++half) {
+    \\            const unsigned tag = tags[(tile0 + r) * 16 + half * 8 + n];
+    \\            if (tag == 0xffffffffu) continue;
+    \\#pragma unroll
+    \\            for (unsigned c = 0; c < C; ++c) {
+    \\                float *out = dst + (size_t)(tag >> 8) * out_dim + col0 + c * 8 + 2 * s;
+    \\                out[0] = acc[r][c][half * 2];
+    \\                out[1] = acc[r][c][half * 2 + 1];
+    \\            }
+    \\        }
+    \\}
+    \\
+;
+
+const cuda_routed_entry =
+    \\extern "C" __global__ void {{name}}(
+    \\    float *dst, const unsigned char *records, const unsigned char *weight, const unsigned *tags, size_t expert_stride, unsigned blocks, unsigned out_dim) {
+    \\    antfly_routed_q4_0_q8_1_records_tile<{{row_tiles}}, {{column_tiles}}>(dst, records, weight, tags, expert_stride, blocks, out_dim);
+    \\}
     \\
 ;
 
@@ -385,6 +503,11 @@ pub const cuda_source = blk: {
     for (gated_pair_tiles) |tile| text = text ++ source_template.render(cuda_gated_pair_entry, .{
         .name = tile.name,
         .row_tiles = std.fmt.comptimePrint("{d}", .{tile.row_tiles}),
+    });
+    for (routed_tiles) |tile| text = text ++ source_template.render(cuda_routed_entry, .{
+        .name = tile.name,
+        .row_tiles = std.fmt.comptimePrint("{d}", .{tile.row_tiles}),
+        .column_tiles = std.fmt.comptimePrint("{d}", .{tile.column_tiles}),
     });
     break :blk text;
 };
@@ -451,7 +574,12 @@ test "dense Q4_0 i8 projection CUDA source carries the quantizer and every tile"
     }
     inline for (gated_pair_tiles) |tile| try std.testing.expectEqual(@as(u32, block_values), tile.columns());
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cuda_source, "__global__ void " ++ quantize_entry ++ "("));
-    try std.testing.expectEqual(projection_tiles.len + gated_pair_tiles.len + 1, std.mem.count(u8, cuda_source, "extern \"C\" __global__ void "));
+    inline for (routed_tiles) |tile| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cuda_source, "__global__ void " ++ tile.name ++ "("));
+        try std.testing.expect(4 % tile.row_tiles == 0);
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cuda_source, "__global__ void " ++ routed_records_entry ++ "("));
+    try std.testing.expectEqual(projection_tiles.len + gated_pair_tiles.len + routed_tiles.len + 2, std.mem.count(u8, cuda_source, "extern \"C\" __global__ void "));
     try std.testing.expect(std.mem.indexOf(u8, cuda_source, "antfly_dense_q4_0_i8_tile<3, 8>(") != null);
     try std.testing.expect(std.mem.indexOf(u8, cuda_source, "antfly_gated_pair_q4_0_i8_tile<4>(") != null);
     try std.testing.expect(std.mem.indexOf(u8, cuda_source, "{{") == null);

@@ -1116,7 +1116,9 @@
       "antfly_dense_q4_0_i8_projection_m64n48",
       "antfly_dense_q4_0_i8_projection_m80n32",
       "antfly_gated_pair_q4_0_i8_row_tiles_m16",
-      "antfly_gated_pair_q4_0_i8_row_tiles_m64"
+      "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+      "antfly_routed_q8_1_records",
+      "antfly_routed_q4_0_q8_1_records_m32n128"
     ],
     "nvcc_flags": [
       "--fmad=false",
