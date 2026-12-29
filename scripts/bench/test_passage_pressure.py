@@ -343,6 +343,7 @@ class TestPressure(unittest.TestCase):
 
     def test_certificate_coverage_does_not_imply_a_stop(self):
         broad = {
+            "refined": 128,
             "ordered": self.control["ordered"],
             "work": {
                 "hbc_subgroup_leaves_scored": 0,
@@ -361,6 +362,12 @@ class TestPressure(unittest.TestCase):
             hbc_subgroup_leaves_scored=8, hbc_traversal_bound_resolutions=64
         )
         self.assertEqual(bench.treatment_evidence(self.control, candidate), [])
+        other["refined"] = 0
+        self.assertIn(
+            "missing_four_bit_refinement",
+            bench.treatment_evidence(self.control, candidate),
+        )
+        other["refined"] = 64
         other["ordered"] = "changed"
         self.assertIn(
             "unfiltered_order_changed",

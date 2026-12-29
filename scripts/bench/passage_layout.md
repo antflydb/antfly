@@ -774,6 +774,84 @@ python3 "$probe" "$binary" zig-out/controlled-metadata.json \
   --enable COMPACT_METADATA_READS
 ```
 
+#### Four-bit scoring and filter selectivity
+
+These experiments run only in the test binary. Keep the 768-dimensional
+cosine index, effort 0.50 and k of 100 fixed. From the Zig directory,
+set `probe` and `binary` as above. Give each output a fresh path.
+
+```sh
+pressure_study() {
+    study_name="$1"
+    shift
+    python3 "$probe" "$binary" "zig-out/$study_name.json" --study "$study_name" \
+      --schedule controlled --rows 65536 --queries 20 --route hbc \
+      --limit-mib 896 --rate 300 "$@"
+}
+pressure_study baseline
+pressure_study adaptive --control zig-out/baseline.json
+pressure_study tight75 --control zig-out/baseline.json
+pressure_study tight50 --control zig-out/baseline.json
+pressure_study certified --control zig-out/baseline.json
+python3 "$probe" "$binary" zig-out/routing.json --study routing \
+  --schedule controlled --rows 65536 --queries 20 --route hbc \
+  --limit-mib 896 --rate 3000
+```
+
+* Adaptive reranking visits candidates by increasing lower distance
+  bound. It gathers a page of potential witnesses first, then uses
+  smaller batches to check the remaining tail. Each physical batch is
+  sorted by vector ID and obeys the existing count and byte caps.
+* The two width experiments multiply only extended four-bit bounds by
+  0.75 and 0.50. These intervals are statistical. Changing the order
+  of early stops can change results even without shrinking an interval.
+  The `checked` and `outside` counts cover candidates actually completed
+  from source. They cannot measure lost neighbors among skipped rows.
+  Check the independent exhaustive recall and ordered result digest.
+* The certified arm requests eight subgroups per posting. Global
+  certification requires an unfiltered search, so measure it separately
+  on eight broad probes after all four filtered passes. Count scored
+  leaves, resolutions, stops and skipped vectors. Compare the broad
+  ordered digest and count four-bit refinements in both arms. No
+  subgroup activity means the path was bypassed. The global range
+  scorer uses the same extended-code refinement as ordinary leaf scans.
+  Pruning requires geometric bounds on both sides of the comparison.
+  For requests above 256 hits, insufficient distinct IDs or missing
+  proof, the experimental path scans the affected ranges.
+* Routing uses a separate text fixture with nested eligibility sets.
+  After the four standard passes it measures four queries at each of
+  seven populations from 256 to 16,384. Automatic decisions run before
+  any forced exact observations. Alternate the forced scorer order and
+  reverse the population order on alternate queries. Report total time,
+  device reads, exact decisions and overlap with the filtered exact
+  scorer per population. These are mixed-cache diagnostics on a shared
+  tree. Four observations do not establish a p95 or a universal cutoff.
+
+The driver saves the receipt before rejecting changed rankings,
+insufficient pressure, missing certification evidence or skipped arrivals.
+Keep rejected receipts separate from passing storage comparisons.
+
+Run the smaller model without Docker from the same Zig directory.
+
+```sh
+zig test -OReleaseFast --dep codec -Mroot=lib/vectorindex/four_bit_pruning.zig \
+  --dep antfly_tile -Mcodec=lib/vector/src/rabitq_ex.zig \
+  -Mantfly_tile=lib/tile/src/mod.zig --test-filter 'four-bit threshold'
+```
+
+The model encodes 4,096 generated rows in sixteen fixed leaves with
+four, eight or sixteen groups per leaf. It compares a diffuse population
+and eight well-separated populations, with all rows or every tenth row
+eligible. It scores the estimated first 100 rows exactly to get a common
+threshold, then counts which remaining rows each rule could skip. The
+three statistical widths are reported in order 1.0, 0.75, 0.50. Lost
+neighbors count excluded members of the exhaustive top 100. Angular
+and group checks validate lower bounds against every source distance.
+The angular calculation uses an empirical rounding margin. Empty group
+counts include ineligible rows only. The encoded group metadata size
+excludes the enclosing directory. These counts represent opportunities
+before storage alignment, cache effects and traversal costs.
+
 #### Exact rerank experiments
 
 Keep construction, route and storage comparisons separate. A 65,536-row

@@ -21,6 +21,7 @@ const proto = @import("antfly_vector").proto;
 const grouping = @import("posting_subgroups.zig");
 pub const weighted = @import("weighted_subgroup_selection.zig");
 pub const Leaf = struct {
+    leaf_id: u64,
     ids: []const u64,
     set: proto.RaBitQuantizedVectorSet,
     plan: grouping.View,
@@ -62,12 +63,45 @@ pub const Plan = struct {
         alloc.free(self.selected);
         self.* = .{};
     }
-    pub fn append(self: *Plan, ids: []const u64, set: proto.RaBitQuantizedVectorSet, groups: grouping.View) bool {
+    pub fn append(self: *Plan, leaf_id: u64, ids: []const u64, set: proto.RaBitQuantizedVectorSet, groups: grouping.View) bool {
         if (!self.active or self.leaf_count == self.leaves.len or groups.ends.len > self.entries.len - self.group_count) return false;
-        self.leaves[self.leaf_count] = .{ .ids = ids, .set = set, .plan = groups, .first_group = self.group_count };
+        self.leaves[self.leaf_count] = .{ .leaf_id = leaf_id, .ids = ids, .set = set, .plan = groups, .first_group = self.group_count };
         self.leaf_count += 1;
         self.group_count += groups.ends.len;
         return true;
+    }
+
+    /// Each entry carries the negative of a geometric distance upper
+    /// bound. The selection mask here identifies witnesses, never the
+    /// groups to score. A missing proof or a short page means scan all.
+    pub fn witnessUpper(self: *Plan, k: usize, total: u64, cancel: ?weighted.Cancellation) !?f64 {
+        var ids: [256]u64 = undefined;
+        if (k == 0 or k > ids.len or k > total) return null;
+        const entries = self.entries[0..self.group_count];
+        const mask = self.selected[0..self.group_count];
+        _ = try weighted.select(entries, mask, k, cancel);
+        var upper: f64 = 0;
+        for (entries) |entry| {
+            if (mask[entry.id]) upper = @max(upper, -entry.score);
+        }
+        if (upper >= 2) return null;
+        // A vector can occur more than once. Count distinct identities,
+        // falling back to a full scan if the weighted prefix was too small.
+        var used: usize = 0;
+        for (self.leaves[0..self.leaf_count]) |leaf| {
+            if (cancel) |token| if (token.cancelled(token.ptr)) return error.Canceled;
+            for (0..leaf.plan.ends.len) |group| {
+                if (!mask[leaf.first_group + group]) continue;
+                const r = leaf.plan.range(group);
+                for (leaf.ids[r.start..r.end]) |id| {
+                    if (std.mem.indexOfScalar(u64, ids[0..used], id) != null) continue;
+                    ids[used] = id;
+                    used += 1;
+                    if (used == k) return upper;
+                }
+            }
+        }
+        return null;
     }
 };
 
@@ -105,4 +139,23 @@ test "global subgroup plan capacity accounting reset and allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationExercise, .{});
     const plan = Plan{};
     try std.testing.expectError(error.Overflow, plan.projectedBytes(std.math.maxInt(usize)));
+}
+
+test "geometric cutoff requires distinct witnesses and fails open on missing proof" {
+    var plan = Plan{};
+    defer plan.deinit(std.testing.allocator);
+    try plan.ensureCapacity(std.testing.allocator, 1);
+    plan.active = true;
+    var ids = [_]u64{ 10, 11, 10, 12 };
+    try std.testing.expect(plan.append(5, &ids, .{}, .{ .dims = 2, .rows = &.{ 0, 1, 2, 3 }, .ends = &.{ 2, 4 }, .centers = &.{ 1, 0, 0, 1 } }));
+    plan.entries[0] = .{ .score = -0.5, .id = 0, .weight = 2 };
+    plan.entries[1] = .{ .score = -0.25, .id = 1, .weight = 2 };
+    try std.testing.expectEqual(@as(?f64, 0.25), try plan.witnessUpper(2, 4, null));
+    try std.testing.expectEqual(@as(?f64, 0.5), try plan.witnessUpper(3, 4, null));
+    try std.testing.expect((try plan.witnessUpper(4, 4, null)) == null);
+    ids[2] = 13;
+    try std.testing.expectEqual(@as(?f64, 0.5), try plan.witnessUpper(4, 4, null));
+    plan.entries[1].score = -2;
+    try std.testing.expect((try plan.witnessUpper(4, 4, null)) == null);
+    try std.testing.expect((try plan.witnessUpper(257, 500, null)) == null);
 }
