@@ -591,12 +591,14 @@ class CheckpointPin:
             initial, secret, phase, cancel, reclaim, copy_file_id
         )
 
-    def check_admission(self, initial, secret, phase, cancel, reclaim, copy_file_id):
-        # The single-store preview may use an observation-only pin. A fleet
-        # mutation must always have its coordinator's admission, even before
-        # the member has published its first intent.
+    def check_admission(
+        self, initial, secret, phase, cancel, reclaim, copy_file_id, *, dry_run=False
+    ):
+        # A single-store preview observes a generation without opening a
+        # writer. Such a pin has never authenticated the requested action.
         if self._admission is None:
             _require(self.fleet_sha256 is None, "fleet member was not admitted")
+            _require(dry_run, "lifecycle step was not admitted")
             return
         _require(
             hmac.compare_digest(
@@ -1799,10 +1801,7 @@ def pin_for_open(
     expected_progress=None,
 ):
     """Authenticate existing progress before opening a store for resume or verification."""
-    kind = _validate(plan)
-    _require_action(plan, cancel, reclaim, copy_file_id)
-    if phase is not None:
-        _require_verifiable_phase(kind, phase)
+    kind = _require_action(plan, cancel, reclaim, copy_file_id, verify_phase=phase)
     _require(store, "missing lifecycle store binding")
     _require(
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
@@ -1874,8 +1873,11 @@ def require_copy_intent(progress, copy_file_id):
     )
 
 
-def _require_action(plan, cancel, reclaim, copy_file_id):
-    kind = plan["operation"]
+def _require_action(
+    plan, cancel, reclaim, copy_file_id, *, verify_phase=None, dry_run=False
+):
+    """Validate the same request for preview, store admission and execution."""
+    kind = _validate(plan)
     require_copy_action(plan, cancel, copy_file_id)
     _require(
         type(cancel) is bool and (not cancel or can_cancel(plan)),
@@ -1885,6 +1887,10 @@ def _require_action(plan, cancel, reclaim, copy_file_id):
         type(reclaim) is bool and (not reclaim or (kind == "retire" and not cancel)),
         "invalid reclaim",
     )
+    if verify_phase is not None:
+        _require(not (dry_run or reclaim or cancel), "invalid verification phase")
+        _require_verifiable_phase(kind, verify_phase)
+    return kind
 
 
 def _require_resume_action(state, cancel, reclaim, checkpoint_pin=None):
@@ -1963,6 +1969,9 @@ def advance_offline(
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
     plan = deepcopy(plan)
+    kind = _require_action(
+        plan, cancel, reclaim, copy_file_id, verify_phase=verify_phase
+    )
     if checkpoint_pin is None:
         checkpoint_pin = pin_for_open(
             plan,
@@ -1979,7 +1988,7 @@ def advance_offline(
     )
 
     checkpoint_pin.check_admission(
-        _initial(plan, _validate(plan), store, checkpoint=checkpoint),
+        _initial(plan, kind, store, checkpoint=checkpoint),
         operator_secret,
         verify_phase,
         cancel,
@@ -2050,11 +2059,9 @@ def advance(
     # checking the fleet. Execute exactly the nested schema and key IDs pinned
     # by the durable intent, including across blocking native calls.
     plan = deepcopy(plan)
-    kind = _validate(plan)
-    _require_action(plan, cancel, reclaim, copy_file_id)
-    if verify_phase is not None:
-        _require(not (dry_run or reclaim or cancel), "invalid verification phase")
-        _require_verifiable_phase(kind, verify_phase)
+    kind = _require_action(
+        plan, cancel, reclaim, copy_file_id, verify_phase=verify_phase, dry_run=dry_run
+    )
     initial = _initial(plan, kind, store, checkpoint=checkpoint)
     if checkpoint_pin is not None and checkpoint_pin.fleet_sha256 is not None:
         # Even the first durable intent can outlive its reply to the fleet.
@@ -2079,7 +2086,13 @@ def advance(
         if checkpoint_pin is not None:
             checkpoint_pin.check_directory(directory)
             checkpoint_pin.check_admission(
-                initial, operator_secret, verify_phase, cancel, reclaim, copy_file_id
+                initial,
+                operator_secret,
+                verify_phase,
+                cancel,
+                reclaim,
+                copy_file_id,
+                dry_run=dry_run,
             )
         cursor = LockedCheckpoint(
             path, directory, operator_secret, initial, dry_run=dry_run

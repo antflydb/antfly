@@ -8046,17 +8046,59 @@ def test_approved_pin_only_admits_its_original_step(
     assert (path.read_bytes() if path.exists() else None) == before
 
 
-@pytest.mark.parametrize("verify_phase", [None, "verified"])
-def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase):
+def test_observed_lifecycle_checkpoint_is_only_for_preview(tmp_path, monkeypatch):
     from recovery import lifecycle
 
-    plan = dict(
-        operation="retire",
-        table="docs",
-        expected_file_id="cc" * 16,
-        version=None,
-        envelope_sha256="ee" * 32,
+    plan = rotation()
+    path = tmp_path / "checkpoint"
+    secret = secrets.token_bytes(32)
+    store = {"id": "one"}
+    kwargs = {"operator_secret": secret, "store": store}
+    intent = dict(
+        lifecycle._initial(plan, "rotate", store, checkpoint=path),
+        phase="cancelling",
     )
+    original = lifecycle._checkpoint_bytes(intent, secret)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    observed = lifecycle.CheckpointPin(path)
+    assert advance(
+        None, plan, path, dry_run=True, cancel=True, checkpoint_pin=observed, **kwargs
+    ) == dict(intent, requested_action="cancel")
+
+    # A dry-run pin records the file generation. It has never admitted a
+    # resume action, even when the file has not changed since the preview.
+    db, af = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    with pytest.raises(ValueError, match="lifecycle step was not admitted"):
+        lifecycle.advance_offline(
+            tmp_path,
+            {},
+            {},
+            plan,
+            path,
+            check_current=lambda: None,
+            checkpoint_pin=observed,
+            **kwargs,
+        )
+    af.open.assert_not_called()
+    with pytest.raises(ValueError, match="lifecycle step was not admitted"):
+        advance(db, plan, path, checkpoint_pin=observed, **kwargs)
+    assert not db.mock_calls
+    assert path.read_bytes() == original
+
+
+def verified_retirement_checkpoint(tmp_path):
+    from recovery import lifecycle
+
+    plan = {
+        "operation": "retire",
+        "table": "docs",
+        "expected_file_id": "cc" * 16,
+        "version": None,
+        "envelope_sha256": "ee" * 32,
+    }
     secret = secrets.token_bytes(32)
     path = tmp_path / "receipt"
     store = {"id": "one"}
@@ -8068,6 +8110,42 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
     receipt = lifecycle._checkpoint_bytes(state, secret)
     path.write_bytes(receipt)
     path.chmod(0o600)
+    return plan, path, secret, store, state, receipt
+
+
+@pytest.mark.parametrize("action", ["cancel", "reclaim"])
+def test_offline_verification_rejects_mutating_action_before_open(
+    tmp_path, monkeypatch, action
+):
+    from recovery import lifecycle
+
+    plan, path, secret, store, _, receipt = verified_retirement_checkpoint(tmp_path)
+    af = Mock()
+    af.open.return_value = nullcontext(Mock())
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    flags = {"operator_secret": secret, "store": store, action: True}
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        lifecycle.pin_for_open(plan, path, phase="verified", **flags)
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        lifecycle.advance_offline(
+            tmp_path,
+            {},
+            {},
+            plan,
+            path,
+            verify_phase="verified",
+            check_current=lambda: None,
+            **flags,
+        )
+    af.open.assert_not_called()
+    assert path.read_bytes() == receipt
+
+
+@pytest.mark.parametrize("verify_phase", [None, "verified"])
+def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase):
+    from recovery import lifecycle
+
+    plan, path, secret, store, state, receipt = verified_retirement_checkpoint(tmp_path)
     pin = lifecycle.pin_for_open(
         plan,
         path,
