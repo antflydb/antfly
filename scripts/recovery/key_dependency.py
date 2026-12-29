@@ -1077,6 +1077,38 @@ def check_nested_dependencies(fmt, row):
         raise ValueError("unexpected Raft snapshot transfer evidence")
 
 
+# These claims are meaningful only at the level that decodes them. In
+# particular, a report projection must not silently discard an additional
+# application key or a second set of managed table descriptors.
+SINGLE_KEY_FIELDS = frozenset({"wrapping_key_id", "key_dependency"})
+TABLE_KEY_FIELDS = frozenset(
+    {"file_wrapping_key_id", "field_wrapping_key_id", "key_dependencies"}
+)
+COMPONENT_FIELDS = (
+    SINGLE_KEY_FIELDS
+    | TABLE_KEY_FIELDS
+    | {
+        "data_key_id",
+        "wrappers",
+        "native_primaries",
+        "tables",
+        "managed_tables",
+        "ordinary_tables",
+    }
+)
+
+
+def check_component_fields(row, allowed):
+    if not (COMPONENT_FIELDS - allowed).isdisjoint(row):
+        raise ValueError("unexpected key claim outside its retained component")
+
+
+def check_nested_key_claims(row, allowed=frozenset()):
+    """Never ignore a dependency the enclosing receipt cannot account for."""
+    check_nested_dependencies(None, row)
+    check_component_fields(row, allowed)
+
+
 def raft_return_binding(snapshot):
     """Protected Raft imports retain the approved request-ordered receipt digest."""
     binding = snapshot.get("native_return")
@@ -1503,6 +1535,7 @@ def managed_descriptors(tables, *, required=False):
     rows = evidence_rows(tables)
     # Older inventories may have physical identities without descriptors.
     for row in rows:
+        check_nested_key_claims(row, TABLE_KEY_FIELDS)
         for field in ("file_id", "policy_id"):
             if field in row and (
                 not isinstance(row[field], str)

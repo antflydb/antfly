@@ -4080,9 +4080,8 @@ def test_missing_generation_requires_nonempty_approved_envelope(
     assert "dependency_manifest" not in result
 
 
-def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
-    _, receipt, reconcile = managed_directory_receipt
-    cancelled = dict(
+def cancelled_managed_generation():
+    return dict(
         role="cancelled",
         version="33" * 16,
         presence="missing",
@@ -4092,6 +4091,48 @@ def test_managed_directory_requires_cancelled_file_identity(managed_directory_re
         file_wrapping_key_id="previous",
         field_wrapping_key_id="previous",
     )
+
+
+@pytest.mark.parametrize(
+    ("level", "claim"),
+    [
+        ("directory", {"wrappers": [{"wrapping_key_id": "previous"}]}),
+        ("table", {"file_wrapping_key_id": "previous"}),
+        ("active", {"wrapping_key_id": "previous"}),
+        ("retired", {"key_dependency": {"key_reference": "previous"}}),
+        ("cancelled", {"restore_spools": {"scope": {"wrapping_key_id": "previous"}}}),
+    ],
+)
+def test_managed_directory_rejects_unaccounted_key_claims(
+    managed_directory_receipt, level, claim
+):
+    _, receipt, reconcile = managed_directory_receipt
+    table = receipt["tables"]["documents"]
+    prior = table["retired"][0]
+    prior["file_wrapping_key_id"] = "retained"
+    prior["key_dependencies"]["file"]["key_reference"] = "retained"
+    cancelled = cancelled_managed_generation()
+    table["retired"].append(cancelled)
+    assert reconcile()["status"] == evidence.CLEAR
+    owner = dict(
+        directory=receipt,
+        table=table,
+        active=table["active"],
+        retired=prior,
+        cancelled=cancelled,
+    )
+    # Even a newly approved digest cannot cover a component the verifier
+    # would silently discard when projecting file and field dependency pairs.
+    owner[level].update(claim)
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
+def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
+    _, receipt, reconcile = managed_directory_receipt
+    cancelled = cancelled_managed_generation()
     receipt["tables"]["documents"]["retired"].append(cancelled)
     assert reconcile()["status"] == evidence.DEPENDENCY
     cancelled["file_id"] = "00" * 16

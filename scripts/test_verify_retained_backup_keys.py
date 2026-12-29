@@ -2623,6 +2623,7 @@ MANAGED_TABLE_CIPHERS = (
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),
         ("unexpected_tables", 2, "unverified"),
+        ("unexpected_key", 2, "unverified"),
         ("invalid_field_value_cipher", 2, "unverified"),
         ("retiring_cipher", 1, "uses_retiring_archive_cipher"),
         *[
@@ -2693,6 +2694,10 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                     )
                 ]
             )
+            if mode == "unexpected_key":
+                report[0].update(
+                    field_wrapping_key_id="field", wrapping_key_id="retiring"
+                )
             if cipher_audit:
                 for field in MANAGED_TABLE_CIPHERS:
                     if mode != f"missing_{field}":

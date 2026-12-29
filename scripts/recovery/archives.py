@@ -33,8 +33,10 @@ from .key_dependency import (
     MANAGED_CIPHERS,
     PRIMARY_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
+    TABLE_KEY_FIELDS,
     EnvelopeDependency,
     ManagedGeneration,
+    check_nested_key_claims,
     descriptor_fields,
     evidence_rows,
     managed_descriptors,
@@ -558,6 +560,7 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         )
     if checks is not None:
         require_directory_checks(dependencies)
+        check_nested_key_claims(dependencies, {"tables"})
         if not valid_cipher_count(dependencies["verified_probe_count"]) or dependencies[
             "verified_probe_count"
         ] != len(checks["probes"]):
@@ -568,6 +571,8 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks
         raise ValueError("incomplete managed dependency report")
     results = []
     for name, table in zip(tables, dependencies):
+        # Validate the worker's claims before selecting the public fields.
+        check_nested_key_claims(table, TABLE_KEY_FIELDS)
         file_id = table["file_id"]
         policy_id = table["policy_id"]
         file_key = table["file_wrapping_key_id"]

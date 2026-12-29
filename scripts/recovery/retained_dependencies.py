@@ -41,12 +41,15 @@ from .key_dependency import (
     RAFT_TRANSFER_FORMAT,
     RAFT_TRANSFER_REPORT_FIELDS,
     RUN_CIPHERS,
+    SINGLE_KEY_FIELDS,
     EnvelopeDependency,
     KeyDependency,
     ManagedGeneration,
     RetainedDependencies,
     archive_ciphers,
+    check_component_fields,
     check_nested_dependencies,
+    check_nested_key_claims,
     cohort_descriptors,
     descriptor_fields,
     evidence_rows,
@@ -201,39 +204,6 @@ def raft_directory_ciphers(copy):
     return frozenset(suites), manifest["unverified_checkpoints"] == 0
 
 
-# These claims are meaningful only at the level that decodes them. In
-# particular, a provider projection must not silently discard an additional
-# application key or a second set of managed table descriptors.
-SINGLE_KEY_FIELDS = frozenset({"wrapping_key_id", "key_dependency"})
-TABLE_KEY_FIELDS = frozenset(
-    {"file_wrapping_key_id", "field_wrapping_key_id", "key_dependencies"}
-)
-COMPONENT_FIELDS = (
-    SINGLE_KEY_FIELDS
-    | TABLE_KEY_FIELDS
-    | {
-        "data_key_id",
-        "wrappers",
-        "native_primaries",
-        "tables",
-        "managed_tables",
-        "ordinary_tables",
-    }
-)
-
-
-def _check_component_fields(row, allowed):
-    if not (COMPONENT_FIELDS - allowed).isdisjoint(row):
-        raise ValueError("unexpected key claim outside its retained component")
-
-
-def _check_leaf(row, *, table=False):
-    # A nested primary is an envelope only, never an independent journal
-    # inventory. Its outer artifact must account for any recovery components.
-    check_nested_dependencies(None, row)
-    _check_component_fields(row, TABLE_KEY_FIELDS if table else SINGLE_KEY_FIELDS)
-
-
 def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
@@ -340,7 +310,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         allowed.add("native_primaries")
     elif fmt in ARTIFACT_ROOTS:
         allowed.add("data_key_id")
-    _check_component_fields(copy, allowed)
+    check_component_fields(copy, allowed)
     if (
         ("wrappers" in copy) != wrapped
         or ("wrapping_key_id" in copy) == wrapped
@@ -353,7 +323,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         if not wrappers:
             raise ValueError("missing retained wrappers")
         for row in wrappers:
-            _check_leaf(row)
+            check_nested_key_claims(row, SINGLE_KEY_FIELDS)
         descriptors = {}
         if fmt in RAFT_COHORT_COMPONENTS:
             descriptors = cohort_descriptors(copy)
@@ -429,7 +399,6 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if pairs and envelope is None:
                 raise ValueError("missing managed archive stream descriptor")
             for table in tables:
-                _check_leaf(table, table=True)
                 pair = pairs.get(table["table"], {})
                 generation = ManagedGeneration.from_table(table) if pair else None
                 add(
@@ -450,7 +419,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             for row in copy["native_primaries"]:
-                _check_leaf(row)
+                check_nested_key_claims(row, SINGLE_KEY_FIELDS)
                 inner, classified = native_primary_ciphers(row)
                 add(
                     "primary",
@@ -465,7 +434,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
     elif fmt in SEEDS:
-        _check_leaf(copy)
+        check_nested_key_claims(copy, SINGLE_KEY_FIELDS)
         metadata = fmt == "metadata_seed"
         manifest = copy.get("manifest_bytes") if metadata else 0
         if (
@@ -661,7 +630,7 @@ def s3_dependencies(copy, check_ciphers):
     allowed = set(SINGLE_KEY_FIELDS)
     if fmt == "managed_afe":
         allowed.update(("tables", "ordinary_tables", "managed_tables"))
-    _check_component_fields(copy, allowed)
+    check_component_fields(copy, allowed)
     if (
         copy.get("stream_id", copy.get("object_id")) != copy.get("object_id")
         or copy.get("archive_cipher", copy["cipher"]) != copy["cipher"]

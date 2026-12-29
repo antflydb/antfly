@@ -34,9 +34,11 @@ from recovery.generations import (
     root_generation,
 )
 from recovery.key_dependency import (
+    TABLE_KEY_FIELDS,
     KeyDependency,
     ManagedGeneration,
     RetainedDependencies,
+    check_nested_key_claims,
     managed_descriptors,
     managed_envelope_bindings,
     MANAGED_CIPHERS,
@@ -383,6 +385,7 @@ def _completed_reclaims(pairs, secret, store, sources):
 def _collect(name, table, secret, reclaimed):
     auth = dict(operator_secret=secret)
     active = table.key_dependencies(**auth, include_descriptors=True)
+    check_nested_key_claims(active, TABLE_KEY_FIELDS)
     policy = table.policy()
     lifecycle.require_finished_rewrap(policy)
     inventory = table.file_inventory(**auth)
@@ -418,6 +421,9 @@ def _collect(name, table, secret, reclaimed):
         details = {}
         if entry["presence"] == "file":
             report = table.retired_key_dependencies(v, **auth)
+            # Check the full native report before selecting the file and field
+            # pair. A later verifier cannot see claims omitted by this step.
+            check_nested_key_claims(report, TABLE_KEY_FIELDS)
             if (
                 report["file_id"] != _binary(keys["file_id"]).hex()
                 or report["policy_id"] != active["policy_id"]
@@ -603,6 +609,7 @@ def _check_reclaims(name, row):
 
 
 def _components(receipt, observed_files):
+    check_nested_key_claims(receipt, {"tables", "ordinary_tables"})
     tables = receipt["tables"]
     descriptors = managed_descriptors(
         [dict(row["active"], table=name) for name, row in tables.items()],
@@ -612,6 +619,7 @@ def _components(receipt, observed_files):
     tracked = set()
     table_ids = set()
     for name, row in tables.items():
+        check_nested_key_claims(row)
         # The catalog assigns one ID per current name. Its own historical
         # versions retain that ID, including unsuffixed predecessors.
         table_id = row["table_id"]
@@ -652,6 +660,9 @@ def _components(receipt, observed_files):
                 elif not HEX.fullmatch(item["envelope_sha256"]):
                     raise ValueError("invalid retired envelope")
                 if item["presence"] == "missing":
+                    # Historical key IDs remain in signed records, but a
+                    # missing file has no independently observed components.
+                    check_nested_key_claims(item, TABLE_KEY_FIELDS)
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")

@@ -20,6 +20,7 @@ import os
 import secrets
 import sys
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, call as mock_call
 
@@ -682,6 +683,42 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
         step()
     assert path.read_bytes() == receipt
     table.rewrap_key.assert_called_once()
+
+
+@pytest.mark.parametrize("role", ["active", "retired"])
+def test_fleet_inspection_rejects_unaccounted_key_claims(rewrap_table, role):
+    from recovery import managed
+
+    active = rewrap_table.key_dependencies.return_value
+    retired = deepcopy(active)
+    retired["file_wrapping_key_id"] = "previous"
+    pair = retired["key_dependencies"]
+    pair["file"]["key_reference"] = "previous"
+    pair["file_envelope_sha256"] = "76" * 32
+    rewrap_table.retired_key_dependencies.return_value = retired
+    rewrap_table.policy.return_value["retired_generations"] = dict(
+        files=[
+            dict(
+                version=None,
+                keys=dict(
+                    file_id=bytes.fromhex(active["file_id"]),
+                    file_cipher="aes256_gcm",
+                    file_envelope_sha256=bytes.fromhex("76" * 32),
+                    file_wrapping_key_id="previous",
+                    field_wrapping_key_id="old",
+                ),
+            )
+        ]
+    )
+    files = rewrap_table.file_inventory.return_value["file_generations"]
+    files[0]["version"] = "bb" * 16
+    files.append(dict(role="retired", presence="file", version=None))
+    secret = secrets.token_bytes(32)
+    observed = managed._collect("docs", rewrap_table, secret, {})
+    assert observed["retired"][0]["key_dependencies"] == pair
+    (active if role == "active" else retired)["wrapping_key_id"] = "unaccounted"
+    with pytest.raises(ValueError, match="unexpected key claim"):
+        managed._collect("docs", rewrap_table, secret, {})
 
 
 def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
