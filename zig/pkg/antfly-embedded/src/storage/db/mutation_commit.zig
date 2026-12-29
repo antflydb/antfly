@@ -364,6 +364,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         };
 
+        // Keep one cleanup path for partial reservation and every later exit
+        // from the batch. Extracted rows own payloads in the store allocator.
+        const MutationWorkspace = struct {
+            artifact_only: std.ArrayList([]const u8) = .empty,
+            extracted: []mapper.ExtractedWrite = &.{},
+            extracted_initialized: usize = 0,
+            overwritten_flags: []bool = &.{},
+            derived_changed_flags: []bool = &.{},
+            overwrite_probe_keys: [][]const u8 = &.{},
+            overwrite_probe_values: []?[]const u8 = &.{},
+            semantic_noop_store_keys: std.StringHashMapUnmanaged(void) = .empty,
+
+            fn reserve(workspace: *@This(), alloc: Allocator, count: usize) !void {
+                workspace.extracted = try alloc.alloc(mapper.ExtractedWrite, count);
+                workspace.overwritten_flags = try alloc.alloc(bool, count);
+                @memset(workspace.overwritten_flags, false);
+                workspace.derived_changed_flags = try alloc.alloc(bool, count);
+                @memset(workspace.derived_changed_flags, true);
+                workspace.overwrite_probe_keys = try alloc.alloc([]const u8, count);
+                workspace.overwrite_probe_values = try alloc.alloc(?[]const u8, count);
+            }
+
+            noinline fn deinit(workspace: *@This(), alloc: Allocator, owner_alloc: Allocator) void {
+                workspace.semantic_noop_store_keys.deinit(alloc);
+                alloc.free(workspace.overwrite_probe_values);
+                alloc.free(workspace.overwrite_probe_keys);
+                alloc.free(workspace.derived_changed_flags);
+                alloc.free(workspace.overwritten_flags);
+                for (workspace.extracted[0..workspace.extracted_initialized]) |*item| item.deinit(owner_alloc);
+                alloc.free(workspace.extracted);
+                workspace.artifact_only.deinit(alloc);
+                workspace.* = undefined;
+            }
+        };
+
         const MutationWriteBuffers = struct {
             alloc: Allocator,
             use_preprepared_rows: bool,
@@ -1265,26 +1300,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // serialized section. These buffers are request-owned and contain no
             // mutable store state; allocating them while holding apply only extends
             // tail latency for every writer queued behind this batch.
-            var artifact_only: std.ArrayList([]const u8) = .empty;
-            defer artifact_only.deinit(preparation_alloc);
-            const extracted = try preparation_alloc.alloc(mapper.ExtractedWrite, effective_req.writes.len);
-            var extracted_initialized: usize = 0;
-            defer {
-                for (extracted[0..extracted_initialized]) |*item| item.deinit(S.ownerField(self, "alloc").*);
-                preparation_alloc.free(extracted);
-            }
-            const overwritten_flags = try preparation_alloc.alloc(bool, effective_req.writes.len);
-            defer preparation_alloc.free(overwritten_flags);
-            @memset(overwritten_flags, false);
-            const derived_changed_flags = try preparation_alloc.alloc(bool, effective_req.writes.len);
-            defer preparation_alloc.free(derived_changed_flags);
-            @memset(derived_changed_flags, true);
-            const overwrite_probe_keys = try preparation_alloc.alloc([]const u8, effective_req.writes.len);
-            defer preparation_alloc.free(overwrite_probe_keys);
-            const overwrite_probe_values = try preparation_alloc.alloc(?[]const u8, effective_req.writes.len);
-            defer preparation_alloc.free(overwrite_probe_values);
-            var semantic_noop_store_keys = std.StringHashMapUnmanaged(void).empty;
-            defer semantic_noop_store_keys.deinit(preparation_alloc);
+            var workspace = MutationWorkspace{};
+            defer workspace.deinit(preparation_alloc, S.ownerField(self, "alloc").*);
+            try workspace.reserve(preparation_alloc, effective_req.writes.len);
+            const artifact_only = &workspace.artifact_only;
+            const extracted = workspace.extracted;
+            const overwritten_flags = workspace.overwritten_flags;
+            const derived_changed_flags = workspace.derived_changed_flags;
+            const overwrite_probe_keys = workspace.overwrite_probe_keys;
+            const overwrite_probe_values = workspace.overwrite_probe_values;
+            const semantic_noop_store_keys = &workspace.semantic_noop_store_keys;
             const can_elide_primary_noops = decoded_prepared == null and (if (request_schema_view) |view|
                 view.storageMode() == .document
             else
@@ -2303,7 +2328,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .dense_embeddings = &.{},
                         .sparse_embeddings = &.{},
                     };
-                    extracted_initialized += 1;
+                    workspace.extracted_initialized += 1;
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                         .key = write.key,
                         .value = write.value,
@@ -2358,7 +2383,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try mapper.extractWrite(S.ownerField(self, "alloc").*, write.key, write.value);
                 // Ownership has transferred even if a later graph/vector consumer
                 // rejects this row. Include it in error cleanup immediately.
-                extracted_initialized += 1;
+                workspace.extracted_initialized += 1;
                 if (if (prepared_document) |prepared| prepared.roots[i] else null) |root| {
                     extracted[i].prepared_text_root = root;
                     extracted[i].prepared_text_source_bytes = mapper.estimateJsonValueRetainedBytes(root);
@@ -3142,7 +3167,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 self,
                 effective_req,
                 transferred_artifacts,
-                extracted[0..extracted_initialized],
+                extracted[0..workspace.extracted_initialized],
                 &write_buffers.delete_keys,
                 &write_buffers.owned_delete_keys,
             );
@@ -3187,7 +3212,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const retain_packet = seed_packet and (opts.ordered_apply_receipt == null or
                 decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version);
             const carries_artifact_seeds = retain_packet or
-                S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
+                S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..workspace.extracted_initialized]) |row|
             {
                 if (row.artifact_seeds_json != null) break true;
             } else false;
@@ -3254,7 +3279,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         self,
                         preparation_alloc,
                         effective_req,
-                        extracted[0..extracted_initialized],
+                        extracted[0..workspace.extracted_initialized],
                         generatedPrecomputeMode(effective_req),
                         &opts,
                         null,
@@ -3852,7 +3877,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try encodeThinReplayRecordPayload(
                     S.ownerField(self, "alloc").*,
                     effective_req,
-                    extracted[0..extracted_initialized],
+                    extracted[0..workspace.extracted_initialized],
                     .{
                         .deleted = deleted_artifact_keys,
                         .changed = changed_graph_artifact_keys.items,
@@ -3875,7 +3900,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 materialized_derived_batch = try buildDerivedBatch(
                     preparation_alloc,
                     effective_req,
-                    extracted[0..extracted_initialized],
+                    extracted[0..workspace.extracted_initialized],
                     materialized_deleted_artifact_keys.items,
                     changed_graph_artifact_keys.items,
                 );
@@ -3906,7 +3931,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const payload = try change_journal_mod.encodeRecord(S.ownerField(self, "alloc").*, record);
                 errdefer S.ownerField(self, "alloc").*.free(payload);
                 if (preparation.write_plan == null or preparation.write_plan.?.plan().has_text_consumers or splitShadowRequiresMaterializedDerivedBatch(self))
-                    try attachPreparedUpsertDocumentProjections(preparation_alloc, &materialized_derived_batch.?, effective_req, extracted[0..extracted_initialized]);
+                    try attachPreparedUpsertDocumentProjections(preparation_alloc, &materialized_derived_batch.?, effective_req, extracted[0..workspace.extracted_initialized]);
 
                 const collect_sync_targets_start_ns = monotonicTimeNs();
                 sync_targets = try collectManagedSyncTargetsForRecordWithBatch(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.index_manager, record, materialized_derived_batch.?);
