@@ -16800,9 +16800,24 @@ operation scratch (16 MB at 2,048 rows), sized from the request's rows, so a
 plan's recording and its replays allocate the same. Gate/up on records was
 slower (3.55 against 3.21 ms at 2,048 rows) and is not used.
 
-Not done: the end-to-end A4B prefill timing against the shared base at short,
-intermediate and maximum context, and the generic grouped Q4_0 path in
-`moeRoutedExperts` (non-A4B Q4_0 mixtures).
+Served A4B on the GB10 (plan arm, `ANTFLY_GPT_PLAIN_KV=1`, ReleaseFast full
+install, two interleaved repetitions, 65 greedy tokens), shared base
+6e0293cfca against this branch. The base predates the rest of plan-2106 as
+well, so the difference is not this change alone:
+
+| prompt tokens | prefill base ms | prefill new ms | decode base ms/token | decode new | device MiB base / new |
+|---|---|---|---|---|---|
+| 1,415 | 333.5 | 316.7 | 13.55 | 13.22 | 15,763 / 15,778 |
+| 10,155 | 2,530.6 | 2,275.3 | 14.90 | 15.58 | 18,063 / 18,096 |
+| 31,775 | 9,455.4 | 8,556.0 | 16.73 | 16.31 | 17,301 / 17,334 |
+| 253,035 | 214,509 | 205,672 | 38.58 | 38.40 | 21,685 / 21,718 |
+
+Texts match in seven of eight pairs. In the second 10,155-token repetition
+the new arm's text differs from the base's (that request decoded at 16.7
+ms/token, which raises the new arm's 10,155-token average). The record kernel is bit-identical
+to the block kernel, so a same-tree comparison is needed to place that
+difference. Not done: that same-tree run, and the generic grouped Q4_0 path
+in `moeRoutedExperts` (non-A4B Q4_0 mixtures).
 
 ### Inkling 2 CUDA vision attention (BF16, width 64)
 
