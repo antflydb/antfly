@@ -9,7 +9,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 
 | Operation | Existing owner | Static choices to preserve |
 |---|---|---|
-| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h`, `cuda/kernels/causal_depthwise4_f32_train.cu`, `cuda/prototypes/causal_depthwise4_bf16.cu` | Weight order, history, dynamic taps, activation, separate product rounding, and input/tap gradient ownership |
+| Causal depthwise stencil | `src/ops/gpu/depthwise_program.h`, `cuda/prototypes/causal_depthwise4_bf16.cu` (`cuda/kernels/causal_depthwise4_f32_train.cu` is only the ctypes shell the Inkling 2 PyTorch QLoRA reference in `scripts/inkling2/packed_experts.py` builds) | Weight order, history, dynamic taps, activation, separate product rounding, and input/tap gradient ownership |
 | Masked token-major pooling | `src/ops/gpu/masked_pool_program.h` | Mask optionality, independent coordinate/address widths, count ownership and per-term versus post-sum division; callers retain row normalization |
 | Prefix L2 normalization and accumulated VJP | `cuda/prefix_normalization.zig`, `kernels/prefix_normalization_program.cuh` | Explicit input stride, dense output, untouched gradient suffix, four-accumulator reduction, clamp and division boundaries; static 768-stride compatibility schedule |
 | Spatial depthwise residual | `src/ops/cuda/prototypes/vision_f16_programs.cu` | Native 3x3 traversal and explicit FMA/add boundaries |
