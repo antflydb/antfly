@@ -1998,7 +1998,8 @@ provide no hint. Opening the comparison runs no inference and grants no
 verification. The reviewer decision remains bound to the published page.
 For a failed page or a completed page flagged for review, **Use full-page
 suggestion as draft** loads an attributable whole-page alternative into
-the editor. It never submits the draft. Crops stay read-only. When a
+the editor. It never submits the draft. Crops, figure markup and readings
+missing the required page stamp remain evidence for comparison only. When a
 suggestion differs from either earlier transcript, confirm before loading it.
 Remove generated commentary and check every visible word before publishing.
 
