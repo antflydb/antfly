@@ -1990,14 +1990,17 @@ jobs:
         working-directory: zig
         shell: bash
         run: |
-          python3 tools/run_bounded_zig_build.py -- build antfly capi capi-smoke cli-smoke-test \
+          python3 tools/run_bounded_zig_build.py -- build antfly capi capi-smoke cli-smoke-test storage-boundary-bench \
             -Dlocal-inference=false -Dstrip=true --summary all 2>&1 | tee "$RUNNER_TEMP/remote-only.log"
           if grep -E 'compile lib antfly-(runtime-inference|inference-core) ' "$RUNNER_TEMP/remote-only.log"; then
             echo "Unexpected local inference archive in the build graph" >&2
             exit 1
           fi
-          ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --locked --project e2e/antfly \
-            python -m pytest -q e2e/antfly/test_shared_inference_credentials.py -k default_inference_api_key
+          # A remote-only server must ignore local engine settings inherited from its host.
+          export ANTFLY_INFERENCE_KERNEL_JIT_MODE=invalid-for-local-inference
+          export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+          export ANTFLY_E2E_QUEPAXA=1
+          uv run --locked --project e2e/antfly python -m pytest -q e2e/antfly/test_shared_inference_credentials.py
 
       - name: Verify physical storage compilation ownership
         if: matrix.shard == 'storage-ownership'

@@ -77,12 +77,23 @@ pub const AddRuntimeOptions = struct {
     native_enrichment: *std.Build.Step.Compile,
     native_inference: *std.Build.Step.Compile,
 };
+pub const RuntimeArtifacts = [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile;
+
+/// Focused roles, qualification tests and benchmarks use the same storage
+/// dependencies, in consumer-to-provider order for static linking.
+pub fn linkStorageRuntime(module: *std.Build.Module, artifacts: RuntimeArtifacts, local_inference: bool) void {
+    for ([_]RuntimeLibraryUnit{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit| {
+        if (unit == .inference and !local_inference) continue;
+        module.linkLibrary(artifacts[@backingInt(unit)].?);
+    }
+}
+
 pub const AddRuntimeResult = struct {
     runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
     antfly_main_tests: *std.Build.Step.Compile,
     antfly_main: *std.Build.Step.Compile,
     run_linked_inference_abi_integration: *std.Build.Step.Run,
-    runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
+    runtime_library_artifacts: RuntimeArtifacts,
 };
 
 pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
@@ -133,7 +144,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     });
 
     var runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
-    var runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
+    var runtime_library_artifacts: RuntimeArtifacts = @splat(null);
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
     const cli_optimize = b.option(std.lang.Optimize, "cli-optimize", "Optimization of the CLI runtime entry module (defaults to product mode)") orelse optimize;
@@ -406,12 +417,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
                 if (production_antfly_imports.shared_inference_core) role_exe.root_module.linkLibrary(options.native_inference);
             },
         }
-        if (role != .inference) {
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.storage_kernel)].?);
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.local_query)].?);
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.enrichment_compute)].?);
-            if (local_inference) role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.inference)].?);
-        }
+        if (role != .inference) linkStorageRuntime(role_mod, runtime_library_artifacts, local_inference);
         if (strip) {
             var visited = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
             defer visited.deinit();

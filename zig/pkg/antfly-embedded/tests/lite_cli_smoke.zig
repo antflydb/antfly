@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().createDirPath(io, root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
 
+    try expectStandaloneInferenceOptions(allocator, io, antfly_path, root);
     if (local_inference) {
         try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "table", "inference", "list", "--models-dir", root }, "MODEL");
         try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "json", "inference", "list", "--models-dir", root }, "[]");
@@ -229,6 +230,32 @@ fn expectServeRemoved(allocator: std.mem.Allocator, io: std.Io, antfly_path: []c
     }
     if (std.mem.indexOf(u8, result.stderr, "unknown lite subcommand: serve") == null)
         return error.UnexpectedOutput;
+}
+
+fn expectStandaloneInferenceOptions(allocator: std.mem.Allocator, io: std.Io, antfly_path: []const u8, root: []const u8) !void {
+    const help = try std.process.run(allocator, io, .{ .argv = &.{ antfly_path, "standalone", "--help" } });
+    defer allocator.free(help.stdout);
+    defer allocator.free(help.stderr);
+    if (help.term != .exited or help.term.exited != 0) return error.CommandFailed;
+    if ((std.mem.indexOf(u8, help.stderr, "--preload-model") != null) != local_inference or
+        std.mem.indexOf(u8, help.stderr, "--process-memory-budget-mb") == null)
+        return error.UnexpectedOutput;
+    if (local_inference) return;
+
+    const path = try join(allocator, root, "rejected-preload");
+    defer allocator.free(path);
+    const result = try std.process.run(allocator, io, .{
+        .argv = &.{ antfly_path, "standalone", "--data-dir", path, "--preload-model", "generator:example" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
+    });
+    defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
+    if (result.term != .exited or result.term.exited == 0 or
+        std.mem.indexOf(u8, result.stderr, "-Dlocal-inference=true") == null)
+        return error.UnexpectedOutput;
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| {
+        return error.UnexpectedDataDirectory;
+    } else |err| if (err != error.FileNotFound) return err;
 }
 
 fn expectInferenceCommands(allocator: std.mem.Allocator, io: std.Io, antfly_path: []const u8) !void {

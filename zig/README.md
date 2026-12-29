@@ -236,7 +236,9 @@ This omits the local engine and its worker. Set `inference.api_url` to use
 a separate Antfly inference service. Storage, distributed roles, search,
 remote providers and caller-supplied vectors remain available. Local
 `antfly inference` commands and C API inference handles require the default
-build. The option applies to native products, independently of the WASM
+build. Standalone rejects embedded model flags and configured preloads
+before opening storage, and ignores the local engine's JIT environment
+setting. The option applies to native products, independently of the WASM
 bundle and standalone inference package.
 
 The inference runtime also has a package-local build file. From the repository root, use the
