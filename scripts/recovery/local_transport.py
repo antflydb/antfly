@@ -560,6 +560,7 @@ def derived_matrix(backend):
         f"ranked-regranted-{backend}",
     )
     if backend == "encrypted-volume":
+        replicated["semantic_template_rechecks_grant_before_each_fetch"] = (backend,)
         replicated["hierarchy_unit_scope_preserves_independent_source_grants"] = (
             backend,
         )
@@ -1599,10 +1600,10 @@ def query_revocation_steps(test):
             "selector-cold-restored": ("200:200:200",),
         }
     if name == "test_default_text_rechecks_generated_chunk_source_grants":
-        # Public control, each implicit consumer's page and count, and
-        # a predicate-only count against the mixed default index.
-        visible = ("200:200:200:200:200:200",)
-        restricted = ("200:403:403:403:403:403",)
+        # Public control, both implicit consumers' pages and counts, then
+        # positive, matching exclusion and nonmatching exclusion counts.
+        visible = ("200:200:200:200:200:200:200:200",)
+        restricted = ("200:403:403:403:403:403:403:403",)
         return {
             "default-text-initial": visible,
             "default-text-filtered": restricted,
@@ -1665,6 +1666,8 @@ def query_revocation_steps(test):
             steps["generation-key"] = withdrawn
             steps["generation-stream-key"] = ("200:401",)
         return steps
+    if name == "test_semantic_template_rechecks_grant_before_each_fetch":
+        return {"template-fetch": ("403:200",)}
     if name == "test_retrieval_rechecks_grant_before_retry_and_fallback":
         return {
             "retry-regrant": denied,

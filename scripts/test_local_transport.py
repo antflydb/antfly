@@ -2132,7 +2132,7 @@ def test_sdk_recovery_requires_stable_library(
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 50, {"antfly"}),
         ("encrypted-raft-derived-grants", 45, {"antfly"}),
-        ("encrypted-derived-grants", 28, {"antfly"}),
+        ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 78, {"antfly"}),
@@ -4291,12 +4291,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
                 (local.QUEPAXA_DERIVED_FOCUS, "encrypted-quepaxa"),
             )
             for phase, statuses in (
-                ("initial", [200] * 6),
-                ("filtered", [200, 403, 403, 403, 403, 403]),
-                ("unfiltered", [200] * 6),
-                ("revoked", [200, 403, 403, 403, 403, 403]),
-                ("cold-revoked", [200, 403, 403, 403, 403, 403]),
-                ("regranted", [200] * 6),
+                ("initial", [200] * 8),
+                ("filtered", [200] + [403] * 7),
+                ("unfiltered", [200] * 8),
+                ("revoked", [200] + [403] * 7),
+                ("cold-revoked", [200] + [403] * 7),
+                ("regranted", [200] * 8),
             )
         ),
         *(
@@ -4357,6 +4357,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "generated_graph_and_ranked_index_recheck_source_grants[1-encrypted-raft]",
             "snippet-walk",
             [403],
+        ),
+        (
+            local.DERIVED_FOCUS,
+            "semantic_template_rechecks_grant_before_each_fetch[encrypted-volume]",
+            "template-fetch",
+            [403, 200],
         ),
         (
             local.DERIVED_FOCUS,
@@ -4507,7 +4513,7 @@ def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("position", range(6))
+@pytest.mark.parametrize("position", [*range(8), None])
 def test_default_text_requires_public_control_pages_counts_and_filter(
     tmp_path, position
 ):
@@ -4518,8 +4524,12 @@ def test_default_text_requires_public_control_pages_counts_and_filter(
     marker = case.find(
         "./properties/property[@name='query_revocation.default-text-cold-revoked']"
     )
-    statuses = ["200", "403", "403", "403", "403", "403"]
-    statuses[position] = "403" if position == 0 else "200"
+    statuses = ["200"] + ["403"] * 7
+    if position is None:
+        # Earlier reports covered only the positive predicate.
+        statuses = statuses[:6]
+    else:
+        statuses[position] = "403" if position == 0 else "200"
     marker.set("value", f"{case.get('name')}:{':'.join(statuses)}")
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="invalid query revocation"):

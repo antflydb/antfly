@@ -8005,6 +8005,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(flow.index("semantic_resolver.source_access="), parse)
         self.assertGreater(flow.index("tryself.requireContextIndexQueryRead("), parse)
 
+    def test_semantic_template_downloads_inherit_the_query_admission(self):
+        root = ROOT / "antfly-embedded/src"
+        source = (root / "inference/managed_embedder.zig").read_text()
+        for name in ("embedQueryTemplateForEntry", "embedSparseQuery"):
+            self.assertIn("renderQueryTemplateWithEntry(", function_flow(source, name))
+        render = function_flow(source, "renderQueryTemplateWithEntry")
+        self.assertIn("constconfig=queryTemplateRenderConfig(entry);", render)
+        self.assertIn("embedding_template,query_json,config)", render)
+        config = function_flow(source, "queryTemplateRenderConfig")
+        self.assertIn(
+            "if(entry.guarded_attempt)|attempt|config.fetch_guard=.{"
+            ".ptr=attempt.guard.ptr,.check=attempt.guard.check,",
+            config,
+        )
+        fetch = function_flow(
+            (root / "template_remote.zig").read_text(),
+            "downloadRemoteContentOutcomeAlloc",
+        )
+        self.assertLess(
+            fetch.index("guard.check(guard.ptr)"), fetch.index("constoutcome=")
+        )
+
     def test_artifact_release_covers_native_and_lake_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn executePlainPublicTableQueryWithDelivery(")

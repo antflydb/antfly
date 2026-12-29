@@ -6622,6 +6622,15 @@ fn renderQueryTemplateWithEntry(
 
 fn queryTemplateRenderConfig(entry: *const ManagedEmbeddingEntry) template_remote.RenderConfig {
     var config: template_remote.RenderConfig = .{};
+    // A dense or sparse query template can download several inputs before
+    // the first model attempt. Each fetch borrows the same live grant, but
+    // does not consume a model quota reservation.
+    if (comptime @hasField(template_remote.RenderConfig, "fetch_guard")) {
+        if (entry.guarded_attempt) |attempt| config.fetch_guard = .{
+            .ptr = attempt.guard.ptr,
+            .check = attempt.guard.check,
+        };
+    }
     if (comptime @hasField(template_remote.RenderConfig, "remote_content")) {
         config.remote_content = entry.remote_content;
     }

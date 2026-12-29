@@ -2652,6 +2652,19 @@ def test_default_text_rechecks_generated_chunk_source_grants(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("text_inputs", {"num_shards": 1})
     output = _ProjectionTable(api, "text_outputs", 1, populated=False)
+    # Leave a real tombstone in this shard's ordinal domain before attaching
+    # any producers. An exclusion-only query must not revive the deleted row
+    # when it starts from all visible documents.
+    api.batch_write(
+        "text_outputs",
+        {
+            "inserts": {"retired": {"text": "inland", "title": secrets.token_hex(24)}},
+            "sync_level": "full_index",
+        },
+    )
+    api.batch_write(
+        "text_outputs", {"deletes": ["retired"], "sync_level": "full_index"}
+    )
     private = "celadon " + secrets.token_hex(20)
     api.batch_write(
         "text_inputs",
@@ -2732,13 +2745,14 @@ def test_default_text_rechecks_generated_chunk_source_grants(
         assert response.status_code == 200, response.status_code
         return bool(response.json()["responses"][0]["hits"]["hits"])
 
-    def filter_count(step, value, allowed):
+    def filter_count(step, value, allowed, *, exclude=False):
         # A filter-only request searches the mixed default index. Member
         # predicates use the stored parent, which supports an exact term
         # but cannot run the analyzed match produced by a query string.
+        predicate = "exclusion_query" if exclude else "filter_query"
         response = read(
             {
-                "filter_query": {"term": {"path": "/text", "value": value}},
+                predicate: {"term": {"path": "/text", "value": value}},
                 "count": True,
                 "limit": 0,
                 "fields": [],
@@ -2766,7 +2780,7 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             ):
                 code = "unexpected_response"
             pytest.fail(
-                f"{step} filter-only count expected HTTP {expected}, "
+                f"{step} {predicate} count expected HTTP {expected}, "
                 f"received {response.status_code} ({code})"
             )
         return response
@@ -2807,15 +2821,24 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             }
             counted = total.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 1
-        filtered = filter_count(step, "coast", allowed)
-        if allowed:
-            # One primary and its opted-in passage share the visible parent.
-            # The independently indexed public chunk must not be counted.
+        # One primary and its opted-in passage share the same parent.
+        # Both zero and nonzero exclusion-only counts require its source
+        # grant, even without a ranking query or any document projection.
+        for exclude, value, expected in (
+            (False, "coast", 2),
+            (True, "coast", 0),
+            (True, "missing", 2),
+        ):
+            filtered = filter_count(step, value, allowed, exclude=exclude)
+            responses.append(filtered)
+            if not allowed:
+                _assert_query_withheld(
+                    filtered, (private, "celadon", "af1:chunk:", "public owner")
+                )
+                continue
             counted = filtered.json()["responses"][0]["hits"]
-            assert counted["hits"] == [] and counted["total"]["value"] == 2
-        else:
-            _assert_query_withheld(filtered, (private, "celadon", "public owner"))
-        _record_revocation(request, step, *responses, filtered)
+            assert counted["hits"] == [] and counted["total"]["value"] == expected
+        _record_revocation(request, step, *responses)
 
     assert _wait_until(lambda: all(published(query) for query in (public, *pages)))
     check("default-text-initial", True)
@@ -3194,6 +3217,103 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
     finally:
         embedder.before_reply = original
         generator.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_semantic_template_rechecks_grant_before_each_fetch(
+    request, hierarchy_auth_api, progressive_openai_embedder
+):
+    from test_sparse import _TextServer
+
+    api = hierarchy_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    table = "template_docs"
+    reader = "template_reader"
+    api.create_table(table, {"num_shards": 1})
+    create_index_with_retry(
+        api,
+        table,
+        "semantic",
+        {
+            "type": "embeddings",
+            "field": "body",
+            "dimension": 3,
+            "embedder": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    marker = "protected alpha document"
+    api.batch_write(
+        table,
+        {"inserts": {"doc:a": {"body": marker}}, "sync_level": "full_index"},
+    )
+    _create_user(api, reader, [(table, "read")])
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    changed = Future()
+    downloads = []
+    embeddings = []
+
+    def withdraw_and_restore(path):
+        downloads.append(path)
+        if len(downloads) != 1:
+            return
+        try:
+            api.put(policy, {"term": {"org": "unavailable"}})
+            removed = api.request_raw("DELETE", policy)
+            assert removed.status_code in (200, 204), removed.status_code
+        except Exception as exc:
+            changed.set_exception(exc)
+        else:
+            changed.set_result(None)
+
+    text = _TextServer(
+        {
+            "/first": (200, "text/plain", "alpha probe"),
+            "/next": (200, "text/plain", "template continuation"),
+        },
+        before_reply=withdraw_and_restore,
+    )
+    previous = progressive_openai_embedder.before_reply
+    progressive_openai_embedder.before_reply = lambda inputs: embeddings.extend(
+        item for item in inputs if "alpha probe" in item
+    )
+
+    def submit():
+        return requests.post(
+            api.url + f"/tables/{table}/query",
+            auth=(reader, reader),
+            json={
+                "semantic_search": text.url + "/first",
+                "embedding_template": '{{remoteText url=this}} {{remoteText url="'
+                + text.url
+                + '/next"}}',
+                "indexes": ["semantic"],
+                "limit": 1,
+            },
+            timeout=30,
+        )
+
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, (marker, "doc:a"))
+        assert downloads == ["/first"]
+        assert not embeddings
+
+        # A fresh admission can use both inputs under the restored policy.
+        accepted = submit()
+        assert accepted.status_code == 200, accepted.status_code
+        assert downloads == ["/first", "/first", "/next"]
+        assert len(embeddings) == 1 and "template continuation" in embeddings[0]
+        assert accepted.json()["responses"][0]["hits"]["hits"][0]["_id"] == "doc:a"
+        _record_revocation(request, "template-fetch", blocked, accepted)
+    finally:
+        progressive_openai_embedder.before_reply = previous
+        text.stop()
 
 
 def _check_embedding_retry_revocation(
