@@ -121,13 +121,10 @@ def pair() -> dict:
             "llama_cache_type_k": "f32",
             "llama_cache_type_v": "f32",
             "antfly_generated_attention_decode": "0",
-            "antfly_generated_q6_k_q8_1_lm_head_argmax": "0",
             "antfly_q4_0_q8_1_lm_head_argmax": "1",
         },
         "rows": [
             {
-                "antfly_generated_q6_lm_head_argmax": 0,
-                "antfly_generated_q6_lm_head_argmax_fallbacks": 0,
                 "antfly_q8_1_prefill_linear": 1,
                 "antfly_q8_1_prefill_pair": 1,
                 "antfly_generated_attention": 0,
@@ -148,8 +145,6 @@ def generation_run() -> dict:
                 "graph_capture_discards": 0,
                 "graph_capture_capacity_skips": 0,
                 "launch_attention_gqa_decode_generated": 0,
-                "lm_head_argmax_generated_q6_k_q8_1_hits": 0,
-                "lm_head_argmax_generated_q6_k_q8_1_fallbacks": 0,
             },
         },
     }
@@ -398,9 +393,6 @@ class L4ReleaseGateTest(unittest.TestCase):
         self.assertEqual("1", profile["ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"])
         self.assertEqual("0", profile["ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD"])
         self.assertEqual("0", profile["ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP"])
-        self.assertEqual(
-            "0", profile["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
-        )
         self.assertEqual("1", profile["ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A"])
         self.assertEqual("1", profile["ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A"])
         self.assertEqual("1", profile["ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX"])
@@ -433,8 +425,8 @@ class L4ReleaseGateTest(unittest.TestCase):
             clear=True,
         ):
             environment = release_environment(args)
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
+        self.assertNotIn(
+            "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX", environment
         )
         # An inherited explicit score-prework override must not survive: the
         # release configuration is the automatic default (variable unset).
@@ -492,14 +484,12 @@ class L4ReleaseGateTest(unittest.TestCase):
         self.assertTrue(any("paired benchmark" in error for error in errors))
         self.assertTrue(any("persistent graph replay" in error for error in errors))
 
-    def test_pair_contract_rejects_generated_q6_and_profile_drift(self) -> None:
+    def test_pair_contract_rejects_profile_drift(self) -> None:
         self.assertEqual([], e2b_pair_contract_errors(pair()))
         bad = pair()
-        bad["comparison"]["antfly_generated_q6_k_q8_1_lm_head_argmax"] = "1"
-        bad["rows"][0]["antfly_generated_q6_lm_head_argmax"] = 1
+        bad["comparison"]["antfly_q4_0_q8_1_lm_head_argmax"] = "0"
         errors = e2b_pair_contract_errors(bad)
         self.assertTrue(any("profile drifted" in error for error in errors))
-        self.assertTrue(any("generated Q6 LM-head" in error for error in errors))
 
     def test_pair_contract_requires_positive_q8_prefill_routes(self) -> None:
         for key in REQUIRED_Q8_PREFILL_ROUTE_COUNTERS:
@@ -531,9 +521,11 @@ class L4ReleaseGateTest(unittest.TestCase):
     ) -> None:
         run = generation_run()
         self.assertEqual([], generation_replay_errors(run, GEMMA12B_TOKENS, "12B"))
-        run["timing_data"]["cuda"]["lm_head_argmax_generated_q6_k_q8_1_hits"] = 1
+        run["timing_data"]["cuda"]["launch_attention_gqa_decode_generated"] = 1
         errors = generation_replay_errors(run, GEMMA12B_TOKENS, "12B")
-        self.assertTrue(any("generated_q6" in error for error in errors))
+        self.assertTrue(
+            any("launch_attention_gqa_decode_generated" in error for error in errors)
+        )
 
     def test_12b_evidence_detects_nondeterministic_token_ids(self) -> None:
         first = generation_run()
@@ -572,15 +564,6 @@ class L4ReleaseGateTest(unittest.TestCase):
         self.assertEqual(
             [
                 "run unexpectedly used disabled candidate counter launch_attention_gqa_decode_score_prework"
-            ],
-            errors,
-        )
-
-        timing = {"cuda": {"lm_head_argmax_generated_q6_k_q8_1_fallbacks": 2}}
-        errors = disabled_candidate_errors(timing, "run")
-        self.assertEqual(
-            [
-                "run unexpectedly used disabled candidate counter lm_head_argmax_generated_q6_k_q8_1_fallbacks"
             ],
             errors,
         )
@@ -885,7 +868,6 @@ class L4ReleaseGateTest(unittest.TestCase):
         )
         self.assertEqual("0.7", command[command.index("--min-comparable-ratio") + 1])
         self.assertIn("--no-require-generated-attention", command)
-        self.assertIn("--no-require-generated-q6-lm-head-argmax", command)
         self.assertIn("--collect-only", command)
         self.assertEqual(str(MAX_TOK_S_CV), command[command.index("--max-cv") + 1])
 

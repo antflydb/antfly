@@ -106,8 +106,6 @@ FROZEN_PROFILE = {
     "ANTFLY_TURBOQUANT_SPLIT_ATTENTION": "0",
     "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "0",
     "antfly_turboquant_split_attention": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX": "0",
-    "antfly_generated_q6_k_q8_1_lm_head_argmax": "0",
     "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A": "1",
     "ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A": "1",
     "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX": "1",
@@ -115,7 +113,6 @@ FROZEN_PROFILE = {
     "REQUIRE_GRAPH_REPLAY": "1",
     "REQUIRE_GENERATED_ATTENTION": "0",
     "REQUIRE_LM_HEAD_ARGMAX": "1",
-    "REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX": "0",
     "ANTFLY_Q4_0_Q8_1_PREFILL_ROWS": "1",
     # ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE is deliberately absent: the
     # promoted production default is the automatic flash-prefill selector,
@@ -868,7 +865,6 @@ def matrix_command(args: argparse.Namespace) -> list[str]:
         str(MAX_TOK_S_CV),
         "--require-graph-replay",
         "--no-require-generated-attention",
-        "--no-require-generated-q6-lm-head-argmax",
         "--collect-only",
     ]
 
@@ -1018,7 +1014,6 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
         "llama_cache_type_k": "f32",
         "llama_cache_type_v": "f32",
         "antfly_generated_attention_decode": "0",
-        "antfly_generated_q6_k_q8_1_lm_head_argmax": "0",
         "antfly_q4_0_q8_1_lm_head_argmax": "1",
     }
     for key, value in expected.items():
@@ -1048,10 +1043,6 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"E2B sample {index} did not use required Q8_1 prefill route {key}"
                 )
-        if int_value(row.get("antfly_generated_q6_lm_head_argmax")) != 0:
-            errors.append(f"E2B sample {index} unexpectedly used generated Q6 LM-head")
-        if int_value(row.get("antfly_generated_q6_lm_head_argmax_fallbacks")) != 0:
-            errors.append(f"E2B sample {index} reported generated Q6 LM-head fallbacks")
         for key in ("antfly_generated_attention",):
             if int_value(row.get(key)) != 0:
                 errors.append(
@@ -1146,8 +1137,6 @@ def disabled_candidate_errors(timing: dict[str, Any], label: str) -> list[str]:
         # profile must never select it, so any launch here signals a selector
         # policy violation rather than an enabled candidate.
         "launch_attention_gqa_decode_score_prework",
-        "lm_head_argmax_generated_q6_k_q8_1_hits",
-        "lm_head_argmax_generated_q6_k_q8_1_fallbacks",
     )
     return [
         f"{label} unexpectedly used disabled candidate counter {counter}"

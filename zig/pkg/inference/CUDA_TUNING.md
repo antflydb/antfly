@@ -517,39 +517,11 @@ The top-level
 `fast_path_misses`, and granular fallback reasons. The E2B-named pair/down hit
 and fallback counters remain compatibility telemetry.
 
-The generated Q6_K x Q8_1 LM-head stage-1 candidates are guarded by:
-
-```sh
-ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX=1
-```
-
-They are deliberately limited to greedy, unsuppressed `rows=1`,
-`out_dim=262144` LM heads with `in_dim=2560` or `3840`. The route retains the
-existing Q8_1 quantizer, partial workspace, shared argmax reducer, token
-handoff, and graph-replay behavior; only stage 1 is generated. The standard
-tuning profile leaves this gate at `0`. The candidate validator requires an
-explicit `--model` because the default E2B QAT fixture has a Q4_0 LM head and
-cannot exercise this Q6_K route. Use a GGUF whose output tensor is Q6_K, then
-validate exact tokens, replay, and route telemetry before comparing throughput:
-
-```sh
-zig/pkg/inference/scripts/gemma4/validate_gemma4_cuda_candidate.py \
-  --candidate q6-k-q8-1-lm-head-argmax \
-  --model .models/google/gemma-4-12B-it-q4_k/gemma-4-12B-it-Q4_K_M.gguf \
-  --config-label l4-sm89-q6-lm-head \
-  --lengths 64 128 256 512 --repeats 5 \
-  --min-candidate-ratio 1.00 --max-cv 0.02 \
-  --output-dir /tmp/antfly-q6-lm-argmax-validation
-```
-
-The current generated body specializes Q6 sub-layout unpacking while
-preserving the four dependent DP4A operations and the complete floating-point
-reduction order, uses substantially fewer registers with no local memory
-versus the handwritten Q6 stage-1 baseline, and is bitwise-equal at every
-stage-1 partial value and index. This has not cleared the production gate: a
-full Gemma 4 12B Q4_K_M graph-replay run had exact token IDs, required route
-hits, and zero fallbacks, but only a marginal paired throughput ratio. Keep
-the gate off until a larger end-to-end improvement is demonstrated.
+The generated Q6_K x Q8_1 LM-head stage-1 candidates
+(`antfly_q6_k_q8_1_argmax_rows1_k{2560,3840}_tile8_v1`) were deleted on
+2026-12-29 with their switch. They were bitwise-equal to the hand-written
+stage 1 but only marginally faster on a Gemma 4 12B Q4_K_M run, and none of
+the Gemma 4 QAT checkpoints (Q4_0 heads) reached them.
 
 Regenerate owned regions only after changing compiler or catalog inputs, then
 check the result:

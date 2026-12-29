@@ -71,8 +71,6 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
                     "launch_attention_gqa_decode_generated": 1,
                     "lm_head_argmax_fused_q4_0_q8_1": 1,
                     "lm_head_argmax_q4_0_q8_1_fallbacks": int(os.environ.get("FAKE_LM_FALLBACKS", "0")),
-                    "lm_head_argmax_generated_q6_k_q8_1_hits": int(os.environ.get("FAKE_GENERATED_Q6_LM_HITS", "0")),
-                    "lm_head_argmax_generated_q6_k_q8_1_fallbacks": int(os.environ.get("FAKE_GENERATED_Q6_LM_FALLBACKS", "0")),
                     "q4_0_q8_1_prefill_pair_rows8_c2_hits": 11,
                     "q4_0_q8_1_prefill_pair_rows16_c1_hits": 12,
                 },
@@ -179,7 +177,6 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
         self.assertEqual("0", comparison["antfly_rms_norm_bf16_mirror"])
         self.assertEqual("0", comparison["antfly_generated_attention_decode"])
         self.assertEqual("1", comparison["antfly_q4_0_q8_1_lm_head_argmax"])
-        self.assertEqual("0", comparison["antfly_generated_q6_k_q8_1_lm_head_argmax"])
         for removed in (
             "antfly_q4_0_pair_activation_q8_1_rows8_c2",
             "antfly_q4_0_pair_activation_q8_1_rows16_c1",
@@ -290,27 +287,6 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
         completed, _ = self.run_case(FAKE_LM_FALLBACKS="1")
         self.assertEqual(1, completed.returncode)
         self.assertIn("LM-head gate failed", completed.stderr)
-
-    def test_generated_q6_lm_route_gate_requires_hit_without_fallback(self) -> None:
-        completed, _ = self.run_case(REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX="1")
-        self.assertEqual(1, completed.returncode)
-        self.assertIn("Generated Q6 LM-head gate failed", completed.stderr)
-
-        completed, output_dir = self.run_case(
-            REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX="1",
-            FAKE_GENERATED_Q6_LM_HITS="1",
-        )
-        self.assertEqual(0, completed.returncode, completed.stderr)
-        summary = json.loads((output_dir / "paired_summary.json").read_text())
-        self.assertTrue(summary["ok_generated_q6_lm_head_argmax"])
-
-        completed, _ = self.run_case(
-            REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX="1",
-            FAKE_GENERATED_Q6_LM_HITS="1",
-            FAKE_GENERATED_Q6_LM_FALLBACKS="1",
-        )
-        self.assertEqual(1, completed.returncode)
-        self.assertIn("Generated Q6 LM-head gate failed", completed.stderr)
 
 
 if __name__ == "__main__":

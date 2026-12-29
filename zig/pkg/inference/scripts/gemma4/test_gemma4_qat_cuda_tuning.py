@@ -312,8 +312,8 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         self.assertEqual(
             "1", environment["ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK"]
         )
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
+        self.assertNotIn(
+            "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX", environment
         )
         self.assertEqual("1", environment["ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"])
         self.assertEqual("0", environment["ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD"])
@@ -415,14 +415,6 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         )
         self.assertEqual(
             "0", environment["ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK"]
-        )
-
-    def test_generated_q6_lm_head_gate_honors_ambient_override(self):
-        environment = configured_environment(
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX="1",
-        )
-        self.assertEqual(
-            "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
         )
 
     def test_q8_routes_honor_explicit_overrides(self):

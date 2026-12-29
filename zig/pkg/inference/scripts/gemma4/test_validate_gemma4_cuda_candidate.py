@@ -47,7 +47,6 @@ from validate_gemma4_cuda_candidate import (
     PLE_GATE_BF16_MIRROR_FIRST_COMPARISON_ENVIRONMENT,
     PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID,
     REQUIRED_CUDA_ARTIFACTS,
-    Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
     RUNTIME_CAPTURE_KV_CAPACITY_ENV,
     SCORE_PREWORK_ATTENTION_COMPARISON_ENVIRONMENT,
     SCORE_PREWORK_ATTENTION_KERNEL_ID,
@@ -256,8 +255,6 @@ def timing(
     decode_fast_fallbacks: int = 0,
     lm_argmax: int = 0,
     lm_argmax_fallbacks: int = 0,
-    generated_q6_lm_argmax: int = 0,
-    generated_q6_lm_argmax_fallbacks: int = 0,
     gqa_prefill_exact_hd256: int = 0,
     gqa_prefill_exact_hd512: int = 0,
     gqa_prefill_warp_hd256: int = 0,
@@ -319,8 +316,6 @@ def timing(
             "launch_attention_gqa_decode_fast_fallbacks": decode_fast_fallbacks,
             "lm_head_argmax_fused_q4_0_q8_1": lm_argmax,
             "lm_head_argmax_q4_0_q8_1_fallbacks": lm_argmax_fallbacks,
-            "lm_head_argmax_generated_q6_k_q8_1_hits": generated_q6_lm_argmax,
-            "lm_head_argmax_generated_q6_k_q8_1_fallbacks": generated_q6_lm_argmax_fallbacks,
             "launch_attention_gqa_prefill_tiled_f16_exact_hd256": gqa_prefill_exact_hd256,
             "launch_attention_gqa_prefill_tiled_f16_exact_hd512": gqa_prefill_exact_hd512,
             "launch_attention_gqa_prefill_tiled_f16_warp_hd256": gqa_prefill_warp_hd256,
@@ -1800,21 +1795,6 @@ class CandidateParityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be positive"):
             resolve_capture_kv_capacity(args)
 
-    def test_cli_selects_q6_lm_head_candidate(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q6-k-q8-1-lm-head-argmax",
-            ],
-        ):
-            args = parse_args()
-        self.assertEqual(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX, args.candidate)
-        self.assertIsNone(args.model)
-        self.assertIsNone(args.model_label)
-
     def test_cli_selects_model_neutral_catalog_kernel(self):
         with mock.patch.object(
             sys,
@@ -1836,24 +1816,6 @@ class CandidateParityTest(unittest.TestCase):
                 resolve_candidate_spec(args),
                 candidate_spec(CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID),
             )
-
-    def test_cli_selects_q6_model_neutral_catalog_kernel(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-            ],
-        ):
-            args = parse_args()
-        self.assertIsNone(args.candidate)
-        self.assertEqual(Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID, args.kernel_id)
-        self.assertEqual(
-            CANDIDATE_CATALOG[Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID],
-            resolve_candidate_spec(args),
-        )
 
     def test_cli_records_e4b_12b_model_and_config_labels(self):
         model = pathlib.Path("/models/google/gemma-4-12B-it-QAT-E4B.gguf")
@@ -2245,31 +2207,6 @@ class CandidateParityTest(unittest.TestCase):
             "candidate reported Q4_0 x Q8_1 LM-head argmax fallbacks: 1", errors
         )
 
-    def test_accepts_generated_q6_lm_head_candidate_with_exact_tokens_and_route(self):
-        spec = candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        self.assertEqual(
-            [], validate_pair(timing(), timing(generated_q6_lm_argmax=64), 64, spec)
-        )
-
-    def test_rejects_generated_q6_lm_head_baseline_hit_missing_route_and_fallback(self):
-        spec = candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        errors = validate_pair(
-            timing(generated_q6_lm_argmax=1),
-            timing(generated_q6_lm_argmax_fallbacks=1),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "baseline unexpectedly used generated Q6_K x Q8_1 LM-head argmax", errors
-        )
-        self.assertIn(
-            "candidate did not use generated Q6_K x Q8_1 LM-head argmax", errors
-        )
-        self.assertIn(
-            "candidate reported generated Q6_K x Q8_1 LM-head argmax fallbacks: 1",
-            errors,
-        )
-
     def test_candidate_spec_requires_unique_route_counters(self):
         with self.assertRaisesRegex(ValueError, "at least one route counter"):
             CandidateSpec("cuda.test", "TEST_GATE", ())
@@ -2338,37 +2275,21 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual("1", attention["candidate_gate_value"])
         self.assertEqual("decode", attention["route_phase"])
 
-        q6_lm_head = candidate_metadata(
-            candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        )
-        self.assertEqual(
-            "lm_head_argmax_generated_q6_k_q8_1_hits", q6_lm_head["route_counter"]
-        )
-        self.assertTrue(q6_lm_head["requires_explicit_model"])
-        self.assertEqual(
-            ["lm_head_argmax_generated_q6_k_q8_1_fallbacks"],
-            q6_lm_head["candidate_forbidden_counters"],
-        )
-
     def test_candidate_environment_only_changes_selected_route(self):
         attention = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
         lm_argmax = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX]
-        q6_lm_argmax = CANDIDATE_SPECS[CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX]
         env = {
             attention.environment_variable: "inherited-attention",
             lm_argmax.environment_variable: "inherited-lm",
-            q6_lm_argmax.environment_variable: "inherited-q6-lm",
         }
         overrides = (("ANTFLY_TEST_OVERRIDE", "candidate-only"),)
-        configure_candidate_environment(env, q6_lm_argmax, False, overrides)
+        configure_candidate_environment(env, lm_argmax, False, overrides)
         self.assertEqual("inherited-attention", env[attention.environment_variable])
-        self.assertEqual("inherited-lm", env[lm_argmax.environment_variable])
-        self.assertEqual("0", env[q6_lm_argmax.environment_variable])
+        self.assertEqual("0", env[lm_argmax.environment_variable])
         self.assertNotIn("ANTFLY_TEST_OVERRIDE", env)
-        configure_candidate_environment(env, q6_lm_argmax, True, overrides)
+        configure_candidate_environment(env, lm_argmax, True, overrides)
         self.assertEqual("inherited-attention", env[attention.environment_variable])
-        self.assertEqual("inherited-lm", env[lm_argmax.environment_variable])
-        self.assertEqual("1", env[q6_lm_argmax.environment_variable])
+        self.assertEqual("1", env[lm_argmax.environment_variable])
         self.assertEqual("candidate-only", env["ANTFLY_TEST_OVERRIDE"])
 
     def test_common_environment_applies_to_baseline_and_candidate(self):

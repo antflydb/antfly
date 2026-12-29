@@ -135,7 +135,6 @@ gemma4_qat_cuda_tuning_env() {
   local turboquant_split_attention="${antfly_turboquant_split_attention:-${ANTFLY_TURBOQUANT_SPLIT_ATTENTION:-${ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION:-0}}}"
   local turboquant_split_attention_chunk="${antfly_turboquant_split_attention_chunk:-${ANTFLY_TURBOQUANT_SPLIT_ATTENTION_CHUNK:-${ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK:-12}}}"
   local q4_0_q8_1_lm_head_argmax="${antfly_q4_0_q8_1_lm_head_argmax:-${ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX:-1}}"
-  local generated_q6_k_q8_1_lm_head_argmax="${antfly_generated_q6_k_q8_1_lm_head_argmax:-${ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX:-0}}"
   local linear_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A:-1}"
   local pair_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A:-1}"
   local pair_activation_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A:-1}"
@@ -194,7 +193,6 @@ gemma4_qat_cuda_tuning_env() {
     ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY="$capacity"
     ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE="$generated_attention"
     ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX="$q4_0_q8_1_lm_head_argmax"
-    ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX="$generated_q6_k_q8_1_lm_head_argmax"
   )
 
   if [[ "$gqa_use_runtime_default" -eq 0 ]]; then

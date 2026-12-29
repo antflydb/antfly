@@ -93,7 +93,6 @@ STRICT_ZIG_GLOBAL_CACHE_DIR = pathlib.Path("/tmp/antfly-releasefast-global-cache
 class CandidateKind(enum.Enum):
     GENERATED_ATTENTION = "generated-attention"
     Q4_0_Q8_1_LM_HEAD_ARGMAX = "q4-0-q8-1-lm-head-argmax"
-    Q6_K_Q8_1_LM_HEAD_ARGMAX = "q6-k-q8-1-lm-head-argmax"
 
     def __str__(self) -> str:
         return self.value
@@ -319,7 +318,6 @@ GQA_PREFILL_TILED_F16_WARP_KERNEL_ID = "cuda.attention.gqa.prefill.tiled_f16_war
 GQA_PREFILL_FLASH_F16_SM89_KERNEL_ID = "cuda.attention.gqa.prefill.flash_f16_sm89"
 GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID = "cuda.attention.gqa.decode.splitk_online_sm89"
 Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q4_0-q8_1.lm_head.argmax"
-Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q6_k-q8_1.lm_head.argmax"
 CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID = "cuda.cublaslt.bf16.prefill.sm89"
 PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID = (
     "cuda.ple.gate.prefill.bf16_mirror_first.sm89_e2b"
@@ -756,24 +754,6 @@ CANDIDATE_CATALOG = {
         ),
         legacy_kind=CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX,
     ),
-    Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID: CandidateSpec(
-        kernel_id=Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        required_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_hits",
-                "generated Q6_K x Q8_1 LM-head argmax",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_fallbacks",
-                "generated Q6_K x Q8_1 LM-head argmax fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX,
-        requires_explicit_model=True,
-    ),
     CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID: CandidateSpec(
         kernel_id=CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
         environment_variable="ANTFLY_INFERENCE_CUDA_CUBLASLT_BF16_TUNING_PROFILE",
@@ -846,9 +826,8 @@ def parse_args() -> argparse.Namespace:
         choices=tuple(CandidateKind),
         default=None,
         help=(
-            "legacy candidate alias; generated-attention remains the default, "
-            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route, and "
-            "q6-k-q8-1-lm-head-argmax tests generated Q6_K LM-head stage 1"
+            "legacy candidate alias; generated-attention remains the default and "
+            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route"
         ),
     )
     candidate_group.add_argument(
@@ -1096,11 +1075,7 @@ def parse_args() -> argparse.Namespace:
     args.require_locked_prompt_fixture = profile["require_locked_prompt_fixture"]
     if args.candidate is None and args.kernel_id is None:
         args.candidate = CandidateKind.GENERATED_ATTENTION
-    q6_selected = (
-        args.candidate == CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX
-        or args.kernel_id == Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID
-    )
-    if args.model is None and not q6_selected:
+    if args.model is None:
         args.model = (
             repo
             / ".models/unsloth/gemma-4-E2B-it-qat-GGUF/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf"
