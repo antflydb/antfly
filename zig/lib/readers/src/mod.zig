@@ -44,17 +44,43 @@ fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
         error.ReadRequestFailed;
 }
 
-// A transport deadline carries no evidence of model execution. Owners
-// still check the inherited cancellation/deadline when the call unwinds.
-fn readTransportError(err: anyerror) anyerror {
-    return switch (err) {
-        error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded => error.ReadRequestTimeout,
-        else => err,
+const readTransportError = document_failure.readTransportError;
+
+test "remote read transport preserves unframed document deadlines without buffering proxy bodies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Peer = struct {
+        fn send(_: *anyopaque, _: document_stream.Header, _: []const u8, _: []const u8) !void {
+            return error.UnexpectedRequest;
+        }
     };
+    var dummy: u8 = 0;
+    var peer: document_stream.Remote = .{ .a = a, .io = io, .context = &dummy, .send_fn = Peer.send };
+    defer peer.deinit();
+    for ([_]u16{ 408, 504, 503, 524 }) |status| {
+        var owner = try document_stream.Owner.init(a, io, peer.view(), "request");
+        defer owner.deinit();
+        var response = httpx.Response.init(a, status);
+        defer response.deinit();
+        if (status == 524) {
+            try std.testing.expectError(error.ReadRequestTimeout, owner.startResponse(response));
+            try std.testing.expectEqual(0, owner.refusal_body.capacity);
+            continue;
+        }
+        try owner.startResponse(response);
+        const block: [document_failure.max_envelope_bytes]u8 = @splat(' ');
+        try owner.writeAll(&block);
+        const expected: anyerror = if (status == 503) error.InferenceTransportUnavailable else error.ReadRequestTimeout;
+        try std.testing.expectError(expected, owner.writeAll("x"));
+        try std.testing.expectEqual(block.len, owner.refusal_body.items.len);
+        try std.testing.expect(!owner.capacityRefused(null));
+    }
 }
+
 test "remote read transport preserves cancellation and classifies unknown deadlines" {
     try std.testing.expectEqual(error.Canceled, readTransportError(error.Canceled));
-    try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(error.Timeout));
+    inline for (.{ error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded }) |err|
+        try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(err));
     try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(std.testing.allocator, null, 408, false, ""));
 }
 
