@@ -101,12 +101,13 @@ __device__ __forceinline__ float shift(float maximum) {
 }
 }  // namespace
 
-template <bool Causal>
+template <bool Causal, bool Prefixed, bool Ranged>
 __device__ __forceinline__ void flash_hd256(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
     const unsigned* ranges) {
     constexpr unsigned causal = Causal;
+    constexpr bool prefixed = Prefixed, ranged = Ranged;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
     half* value_tiles = tiles + 2 * kKeyTile * kPitch;
@@ -136,10 +137,10 @@ __device__ __forceinline__ void flash_hd256(
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
     const unsigned cta_first = query_tile * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
-    const unsigned key_begin = ranges != nullptr ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
+    const unsigned key_begin = ranged ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     // A span holding an earlier row holds the last row too (spans are
     // disjoint runs), so the last row's visible end bounds the CTA's keys.
-    const unsigned key_end = ranges != nullptr ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
+    const unsigned key_end = ranged ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kKeyTile;
     const unsigned key_tiles_count = (key_end + kKeyTile - 1) / kKeyTile;
     const unsigned position_upper = query_offset + row0 + g, position_lower = position_upper + 8;
@@ -148,17 +149,17 @@ __device__ __forceinline__ void flash_hd256(
     // sees [first, end). A tile inside the last row's start and the first
     // row's end needs no mask.
     const unsigned range_upper = min(row0 + g, rows - 1), range_lower = min(row0 + g + 8, rows - 1);
-    const unsigned first_upper = ranges != nullptr ? ranges[range_upper * 6u] : 0u, end_upper = ranges != nullptr ? ranges[range_upper * 6u + 1u] : keys;
-    const unsigned first_lower = ranges != nullptr ? ranges[range_lower * 6u] : 0u, end_lower = ranges != nullptr ? ranges[range_lower * 6u + 1u] : keys;
-    const unsigned inner_first = ranges != nullptr ? ranges[cta_last * 6u] : 0u, inner_end = ranges != nullptr ? ranges[cta_first * 6u + 1u] : keys;
+    const unsigned first_upper = ranged ? ranges[range_upper * 6u] : 0u, end_upper = ranged ? ranges[range_upper * 6u + 1u] : keys;
+    const unsigned first_lower = ranged ? ranges[range_lower * 6u] : 0u, end_lower = ranged ? ranges[range_lower * 6u + 1u] : keys;
+    const unsigned inner_first = ranged ? ranges[cta_last * 6u] : 0u, inner_end = ranged ? ranges[cta_first * 6u + 1u] : keys;
     auto fetch = [&](unsigned tile) {
         if (tile < key_tiles_count) {
             const unsigned stage = tile & 1u;
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kKeyTile * kDim / 8; piece += kThreads) {
                 const unsigned r = piece / (kDim / 8), column = piece % (kDim / 8), key = tile * kKeyTile + r;
-                const bool in_prefix = key < prefix;
-                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
+                const bool in_prefix = prefixed && key < prefix;
+                const unsigned row = in_prefix ? key : prefixed ? physical_row(key - prefix, keys - prefix, table, capacity) : physical_row(key, keys, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kDim + column * 8;
                 const half* key_base = in_prefix ? k_prefix : k;
@@ -195,7 +196,7 @@ __device__ __forceinline__ void flash_hd256(
         // A tile wholly inside every row's visible keys needs no mask: within
         // the span, at or before the CTA's first position, past no window.
         const bool masked = (tile + 1) * kKeyTile > keys || (causal && (window != 0 || (tile + 1) * kKeyTile > query_offset + cta_first + 1)) ||
-            (ranges != nullptr && (tile * kKeyTile < inner_first || (tile + 1) * kKeyTile > inner_end));
+            (ranged && (tile * kKeyTile < inner_first || (tile + 1) * kKeyTile > inner_end));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
@@ -277,8 +278,18 @@ extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_h
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
     const half* k_prefix, const half* v_prefix, unsigned prefix, const unsigned* ranges) {
-    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
-    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    // Each mode is its own instantiation, so a call without a prefix or
+    // ranges runs exactly the code it ran before they existed.
+    if (causal) {
+        if (prefix != 0) flash_hd256<true, true, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd256<true, false, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    } else if (ranges != nullptr) {
+        if (prefix != 0) flash_hd256<false, true, true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd256<false, false, true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    } else {
+        if (prefix != 0) flash_hd256<false, true, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd256<false, false, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    }
 }
 
 // tile-codegen:end attention.grouped_flash.0 family
@@ -298,12 +309,13 @@ constexpr unsigned kWideDim = 512, kWidePitch = kWideDim + 8, kWideRows = 32, kW
 constexpr unsigned kWideQuarter = kWideDim / 4;
 }  // namespace
 
-template <bool Causal>
+template <bool Causal, bool Prefixed, bool Ranged>
 __device__ __forceinline__ void flash_hd512(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
     const unsigned* ranges) {
     constexpr unsigned causal = Causal;
+    constexpr bool prefixed = Prefixed, ranged = Ranged;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
     half* value_tiles = tiles + 2 * kWideKeys * kWidePitch;
@@ -336,8 +348,8 @@ __device__ __forceinline__ void flash_hd512(
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
     const unsigned cta_first = row_tile * kWideRows / group, cta_last = (min(row_tile * kWideRows + kWideRows, pairs) - 1) / group;
-    const unsigned key_begin = ranges != nullptr ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
-    const unsigned key_end = ranges != nullptr ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
+    const unsigned key_begin = ranged ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
+    const unsigned key_end = ranged ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kWideKeys;
     const unsigned key_tiles_count = (key_end + kWideKeys - 1) / kWideKeys;
     const unsigned position_upper = query_offset + pair_upper / group, position_lower = query_offset + pair_lower / group;
@@ -346,17 +358,17 @@ __device__ __forceinline__ void flash_hd512(
     // sees [first, end). A tile inside the last row's start and the first
     // row's end needs no mask.
     const unsigned range_upper = pair_upper / group, range_lower = pair_lower / group;
-    const unsigned first_upper = ranges != nullptr ? ranges[range_upper * 6u] : 0u, end_upper = ranges != nullptr ? ranges[range_upper * 6u + 1u] : keys;
-    const unsigned first_lower = ranges != nullptr ? ranges[range_lower * 6u] : 0u, end_lower = ranges != nullptr ? ranges[range_lower * 6u + 1u] : keys;
-    const unsigned inner_first = ranges != nullptr ? ranges[cta_last * 6u] : 0u, inner_end = ranges != nullptr ? ranges[cta_first * 6u + 1u] : keys;
+    const unsigned first_upper = ranged ? ranges[range_upper * 6u] : 0u, end_upper = ranged ? ranges[range_upper * 6u + 1u] : keys;
+    const unsigned first_lower = ranged ? ranges[range_lower * 6u] : 0u, end_lower = ranged ? ranges[range_lower * 6u + 1u] : keys;
+    const unsigned inner_first = ranged ? ranges[cta_last * 6u] : 0u, inner_end = ranged ? ranges[cta_first * 6u + 1u] : keys;
     auto fetch = [&](unsigned tile) {
         if (tile < key_tiles_count) {
             const unsigned stage = tile & 1u;
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kWideKeys * kWideDim / 8; piece += kWideThreads) {
                 const unsigned r = piece / (kWideDim / 8), column = piece % (kWideDim / 8), key = tile * kWideKeys + r;
-                const bool in_prefix = key < prefix;
-                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
+                const bool in_prefix = prefixed && key < prefix;
+                const unsigned row = in_prefix ? key : prefixed ? physical_row(key - prefix, keys - prefix, table, capacity) : physical_row(key, keys, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kWideDim + column * 8;
                 const half* key_base = in_prefix ? k_prefix : k;
@@ -415,7 +427,7 @@ __device__ __forceinline__ void flash_hd512(
         }
         // A tile wholly inside every row's visible keys needs no mask.
         const bool masked = (tile + 1) * kWideKeys > keys || (causal && (window != 0 || (tile + 1) * kWideKeys > query_offset + cta_first + 1)) ||
-            (ranges != nullptr && (tile * kWideKeys < inner_first || (tile + 1) * kWideKeys > inner_end));
+            (ranged && (tile * kWideKeys < inner_first || (tile + 1) * kWideKeys > inner_end));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
@@ -491,8 +503,18 @@ extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_h
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
     const half* k_prefix, const half* v_prefix, unsigned prefix, const unsigned* ranges) {
-    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
-    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    // Each mode is its own instantiation, so a call without a prefix or
+    // ranges runs exactly the code it ran before they existed.
+    if (causal) {
+        if (prefix != 0) flash_hd512<true, true, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd512<true, false, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    } else if (ranges != nullptr) {
+        if (prefix != 0) flash_hd512<false, true, true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd512<false, false, true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    } else {
+        if (prefix != 0) flash_hd512<false, true, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+        else flash_hd512<false, false, false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    }
 }
 
 // tile-codegen:end attention.grouped_flash.1 family
