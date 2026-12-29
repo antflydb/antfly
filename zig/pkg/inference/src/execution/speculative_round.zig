@@ -51,6 +51,9 @@ pub const Adaptive = struct {
     acceptance: f64 = 0.5,
     /// Seconds per round of `k` drafts (EMA); 0 until measured.
     round_s: [max_drafts + 1]f64 = @splat(0),
+    /// Rounds of `k` drafts seen; the first is not timed (a planned round's
+    /// first forward records its plan and runs unguided).
+    seen: [max_drafts + 1]usize = @splat(0),
     plain_streak: usize = 0,
     probe_after: usize = 16,
     probe_k: usize = 2,
@@ -104,7 +107,9 @@ pub const Adaptive = struct {
     /// Record a round of `k` drafts that kept `matched` of them in `seconds`.
     pub fn observe(self: *Adaptive, k: usize, matched: usize, seconds: f64) void {
         if (k > max_drafts) return;
-        self.round_s[k] = if (self.round_s[k] == 0) seconds else (1 - self.weight) * self.round_s[k] + self.weight * seconds;
+        self.seen[k] += 1;
+        if (self.seen[k] > 1)
+            self.round_s[k] = if (self.round_s[k] == 0) seconds else (1 - self.weight) * self.round_s[k] + self.weight * seconds;
         if (k == 0) {
             self.plain_streak += 1;
             return;
@@ -154,9 +159,15 @@ test "matched drafts stop at the first draft the target does not choose" {
 
 test "adaptive draft length drafts while it pays and steps plainly when it does not" {
     var policy = Adaptive.init(4);
-    // Plain steps of 10 ms; rounds cost 10 ms plus 4 ms a draft.
+    // Plain steps of 10 ms; rounds cost 10 ms plus 4 ms a draft. The first
+    // round of each length records its plan and is not timed.
+    policy.observe(0, 0, 1.0);
     policy.observe(0, 0, 0.010);
-    for (1..5) |k| policy.observe(k, 0, 0.010 + 0.004 * @as(f64, @floatFromInt(k)));
+    for (1..5) |k| {
+        policy.observe(k, 0, 1.0);
+        policy.observe(k, 0, 0.010 + 0.004 * @as(f64, @floatFromInt(k)));
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 0.010), policy.round_s[0], 1e-12);
     // High acceptance: drafting wins.
     policy.acceptance = 0.8;
     try std.testing.expect(policy.choose(100) > 0);

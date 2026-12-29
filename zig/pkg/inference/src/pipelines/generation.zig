@@ -4513,6 +4513,9 @@ pub const NativeGenerationPipeline = struct {
                         @min(@as(usize, @intCast(config.speculative_k)), remaining);
 
                     if (planned_policy) |*policy| if (step_k == 0 and planned_mtp.?.activation != null) {
+                        // The rounds' frames are finished and the plan steps
+                        // unpipelined, as the plain steps begin from it.
+                        if (self.plain_kv) |plain| try plain.plan.setPipelined(false);
                         const plain_tokens = @min(remaining, policy.probe_after);
                         const plain_started_at = mtpProfileTimestamp(true, self.io);
                         var plain_prefill_logits: ?[]f32 = null;
