@@ -17270,6 +17270,107 @@ deletion passes (173 selected, 156 passed, 17 skipped).
 - Tiny's dense-clip word error (74.3% against whisper.cpp's 70.8%) is
   unchanged.
 
+
+## CUDA plan memory and replay: one recording, the same allocations every replay, 2026-12-28
+
+Six model agents met the same failure in `ops/cuda/plan_arena.zig`,
+`plan_frame.zig` and the temporary cache. The unframed forward that records
+a planned step's arena layout and the framed steps that replay it
+disagreed. The frames then declined (arena place missed,
+`CudaGraphCaptureUnsafeTempAlloc`, `PlanDiverged`), or memory grew. This
+round makes the invariant shared code: a recording and its replays make the
+same allocations, with the same sizes, in the same order. Nothing inside a
+frame synchronizes, discovers a library plan or grows an allocation.
+GB10 (glowworm).
+
+### What failed, the verified causes and the generic fixes
+
+| Seen on | Cause | Generic fix |
+|---|---|---|
+| LightOnOCR-3, A4B | The recording ran unframed. It took the split decode attention with a workspace sized by the live length; the framed step took the wide kernel (LightOn) or a capacity-sized split (A4B). | **Rehearsal** (`PlanSegmentRegion.rehearse`). In the forward that records the arena, each step segment a replay may relaunch runs with the step's words uploaded and its KV layers covering their reservation. Every call then makes its frame's route and size choice, recorded and replayed alike. Replaces `records_plain_step` and the per-site `plan_arena.active()` split choice. |
+| LightOnOCR-3 (M-RoPE) | `beginStepShifted` steps rotate at position + delta, but the step bank held only the cache row. Each recording launched with the host offset: 91 recorded, 0 relaunched. | `PlanStep.rope_position`. The bank holds a rotary set of words, which `stepScalars` returns for a rotary call at that position. |
+| Inkling DSpark, images | Paged relative attention scratch was sized by the visible range when recording and by the page-table bound when replaying. f9864f8666's grow-only regions also served only the unframed recording, so the captured replay's temporary had no recorded place. | **One op scratch facility** (`takeOpScratch(kind, bytes, bound)`). Inside a planned forward (`fixedLayout`: arena recording or replaying, or a capture), op scratch is an arena allocation of max(bytes, static bound). Outside one, it is the kind's grow-only region. Narrow relative attention takes `narrowScratchBound` (64 splits a row). |
+| Inkling 2 decode | The convolution next-history was kept past the forward, so it had no planned place and each replay allocated it ordinarily: 146 of 157 frames not replayable. | **Escaped-slot storage**. Each slot a recording never released gets one arena-owned buffer (under 4 MiB, 64 MiB in total). A replay takes it whenever its last result has been released. Its liveness is part of the planner state relaunches compare. |
+| Parakeet | cuBLASLt cannot discover a plan in a stream capture. A captured projection without a cached plan recorded the portable F32 linear (6.9 ms each, 48.6 s a request). | cuBLASLt counts capture misses, and **a frame that saw one fails at submit** before anything has run; its segment reruns uncaptured. This covers every cuBLASLt caller and is counted as `library_plan_misses`. Plans are found by the unframed recording, so this is the safety net. The default plan cache is 1,024. |
+| A4B | Arena growth called `trimTemporaryCache(0)`: a sync and a 636 MB free. Retiring through the deferred frees (f454da0798) still crossed the 512 MB deferred budget, whose forced drain syncs. | **Growth never synchronizes.** The retired cache and the old buffer go to the deferred frees past their budget (`deferFreeWithoutWait`). On an idle stream, probed by an event without waiting, they are freed at once, so a request-start growth (the Decider at 8,192) doesn't hold both through its peak. |
+| Inkling batched step (planned) | One step value per position cannot bind four sequences. | `beginStepLanes`: each call names its lane, its step operands bind that lane's values, and each lane has its own CUDA word bank (`stepLaneScalars`). |
+
+### The diagnostic
+
+Every recorded slot keeps the plan entry that made it. A replay that misses
+a place, runs past its recording or finishes short of it keeps its first
+divergence: index, why (`other_size`, `past_recording`,
+`fewer_allocations`, `unplanned`, `overlaps_live`), bytes asked and
+recorded, and both entries. `plan_arena.divergence()` counts these for
+tests. `ANTFLY_INFERENCE_PLAN_STATS=1` logs `cuda plan arena: forward X
+parted from its recording at allocation N (why): replay asked A bytes in OP,
+recording made B bytes in OP`. This replaces the per-key op map of the
+LightOn size-miss log. That line found the Inkling escaped history in one
+run.
+
+### Tests (Debug, glowworm GB10)
+
+83 selected, 80 passed, 3 skipped (the Metal mirror test and the two GPT
+greedy fixtures, which skip on every CUDA run). New tests:
+- "layout planner names the first allocation where a replay parts from its recording"
+- "CUDA op scratch is recorded and replayed at its bound in a planned forward and borrowed from its region outside one"
+- "CUDA plan rehearsal gives an unframed segment the step words and reserved KV of its frame" (with rotary and lane words)
+- "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached"
+- "a CUDA plan arena that grows on an idle stream frees the cache it retires at once"
+- "CUDA idle temporaries retire past the deferred-free budget without a forced drain"
+- "a CUDA plan arena serves a result its recording kept past the forward from storage of its own"
+- "a batched step's call binds its own lane's step values, even where lanes coincide"
+
+"CUDA Whisper decode steps through a plan" now also asserts that the
+recording rehearsed and that no replay parted from it.
+
+### Replays per model (measured by the model agents on their branches plus this series)
+
+| Model | Before | After |
+|---|---|---|
+| LightOnOCR-3 planned step (`ANTFLY_GPT_PLAIN_KV_QWEN35=1`) | 91 recorded, 0 relaunched | 91 as one submission, 87 relaunched, 0 declined, 0 library misses, text byte-identical |
+| Inkling 2 decode (DSpark branch) | 157 recorded, 146 not replayable, 0 relaunched (escaped history) | pending the 7e17824263 rebuild |
+
+Tests on the final tree: 87 selected, 84 passed, 3 skipped, test_rc=0.
+
+### Before and after (ReleaseFast, GB10, served; base = shared 6e0293cfca, after = this series on 6e0293cfca)
+
+| Model, case | Before | After | Path |
+|---|---|---|---|
+| Whisper large-v3, peak device MiB (5 s, 30 s, 180 s, dense 600 s, twice each) | 3,729 | 3,722 | plan |
+| Whisper 180 s / dense 600 s, ms | 6,678 / 11,062 | 6,674 / 11,017 | plan |
+| Whisper frames | 199 relaunched | 199 relaunched, same transcript hashes | plan |
+| GLiNER2.5 80 w / 384 w×32 l / 4,096 w / 8×384, ms (separate sessions) | 6.8 / 13.7 / 199.3 / 89.7 | 7.4 / 14.7 / 200.7 / 91.5 | plan |
+| GLiNER2.5 resident footprint, MiB (old direct path 1,172) | 1,313 | 1,309 | plan |
+| LightOnOCR-3 planned step, marginal decode tok/s | 102.9 (0 relaunched, 6 declined at gatedFfnNoBias) | queued | plan |
+
+The GLiNER rows come from runs an hour apart on a shared GPU, and host
+times per forward are equal in both. An interleaved pair is queued before
+the 1 to 5% difference is taken as real. The GLiNER footprint is one sample
+taken after the cases, so it measures what stays resident, not the
+recording peak the idle-arena drop removes: the drop is in the logs
+("grows 197857280 to 0" before the 8×384 recording), and the resident
+excess over the direct path is still to be attributed.
+
+### Not done
+
+- Before/after for LightOnOCR-3 served, the Decider at 8,192 tokens,
+  Parakeet 3×60 min (graphs on and default) and A4B at 31,775 and 130,905
+  tokens. These are queued on glowworm (`~/cpm/measure2.sh`; logs in
+  `~/cpm/meas/{base,mine2}-*.log`).
+- Parakeet's growing encoder time across requests with capture on (14.9,
+  60.9, 219 s at flat memory; a 4,096-plan cache did not change it). With
+  this series a capture miss can no longer record the portable linear, so
+  any remaining growth will show as `library_plan_misses` or as declined
+  frames. Its cause is not yet verified.
+- The CUDA paged relative attention and log-scaled head norm ops do not yet
+  read the per-lane banks (`stepLaneScalars`): their step-bank reads are on
+  the Inkling DSpark branch.
+- GLiNER2.5's resident excess (about 140 MiB over the direct path): split
+  with `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` (queued), then trim the
+  surviving temporary cache at request end if that is the excess.
+
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
