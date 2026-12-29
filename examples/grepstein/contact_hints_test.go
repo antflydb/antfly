@@ -31,7 +31,7 @@ func TestLegacyContactHintsCannotClearLoss(t *testing.T) {
 	}
 	ref.hybrids = map[int]bool{1: true}
 	set := comparisonSet{primary: ref, secondary: ref}
-	before, hash, _, err := set.assess(1, labels)
+	before, hash, _, err := set.assess(1, labels, false)
 	if err != nil || before == "" {
 		t.Fatal(before, err)
 	}
@@ -49,7 +49,7 @@ func TestLegacyContactHintsCannotClearLoss(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if after, h, _, e := set.assess(1, labels); e != nil || before != after || hash != h {
+	if after, h, _, e := set.assess(1, labels, false); e != nil || before != after || hash != h {
 		t.Fatal(after, h, e)
 	}
 	ref.pages[0] = grid + embeddedRows + strings.Replace(layer, "IMG_11.JPG", "IMG_12.JPG", 1)

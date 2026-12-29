@@ -276,6 +276,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
   const retain = reviewButton("Keep visible text · obscured");
+  const complete = reviewButton("Keep visible text · complete");
   const repair = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
   const priorCalls = f.calls.length;
   f.context.confirm = message => {
@@ -293,9 +294,18 @@ test("review controls bind a decision to its source and never send a reviewer id
   repair.value = "Edited";
   repair.oninput();
   assert.equal(retain.disabled, true);
+  assert.equal(complete.disabled, true);
   repair.value = "Footer";
   repair.oninput();
   assert.equal(retain.disabled, false);
+  assert.equal(complete.disabled, false);
+  f.context.confirm = message => {
+    assert.match(message, /no hidden or uncertain text/);
+    return false;
+  };
+  await complete.onclick();
+  assert.equal(f.calls.length, priorCalls);
+  f.context.confirm = () => true;
   await retain.onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body),{action:"correct",disposition:"obscured",transcript:"Footer",
     version:"fixture:1",row_version:"49",previous:"",verification:{generation:"7",original_page:6,reason:"failed_ocr"}});

@@ -443,7 +443,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		failedReads, staleFailure = 0, true
 		request(path, nil, 409)
 	})
-	for _, disposition := range []string{"obscured", "redacted", "corrected"} {
+	for _, disposition := range []string{"obscured", "redacted", "corrected", "complete"} {
 		t.Run("repair failed page "+disposition, func(t *testing.T) {
 			artifact, route, failed = correctedUnits, route+"_preserved", true
 			defer func() {
@@ -485,12 +485,12 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			var issues []literalIssue
 			unverified, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues)
-			if err != nil || unverified.PendingVerification != 1 || unverified.VerifiedPages+unverified.RedactedPages+unverified.ObscuredPages+unverified.RepairedFailures != 0 {
+			if err != nil || unverified.PendingVerification != 1 || unverified.VerifiedPages+unverified.RedactedPages+unverified.ConfirmedPages+unverified.ObscuredPages+unverified.RepairedFailures != 0 {
 				t.Fatalf("premature disposition count %v %+v", err, unverified)
 			}
 			request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: p.Binding.Change != ""}, 200)
 			q, err := inspectRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits)
-			if err != nil || q.VerifiedPages != 1 || q.RedactedPages+q.ObscuredPages+q.RepairedFailures != 1 || map[string]int{"redacted": q.RedactedPages, "obscured": q.ObscuredPages, "corrected": q.RepairedFailures}[disposition] != 1 {
+			if err != nil || q.VerifiedPages != 1 || q.RedactedPages+q.ConfirmedPages+q.ObscuredPages+q.RepairedFailures != 1 || map[string]int{"complete": q.ConfirmedPages, "redacted": q.RedactedPages, "obscured": q.ObscuredPages, "corrected": q.RepairedFailures}[disposition] != 1 {
 				t.Fatalf("qualification %v %+v", err, q)
 			}
 		})

@@ -644,6 +644,7 @@ def _local_pdf_publication(stateful_api):
         (True, True, None),
         (False, False, "corrected"),
         (False, False, "obscured"),
+        (False, False, "complete"),
         (False, False, "redacted"),
     ],
 )
