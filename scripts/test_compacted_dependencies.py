@@ -559,6 +559,74 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
     assert report[0]["reason"] == "incomplete_quepaxa_inventory"
 
 
+def test_detached_selected_generation_needs_transfer_root(compacted, tmp_path):
+    from recovery.envelope_rotation import require_voter_roots
+
+    item, _, _, _ = compacted
+    item["path"] = item["path"].replace("group-42/", "retained/")
+    # A retained voter can keep its native generation and lose the group
+    # prefix. Its selector and in-flight transfers remain above that generation.
+    copies = load(item)
+    selected = (tmp_path / item["path"]).parents[1]
+    with pytest.raises(ValueError, match="covering directory root"):
+        require_voter_roots(copies, tmp_path, [selected])
+    require_voter_roots(copies, tmp_path, [selected.parent])
+
+
+@pytest.mark.parametrize("kind", ["catalog", "agent", "detached"])
+def test_quepaxa_wal_walk_covers_pending_voter_transfer(tmp_path, kind):
+    from recovery.envelope_rotation import require_voter_roots
+    from recovery.quepaxa import catalog_targets
+    from recovery.snapshots import check_mounts
+    from verify_retained_backup_keys import (
+        directory_envelope_members,
+        reconcile_directory_envelopes,
+    )
+
+    base = tmp_path.resolve()
+    disk = base / "retained"
+    if kind == "detached":
+        disk /= "node-1"
+        owner = f"quepaxa-wal/{'61' * 32}/7/17/1/1"
+    else:
+        group = 42 if kind == "agent" else None
+        owner = catalog_targets(1, "61" * 32, agent_group=group)[0].owner
+    wal = disk / "wal"
+    wal.mkdir(parents=True)
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"wal envelope")
+    item = dict(
+        ref="wal",
+        format="directory_key",
+        path=str(envelope.relative_to(base)),
+        sha256=digest(envelope.read_bytes()),
+        owner=owner,
+    )
+    audit = dict(ref=item["ref"], status="verified_other_key")
+
+    def walk(root):
+        scans = {root: directory_envelope_members(root)}
+        require_voter_roots([item], base, scans)
+        return reconcile_directory_envelopes(scans, [item], [audit], base)[0]
+
+    # The progress record holds no wrapped key. A partial image can carry
+    # its own key even before the voter has selected a generation.
+    (disk / "quepaxa-voter-snapshot.partial.progress").write_bytes(bytes(120))
+    assert walk(disk)["status"] == "verified"
+    paths = SnapshotPaths()
+    paths.register(base, item, audit)
+    policy = dict(directory_envelope_roots=[str(disk)], repository_roots=[])
+    owners = check_mounts([("disk", policy, paths.paths)], {"disk"})
+    args = (owners, {"disk"}, paths.envelopes)
+    verify_mounted_files(*args, inventory=paths)
+    (disk / "quepaxa-voter-snapshot.partial").write_bytes(b"transfer")
+    assert walk(disk)["reason"] == "incomplete_quepaxa_inventory"
+    with pytest.raises(ValueError, match="unlisted mounted QuePaxa"):
+        verify_mounted_files(*args, inventory=paths)
+    with pytest.raises(ValueError, match="covering directory root"):
+        walk(wal)
+
+
 @pytest.mark.parametrize(
     "transfer",
     [

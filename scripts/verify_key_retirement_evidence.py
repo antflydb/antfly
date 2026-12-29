@@ -2354,7 +2354,7 @@ def audited_directory_stores(entry, report, scan):
         path = entry["inventory"].parent / scan.directory_paths[ref]
         if path.name != "directory.key" or ".." in path.parts:
             continue
-        required = voter_walk_root(path.parent)
+        required = voter_walk_root(path.parent, scan.directory_owners[ref])
         for parent in path.parents:
             if parent in members:
                 if path in members[parent]:

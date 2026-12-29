@@ -19769,6 +19769,33 @@ def test_quepaxa_sibling_walks_bind_physical_mounts(
         )
 
 
+@pytest.mark.parametrize("agent_group", [None, 42])
+def test_retained_quepaxa_catalog_needs_transfer_coverage(voter_plan, agent_group):
+    from recovery.quepaxa import catalog_targets
+
+    plan, reports, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    item = documents["copies"][0]
+    assert item["ref"] == "generation"
+    disk = path.parent / "removed"
+    wal, _ = catalog_targets(4, "61" * 32, agent_group=agent_group)
+    item.update(owner=wal.owner, path=str(disk / wal.path / "directory.key"))
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+
+    roots = scope["scope"]["directory_envelope_roots"]
+    roots.append(str(disk))
+    coverage = dict(path=str(disk), status="verified", envelope_count=1)
+    reports["local"]["directory_envelope_coverage"].append(coverage)
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    roots[-1] = coverage["path"] = str(disk / wal.path)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert "dependency_manifest" not in result
+
+
 @pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog_wal", "catalog_apply"])
 def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, backend):
     from recovery.replica_directories import raft_catalog_stores
@@ -20375,6 +20402,29 @@ def test_fleet_requires_both_catalog_stores(voter_plan, omit):
     else:
         assert outcome["status"] == evidence.CLEAR
         assert outcome["fleet"]["voter_recovery"]["store_count"] == 4
+
+
+def test_fleet_requires_catalog_voter_transfer_root(voter_plan):
+    _pair_catalog_voter(voter_plan, None)
+    plan, reports, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    base = path.parent / "replica"
+    roots = scope["scope"]["directory_envelope_roots"]
+    coverage = reports["local"]["directory_envelope_coverage"]
+
+    def reconcile(walks):
+        roots[:] = [str(base / name) for name, _ in walks]
+        coverage[:] = [
+            dict(path=root, status="verified", envelope_count=count)
+            for root, (_, count) in zip(roots, walks, strict=True)
+        ]
+        return evidence.reconcile(publish(), lambda: now)["status"]
+
+    # Correct cold-reopen receipts for both catalog stores still say
+    # nothing about an interrupted repair above the two subdirectories.
+    others = [("2", 1), ("3", 1)]
+    assert reconcile([("1", 2), *others]) == evidence.CLEAR
+    assert reconcile([("1/wal", 1), ("1/metadata", 1), *others]) == evidence.UNVERIFIED
 
 
 @pytest.mark.parametrize(

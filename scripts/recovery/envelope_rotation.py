@@ -618,7 +618,7 @@ def require_voter_roots(items, base, roots):
         if voter_control_family(base, item) is None:
             continue
         store = Path(os.path.abspath(base / item["path"])).parent
-        required = voter_walk_root(store)
+        required = voter_walk_root(store, item["owner"])
         if required not in roots and roots.isdisjoint(required.parents):
             raise ValueError("voter WAL inventory requires a covering directory root")
 
