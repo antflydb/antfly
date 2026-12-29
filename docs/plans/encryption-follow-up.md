@@ -72,9 +72,10 @@ primary, Pgwire conformance, remote authentication and speech inference.
 The branch refreshes the generated error list, installs xz before Nix
 and checks retained directory entries on filesystems with coarse clocks.
 A stripped Debug CLI (`28b4c54f604b`) passed all four remote Better Auth
-cases locally on macOS arm64. The Linux CI process had exited with
-SIGABRT. Its cause is unconfirmed. Local encryption tests exclude speech
-inference. Check CI for current results.
+cases locally on macOS arm64. The Linux CI process exited with SIGABRT.
+The [worker stack comparison](#linux-sql-session-workers) below reproduced
+an abort under emulation. A native rerun is still needed. Local encryption
+tests exclude speech inference. Check CI for current results.
 The Linux media cache and Apple Silicon lake matrix jobs were skipped.
 The [million-chunk test](../../zig/e2e/antfly/test_artifacts.py) passed
 on the earlier macOS arm64 package `b36da18c7666` in 1,406 seconds.
@@ -162,6 +163,35 @@ Using those same inputs, a stripped Debug build for
 `x86_64-linux-musl` passed 71 of 71 steps. QEMU 7.2.22 ran all six
 checks in the isolated container. Native Linux x86_64 CI still needs
 a rerun.
+
+### Linux SQL session workers
+
+The [Linux remote auth job](https://github.com/antflydb/antfly/actions/runs/52479839948/job/162487417310)
+exercises concurrent SQL registration. In an isolated Linux arm64
+container, QEMU 10.0.13 reproduced a process abort opening a session
+with the x86_64 CI binary (`66d8a06c0e71`). The guest trace placed the
+fault in the guard below a 16 MiB thread stack.
+
+The controlled comparison used stripped Debug builds for
+`x86_64-linux-gnu.2.36`, baseline CPU and local inference disabled.
+The guest main stack was 16 MiB, matching the executable's ELF request.
+The HTTP probe followed the [first remote test](../../ts/packages/better-auth/test/remote.test.ts).
+Each round opened 24 connections concurrently, checked unique IDs,
+ran `SELECT 1` four connections at a time and closed all 24 concurrently.
+
+- The original CLI (`8705d12707ff`) aborted on the first round. Changing
+  only the standalone HTTP handler stack (`605bcf9254ae`) also failed.
+- Changing only the [SQL command upkeep pool](../../zig/pkg/antfly/src/api/sql/session/command_upkeep.zig)
+  to use the catalog stack budget (`c3a652664eb0`) passed three rounds.
+  A separate run passed a single connection followed by six rounds.
+  Both runs shut down cleanly. All 82 SQL command producer cases passed
+  on macOS arm64. The pool uses 32 MiB stacks in Debug and retains the
+  standard thread stack size in release builds.
+
+The emulated probe covers connection registration, reads and closure.
+It does not run the full authentication suite or reproduce native CI
+timings. The smaller QEMU default main stack failed before readiness
+in a separate test.
 
 ### SQL, grant revocation and receipt policy on the follow-up
 
@@ -331,13 +361,23 @@ dependent on its key.
 
 ### Released metadata voters and index publication
 
-On an encrypted APFS volume the same CLI passed all four Raft verifier
-upgrades from v0.3.12 in 240 seconds. Both the metadata-first and
+On encrypted APFS, stripped Debug CLI `28b4c54f604b` passed all four
+Raft verifier upgrades from v0.3.12 in 240 seconds. Both the metadata-first and
 data-first orders exercised document and relational tables, verifier
 enrollment, publication signatures and cold restart. Before the fix,
 both data-first cases could send an undecodable catalog command to
 an older metadata voter. The new proposal gate checks the decoder
 floor across the cohort. Committed historical commands still replay.
+
+The same four [verifier upgrades](../../zig/e2e/antfly/test_backup_restore.py)
+from v0.3.10 (`158465942293`) passed in 237 seconds with stripped Debug
+CLI `13bf960ac4cf` on macOS arm64. Two three-shard plaintext rolling
+upgrades from v0.3.12 (`d9c0ce1e605d`) passed on that CLI in 97 seconds.
+The document case upgraded data voters first and used the leader.
+The relational case upgraded the leader first and sent requests through
+the restarted voter. These two cases exercise the decoder gate on
+encrypted APFS. The rolling fixture checks the plaintext roster before
+any conversion of the table files.
 
 The earlier CLI (`416ab607adac`) passed four indexed upgrades from
 v0.3.12 in 367 seconds. These covered document and relational stores

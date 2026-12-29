@@ -43,7 +43,16 @@ pub const Service = struct {
     pub fn start(server: *Server) !*Service {
         const self = try server.owner_alloc.create(Service);
         errdefer server.owner_alloc.destroy(self);
-        self.* = .{ .server = server, .io_impl = .init(server.owner_alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(concurrency) }) };
+        // Upkeep can advance durable command ownership through catalog
+        // apply. These workers do not share the server's durable executor.
+        self.* = .{
+            .server = server,
+            .io_impl = .init(server.owner_alloc, .{
+                .async_limit = .nothing,
+                .concurrent_limit = .limited(concurrency),
+                .stack_size = @import("antfly_local_sources").runtime_thread_config.catalog_stack_size,
+            }),
+        };
         errdefer self.io_impl.deinit();
         errdefer self.join();
         const io = self.io_impl.io();

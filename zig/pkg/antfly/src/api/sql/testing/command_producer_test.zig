@@ -3035,6 +3035,7 @@ test "SQL command producer native upkeep progresses with exhausted request concu
     defer if (prepared_locked) server.sql_prepared_work_mutex.unlock();
     try server.ensureSqlCommandUpkeep();
     const service = server.sql_command_upkeep.?;
+    try std.testing.expectEqual(@import("antfly_local_sources").runtime_thread_config.catalog_stack_size, service.io_impl.stack_size);
     try server.ensureSqlCommandUpkeep();
     try std.testing.expect(service == server.sql_command_upkeep.?);
     try forward.entered.waitTimeout(original_io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
