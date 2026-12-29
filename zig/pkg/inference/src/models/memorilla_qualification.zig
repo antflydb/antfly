@@ -98,18 +98,6 @@ pub fn researchBf16Matrices() bool {
     return @import("antfly_platform").env.getenvBool(research_bf16_matrices_env);
 }
 
-/// Research-only opt-in (`ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL=1`): dense
-/// multi-row F32 attention (the encoder passes and the decoder prefill) runs
-/// the cooperative per-(row, head) kernel with an online softmax instead of
-/// the scalar kernel that recomputes Q.K once per output dimension. Same F32
-/// precision, different summation order; it also changes the identity.
-pub const research_fast_prefill_env = "ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL";
-
-pub fn researchFastPrefill() bool {
-    if (@import("builtin").is_test) return false;
-    return @import("antfly_platform").env.getenvBool(research_fast_prefill_env);
-}
-
 /// Weights the BF16-matrix research mode keeps in BF16: rank-2 decoder-layer
 /// matrices (`model.layers.*` in the decoder, `layers.*` in the encoder) and
 /// the decoder's untied LM head.
@@ -127,7 +115,7 @@ test "Memorilla research BF16 matrices are the rank-2 layer weights of both mode
     try std.testing.expect(!isResearchBf16Matrix("embed_tokens.weight", 2));
     try std.testing.expect(isResearchBf16Matrix("lm_head.weight", 2));
     try std.testing.expect(!isResearchBf16Matrix("lm_head.weight", 1));
-    try std.testing.expect(!researchBf16Matrices() and !researchFastPrefill());
+    try std.testing.expect(!researchBf16Matrices());
 }
 
 pub fn requireCudaExecutionStats(stats: anytype) !void {
@@ -285,7 +273,6 @@ pub fn executionIdentity(profile: Profile) [64]u8 {
     hash.update("\x00");
     if (isResearch(profile)) hash.update("research-lock-in-directory") else hash.update(lock_bytes);
     hash.update(if (researchBf16Matrices()) "\x00bf16-source/bf16-layer-matrices/f32-activations\x00sm_121\x00" else "\x00bf16-source/f32-resident/f32-activations\x00sm_121\x00");
-    if (researchFastPrefill()) hash.update("research-cooperative-f32-prefill-attention\x00");
     hash.update(question_recipe);
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }

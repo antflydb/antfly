@@ -1220,7 +1220,6 @@ pub fn prepare(
     const memorilla_generation = if (mf.memorilla_profile) |profile| blk: {
         if (backend_type != .metal or override != null or a4b_request != null or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.family != .qwen3)
             return error.UnsupportedMemorillaArtifact;
-        if (memorilla_qualification.researchFastPrefill()) return error.UnsupportedMemorillaPrecision;
         if ((memorilla_metal_q4 or memorilla_qualification.researchBf16Matrices()) and
             (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)) return error.UnsupportedMemorillaDevice;
         const before = try memorilla_qualification.artifactGeneration(allocator, std.Options.debug_io, model_path, profile, control);

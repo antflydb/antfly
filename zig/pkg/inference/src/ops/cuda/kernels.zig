@@ -2782,9 +2782,6 @@ pub const KernelModule = struct {
     /// Model-scoped opt-in for Qwen3-VL automatic prefill routes. Explicit
     /// operator-selected profiles remain available to every architecture.
     qwen3vl_automatic_prefill: bool = false,
-    /// Research-only (`memorilla_qualification.researchFastPrefill`): the
-    /// automatic profile uses the selected cooperative prefill kernel.
-    memorilla_research_fast_prefill: bool = false,
     memorilla_program: MemorillaProgram = .{},
     memorilla_tiled_prefill_unavailable: bool = false,
     lighton_automatic_prefill: bool = false,
@@ -4243,7 +4240,6 @@ pub const KernelModule = struct {
             self.gqa_prefill_profile = .automatic;
             self.grouped_f16_flash_prefill = false;
             self.qwen3vl_automatic_prefill = false;
-            self.memorilla_research_fast_prefill = false;
             self.lighton_automatic_prefill = false;
             self.gqa_score_prework_mode = .automatic;
             self.gqa_score_prework_consumer_mode = .serial;
@@ -10621,14 +10617,6 @@ pub const KernelModule = struct {
         return self.memorilla_program.function(.tiled);
     }
 
-    /// The BF16 tensor-core causal prefill kernel, unless
-    /// `ANTFLY_MEMORILLA_RESEARCH_F32_ATTENTION=1` keeps the F32 tiled one.
-    fn memorillaFlashPrefill(self: *KernelModule, ctx: *context_mod.CudaContext) ?driver_mod.CUfunction {
-        if (self.memorillaTiledPrefill(ctx) == null) return null;
-        if (platform.env.getenvBool("ANTFLY_MEMORILLA_RESEARCH_F32_ATTENTION")) return null;
-        return self.memorilla_program.function(.flash);
-    }
-
     /// SM 12.1 adapter update `out = base + scale * down @ up^T`, F32,
     /// `base/out [rows, out_dim]`, `down [rows, rank]`, `up [out_dim, rank]`,
     /// rank <= 64. False when the module is unavailable.
@@ -10746,18 +10734,8 @@ pub const KernelModule = struct {
         // Generated decode consumes device-resident scalar parameters and is
         // intentionally reachable only from launchGqaAttentionDecodeScalarsF32.
         // This host-scalar entry point must keep its normal decode topology.
-        if (self.memorilla_research_fast_prefill and r.head_dim == dense_gqa.head_dim and r.q_seq_len > 1 and r.mask_len == 0 and r.bias_mode == 0 and
-            r.sliding_window == 0 and r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0)
-        {
-            const flash = self.memorillaFlashPrefill(ctx);
-            if (flash orelse self.memorillaTiledPrefill(ctx)) |function| {
-                try launchDenseGqaD128(ctx, function, &arguments, flash != null);
-                self.noteGqaPrefillRouteActive(.prefill_tiled, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
-                return .prefill_tiled;
-            }
-        }
         if (self.gqa_attention_prefill_fast_f32) |prefill_function| {
-            if ((self.gqa_prefill_profile != .automatic or self.qwen3vl_automatic_prefill or self.memorilla_research_fast_prefill) and
+            if ((self.gqa_prefill_profile != .automatic or self.qwen3vl_automatic_prefill) and
                 fastGqaPrefillEligible(self.gqa_prefill_profile, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode))
             {
                 const block: c_uint = if (r.head_dim <= 256) 256 else 512;
@@ -17566,8 +17544,8 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
     try output.copyToHost(&ctx, std.mem.asBytes(&host));
     try ctx.synchronize();
     for (host) |x| try std.testing.expectApproxEqAbs(@as(f32, (rows - 1) / 2), x, 1e-5);
-    module.memorilla_research_fast_prefill = true;
-    const route = try module.launchGqaAttentionF32(&ctx, &.{
+    // Causal visibility: query i sees keys 0..i.
+    const causal = GqaAttentionRequest{
         .dst = output,
         .q = zeros,
         .k = zeros,
@@ -17578,8 +17556,9 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
         .num_heads = 1,
         .num_kv_heads = 1,
         .head_dim = dim,
-    });
-    try std.testing.expectEqual(GqaAttentionLaunchKind.prefill_tiled, route);
+    };
+    var causal_args = try causal.wire(false);
+    try KernelModule.launchDenseGqaD128(&ctx, module.memorilla_program.function(.tiled) orelse return error.CudaKernelUnavailable, &causal_args, false);
     try output.copyToHost(&ctx, std.mem.asBytes(&host));
     try ctx.synchronize();
     for (host, 0..) |x, i| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i / dim)) / 2, x, 1e-5);
