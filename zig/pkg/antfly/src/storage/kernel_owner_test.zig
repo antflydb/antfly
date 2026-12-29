@@ -7319,7 +7319,7 @@ test "selected owner readiness compiled timeline preparation survives store repl
     try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
     try std.testing.expectError(error.ConflictingMetadataAdmission, reopened.snapshotBuilder().proposalAdmission(group + 1));
     const observed = try reopened.statementProtocol(group, .{});
-    try std.testing.expectEqual(.timeline, observed.format);
+    try std.testing.expectEqual(.native, observed.format);
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
     const recovered = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered);

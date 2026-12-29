@@ -354,7 +354,7 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation, jour
             .key = @splat(37),
             .max_frame_bytes = 1 << 20,
             .request_timeout_ms = 2000,
-            .decoder_version = if (scenario != .graph) protocol.quepaxa_statement_activation_version else protocol.graph_request_receipt_version,
+            .decoder_version = if (scenario != .graph) protocol.statement_version else protocol.graph_request_receipt_version,
         });
         defer voter.deinit();
         var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
@@ -423,12 +423,12 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation, jour
             }
             const before = try voter.catalog.readCut();
             var submitted = false;
-            voter.peer.config.decoder_version = protocol.quepaxa_statement_activation_version - 1;
+            voter.peer.config.decoder_version = protocol.statement_version - 1;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeJournaledAfterObserved(before, nested, &submitted));
             try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeAfterObserved(null, before, 49, nested, &submitted));
             try std.testing.expect(!submitted);
             try std.testing.expectEqual(before.index, log.committed);
-            voter.peer.config.decoder_version = protocol.quepaxa_statement_activation_version;
+            voter.peer.config.decoder_version = protocol.statement_version;
             var after: u64 = 0;
             try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
             if (pass == 0) {

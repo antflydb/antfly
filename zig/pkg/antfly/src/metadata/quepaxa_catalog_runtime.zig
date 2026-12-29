@@ -761,7 +761,7 @@ pub fn StatementOwner(comptime Group: type) type {
         }
 
         fn publish(self: *Owner, command: storage.TransitionCommand) !void {
-            try self.group.ensureStatementReady(self.token, command);
+            try self.group.ensureStatementReady(self.token);
             const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
             const receipt = try self.group.publishWork(self.token, entropy.interface().int(u128) | 1, command);
             _ = try self.group.waitForApplied(receipt);

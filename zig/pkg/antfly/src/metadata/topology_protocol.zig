@@ -630,16 +630,10 @@ pub const managed_checkpoint_successor_version: u16 = 390;
 pub const split_vector_bootstrap_version: u16 = 391;
 /// Version 2 merge records seal base vector producers before snapshotting.
 pub const guarded_vector_merge_version: u16 = 392;
-/// Mounted statement activation requires a decoder beyond entry-bound catalog revisions.
-pub const quepaxa_statement_activation_version: u16 = guarded_vector_merge_version + 1;
-/// Parent-bound split admission uses a distinct catalog log tag.
-pub const quepaxa_statement_parents_version: u16 = quepaxa_statement_activation_version + 1;
-/// Prefix-aware freeze and successor decoding (SSF2 and SSD2).
-pub const quepaxa_mounted_prefix_version: u16 = quepaxa_statement_parents_version + 1;
-/// Reservations carry an explicit log tag. Publication must also carry
-/// both durable physical cuts. A prefix-only decoder cannot replay it.
-pub const quepaxa_mounted_split_version: u16 = quepaxa_mounted_prefix_version + 1;
-pub const current_version: u16 = quepaxa_mounted_split_version;
+/// 393..396 were partial pre-release statement decoders. The single
+/// native contract includes complete parent reservations and both cuts.
+pub const statement_version: u16 = 397;
+pub const current_version: u16 = statement_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -911,19 +905,18 @@ pub const Activation = struct {
         try writer.endObject();
     }
 
-    pub fn supportsMountedPrefix(self: @This()) bool {
-        return self.mounted_split_v1 and self.statement_decoder_v1 and self.version >= quepaxa_mounted_prefix_version;
+    pub fn validStatementVotes(self: @This()) bool {
+        return if (self.statement_decoder_v1) self.version >= statement_version else !self.mounted_split_v1;
     }
 
     pub fn supportsMountedSplit(self: @This()) bool {
-        return self.supportsMountedPrefix() and self.version >= quepaxa_mounted_split_version;
+        return self.mounted_split_v1 and self.validStatementVotes();
     }
 
+    /// A compatible number alone does not establish a vote or roster.
     pub fn satisfies(self: @This(), required: @This()) bool {
-        // A historical prefix-only snapshot is self-consistent. It cannot
-        // authorize the newer mounted reservation and publication formats.
-        if (required.mounted_split_v1 and
-            (!required.supportsMountedPrefix() or !self.supportsMountedPrefix())) return false;
+        if (!self.validStatementVotes() or !required.validStatementVotes()) return false;
+        if (required.mounted_split_v1 and !self.mounted_split_v1) return false;
         return (!required.statement_decoder_v1 or self.statement_decoder_v1) and
             self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
@@ -934,7 +927,7 @@ pub const Activation = struct {
 test "metadata raft apply store statement frontier mounted split requires statement decoder proof for the exact roster" {
     const a = std.testing.allocator;
     const statement = Activation{
-        .version = quepaxa_mounted_split_version,
+        .version = statement_version,
         .incarnation = "0123456789abcdef0123456789abcdef".*,
         .member_count = 3,
         .membership_fingerprint = @splat(7),
@@ -951,16 +944,15 @@ test "metadata raft apply store statement frontier mounted split requires statem
     try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
     var mounted = statement;
     mounted.mounted_split_v1 = true;
-    var prefix_only = mounted;
-    prefix_only.version = quepaxa_mounted_prefix_version;
-    try std.testing.expect(prefix_only.supportsMountedPrefix());
-    try std.testing.expect(!prefix_only.supportsMountedSplit());
-    try std.testing.expect(!prefix_only.satisfies(mounted));
-    try std.testing.expect(prefix_only.satisfies(prefix_only));
-    try std.testing.expect(mounted.satisfies(prefix_only));
-    var malformed = prefix_only;
-    malformed.version -= 1;
-    try std.testing.expect(!mounted.satisfies(malformed));
+    var obsolete = mounted;
+    obsolete.version = statement_version - 1;
+    try std.testing.expect(!obsolete.supportsMountedSplit());
+    try std.testing.expect(!obsolete.satisfies(obsolete));
+    try std.testing.expect(!obsolete.satisfies(mounted));
+    try std.testing.expect(!mounted.satisfies(obsolete));
+    const stale = try std.json.Stringify.valueAlloc(a, obsolete, .{});
+    defer a.free(stale);
+    try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, stale));
     for ([_]Activation{ statement, mounted }) |activation| {
         const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
         defer a.free(bytes);
@@ -981,7 +973,7 @@ test "metadata raft apply store statement frontier mounted split requires statem
     other.statement_decoder_v1 = false;
     try std.testing.expect(!other.supportsMountedSplit());
     other = mounted;
-    other.version = quepaxa_statement_parents_version;
+    other.version = statement_version - 1;
     try std.testing.expect(!other.supportsMountedSplit());
 }
 
@@ -993,7 +985,7 @@ pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     };
     defer parsed.deinit();
     const value = parsed.value;
-    if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+    if (!value.validStatementVotes() or value.version == 0 or value.version > current_version or value.member_count == 0 or
         (value.version >= entry_catalog_revision_version and std.mem.allEqual(u8, &value.membership_fingerprint, 0)) or
         !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
         return error.InvalidProofActivation;

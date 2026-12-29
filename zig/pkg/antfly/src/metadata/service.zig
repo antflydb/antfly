@@ -1350,7 +1350,7 @@ pub fn bindSplitParents(service: anytype, arena: std.mem.Allocator, command: met
     var bound = command;
     if (step.mounted_reservation) {
         if (comptime @TypeOf(service.*) == MetadataHttpService) {
-            _ = try service.probeTopologyDecoders(request, metadata_topology_protocol.quepaxa_mounted_split_version, false, true, .{ .split = .{ .mounted = true } });
+            _ = try service.probeTopologyDecoders(request, metadata_topology_protocol.statement_version, false, true, .{ .split = .{ .mounted = true } });
         } else try service.ensureMountedSplitActivation(request);
     }
     bound.advance_statement_split.parents = try store.statementSplitParents(arena, service.metadata_group_id, .{
@@ -5634,7 +5634,7 @@ const DecoderProbe = union(enum) {
         var mounted = false;
         for (commands) |command| {
             switch (command) {
-                .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => {},
+                .prepare_statement_timeline, .activate_statement_timeline => {},
                 .advance_statement_split => |step| {
                     if (step.previous == null and step.parents.len == 0) return error.InvalidTableTransitionFence;
                     split = true;
@@ -5650,7 +5650,7 @@ const DecoderProbe = union(enum) {
     }
 
     fn minimumVersion(self: DecoderProbe) u16 {
-        return if (self == .split and self.split.mounted) metadata_topology_protocol.quepaxa_mounted_split_version else 0;
+        return if (self == .topology) 0 else metadata_topology_protocol.statement_version;
     }
 
     fn accepts(self: DecoderProbe, status: metadata_api.TableTopologyProtocolStatus) bool {
@@ -5750,13 +5750,11 @@ test "metadata table topology protocol requires live statement votes except for 
     for ([_]Command{
         .{ .activate_statement_timeline = "" },
         .{ .prepare_statement_timeline = "" },
-        .{ .activate_mounted_timeline = "" },
-        .{ .prepare_mounted_timeline = "" },
         .{ .decide_statement_split = "SSD1" },
     }) |command| {
         const batch = try DecoderProbe.inspect(a, &.{ ordinary, command, ordinary });
         try std.testing.expect(batch != .topology and !batch.mayReuse());
-        try std.testing.expectEqual(0, batch.minimumVersion());
+        try std.testing.expectEqual(metadata_topology_protocol.statement_version, batch.minimumVersion());
     }
     var freeze = Command{ .advance_statement_split = .{
         .activation = @splat(1),
@@ -5767,12 +5765,12 @@ test "metadata table topology protocol requires live statement votes except for 
     } };
     const raft = try DecoderProbe.inspect(a, &.{freeze});
     try std.testing.expect(raft == .split and !raft.mayReuse());
-    try std.testing.expectEqual(0, raft.minimumVersion());
+    try std.testing.expectEqual(metadata_topology_protocol.statement_version, raft.minimumVersion());
     freeze.advance_statement_split.freeze = "SSF2";
     for ([_]Command{ freeze, .{ .decide_statement_split = "SSD2" } }) |command| {
         const batch = try DecoderProbe.inspect(a, &.{ command, .{ .decide_statement_split = "SSD1" } });
         try std.testing.expect(batch != .topology and !batch.mayReuse());
-        try std.testing.expectEqual(metadata_topology_protocol.quepaxa_mounted_split_version, batch.minimumVersion());
+        try std.testing.expectEqual(metadata_topology_protocol.statement_version, batch.minimumVersion());
     }
     freeze.advance_statement_split.previous = null;
     try std.testing.expectError(error.InvalidTableTransitionFence, DecoderProbe.inspect(a, &.{ .{ .prepare_statement_timeline = "" }, freeze }));
@@ -5821,19 +5819,16 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     if (probe == .topology and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
         return error.TableTopologyProtocolUpgradeRequired;
-    // An ordinary readiness token only covers numeric formats. Preserve
-    // the same roster for statement admission. Only a single recovery
-    // command may use durable proof in place of fresh votes.
-    const numeric: ?TableTopologyProtocolReadiness = if (required_version == 0) null else if (comptime @TypeOf(service.*) == MetadataHttpService)
+    // A live statement vote already proves the numeric floor, current
+    // term and the full protected roster. Only a previously admitted
+    // recovery can reuse the named vote for that exact roster.
+    const readiness = if (probe != .topology) blk: {
+        if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
+        break :blk try service.probeTopologyDecoders(request, required_version, false, false, probe);
+    } else if (comptime @TypeOf(service.*) == MetadataHttpService)
         try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
     else
         try service.cachedCoordinatedDecoderReadiness(required_version);
-    const readiness = if (probe != .topology) blk: {
-        if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, probe);
-        if (numeric) |prior| if (!tableTopologyReadinessEqual(prior, fresh)) return error.TableTopologyProtocolUpgradeRequired;
-        break :blk fresh;
-    } else numeric.?;
     for (commands) |command| if (command == .apply_relation_reconciliation) {
         const intent = try @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation);
         try validateRelationCapabilityProof(intent, readiness);
@@ -12573,14 +12568,6 @@ pub const MetadataHttpService = struct {
 
             // Select from the complete durable cover on every round. The
             // current leader may have no memory of the initial proposal.
-            fn timelineCommand(plan: TimelineActivation.Intent, phase: enum { prepare, activate }, bytes: []const u8) metadata_storage.TransitionCommand {
-                const mounted = plan.usesQuePaxa();
-                return switch (phase) {
-                    .prepare => if (mounted) .{ .prepare_mounted_timeline = bytes } else .{ .prepare_statement_timeline = bytes },
-                    .activate => if (mounted) .{ .activate_mounted_timeline = bytes } else .{ .activate_statement_timeline = bytes },
-                };
-            }
-
             fn submit(self: *const @This(), command: metadata_storage.TransitionCommand) !void {
                 try self.checkpoint();
                 try self.service.submitStatement(self.term, command, self.request);
@@ -13059,7 +13046,7 @@ pub const MetadataHttpService = struct {
             try expected.check(intent);
             const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
             phase = .prepare;
-            try driver.submit(Driver.timelineCommand(intent, .prepare, encoded));
+            try driver.submit(.{ .prepare_statement_timeline = encoded });
             phase = .confirm_prepare;
             pending = try store.getStatementPreparationWithBudget(a, group, table_id, budget);
             const actual = try TimelineActivation.decode(a, TimelineActivation.Intent, pending orelse return error.InvalidTableTransitionFence);
@@ -13071,7 +13058,7 @@ pub const MetadataHttpService = struct {
         phase = .collect;
         const command = try TimelineActivation.collect(a, group, table_id, bytes, &driver);
         phase = .activate;
-        try driver.submit(Driver.timelineCommand(plan, .activate, command));
+        try driver.submit(.{ .activate_statement_timeline = command });
         phase = .confirm_activation;
         // Both proposals use compare-and-swap. An applied log index alone
         // does not imply that metadata accepted this exact transition.
@@ -23662,8 +23649,7 @@ test "statement recovery cursor carries only the physical queue key across the p
     try std.testing.expectEqual(93, decoded.value.statement_fresh_page);
 }
 
-test "statement recovery selects mounted commands from the entire durable cover" {
-    const Driver = MetadataHttpService.StatementActivationDriver;
+test "statement recovery verifies mounted voters in the entire durable cover" {
     const activation = MetadataHttpService.TimelineActivation;
     var routes: [2]activation.Range = @splat(.{
         .group = 1,
@@ -23685,8 +23671,7 @@ test "statement recovery selects mounted commands from the entire durable cover"
         .generation = 1,
         .baseline = 5,
     };
-    try std.testing.expect(Driver.timelineCommand(plan, .prepare, "p") == .prepare_statement_timeline);
-    try std.testing.expect(Driver.timelineCommand(plan, .activate, "a") == .activate_statement_timeline);
+    try std.testing.expect(!plan.usesQuePaxa());
     routes[1].quepaxa = try activation.QuePaxaConfig.init(1, 8, &.{ 1, 2, 3 });
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -23712,16 +23697,13 @@ test "statement recovery selects mounted commands from the entire durable cover"
     }) |command| {
         const need = try DecoderProbe.inspect(a, &.{command});
         try std.testing.expect(need == .split and need.mayReuse());
-        try std.testing.expectEqual(metadata_topology_protocol.quepaxa_mounted_split_version, need.minimumVersion());
+        try std.testing.expectEqual(metadata_topology_protocol.statement_version, need.minimumVersion());
         const mixed = try DecoderProbe.inspect(a, &.{ command, .{ .prepare_statement_timeline = "p" } });
         try std.testing.expect(!mixed.mayReuse());
         try std.testing.expectEqual(need.minimumVersion(), mixed.minimumVersion());
     }
-    const prepare = Driver.timelineCommand(recovered, .prepare, bytes);
-    const activate = Driver.timelineCommand(recovered, .activate, "ack");
-    try std.testing.expectEqualStrings(bytes, prepare.prepare_mounted_timeline);
-    try std.testing.expectEqualStrings("ack", activate.activate_mounted_timeline);
-    for ([_]metadata_storage.TransitionCommand{ prepare, activate }) |cmd| {
+    try std.testing.expect(recovered.usesQuePaxa());
+    for ([_]metadata_storage.TransitionCommand{ .{ .prepare_statement_timeline = bytes }, .{ .activate_statement_timeline = "ack" } }) |cmd| {
         try std.testing.expect(try DecoderProbe.inspect(a, &.{cmd}) == .statement);
     }
 }

@@ -378,12 +378,9 @@ retires the outcome with the transaction. The sidecar answers a decision
 recovery question only. It cannot certify a read frontier or substitute
 for the coordinator's immutable roster and decision.
 
-Until the replicated command and decision formats are negotiated, keep
-the new entry points internal. Do not derive a vote from a recovery
-timestamp or silently bootstrap a range on a read. Enabling the protocol
-requires the prior baseline, all writer paths, range transfer, full
-replay coverage and a durable coordinator decision carrying the exact
-same instant to every participant.
+Use the same ordered entry and decision contract for every distributed
+write. The coordinator sends the exact decision time to each participant.
+Only a durable decision can recover a vote. No read can bootstrap a range.
 
 An ordered acknowledgment or metadata cleanup advances the applied
 position without changing logical time, reservations or close. Compute
@@ -1715,10 +1712,10 @@ from the consensus engine that owns the range. A reader can inspect a
 mounted prefix without starting a campaign. Advancing the prefix,
 installing a successor and undoing a freeze require ordered commands.
 
-The catalog distinguishes decoding a parent prefix (topology 392) from
-completing a cutover (393). The latter requires the named mounted split
-decoder, voter identities and incarnations. Enroll the full roster before
-reserving new work. An existing reservation can recover with a quorum
+Metadata protocol 397 covers the entire statement contract, including
+parent prefixes and both physical cutover receipts. The mounted split
+vote binds authorization to the voter identities and their incarnations.
+Enroll the full roster before reserving new work. An existing reservation can recover with a quorum
 of the enrolled configuration. A version number alone cannot enroll
 a voter, and changing the default engine cannot discard an accepted
 placement.
@@ -1864,24 +1861,19 @@ Raft state alone. The size is bounded by the 4096-range cover limit.
 These records cover split-only growth. Merges require separate lineage
 handling. No query or ordinary write creates a topology record.
 
-Raft and QuePaxa apply the same monotone `StatementFormat` in the
-metadata incarnation. The floor advances before semantic comparison
-even if the command proves stale. The projection, snapshot validator
-and recovery process consume that same format. A later step can never
-clear the requirements of an earlier step.
+Raft and QuePaxa record the same native statement format in the metadata
+incarnation at the first reservation. Extension 14 has a fixed two-byte
+marker. Apply, recovery and snapshot installation reject partial extensions
+5 through 13. A stale command cannot lower the requirement or clear it when
+the last table drops.
 
-| Extension | Required evidence |
-| --- | --- |
-| 6 | Timeline reservation or activation |
-| 10 | Split steps, exact freeze bytes and signed retirement |
-| 11 | Mounted timeline |
-| 12 | Complete ordered parent placements and rosters |
-| 13 | Mounted split proof |
-
-Extension 5 and extensions 7 through 9 belonged to unreleased formats.
-Reject those records and the two obsolete split commands before apply.
-An unsigned rollback cannot release a frozen source. These changes affect
-the pre-release distributed protocol only. Lite keeps its existing format.
+Both engines use the same preparation, activation, split step, decision
+and publication commands (tags 147 through 151). Preparation and activation
+verify each signed placement against its actual catalog binding. Split
+reservation requires every ordered parent and carries a single bit for
+mounted authorization. Later phases cannot substitute a parent list.
+Tags 135 through 146 are retired. This boundary only affects pre-release
+distributed tables. Lite keeps its existing file format.
 
 Validate the active receipt digest, table fence
 generation and source attempt. Compare the preceding phase too, since

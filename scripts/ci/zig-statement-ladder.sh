@@ -328,7 +328,7 @@ for required in \
     "metadata raft apply store statement frontier binds mounted split copies and retirement to one prefix" \
     "metadata raft apply store statement frontier rebinds every owner against one challenge" \
     "metadata raft apply store statement frontier mounted split requires statement decoder proof for the exact roster" \
-    "metadata raft apply store statement frontier preserves prefix replay without promoting a numeric upgrade" \
+    "metadata raft apply store statement frontier rejects partial decoders without promoting a numeric upgrade" \
     "metadata raft apply store statement frontier requires the split publication on first public daughter snapshot" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
@@ -481,7 +481,7 @@ for required in \
     "metadata http service linearizable reads leave elections to the cadence driver" \
     "statement recovery rehydrates repeated split attempts without an empty projection round" \
     "statement recovery skips a departing serving replica before successor delivery" \
-    "statement recovery selects mounted commands from the entire durable cover" \
+    "statement recovery verifies mounted voters in the entire durable cover" \
     "metadata split admission rejects a duplicate after rollback is latched" \
     "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \
     "transition service invalidates completed observations only on resubmit" \
