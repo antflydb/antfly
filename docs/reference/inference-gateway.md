@@ -76,7 +76,7 @@ observation, not evidence of feature support.
 ## Hosted image inputs and new models
 
 Image input is independent of streaming and structured output. The OpenAI,
-OpenRouter, Ollama, Antfly, Gemini, Vertex, Bedrock, and Anthropic generation adapters can
+OpenRouter, TrustedRouter, Ollama, Antfly, Gemini, Vertex, Bedrock, and Anthropic generation adapters can
 preserve image content for a model that supports it. Gemini and Vertex gateway
 chat use Google’s official OpenAI-compatible endpoints, preserving streaming
 chunks and opaque tool metadata such as thought signatures. Bedrock uses
@@ -267,7 +267,7 @@ discovery. OpenAI connections also apply them to embeddings, image
 reading, transcription, and speech synthesis. A generated extraction request can select
 an OpenAI or Anthropic connection through `generator.model` when that
 connection grants `models.extract`. These requests are restricted to the
-configured origin. OpenRouter, Ollama, Cohere, and Gemini connections also apply
+configured origin. OpenRouter, TrustedRouter, Ollama, Cohere, and Gemini connections also apply
 this policy to model discovery and their supported generation, embedding, or
 reranking operations. Vertex and Bedrock apply the connection policy to model
 API calls and discovery. Their credential exchanges use their own transport.
@@ -353,7 +353,7 @@ Managed generation and schema extraction can select an operator connection
 with a model reference such as `connections/private-gateway/models/gpt-4.1`.
 Set the producer's provider to match the connection. Configure the endpoint,
 credentials, and provider routing fields on the connection. For custom
-OpenAI, Anthropic, OpenRouter, and Gemini endpoints, set an explicit
+OpenAI, Anthropic, OpenRouter, TrustedRouter, and Gemini endpoints, set an explicit
 `api_key` or secret reference so an instance-wide provider credential is
 only used with the provider's default endpoint.
 
@@ -488,7 +488,7 @@ The supported OpenAI compatibility matrix is:
 
 | Adapter | Supported subset |
 | --- | --- |
-| OpenAI, OpenRouter, Ollama and Antfly generators | Chat messages, image parts, tool history/calls, structured output and genuine SSE, intersected with the model's declared capabilities |
+| OpenAI, OpenRouter, TrustedRouter, Ollama and Antfly generators | Chat messages, image parts, tool history/calls, structured output and genuine SSE, intersected with the model's declared capabilities |
 | Other existing generator adapters | Completed text generation through their existing typed executor; rich chat features fail explicitly |
 | Dense embedding adapters | Text input, float vectors and float32 base64; dimensions must match the selected target |
 | Decision adapters | Typed predicates/choices and declared similarity extensions; refusal, abstention and empty selections remain distinct |

@@ -47,3 +47,15 @@ const openRouterEmbeddings: CreateIndexRequest = {
   },
 };
 void openRouterEmbeddings;
+
+const trustedRouterEmbeddings: CreateIndexRequest = {
+  type: "embeddings",
+  field: "body",
+  embedder: {
+    provider: "trustedrouter",
+    model: "openai/text-embedding-3-small",
+    url: "https://api.trustedrouter.com/v1",
+    dimensions: 1536,
+  },
+};
+void trustedRouterEmbeddings;

@@ -233,7 +233,7 @@ The provider name is `antfly`. The same three shapes appear in table, index, and
 { "provider": "antfly", "model": "BAAI/bge-small-en-v1.5" }
 ```
 
-The API uses one `EmbedderProvider` and one canonical `EmbedderConfig` across inference features. Index creation accepts the purpose-specific `IndexEmbedderConfig` subset (`antfly`, `ollama`, `openai`, `openrouter`, `cohere`, `gemini`, `vertex`, or `bedrock`), so generated clients cannot advertise providers that the indexing runtime cannot execute.
+The API uses one `EmbedderProvider` and one canonical `EmbedderConfig` across inference features. Index creation accepts the purpose-specific `IndexEmbedderConfig` subset (`antfly`, `ollama`, `openai`, `openrouter`, `trustedrouter`, `cohere`, `gemini`, `vertex`, or `bedrock`), so generated clients cannot advertise providers that the indexing runtime cannot execute.
 
 ```json
 { "provider": "antfly", "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0", "field": "body" }

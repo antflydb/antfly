@@ -69,6 +69,7 @@ pub const ProviderTag = enum {
     ollama,
     openai,
     openrouter,
+    trustedrouter,
     bedrock,
     cohere,
     anthropic,
@@ -129,6 +130,7 @@ pub const Endpoint = struct {
 };
 
 const default_timeout_ms: u64 = 5_000;
+const trustedrouter_default_url = "https://api.trustedrouter.com/v1";
 
 /// Query the provider's list-models API and normalize the response.
 /// The caller owns the returned result and frees it with `deinit(alloc)`.
@@ -136,6 +138,7 @@ pub fn defaultDiscoveryURL(alloc: std.mem.Allocator, provider: ProviderTag, regi
     return switch (provider) {
         .openai => provider_defaults.openai_origin,
         .openrouter => "https://openrouter.ai/api/v1",
+        .trustedrouter => trustedrouter_default_url,
         .ollama => provider_defaults.ollama_origin,
         .gemini => provider_defaults.gemini_v1beta_base,
         .vertex => provider_defaults.vertex_v1beta1_base,
@@ -151,6 +154,7 @@ pub fn listModels(alloc: std.mem.Allocator, http: *httpx.Client, ep: Endpoint, t
     return switch (ep.provider) {
         .openai => try listOpenAi(alloc, http, ep, timeout, provider_defaults.openai_origin),
         .openrouter => try listOpenAi(alloc, http, ep, timeout, "https://openrouter.ai/api/v1"),
+        .trustedrouter => try listOpenAi(alloc, http, ep, timeout, trustedrouter_default_url),
         .ollama => try listOllama(alloc, http, ep, timeout),
         .gemini => try listGemini(alloc, http, ep, timeout),
         .vertex => try listVertex(alloc, http, ep, timeout),
@@ -204,7 +208,7 @@ fn listOpenAi(alloc: std.mem.Allocator, http: *httpx.Client, ep: Endpoint, timeo
     defer alloc.free(url);
     const body = try getBodyWithBearerAlloc(alloc, http, url, ep.api_key, ep.headers, timeout_ms);
     defer alloc.free(body);
-    return try parseOpenAiModels(alloc, body);
+    return if (ep.provider == .trustedrouter) try parseTrustedRouterModels(alloc, body) else try parseOpenAiModels(alloc, body);
 }
 
 fn listOllama(alloc: std.mem.Allocator, http: *httpx.Client, ep: Endpoint, timeout_ms: u64) !ListResult {
@@ -479,6 +483,43 @@ pub fn parseOpenAiModels(alloc: std.mem.Allocator, body: []const u8) !ListResult
     return try builder.toOwned();
 }
 
+/// TrustedRouter lists every model it serves and says what each one returns, so
+/// the kind does not depend on the name. Models that return only images, video,
+/// or pages are left out: under "other" they would be offered as generators.
+pub fn parseTrustedRouterModels(alloc: std.mem.Allocator, body: []const u8) !ListResult {
+    const Response = struct {
+        data: []const struct {
+            id: []const u8,
+            name: ?[]const u8 = null,
+            architecture: struct {
+                output_modalities: []const []const u8 = &.{},
+            } = .{},
+        } = &.{},
+    };
+    var parsed = try std.json.parseFromSlice(Response, alloc, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    var builder = ResultBuilder.init(alloc);
+    errdefer builder.deinit();
+    for (parsed.value.data) |entry| {
+        const kind = trustedRouterKind(entry.architecture.output_modalities) orelse continue;
+        try builder.append(entry.id, entry.name, kind, null);
+    }
+    return try builder.toOwned();
+}
+
+fn trustedRouterKind(outputs: []const []const u8) ?ModelKind {
+    const kinds = .{
+        .{ "text", ModelKind.generator },     .{ "embeddings", ModelKind.embedder },
+        .{ "scores", ModelKind.reranker },    .{ "transcription", ModelKind.transcriber },
+        .{ "speech", ModelKind.synthesizer }, .{ "decision", ModelKind.decider },
+    };
+    inline for (kinds) |kind| {
+        for (outputs) |output| if (std.mem.eql(u8, output, kind[0])) return kind[1];
+    }
+    return null;
+}
+
 fn openAiKindHeuristic(id: []const u8) ModelKind {
     if (containsIgnoreCase(id, "embed")) return .embedder;
     if (containsIgnoreCase(id, "whisper") or containsIgnoreCase(id, "transcribe")) return .transcriber;
@@ -729,6 +770,59 @@ test "parse openai models with kind heuristics" {
     try std.testing.expectEqual(ModelKind.other, result.models[0].kind);
     try std.testing.expectEqual(ModelKind.embedder, result.models[1].kind);
     try std.testing.expectEqual(ModelKind.transcriber, result.models[2].kind);
+}
+
+test "TrustedRouter discovery labels models by what they return" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const body =
+        \\{"object":"list","data":[
+        \\  {"id":"deepseek/deepseek-v4-flash","name":"DeepSeek V4 Flash","architecture":{"output_modalities":["text"]}},
+        \\  {"id":"baai/bge-m3","name":"BGE M3","architecture":{"output_modalities":["embeddings"]}},
+        \\  {"id":"acme/painter","name":"Painter","architecture":{"output_modalities":["image"]}},
+        \\  {"id":"acme/chat-painter","name":"Chat Painter","architecture":{"output_modalities":["image","text"]}},
+        \\  {"id":"acme/listener","name":"Listener","architecture":{"output_modalities":["transcription"]}}
+        \\]}
+    ;
+    const Check = struct {
+        fn request(info: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer fixture", info.header("Authorization") orelse return error.MissingFixtureAuthorization);
+            try std.testing.expectEqualStrings("Antfly", info.header("X-Title") orelse return error.MissingFixtureAttribution);
+        }
+    };
+    var server = try httpx.TestServer.start(a, io, &.{.{
+        .method = .GET,
+        .path = "/v1/models",
+        .assert_request = Check.request,
+        .respond = .{ .body = body },
+    }});
+    defer server.deinit();
+    var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+    defer serving.cancel(io) catch {};
+    const url = try server.url("/v1");
+    defer a.free(url);
+    var client = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+    defer client.deinit();
+    var result = try listModels(a, &client, .{
+        .provider = .trustedrouter,
+        .url = url,
+        .api_key = "fixture",
+        .headers = &.{.{ "X-Title", "Antfly" }},
+    }, 2_000);
+    defer result.deinit(a);
+    try serving.await(io);
+    const expected = [_]struct { []const u8, ModelKind }{
+        .{ "deepseek/deepseek-v4-flash", .generator },
+        .{ "baai/bge-m3", .embedder },
+        .{ "acme/chat-painter", .generator },
+        .{ "acme/listener", .transcriber },
+    };
+    try std.testing.expectEqual(expected.len, result.models.len);
+    for (expected, result.models) |want, model| {
+        try std.testing.expectEqualStrings(want[0], model.name);
+        try std.testing.expectEqual(want[1], model.kind);
+    }
+    try std.testing.expectEqualStrings("DeepSeek V4 Flash", result.models[0].display_name.?);
 }
 
 test "parse ollama tags" {

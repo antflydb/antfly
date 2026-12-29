@@ -28918,6 +28918,7 @@ components:
         - ollama
         - openai
         - openrouter
+        - trustedrouter
         - bedrock
         - cohere
         - antfly
@@ -29125,6 +29126,7 @@ components:
             - $ref: '#/components/schemas/OllamaEmbedderConfig'
             - $ref: '#/components/schemas/OpenAIEmbedderConfig'
             - $ref: '#/components/schemas/OpenRouterEmbedderConfig'
+            - $ref: '#/components/schemas/TrustedRouterEmbedderConfig'
             - $ref: '#/components/schemas/BedrockEmbedderConfig'
             - $ref: '#/components/schemas/CohereEmbedderConfig'
             - $ref: '#/components/schemas/AntflyEmbedderConfig'
@@ -29198,6 +29200,7 @@ components:
         - $ref: '#/components/schemas/OllamaEmbedderConfig'
         - $ref: '#/components/schemas/OpenAIEmbedderConfig'
         - $ref: '#/components/schemas/OpenRouterEmbedderConfig'
+        - $ref: '#/components/schemas/TrustedRouterEmbedderConfig'
         - $ref: '#/components/schemas/BedrockEmbedderConfig'
         - $ref: '#/components/schemas/CohereEmbedderConfig'
         - $ref: '#/components/schemas/GoogleEmbedderConfig'
@@ -29210,6 +29213,7 @@ components:
           ollama: '#/components/schemas/OllamaEmbedderConfig'
           openai: '#/components/schemas/OpenAIEmbedderConfig'
           openrouter: '#/components/schemas/OpenRouterEmbedderConfig'
+          trustedrouter: '#/components/schemas/TrustedRouterEmbedderConfig'
           bedrock: '#/components/schemas/BedrockEmbedderConfig'
           cohere: '#/components/schemas/CohereEmbedderConfig'
           gemini: '#/components/schemas/GoogleEmbedderConfig'
@@ -29434,6 +29438,7 @@ components:
         - ollama
         - openai
         - openrouter
+        - trustedrouter
         - bedrock
         - cohere
         - anthropic
@@ -44911,6 +44916,58 @@ components:
       required:
         - provider
         - model
+    TrustedRouterGeneratorConfig:
+      type: object
+      description: >
+        Configuration for the TrustedRouter generative AI provider.
+      properties:
+        provider:
+          type: string
+          enum:
+            - trustedrouter
+        model:
+          type: string
+          description: The TrustedRouter model identifier to use.
+          example: deepseek/deepseek-v4-flash
+        url:
+          type: string
+          format: uri
+          description: The URL of the TrustedRouter API endpoint.
+          default: https://api.trustedrouter.com/v1
+        api_key:
+          type: string
+          writeOnly: true
+          description: The TrustedRouter API key.
+        temperature:
+          type: number
+          format: float
+          description: Controls randomness in generation (0.0-2.0).
+          minimum: 0.0
+          maximum: 2.0
+        max_tokens:
+          type: integer
+          description: Maximum number of tokens to generate in the response.
+        top_p:
+          type: number
+          format: float
+          description: Nucleus sampling parameter (0.0-1.0).
+          minimum: 0.0
+          maximum: 1.0
+        frequency_penalty:
+          type: number
+          format: float
+          description: Penalty for token frequency (-2.0 to 2.0).
+          minimum: -2.0
+          maximum: 2.0
+        presence_penalty:
+          type: number
+          format: float
+          description: Penalty for token presence (-2.0 to 2.0).
+          minimum: -2.0
+          maximum: 2.0
+      required:
+        - provider
+        - model
     AppleGeneratorConfig:
       type: object
       description: On-device Apple Foundation Models generation. Requires a macOS Apple provider build,
@@ -45008,6 +45065,7 @@ components:
         - openai
         - chatgpt
         - openrouter
+        - trustedrouter
         - antfly
         - apple
       description: Generator providers implemented by Antfly's generation runtime.
@@ -45026,6 +45084,7 @@ components:
             - $ref: '#/components/schemas/ChatGPTGeneratorConfig'
             - $ref: '#/components/schemas/OpenAIGeneratorConfig'
             - $ref: '#/components/schemas/OpenRouterGeneratorConfig'
+            - $ref: '#/components/schemas/TrustedRouterGeneratorConfig'
             - $ref: '#/components/schemas/AppleGeneratorConfig'
         - properties:
             max_image_input_tokens:
@@ -45573,6 +45632,55 @@ components:
         provider: openrouter
         model: openai/text-embedding-3-small
         api_key: sk-or-...
+    TrustedRouterEmbedderConfig:
+      type: object
+      description: >-
+        Configuration for the TrustedRouter embedding provider.
+
+
+        TrustedRouter provides an OpenAI-compatible API for embedding models from different providers.
+
+        API key via `api_key` field or `TRUSTEDROUTER_API_KEY` environment variable.
+
+
+        Antfly currently supports dense text embeddings through this provider.
+
+
+        **Example Models:** openai/text-embedding-3-small (default), openai/text-embedding-3-large,
+
+        qwen/qwen3-embedding-8b
+
+
+        **Docs:** https://trustedrouter.com/docs?utm_source=antfly
+      properties:
+        provider:
+          type: string
+          enum:
+            - trustedrouter
+        model:
+          type: string
+          description: The TrustedRouter model identifier (e.g., 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b').
+          default: openai/text-embedding-3-small
+          example: openai/text-embedding-3-small
+        url:
+          type: string
+          format: uri
+          description: The TrustedRouter API base URL. Defaults to TRUSTEDROUTER_BASE_URL or https://api.trustedrouter.com/v1.
+        api_key:
+          type: string
+          writeOnly: true
+          description: The TrustedRouter API key. Can also be set via TRUSTEDROUTER_API_KEY environment
+            variable.
+        dimensions:
+          type: integer
+          description: Output dimension for the embedding (if supported by the model).
+      required:
+        - provider
+        - model
+      example:
+        provider: trustedrouter
+        model: openai/text-embedding-3-small
+        api_key: sk-tr-...
     BedrockEmbedderConfig:
       type: object
       description: >-

@@ -494,6 +494,7 @@ export const embedderProviderCapabilities = {
   ollama: { index: true },
   openai: { index: true },
   openrouter: { index: true },
+  trustedrouter: { index: true },
   vertex: { index: false },
 } as const satisfies Record<EmbedderProvider, { index: boolean }>;
 export const embedderProviders = Object.keys(embedderProviderCapabilities) as EmbedderProvider[];
@@ -512,6 +513,7 @@ export const generatorProviderCapabilities = {
   openai: {},
   chatgpt: {},
   openrouter: {},
+  trustedrouter: {},
   vertex: {},
 } as const satisfies Record<GeneratorProvider, object>;
 export const generatorProviders = Object.keys(generatorProviderCapabilities) as GeneratorProvider[];

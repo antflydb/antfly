@@ -43,6 +43,18 @@ describe("chat request generator", () => {
     });
   });
 
+  it("defaults TrustedRouter to its own endpoint and secret", () => {
+    expect(
+      getChatRequestGenerator({ provider: "trustedrouter", model: "deepseek/deepseek-v4-flash" })
+    ).toEqual({
+      provider: "trustedrouter",
+      model: "deepseek/deepseek-v4-flash",
+      url: "https://api.trustedrouter.com/v1",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: Server-side secret reference.
+      api_key: "${secret:trustedrouter.api_key}",
+    });
+  });
+
   it("preserves other providers and an unset generator", () => {
     const configured: GeneratorConfig = { provider: "openai", model: "gpt-4.1" };
     expect(getChatRequestGenerator(configured)).toBe(configured);

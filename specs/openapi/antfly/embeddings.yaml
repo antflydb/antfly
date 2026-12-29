@@ -16,6 +16,7 @@ components:
         - ollama
         - openai
         - openrouter
+        - trustedrouter
         - bedrock
         - cohere
         - antfly
@@ -403,6 +404,48 @@ components:
         model: "openai/text-embedding-3-small"
         api_key: "sk-or-..."
 
+    TrustedRouterEmbedderConfig:
+      type: object
+      description: |-
+        Configuration for the TrustedRouter embedding provider.
+
+        TrustedRouter provides an OpenAI-compatible API for embedding models from different providers.
+        API key via `api_key` field or `TRUSTEDROUTER_API_KEY` environment variable.
+
+        Antfly currently supports dense text embeddings through this provider.
+
+        **Example Models:** openai/text-embedding-3-small (default), openai/text-embedding-3-large,
+        qwen/qwen3-embedding-8b
+
+        **Docs:** https://trustedrouter.com/docs?utm_source=antfly
+      properties:
+        provider:
+          type: string
+          enum: [trustedrouter]
+        model:
+          type: string
+          description: "The TrustedRouter model identifier (e.g., 'openai/text-embedding-3-small', 'qwen/qwen3-embedding-8b')."
+          default: "openai/text-embedding-3-small"
+          example: "openai/text-embedding-3-small"
+        url:
+          type: string
+          format: uri
+          description: "The TrustedRouter API base URL. Defaults to TRUSTEDROUTER_BASE_URL or https://api.trustedrouter.com/v1."
+        api_key:
+          type: string
+          writeOnly: true
+          description: "The TrustedRouter API key. Can also be set via TRUSTEDROUTER_API_KEY environment variable."
+        dimensions:
+          type: integer
+          description: "Output dimension for the embedding (if supported by the model)."
+      required:
+        - provider
+        - model
+      example:
+        provider: "trustedrouter"
+        model: "openai/text-embedding-3-small"
+        api_key: "sk-tr-..."
+
     AntflyEmbedderConfig:
       type: object
       description: |-
@@ -485,6 +528,7 @@ components:
         - $ref: "#/components/schemas/OllamaEmbedderConfig"
         - $ref: "#/components/schemas/OpenAIEmbedderConfig"
         - $ref: "#/components/schemas/OpenRouterEmbedderConfig"
+        - $ref: "#/components/schemas/TrustedRouterEmbedderConfig"
         - $ref: "#/components/schemas/BedrockEmbedderConfig"
         - $ref: "#/components/schemas/CohereEmbedderConfig"
         - $ref: "#/components/schemas/GoogleEmbedderConfig"
@@ -497,6 +541,7 @@ components:
           ollama: "#/components/schemas/OllamaEmbedderConfig"
           openai: "#/components/schemas/OpenAIEmbedderConfig"
           openrouter: "#/components/schemas/OpenRouterEmbedderConfig"
+          trustedrouter: "#/components/schemas/TrustedRouterEmbedderConfig"
           bedrock: "#/components/schemas/BedrockEmbedderConfig"
           cohere: "#/components/schemas/CohereEmbedderConfig"
           gemini: "#/components/schemas/GoogleEmbedderConfig"
@@ -645,6 +690,7 @@ components:
             - $ref: "#/components/schemas/OllamaEmbedderConfig"
             - $ref: "#/components/schemas/OpenAIEmbedderConfig"
             - $ref: "#/components/schemas/OpenRouterEmbedderConfig"
+            - $ref: "#/components/schemas/TrustedRouterEmbedderConfig"
             - $ref: "#/components/schemas/BedrockEmbedderConfig"
             - $ref: "#/components/schemas/CohereEmbedderConfig"
             - $ref: "#/components/schemas/AntflyEmbedderConfig"

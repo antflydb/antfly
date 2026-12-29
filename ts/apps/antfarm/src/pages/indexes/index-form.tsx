@@ -96,6 +96,7 @@ export const indexFormSchema = z
         "vertex",
         "openai",
         "openrouter",
+        "trustedrouter",
         "bedrock",
         "cohere",
         "mock",

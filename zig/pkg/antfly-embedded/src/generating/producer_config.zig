@@ -132,7 +132,7 @@ pub fn forcedToolName(tool_choice: ?std.json.Value) ?[]const u8 {
 
 test "generating backend producer configuration normalizes null tools before selecting output mode" {
     const a = std.testing.allocator;
-    for ([_][]const u8{ "openai", "openrouter", "ollama" }) |provider| {
+    for ([_][]const u8{ "openai", "openrouter", "trustedrouter", "ollama" }) |provider| {
         const raw = try std.fmt.allocPrint(a, "{{\"provider\":\"{s}\",\"model\":\"m\",\"tools\":null}}", .{provider});
         defer a.free(raw);
         var cfg = try parse(a, raw);

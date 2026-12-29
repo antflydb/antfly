@@ -24,6 +24,7 @@ pub const Provider = openapi.EmbedderProvider;
 pub const OpenApiConfig = openapi.EmbedderConfig;
 
 pub const openrouter_default_url = "https://openrouter.ai/api/v1";
+pub const trustedrouter_default_url = "https://api.trustedrouter.com/v1";
 
 const RetrievalCapabilities = struct {
     legacy_input_type: bool = false,
@@ -43,7 +44,7 @@ fn retrievalCapabilities(provider: Provider, model: []const u8, request_format: 
         else
             .{},
         .antfly => .{ .query_instruction = true },
-        .cloudflare, .openai, .openrouter, .ollama => .{},
+        .cloudflare, .openai, .openrouter, .trustedrouter, .ollama => .{},
     };
 }
 
@@ -231,6 +232,7 @@ pub const Config = struct {
         return switch (self.provider) {
             .openai => "https://api.openai.com",
             .openrouter => openrouter_default_url,
+            .trustedrouter => trustedrouter_default_url,
             .ollama => "http://127.0.0.1:11434",
             .antfly => "http://127.0.0.1:8082",
             else => "",
@@ -526,6 +528,7 @@ test "embedder config rejects retrieval controls a provider would ignore" {
         .{ .raw = "{\"provider\":\"antfly\",\"model\":\"Qwen/Qwen3-Embedding-0.6B-GGUF\",\"retrieval\":{\"query_instruction\":\"retrieve passages\"}}", .supported = true },
         .{ .raw = "{\"provider\":\"openai\",\"model\":\"text-embedding-3-small\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = false },
         .{ .raw = "{\"provider\":\"openrouter\",\"model\":\"openai/text-embedding-3-small\",\"input_type\":\"search_query\"}", .supported = false },
+        .{ .raw = "{\"provider\":\"trustedrouter\",\"model\":\"openai/text-embedding-3-small\",\"input_type\":\"search_query\"}", .supported = false },
         .{ .raw = "{\"provider\":\"ollama\",\"model\":\"nomic-embed-text\",\"retrieval\":{\"query_instruction\":\"retrieve passages\"}}", .supported = false },
         .{ .raw = "{\"provider\":\"gemini\",\"model\":\"gemini-embedding-001\",\"input_type\":\"RETRIEVAL_QUERY\"}", .supported = false },
         .{ .raw = "{\"provider\":\"vertex\",\"model\":\"gemini-embedding-001\",\"retrieval\":{\"query_instruction\":\"retrieve passages\"}}", .supported = false },

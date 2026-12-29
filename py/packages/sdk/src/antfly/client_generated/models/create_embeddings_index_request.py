@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from ..models.ollama_embedder_config import OllamaEmbedderConfig
     from ..models.open_ai_embedder_config import OpenAIEmbedderConfig
     from ..models.open_router_embedder_config import OpenRouterEmbedderConfig
+    from ..models.trusted_router_embedder_config import TrustedRouterEmbedderConfig
     from ..models.vertex_embedder_config import VertexEmbedderConfig
 
 
@@ -98,8 +99,9 @@ class CreateEmbeddingsIndexRequest:
             near_cutoff scores with 1-bit codes and rescores only candidates that could still
             enter the result candidates; all rescores every scanned vector.
         embedder (AntflyEmbedderConfig | BedrockEmbedderConfig | CloudflareEmbedderConfig | CohereEmbedderConfig |
-            GoogleEmbedderConfig | OllamaEmbedderConfig | OpenAIEmbedderConfig | OpenRouterEmbedderConfig | Unset |
-            VertexEmbedderConfig): Embedding provider configuration accepted when Antfly creates and
+            GoogleEmbedderConfig | OllamaEmbedderConfig | OpenAIEmbedderConfig | OpenRouterEmbedderConfig |
+            TrustedRouterEmbedderConfig | Unset | VertexEmbedderConfig): Embedding provider configuration accepted when
+            Antfly creates and
             maintains an embeddings index. This purpose-specific subset reuses the
             canonical provider configurations; it does not define a second provider
             namespace.
@@ -142,6 +144,7 @@ class CreateEmbeddingsIndexRequest:
         | OllamaEmbedderConfig
         | OpenAIEmbedderConfig
         | OpenRouterEmbedderConfig
+        | TrustedRouterEmbedderConfig
         | Unset
         | VertexEmbedderConfig
     ) = UNSET
@@ -160,6 +163,7 @@ class CreateEmbeddingsIndexRequest:
         from ..models.ollama_embedder_config import OllamaEmbedderConfig
         from ..models.open_ai_embedder_config import OpenAIEmbedderConfig
         from ..models.open_router_embedder_config import OpenRouterEmbedderConfig
+        from ..models.trusted_router_embedder_config import TrustedRouterEmbedderConfig
         from ..models.vertex_embedder_config import VertexEmbedderConfig
 
         type_ = self.type_.value
@@ -238,6 +242,8 @@ class CreateEmbeddingsIndexRequest:
         elif isinstance(self.embedder, OpenAIEmbedderConfig):
             embedder = self.embedder.to_dict()
         elif isinstance(self.embedder, OpenRouterEmbedderConfig):
+            embedder = self.embedder.to_dict()
+        elif isinstance(self.embedder, TrustedRouterEmbedderConfig):
             embedder = self.embedder.to_dict()
         elif isinstance(self.embedder, BedrockEmbedderConfig):
             embedder = self.embedder.to_dict()
@@ -341,6 +347,7 @@ class CreateEmbeddingsIndexRequest:
         from ..models.ollama_embedder_config import OllamaEmbedderConfig
         from ..models.open_ai_embedder_config import OpenAIEmbedderConfig
         from ..models.open_router_embedder_config import OpenRouterEmbedderConfig
+        from ..models.trusted_router_embedder_config import TrustedRouterEmbedderConfig
         from ..models.vertex_embedder_config import VertexEmbedderConfig
 
         d = dict(src_dict)
@@ -446,6 +453,7 @@ class CreateEmbeddingsIndexRequest:
             | OllamaEmbedderConfig
             | OpenAIEmbedderConfig
             | OpenRouterEmbedderConfig
+            | TrustedRouterEmbedderConfig
             | Unset
             | VertexEmbedderConfig
         ):
@@ -486,7 +494,7 @@ class CreateEmbeddingsIndexRequest:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_index_embedder_config_type_4 = BedrockEmbedderConfig.from_dict(data)
+                componentsschemas_index_embedder_config_type_4 = TrustedRouterEmbedderConfig.from_dict(data)
 
                 return componentsschemas_index_embedder_config_type_4
             except (TypeError, ValueError, AttributeError, KeyError):
@@ -494,7 +502,7 @@ class CreateEmbeddingsIndexRequest:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_index_embedder_config_type_5 = CohereEmbedderConfig.from_dict(data)
+                componentsschemas_index_embedder_config_type_5 = BedrockEmbedderConfig.from_dict(data)
 
                 return componentsschemas_index_embedder_config_type_5
             except (TypeError, ValueError, AttributeError, KeyError):
@@ -502,7 +510,7 @@ class CreateEmbeddingsIndexRequest:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_index_embedder_config_type_6 = GoogleEmbedderConfig.from_dict(data)
+                componentsschemas_index_embedder_config_type_6 = CohereEmbedderConfig.from_dict(data)
 
                 return componentsschemas_index_embedder_config_type_6
             except (TypeError, ValueError, AttributeError, KeyError):
@@ -510,16 +518,24 @@ class CreateEmbeddingsIndexRequest:
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_index_embedder_config_type_7 = VertexEmbedderConfig.from_dict(data)
+                componentsschemas_index_embedder_config_type_7 = GoogleEmbedderConfig.from_dict(data)
 
                 return componentsschemas_index_embedder_config_type_7
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_index_embedder_config_type_8 = VertexEmbedderConfig.from_dict(data)
+
+                return componentsschemas_index_embedder_config_type_8
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_index_embedder_config_type_8 = AntflyEmbedderConfig.from_dict(data)
+            componentsschemas_index_embedder_config_type_9 = AntflyEmbedderConfig.from_dict(data)
 
-            return componentsschemas_index_embedder_config_type_8
+            return componentsschemas_index_embedder_config_type_9
 
         embedder = _parse_embedder(d.pop("embedder", UNSET))
 

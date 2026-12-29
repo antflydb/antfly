@@ -411,6 +411,7 @@ pub const Provider = enum {
     openai,
     chatgpt,
     openrouter,
+    trustedrouter,
     cloudflare,
     ollama,
     antfly,
@@ -420,7 +421,7 @@ pub const Provider = enum {
     /// Adapter capability; the selected model must also support function calling.
     pub fn supportsTools(self: Provider) bool {
         return switch (self) {
-            .cloudflare, .antfly, .openai, .chatgpt, .openrouter, .ollama, .gemini, .vertex, .bedrock, .anthropic => true,
+            .cloudflare, .antfly, .openai, .chatgpt, .openrouter, .trustedrouter, .ollama, .gemini, .vertex, .bedrock, .anthropic => true,
             .mock, .apple => false,
         };
     }
@@ -429,7 +430,7 @@ pub const Provider = enum {
     /// complete wire responses, including streaming and opaque tool metadata.
     pub fn usesChatCompletionsProtocol(self: Provider) bool {
         return switch (self) {
-            .cloudflare, .openai, .openrouter, .ollama, .antfly, .gemini, .vertex => true,
+            .cloudflare, .openai, .openrouter, .trustedrouter, .ollama, .antfly, .gemini, .vertex => true,
             .bedrock, .anthropic, .chatgpt, .apple, .mock => false,
         };
     }
@@ -469,6 +470,7 @@ pub fn defaultUrl(provider: Provider) []const u8 {
         .cloudflare => "",
         .openai => openai_default_url,
         .openrouter => openrouter_default_url,
+        .trustedrouter => trustedrouter_default_url,
         .ollama => ollama_default_url,
         .gemini => gemini_default_url,
         .anthropic => anthropic_default_url,
@@ -479,6 +481,7 @@ pub fn defaultUrl(provider: Provider) []const u8 {
 }
 
 pub const openrouter_default_url = "https://openrouter.ai/api/v1";
+pub const trustedrouter_default_url = "https://api.trustedrouter.com/v1";
 
 pub const OllamaConfig = struct {
     model: []const u8,
@@ -808,7 +811,7 @@ pub fn openApiFromConfig(cfg: GeneratorConfig) openapi.GeneratorConfig {
         .provider = providerToOpenApi(cfg.provider),
         .model = if (cfg.model.len > 0) cfg.model else null,
         .url = switch (cfg.provider) {
-            .cloudflare, .openai, .openrouter, .ollama, .gemini, .vertex, .bedrock, .anthropic, .mock => if (cfg.url.len > 0) cfg.url else null,
+            .cloudflare, .openai, .openrouter, .trustedrouter, .ollama, .gemini, .vertex, .bedrock, .anthropic, .mock => if (cfg.url.len > 0) cfg.url else null,
             .antfly, .chatgpt, .apple => null,
         },
         .api_url = switch (cfg.provider) {
@@ -1184,6 +1187,7 @@ fn providerFromOpenApi(provider: ?[]const u8) !Provider {
     if (std.mem.eql(u8, name, "openai")) return .openai;
     if (std.mem.eql(u8, name, "chatgpt")) return .chatgpt;
     if (std.mem.eql(u8, name, "openrouter")) return .openrouter;
+    if (std.mem.eql(u8, name, "trustedrouter")) return .trustedrouter;
     if (std.mem.eql(u8, name, "ollama")) return .ollama;
     if (std.mem.eql(u8, name, "antfly")) return .antfly;
     if (std.mem.eql(u8, name, "apple")) return .apple;
@@ -1614,6 +1618,7 @@ test "generator provider URL defaults survive parsing and round trip" {
     const cases = [_]struct { provider: Provider, url: []const u8 }{
         .{ .provider = .openai, .url = "https://api.openai.com/v1" },
         .{ .provider = .openrouter, .url = "https://openrouter.ai/api/v1" },
+        .{ .provider = .trustedrouter, .url = "https://api.trustedrouter.com/v1" },
         .{ .provider = .ollama, .url = "http://127.0.0.1:11434/v1" },
         .{ .provider = .antfly, .url = "" },
         .{ .provider = .gemini, .url = "https://generativelanguage.googleapis.com/v1beta" },

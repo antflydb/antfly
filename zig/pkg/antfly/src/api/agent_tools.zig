@@ -166,17 +166,19 @@ test "agent conversation honors a lent history ceiling" {
     try std.testing.expectEqual(@as(i64, 20), (Budget{ .max_tool_calls = 99 }).toolCalls());
 }
 
-test "agent tools accept OpenRouter generators" {
+test "agent tools accept OpenRouter and TrustedRouter generators" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
-    const chain = try withTools(arena_impl.allocator(), &.{.{ .generator = .{
-        .provider = .openrouter,
-        .model = "test-model",
-        .url = "https://openrouter.ai/api/v1",
-    } }}, "[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\"}}}]");
-    try std.testing.expectEqual(.openrouter, chain[0].generator.provider);
-    try std.testing.expect(chain[0].generator.tools_json != null);
-    try std.testing.expectEqualStrings("\"auto\"", chain[0].generator.tool_choice_json.?);
+    for ([_]@import("antfly_generating").Provider{ .openrouter, .trustedrouter }) |provider| {
+        const chain = try withTools(arena_impl.allocator(), &.{.{ .generator = .{
+            .provider = provider,
+            .model = "test-model",
+            .url = @import("antfly_generating").defaultUrl(provider),
+        } }}, "[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\"}}}]");
+        try std.testing.expectEqual(provider, chain[0].generator.provider);
+        try std.testing.expect(chain[0].generator.tools_json != null);
+        try std.testing.expectEqualStrings("\"auto\"", chain[0].generator.tool_choice_json.?);
+    }
 }
 
 test "agent conversation rejects duplicate IDs and parallel budget overflow" {

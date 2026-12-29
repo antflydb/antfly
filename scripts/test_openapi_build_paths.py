@@ -368,6 +368,33 @@ class OpenApiBuildPathsTest(unittest.TestCase):
                     "#/components/schemas/OpenRouterEmbedderConfig",
                 )
 
+    def test_trustedrouter_is_accepted_by_generator_and_index_embedder_schemas(self):
+        root = Path(__file__).resolve().parent.parent
+        generating = "specs/openapi/shared/generating.yaml"
+        embeddings = "specs/openapi/antfly/embeddings.yaml"
+        for path, union, model in (
+            (generating, "GeneratorConfig", "deepseek/deepseek-v4-flash"),
+            ("openapi.yaml", "GeneratorConfig", "deepseek/deepseek-v4-flash"),
+            (embeddings, "IndexEmbedderConfig", "openai/text-embedding-3-small"),
+            ("openapi.yaml", "IndexEmbedderConfig", "openai/text-embedding-3-small"),
+        ):
+            with self.subTest(path=path, union=union):
+                schemas = load_yaml(root / path)["components"]["schemas"]
+                validator = Draft4Validator(
+                    {
+                        "$ref": f"#/components/schemas/{union}",
+                        "components": {"schemas": schemas},
+                    }
+                )
+                config = {
+                    "provider": "trustedrouter",
+                    "model": model,
+                    "api_key": "${secret:trustedrouter.api_key}",
+                }
+                self.assertTrue(validator.is_valid(config))
+                del config["model"]
+                self.assertFalse(validator.is_valid(config))
+
     def test_relative_build_outputs_and_comparison(self):
         scripts = Path(__file__).resolve().parent
         for script, mode in (

@@ -60,6 +60,7 @@ environment variables; see [Secrets management](/docs/secrets).
 | [Pioneer](/docs/guides/providers/pioneer) (`pioneer`) |  |  |  |  |  |  |  | ✓ |  |  |
 | [Serper](/docs/guides/providers/web-search) (`serper`) |  |  |  |  |  |  |  |  |  | ✓ |
 | [Tavily](/docs/guides/providers/web-search) (`tavily`) |  |  |  |  |  |  |  |  |  | ✓ |
+| [TrustedRouter](/docs/guides/providers/trustedrouter) (`trustedrouter`) | ✓ |  |  |  |  |  | ✓ |  |  |  |
 | [You.com](/docs/guides/providers/web-search) (`you`) |  |  |  |  |  |  |  |  |  | ✓ |
 
 {/* provider-matrix:end */}
@@ -122,7 +123,7 @@ for chains, sessions, and tools, and [Provider rate limits](/docs/guides/provide
 for quotas.
 
 Server-side agents can call function tools through the Antfly, OpenAI,
-OpenRouter, Ollama, Gemini, Vertex AI, Anthropic, and Bedrock generators. Choose
+OpenRouter, TrustedRouter, Ollama, Gemini, Vertex AI, Anthropic, and Bedrock generators. Choose
 a model that supports function calling; the adapter does not make a model
 tool-capable. An embedded Antfly runtime must expose its JSON generation callback
 to use tools, because text-only callbacks cannot carry tool calls and results.

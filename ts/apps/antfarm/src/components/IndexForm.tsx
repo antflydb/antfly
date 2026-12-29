@@ -32,6 +32,7 @@ const staticModelSuggestions: Record<IndexEmbedderProvider, string[]> = {
   ollama: ["all-minilm", "nomic-embed-text", "embeddinggemma"],
   openai: ["text-embedding-3-small", "text-embedding-3-large"],
   openrouter: ["openai/text-embedding-3-small", "openai/text-embedding-3-large"],
+  trustedrouter: ["openai/text-embedding-3-small", "openai/text-embedding-3-large"],
   gemini: ["gemini-embedding-001"],
   vertex: ["gemini-embedding-001", "text-embedding-005"],
   cohere: ["embed-v4.0", "embed-english-v3.0", "embed-multilingual-v3.0"],
@@ -546,7 +547,7 @@ const IndexForm: React.FC<IndexFormProps> = ({
                       )}
                     />
                   )}
-                  {provider === "openrouter" && (
+                  {(provider === "openrouter" || provider === "trustedrouter") && (
                     <FormField
                       control={control}
                       name={`${prefix}embedder.api_key`}

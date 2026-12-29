@@ -156,6 +156,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   ollama: "Ollama",
   openai: "OpenAI",
   openrouter: "OpenRouter",
+  trustedrouter: "TrustedRouter",
   gemini: "Gemini",
   vertex: "Vertex AI",
   cohere: "Cohere",

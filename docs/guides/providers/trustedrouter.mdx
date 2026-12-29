@@ -1,0 +1,59 @@
+---
+title: TrustedRouter
+description: Route embeddings and generation through TrustedRouter
+order: 10
+---
+
+The `trustedrouter` provider calls [TrustedRouter](https://trustedrouter.com/?utm_source=antfly)'s
+OpenAI-compatible API, which routes to many hosted models under one key. The
+gateways run in attested confidential-computing hardware that you can
+[verify](https://trustedrouter.com/trust?utm_source=antfly).
+
+## What It Provides
+
+| Component | Inputs | Notes |
+|---|---|---|
+| Embedder | Text | For example `openai/text-embedding-3-small` |
+| Generator | Text, images | Images need a vision model; streaming and function tools where the model supports them |
+
+Model names carry a vendor prefix, as in the
+[public model list](https://api.trustedrouter.com/v1/models). Model discovery on
+a connection labels each model by what it returns, such as text or embeddings,
+and leaves out models that return only images or video.
+
+## Credentials
+
+`api_key`, defaulting to `TRUSTEDROUTER_API_KEY`. The endpoint defaults to
+`https://api.trustedrouter.com/v1`.
+
+## Example
+
+```json
+{
+  "generators": {
+    "router": {
+      "provider": "trustedrouter",
+      "model": "deepseek/deepseek-v4-flash",
+      "api_key": "${secret:trustedrouter.api_key}"
+    }
+  }
+}
+```
+
+As a connection, with an app name for TrustedRouter's usage reports:
+
+```json
+{
+  "connections": {
+    "trustedrouter": {
+      "kind": "inference",
+      "capabilities": ["models.generate", "models.embed"],
+      "inference": {
+        "provider": "trustedrouter",
+        "api_key": "${secret:trustedrouter.api_key}",
+        "headers": {"X-Title": "Antfly"}
+      }
+    }
+  }
+}
+```

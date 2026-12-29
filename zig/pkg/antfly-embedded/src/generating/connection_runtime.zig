@@ -58,7 +58,7 @@ pub fn resolveGenerator(
     const connection = try inference_config.resolveInferenceConnection(connections, reference.connection, task.capability());
     switch (generator.provider) {
         .openai, .anthropic, .cloudflare, .gemini, .vertex, .bedrock => {},
-        .openrouter, .ollama => if (task != .generate) return error.UnsupportedInferenceFeature,
+        .openrouter, .trustedrouter, .ollama => if (task != .generate) return error.UnsupportedInferenceFeature,
         .antfly => {
             if (task != .generate) return error.UnsupportedInferenceFeature;
             if (connection.url == null) return error.ConnectionURLMissing;
@@ -74,7 +74,7 @@ pub fn resolveGenerator(
     // credential. A private or alternate origin needs an explicit
     // credential reference from the operator's connection.
     switch (generator.provider) {
-        .openai, .anthropic, .openrouter, .gemini, .cloudflare => if (connection.api_key == null) {
+        .openai, .anthropic, .openrouter, .trustedrouter, .gemini, .cloudflare => if (connection.api_key == null) {
             if (connection.url) |url| {
                 const standard = generating.defaultUrl(generator.provider);
                 if (!std.mem.eql(u8, std.mem.trimEnd(u8, url, "/"), standard)) return error.MissingGeneratorCredentials;

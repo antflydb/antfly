@@ -29,6 +29,7 @@ export const GENERATOR_PROVIDER_DEFAULTS: Partial<Record<GeneratorProvider, stri
   gemini: "gemini-2.5-flash",
   openai: "gpt-4.1",
   openrouter: "openai/gpt-4o-mini",
+  trustedrouter: "deepseek/deepseek-v4-flash",
   vertex: "gemini-2.5-flash",
 };
 
@@ -43,6 +44,7 @@ export const GENERATOR_PROVIDER_LABELS: Partial<Record<GeneratorProvider, string
   openai: "OpenAI",
   chatgpt: "ChatGPT plan",
   openrouter: "OpenRouter",
+  trustedrouter: "TrustedRouter",
   vertex: "Google Cloud Vertex AI",
 };
 
@@ -63,6 +65,7 @@ export const QUERY_BUILDER_PROVIDERS: GeneratorProvider[] = [
   "vertex",
   "openai",
   "openrouter",
+  "trustedrouter",
   "ollama",
   "antfly",
 ];

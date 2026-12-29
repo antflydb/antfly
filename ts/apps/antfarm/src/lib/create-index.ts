@@ -46,6 +46,7 @@ export function indexEmbedderConfigFromForm({
       return { provider, model, url };
     case "openai":
     case "openrouter":
+    case "trustedrouter":
       return { provider, model, api_key, url };
     case "bedrock":
       return { provider, model, region };

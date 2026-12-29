@@ -1224,7 +1224,7 @@ The API never returns a value, so no page shows one.
 - **Filter:** by key, shown when the list is long enough to need it.
 - **Empty:** "No secrets yet. A secret holds an API key or credential that models and
   connections use."
-- **Add secret:** 1. Provider: OpenAI, Anthropic, Gemini, Cohere, OpenRouter, or a custom
+- **Add secret:** 1. Provider: OpenAI, Anthropic, Gemini, Cohere, OpenRouter, TrustedRouter, or a custom
   key, which adds a Key field. A known key in `?provider=` is chosen when the page opens. 2. Value, hidden until "Show value" is checked. A warning
   when the page is served over HTTP from another machine. A key this server already
   stores is not replaced here: the page says to use the secret's settings. Cancel returns

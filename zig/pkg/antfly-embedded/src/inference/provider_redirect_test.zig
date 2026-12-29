@@ -52,6 +52,7 @@ const Operation = enum {
     google_token,
     models_openai,
     models_openrouter,
+    models_trustedrouter,
     models_gemini,
     models_anthropic,
     models_cohere,
@@ -86,7 +87,7 @@ const Operation = enum {
             .antfly_rerank => "/rerank",
             .bedrock_embed => "/model/amazon.titan-embed-text-v2%3A0/invoke",
             .bedrock_chat => "/model/amazon.titan-embed-text-v2%3A0/converse",
-            .models_openai, .models_openrouter, .models_anthropic, .models_cohere => "/v1/models",
+            .models_openai, .models_openrouter, .models_trustedrouter, .models_anthropic, .models_cohere => "/v1/models",
             .models_gemini => "/models",
             .models_antfly, .capabilities, .capabilities_cached => "/ai/v1/models",
         };
@@ -219,6 +220,7 @@ const Operation = enum {
                 const tag: list_models.ProviderTag = switch (self) {
                     .models_openai => .openai,
                     .models_openrouter => .openrouter,
+                    .models_trustedrouter => .trustedrouter,
                     .models_gemini => .gemini,
                     .models_anthropic => .anthropic,
                     .models_cohere => .cohere,

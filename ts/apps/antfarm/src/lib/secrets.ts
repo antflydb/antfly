@@ -81,6 +81,7 @@ export const SECRET_PROVIDERS = [
   { key: "gemini.api_key", label: "Gemini" },
   { key: "cohere.api_key", label: "Cohere" },
   { key: "openrouter.api_key", label: "OpenRouter" },
+  { key: "trustedrouter.api_key", label: "TrustedRouter" },
 ] as const;
 
 /** Add secret with a provider's key chosen, or with nothing chosen. */

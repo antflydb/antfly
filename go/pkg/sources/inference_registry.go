@@ -104,7 +104,7 @@ func ChangeInference(v management.InferenceSettings, c management.InferenceChang
 				if c.ApiKeyRef != "" {
 					return bad()
 				}
-			case "openai", "anthropic", "openrouter", "gemini":
+			case "openai", "anthropic", "openrouter", "trustedrouter", "gemini":
 				if strings.HasSuffix(c.Action, "_decider") || c.ApiKeyRef != c.Provider+".api_key" {
 					return bad()
 				}
@@ -128,7 +128,7 @@ func ChangeInference(v management.InferenceSettings, c management.InferenceChang
 
 func ValidInferenceSecret(c management.InferenceChange) bool {
 	switch c.Name {
-	case "openai.api_key", "anthropic.api_key", "openrouter.api_key", "gemini.api_key":
+	case "openai.api_key", "anthropic.api_key", "openrouter.api_key", "trustedrouter.api_key", "gemini.api_key":
 	default:
 		return false
 	}

@@ -2923,6 +2923,10 @@ from .transform_op_type import TransformOpType
 from .traversal_result import TraversalResult
 from .traversal_result_document import TraversalResultDocument
 from .traversal_rules import TraversalRules
+from .trusted_router_embedder_config import TrustedRouterEmbedderConfig
+from .trusted_router_embedder_config_provider import TrustedRouterEmbedderConfigProvider
+from .trusted_router_generator_config import TrustedRouterGeneratorConfig
+from .trusted_router_generator_config_provider import TrustedRouterGeneratorConfigProvider
 from .ttl_config import TtlConfig
 from .unsupported_hierarchy_grouping_error import UnsupportedHierarchyGroupingError
 from .unsupported_hierarchy_grouping_error_action import UnsupportedHierarchyGroupingErrorAction
@@ -5639,6 +5643,10 @@ __all__ = (
     "TraversalResult",
     "TraversalResultDocument",
     "TraversalRules",
+    "TrustedRouterEmbedderConfig",
+    "TrustedRouterEmbedderConfigProvider",
+    "TrustedRouterGeneratorConfig",
+    "TrustedRouterGeneratorConfigProvider",
     "TtlConfig",
     "UnsupportedHierarchyGroupingError",
     "UnsupportedHierarchyGroupingErrorAction",
