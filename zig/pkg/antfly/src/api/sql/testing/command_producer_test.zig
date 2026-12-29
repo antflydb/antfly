@@ -61,6 +61,7 @@ const Native = struct {
     failure: ?enum { admit, prepare, commit, handoff, ack, cancel } = null,
     fail_before: bool = false,
     block_ack: bool = false,
+    expire_recovery_read: bool = false,
     block_cancel: bool = false,
     cancel_on_block: ?*std.atomic.Value(bool) = null,
     original_admissions: usize = 0,
@@ -689,6 +690,10 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
         fn catalog(raw: *anyopaque, alloc: A, context: local.api_operation.RequestContext, input: Call) anyerror![]u8 {
             const native: *Native = @ptrCast(@alignCast(raw));
             if (input == .sql_prepared_read) {
+                if (native.expire_recovery_read) {
+                    native.expire_recovery_read = false;
+                    return error.DeadlineExceeded;
+                }
                 return native.metadata.sqlPreparedRead(alloc, group, input.sql_prepared_read, context);
             }
             if (input == .sql_lock_read and native.route_legacy_scope_reads) {
@@ -741,7 +746,7 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
             var txn_id: [16]u8 = undefined;
             var operation_id: ?[16]u8 = null;
             for (0..3) |phase_index| {
-                var stage: enum { open, commit, observe, reenroll, acknowledge, advance, recover, verify } = .open;
+                var stage: enum { open, commit, observe, reenroll, acknowledge, advance, recover, verify, delayed } = .open;
                 errdefer std.debug.print("scoped COMMIT replicated={} fault={any} before={} boot={} stage={s}\n", .{ replicated, fault, before, phase_index, @tagName(stage) });
                 var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
                 defer metadata.deinit();
@@ -881,25 +886,67 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                         const record = cut.records[0];
                         _ = try owner.authority().advance(&owner, region.allocator(), record, .{ .abort = try @import("../../distributed_txn.zig").commitVersion(record.identity.begin_timestamp) });
                     }
+                    // Mirror a bounded maintenance pass. An expired authority
+                    // read cannot decide an outcome. Reclaim the exact seal
+                    // with fresh terminal flags on the next pass, including
+                    // after a native ACK that outlived its local receipt.
+                    const interrupt = phase_index == 1 and fault == .ack and before;
+                    var interrupted = false;
                     for (0..8) |_| {
                         var cursor: ?[16]u8 = null;
                         stage = .advance;
                         coordinator.advanceWork(&server, &cursor) catch |err| switch (err) {
                             error.MetadataMutationOutcomeUnknown => {},
+                            error.DeadlineExceeded => continue,
                             else => return err,
                         };
                         stage = .recover;
-                        coordinator.recoverSession(&server, txn_id, bytes.external_preparation.?, bytes.external_preparation_prepared, bytes.terminal_abort, bytes.terminal_commit != null) catch |err| switch (err) {
-                            error.MetadataMutationOutcomeUnknown => {},
+                        const execution = server.txn_sessions.tryAcquireCommitExecution(txn_id) orelse return error.ConcurrentRecovery;
+                        defer execution.release();
+                        var claimed = (try server.txn_sessions.claimPendingRecovery(a, txn_id, server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs())) orelse break;
+                        defer claimed.deinit(a);
+                        try std.testing.expect(claimed == .external_preparation);
+                        const item = claimed.external_preparation;
+                        try std.testing.expectEqualDeep(txn_id, item.txn_id);
+                        try std.testing.expectEqualSlices(u8, bytes.external_preparation.?, item.seal);
+                        if (interrupt and !interrupted) {
+                            native.expire_recovery_read = true;
+                            try std.testing.expectError(error.DeadlineExceeded, coordinator.recoverSession(&server, item.txn_id, item.seal, item.prepared, item.aborted, item.committed));
+                            try std.testing.expect(!native.expire_recovery_read);
+                            var pending = (try durable.load(txn_id)).?;
+                            defer pending.deinit(a);
+                            try std.testing.expect(!pending.external_receipt_acknowledged);
+                            try std.testing.expectEqualSlices(u8, item.seal, pending.external_preparation.?);
+                            interrupted = true;
+                            continue;
+                        }
+                        coordinator.recoverSession(&server, item.txn_id, item.seal, item.prepared, item.aborted, item.committed) catch |err| switch (err) {
+                            error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded => {},
                             else => return err,
                         };
                     }
                     stage = .verify;
+                    try std.testing.expectEqual(interrupt, interrupted);
                     var terminal = (try durable.load(txn_id)).?;
                     defer terminal.deinit(a);
                     try std.testing.expect(terminal.terminal_abort or terminal.terminal_commit != null);
                     try std.testing.expect(terminal.external_receipt_acknowledged);
                     try std.testing.expect(terminal.execution_plan == null);
+                    // A second worker may still deliver a claim captured
+                    // before settlement. Exercise that delay separately from
+                    // the normal, freshly claimed maintenance passes.
+                    stage = .delayed;
+                    coordinator.recoverSession(&server, txn_id, bytes.external_preparation.?, bytes.external_preparation_prepared, bytes.terminal_abort, bytes.terminal_commit != null) catch |err| switch (err) {
+                        error.MetadataMutationOutcomeUnknown => {},
+                        else => return err,
+                    };
+                    var replayed = (try durable.load(txn_id)).?;
+                    defer replayed.deinit(a);
+                    try std.testing.expect(replayed.external_receipt_acknowledged);
+                    try std.testing.expect(replayed.execution_plan == null);
+                    try std.testing.expectEqual(terminal.terminal_abort, replayed.terminal_abort);
+                    try std.testing.expectEqualDeep(terminal.terminal_commit, replayed.terminal_commit);
+                    try std.testing.expectEqualSlices(u8, bytes.external_preparation.?, replayed.external_preparation.?);
                     cut = try owner.snapshot(region.allocator(), .{ .operation = operation_id.? });
                     try std.testing.expectEqual(@as(usize, 0), cut.records.len);
                     try std.testing.expectEqual(@as(usize, 0), cut.receipts.len);

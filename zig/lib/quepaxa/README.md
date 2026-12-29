@@ -1620,6 +1620,18 @@ retirement preserves a sibling table, then drops the database with
 receipts after cold metadata and data restarts.
 [Distributed SQL scope test](../../e2e/antfly/test_system_catalog.py)
 
+The [SQL command journal](../../pkg/antfly/src/api/sql/session/command_producer.zig)
+separates control acknowledgments from permission to execute SQL. A fresh
+read of the exact command record and its work marker can confirm a lost
+registration, BEGIN, readiness or FINISH reply. Only a successful TAKE
+grants permission to run the statement. A dispatcher that loses that
+reply before handing off the statement can surrender its own permit.
+Its private nonce prevents it from surrendering another dispatcher's
+permit. Cleanup shares one five-second budget across all probes and
+guarded writes. An unresolved outcome never authorizes SQL replay.
+The [fault tests](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
+drop control replies and interrupt receipt recovery across cold starts.
+
 SQL relation boot claims and lifetime reads use the shared catalog handlers.
 The first authorized operation activates the required catalog decoder.
 Boot claims bind the enrolled physical root and current reporter incarnation.
