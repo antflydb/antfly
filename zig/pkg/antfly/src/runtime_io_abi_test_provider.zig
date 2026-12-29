@@ -15,6 +15,22 @@
 
 const std = @import("std");
 const bridge = @import("antfly_runtime_abi").io_abi;
+
+export fn runtime_io_abi_test_connect_borrow(output: *bridge.Borrow, custom: bool) callconv(.c) void {
+    const Override = struct {
+        const table = blk: {
+            var copy = std.Io.Threaded.global_single_threaded.io().vtable.*;
+            copy.netConnectIp = connect;
+            break :blk copy;
+        };
+        fn connect(_: ?*anyopaque, _: *const std.Io.net.IpAddress, _: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+            return error.NetworkDown;
+        }
+    };
+    var io = std.Io.Threaded.global_single_threaded.io();
+    if (custom) io.vtable = &Override.table;
+    output.* = bridge.Borrow.init(&io);
+}
 var inject = false;
 const vtable: std.Io.VTable = blk: {
     var table = std.Options.debug_io.vtable.*;
