@@ -46989,6 +46989,115 @@ test "CUDA sampled Q6_K full logits pack fresh input into declared workspace" {
     }
 }
 
+test "CUDA fused 2560-wide Q6_K q8_1 head argmax picks the unfused logits' token, ties and suppression included" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.tuned_route_gates.q6_k_lm_head_q8_1 = true;
+    const width = 2560;
+    const columns = 262144;
+    const blocks = width / 256;
+    const block_bytes = 210;
+    const data = try a.alloc(u8, columns * blocks * block_bytes);
+    defer a.free(data);
+    var prng = std.Random.DefaultPrng.init(0x5eed_2560);
+    const random = prng.random();
+    random.bytes(data);
+    // Finite superblock scales: halves in [2^-10, 2^-8).
+    for (0..columns * blocks) |i| {
+        const block = data[i * block_bytes ..][0..block_bytes];
+        std.mem.writeInt(u16, block[208..210], 0x1400 + random.uintLessThan(u16, 0x0800), .little);
+    }
+    // A dominant row duplicated at a lower and a higher column (an exact tie
+    // that the lowest index must win), and a copy one code away (a near tie).
+    const winner = 70001;
+    const twin_low = 5;
+    const twin_high = 200003;
+    const near = 13;
+    const row_bytes = blocks * block_bytes;
+    for (0..blocks) |b| {
+        const block = data[winner * row_bytes + b * block_bytes ..][0..block_bytes];
+        @memset(block[192..208], 127);
+        std.mem.writeInt(u16, block[208..210], 0x2c00, .little);
+    }
+    @memcpy(data[twin_low * row_bytes ..][0..row_bytes], data[winner * row_bytes ..][0..row_bytes]);
+    @memcpy(data[twin_high * row_bytes ..][0..row_bytes], data[winner * row_bytes ..][0..row_bytes]);
+    @memcpy(data[near * row_bytes ..][0..row_bytes], data[winner * row_bytes ..][0..row_bytes]);
+    data[near * row_bytes + 3] ^= 1;
+
+    var weights = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, data.len);
+    defer weights.free(&compute.ctx);
+    try weights.copyFromHost(&compute.ctx, data);
+    var weight_shape = [_]i64{ columns, width };
+    var weight = CudaTensor{ .dtype = .u8, .shape = &weight_shape, .elem_count = columns * width, .buffer = weights, .quant_type = .{ .known = .Q6_K } };
+    var logits_buffer = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, columns * @sizeOf(f32));
+    defer logits_buffer.free(&compute.ctx);
+    var logits_shape = [_]i64{ 1, columns };
+    var logits_tensor = CudaTensor{ .dtype = .f32, .shape = &logits_shape, .elem_count = columns, .buffer = logits_buffer };
+    const logits = try a.alloc(f32, columns);
+    defer a.free(logits);
+    const cb = compute.computeBackend();
+    var hidden: [width]f32 = undefined;
+    var ties: usize = 0;
+    for (0..24) |seed| {
+        var input_prng = std.Random.DefaultPrng.init(seed);
+        for (&hidden) |*value| value.* = input_prng.random().floatNorm(f32);
+        // Every other seed leans on the dominant row so the exact tie decides.
+        if (seed % 2 == 1) for (&hidden) |*value| {
+            value.* = @abs(value.*);
+        };
+        const input = try cb.fromFloat32Shape(&hidden, &.{ 1, width });
+        defer cb.free(input);
+        for ([_][]const i32{ &.{}, &.{twin_low}, &.{ twin_low, winner, near } }) |suppress| {
+            try linearNoBiasInto(&compute, logits_buffer, tensorFromCt(input), &weight, 1, width, columns, false);
+            try copyToHostTrackedAndSync(&compute, logits_buffer, std.mem.sliceAsBytes(logits));
+            var want: u32 = std.math.maxInt(u32);
+            for (logits, 0..) |value, col| {
+                if (std.mem.indexOfScalar(i32, suppress, @intCast(col)) != null) continue;
+                if (want == std.math.maxInt(u32) or value > logits[want]) want = @intCast(col);
+            }
+            if (want == twin_low or want == winner) ties += 1;
+            const unfused = (try argmaxRowsSuppress(&compute, @ptrCast(&logits_tensor), 0, 1, columns, suppress, a)) orelse return error.ExpectedArgmax;
+            defer a.free(unfused);
+            const fused = (try linearNoBiasArgmaxRowsSuppress(&compute, input, @ptrCast(&weight), 1, width, columns, suppress, a)) orelse return error.ExpectedFusedArgmax;
+            defer a.free(fused);
+            try std.testing.expectEqual(want, unfused[0]);
+            try std.testing.expectEqual(want, fused[0]);
+        }
+    }
+    try std.testing.expect(ties != 0);
+}
+
+test "CUDA 2560-wide RMS q8_1 mirror equals quantizing its F32 output" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!compute.kernels.hasRmsQ8Mirror(.norm, 2560)) return error.SkipZigTest;
+    const width = 2560;
+    const q8_bytes = width / 32 * 36;
+    var prng = std.Random.DefaultPrng.init(0x2560);
+    var host: [width]f32 = undefined;
+    var buffers: [5]buffer_mod.DeviceBuffer = undefined;
+    for (&buffers, [_]usize{ width * 4, width * 4, width * 4, q8_bytes, q8_bytes }) |*buffer, len| buffer.* = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, len);
+    defer for (&buffers) |*buffer| buffer.free(&compute.ctx);
+    const input, const weight, const output, const mirror, const requantized = buffers;
+    for (0..16) |_| {
+        for (&host) |*value| value.* = prng.random().floatNorm(f32) * 4;
+        try input.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&host));
+        for (&host) |*value| value.* = 1 + prng.random().floatNorm(f32) / 8;
+        try weight.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&host));
+        try compute.kernels.launchRmsQ8Mirror(&compute.ctx, .norm, width, output, mirror, input, weight, .{}, .{}, 1e-6);
+        try compute.kernels.launchQuantizeF32Q8_1Rows(&compute.ctx, requantized, output, 1, width);
+        var got: [q8_bytes]u8 = undefined;
+        var want: [q8_bytes]u8 = undefined;
+        try copyToHostTrackedAndSync(&compute, mirror, &got);
+        try copyToHostTrackedAndSync(&compute, requantized, &want);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    }
+}
+
 test "CUDA projection argmax shares scratch across scalar and batched tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
