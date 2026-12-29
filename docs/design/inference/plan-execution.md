@@ -16786,6 +16786,95 @@ GB10, 2,048-row chunk, uniform routes:
 At 1,055 rows neither is faster. Both kernels re-read each expert's weights
 for every 64-route group. Groups of 128 routes are being measured.
 
+### Inkling 2 CUDA vision attention (BF16, width 64)
+
+The tower's attention (`tilesBf16(64)`, 16 heads, scale 0.125) took
+249 ms a layer at a 4096x4096 image (42,437 rows): about 5.7 s of the
+6.4 s encode over 23 layers. vLLM's whole time to first token is 6.6 s.
+
+`warp_rows` gains two options. `row_tiles` gives each warp several 16-row
+MMA tiles, so every ldmatrix fragment feeds all of them. `prefetch` loads
+the next key tile into registers while the current one is multiplied and
+writes it to a second shared buffer, which leaves one barrier per tile.
+Each row's operations are unchanged: the 64-key tiles, the online-softmax
+expressions and the F16 operand and probability rounding all stay. A
+128-key tile would change the softmax grouping, so it is not used.
+
+GB10, one layer, 42,437 rows, every variant bit-identical to the current
+tile (hand-written mirror of each schedule; the rendered kernels are being
+timed):
+
+| schedule | ms | TFLOP/s |
+|---|---|---|
+| current (64 rows, 4 warps) | 249.1 | 29.6 |
+| ldmatrix, four-wide staging | 204.2 | 36.1 |
+| 1 row tile x 4 warps, ldmatrix | 144.8 | 51.0 |
+| + prefetch | 136.1 | 54.2 |
+| 1 row tile x 8 warps, prefetch | 120.8 | 61.1 |
+| 2 row tiles x 8 warps, prefetch | 113.6 | 64.9 |
+
+The rendered lib/tile kernels, bit-identical to the current tile at every
+size (median ms; 8,113 rows also with key padding):
+
+| rows | current | rendered 2 x 8, prefetch |
+|---|---|---|
+| 197 | 0.023 | 0.019 |
+| 8,113 | 9.75 | 5.77 |
+| 8,113, padded | 12.67 | 6.84 |
+| 42,437 | 246.4 | 143.6 |
+
+`tilesBf16(64)` now uses that schedule: the tower's attention drops from
+about 5.7 s to 3.3 s at 4096x4096. The rendered kernel spills 76 bytes and
+trails the hand-written one (113.6 ms, about 2.6 s). Closing that gap is
+still open. Width 72 gains 11% at 42,437 rows (471 to 419 ms) and nothing at
+8,113, so it is unchanged.
+
+### Grouped flash attention: an F16 prefix and per-row key intervals
+
+- **F16 prefix.** `ComputeBackend.groupedAttentionKeysF16` converts token-major
+  F32 key or value rows to the F16 rows the grouped flash kernels read. A
+  token-major `groupedAttention` whose first segment is such a tensor
+  reads it in place through a second base pointer, and converts only the
+  later segments. DiffusionGemma's constant prefix (13.5 ms and 120
+  launches a refinement pass) is converted once per block, not on every
+  pass. Output bits are unchanged.
+- **Key intervals.** Unmasked, a `ranges` array gives each query row its own
+  keys `[start, end)`, with starts and ends non-decreasing over the rows.
+  Each CTA bounds its key loop by its rows' union and masks only the tiles
+  that straddle their intersection. CUDA `segmentAttentionGrouped` uses it
+  for compact items, which is how EmbeddingGemma 2 text sends them. It is
+  checked against an F64 oracle at widths 256 and 512, windowed and
+  whole-item. Calls without ranges keep their output bits. hd256 now uses
+  190 registers (was 179) and still runs one CTA per SM.
+
+### Inkling Metal vision attention test bound
+
+The simd-row tile (above) keeps probabilities in F16, as the CUDA tiles
+and FlashAttention do. The F64 test's bound of one BF16 step, floored at
+1e-3, failed at 17.2 steps. A numpy emulation of exactly the tile's
+rounding gives 18.8 steps, against 0.50 with F32 probabilities. The
+failure is therefore the declared F16 probability rounding near zero
+outputs, not a tiling bug.
+
+The test now bounds each output by half a BF16 step plus 2^-11 of
+sum p|v| / sum p. The measured share of that bound is 0.82, 0.82 and 0.78
+at 33, 65 and 130 rows, and 0 at 1 row. The tower still follows the F32
+vLLM restatement within vLLM's own drift: rows rel L2 0.00826 and 0.01281
+against 0.00835 and 0.01281, at 57x62 and 201x123.
+
+### Dead encoder kernels deleted
+
+Kernels in `encoder_multimodal_programs.cuh` with no production caller are
+deleted, with their launchers and tests:
+- EmbeddingGemma 2 rope and rope VJP;
+- the input-only RMSNorm VJP;
+- the contrastive probability and its two VJPs;
+- the `quant_cuda.bshd` pack/unpack family.
+
+`embedding_gemma2_rms_norm_bf16` stays, as the packed-heads test's
+reference. EmbeddingGemma 2 text kernels wait for its port to plans, and
+the vision tower waits for the shared vision block.
+
 ## The Decider and GLiDE on plans, round two, 2026-12-28
 
 Follow-up to the section above. Every row in this section is a plan
