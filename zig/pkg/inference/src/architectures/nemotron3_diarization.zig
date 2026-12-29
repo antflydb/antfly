@@ -271,8 +271,17 @@ pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator,
 /// look-back, chunk and look-ahead, positions restarting at 0). Returns the
 /// speaker logits of every input frame at the spectrogram rate,
 /// `[rows * subsampling_factor, num_speakers]`, on the host. Caller frees.
-pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize) ![]f32 {
-    if (config.encoder == .sortformer) return sortformer.stepLogits(cb, allocator, config, embeds, rows);
+/// The encoder's checkpoint-only state between steps (Sortformer's
+/// FastConformer; the rotary encoder keeps none).
+pub const EncoderCaches = sortformer.Caches;
+
+/// Fill `caches` for steps of up to `rows` embedded frames.
+pub fn warmEncoderCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, rows: usize, caches: *EncoderCaches) !void {
+    if (config.encoder == .sortformer) try sortformer.warmCaches(cb, allocator, config, rows, caches);
+}
+
+pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize, caches: ?*EncoderCaches) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.stepLogits(cb, allocator, config, embeds, rows, caches);
     const d: usize = config.hidden_size;
     if (rows == 0 or embeds.len != rows * d) return error.InvalidInputShape;
     var w = Weights{ .cb = cb, .names = namesFor(config.layout) };
