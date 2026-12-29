@@ -2751,6 +2751,7 @@ MANAGED_TABLE_CIPHERS = (
         ("complete", 1, "requires_key"),
         ("changed_keyring", 2, "unverified"),
         ("failed_restore", 2, "unverified"),
+        ("late_restore", 2, "unverified"),
         ("unexpected_tables", 2, "unverified"),
         ("unexpected_key", 2, "unverified"),
         ("invalid_field_value_cipher", 2, "unverified"),
@@ -2793,8 +2794,12 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
 
     target = "aes256-gcm"
     cipher_audit = mode.endswith("_cipher")
+    now = 100
+    if mode == "late_restore":
+        monkeypatch.setattr(retention.time, "monotonic", lambda: now)
 
     def scan(command, **kwargs):
+        nonlocal now
         if Path(command[2]).name == "managed_restore_worker.py":
             assert Path(command[5]).parent == scratch
             assert all(
@@ -2809,6 +2814,8 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
             (Path(command[5]) / "temporary-database").touch()
             if mode == "failed_restore":
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if mode == "late_restore":
+                now += kwargs["timeout"]
             if mode == "changed_keyring":
                 (tmp_path / "field").write_bytes(b"changed")
             report = (
@@ -2882,6 +2889,9 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
                 field_wrapping_key_id="retiring",
             )
         ]
+    elif mode == "late_restore":
+        assert result["reason"] == "verification_timeout"
+        assert "tables" not in result and "wrapping_key_id" not in result
     elif mode.startswith("missing_"):
         assert result["reason"] == "archive_cipher_unverified"
     elif mode == "invalid_field_value_cipher":

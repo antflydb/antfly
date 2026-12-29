@@ -108,6 +108,7 @@ def recovery_cli(args, work, observed=()):
         )
         remaining_seconds(deadline)
         confirm()
+        remaining_seconds(deadline)
         return result
 
     return antfly

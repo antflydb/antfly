@@ -309,6 +309,90 @@ def test_direct_recovery_preserves_request_deadline_and_reusable_profile(
         first.restore_download("fixture", None, None)
 
 
+def test_recovery_cli_charges_post_command_generation_checks(tmp_path, monkeypatch):
+    executable = tmp_path / "antfly"
+    executable.touch()
+    now = 100
+    calls = []
+    current = drills.current_generations
+
+    def run(command, **kwargs):
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0)
+
+    def recheck(pins):
+        nonlocal now
+        if calls:
+            now = 105
+        return current(pins)
+
+    monkeypatch.setattr(drills.time, "monotonic", lambda: now)
+    monkeypatch.setattr(drills.subprocess, "run", run)
+    monkeypatch.setattr(drills, "current_generations", recheck)
+    cli = drills.recovery_cli(
+        SimpleNamespace(antfly=executable, timeout_seconds=30, deadline=105), tmp_path
+    )
+    for command in ("verify", "restore"):
+        with pytest.raises(drills.VerificationError, match="deadline exceeded"):
+            cli("backup", command)
+    assert calls == [5]
+
+
+@pytest.mark.parametrize("expiry", ["encoding", "validation", None])
+def test_managed_recovery_charges_request_and_validation(tmp_path, monkeypatch, expiry):
+    from recovery import archives
+
+    now = 100
+    calls = []
+    validate = archives.managed_descriptors
+
+    def encode(request):
+        nonlocal now
+        now += 5 if expiry == "encoding" else 2
+        return json.dumps(request)
+
+    def run(command, **kwargs):
+        calls.append(kwargs["timeout"])
+        assert json.loads(kwargs["input"]) == [{}, ["reports"], []]
+        table = dict(
+            file_id="cd" * 16,
+            policy_id="ef" * 16,
+            file_wrapping_key_id="file",
+            field_wrapping_key_id="field",
+        )
+        return SimpleNamespace(stdout=json.dumps([table]))
+
+    def check(rows, **kwargs):
+        nonlocal now
+        result = validate(rows, **kwargs)
+        if expiry == "validation":
+            now = 105
+        return result
+
+    monkeypatch.setattr(drills.time, "monotonic", lambda: now)
+    monkeypatch.setattr(drills.subprocess, "run", run)
+    monkeypatch.setattr(
+        archives, "managed_inputs", lambda profile: ({}, "operator", [])
+    )
+    monkeypatch.setattr(archives, "json", SimpleNamespace(dumps=encode))
+    monkeypatch.setattr(archives, "managed_descriptors", check)
+    inputs = (
+        dict(tables=["reports"], sha256="01" * 32),
+        tmp_path,
+        "archive.afe",
+        105,
+        dict(archive_keyring="archive"),
+    )
+    if expiry:
+        with pytest.raises(drills.VerificationError, match="deadline exceeded"):
+            archives.managed_dependencies(*inputs)
+    else:
+        rows, _ = archives.managed_dependencies(*inputs)
+        assert rows[0]["table"] == "reports"
+    assert calls == ([] if expiry == "encoding" else [3])
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("provider", ["gcs", "s3"])
 def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
     import verify_aws_storage_encryption as aws

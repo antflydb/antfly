@@ -1737,7 +1737,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
             observed.extend(recovery_sources)
             if not current_generations(observed):
                 return {"status": "unverified", "reason": "source_changed"}
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            subprocess.SubprocessError,
+            VerificationError,
+        ):
             return {"status": "unverified", "reason": "managed_recovery_failed"}
         if wants_cipher and any(
             field not in table for table in dependencies for field in MANAGED_CIPHERS
