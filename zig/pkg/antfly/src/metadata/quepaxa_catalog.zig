@@ -577,7 +577,7 @@ pub fn Group(comptime Peer: type) type {
         query_population_jobs: ?@import("query_population_job.zig").Port = null,
         ranked_sql: ?*ranked.Gate = null,
         tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
-        catalog_mutation_mutex: std.Io.Mutex = .init,
+        catalog_mutation_mutex: std.Io.RwLock = .init,
         system_catalog_proposals: JournalCounters = .{},
         sequence_counter_proposals: JournalCounters = .{},
         other_journaled_proposals: JournalCounters = .{},
@@ -1758,6 +1758,13 @@ pub fn Group(comptime Peer: type) type {
                 .apply_store_report_baseline, .apply_store_report_update, .upsert_store, .upsert_store_heartbeat => {},
                 else => return error.InvalidStoreReportCommand,
             }
+            // A stream of local reports can otherwise invalidate every
+            // catalog cut while a checkpoint verifies its signed roster.
+            // Reports can commit concurrently with one another. Wait only
+            // for exclusive admission, then compare the original cut, since
+            // a remote proposer can still advance the log during the wait.
+            try self.catalog_mutation_mutex.lockShared(self.peer.io);
+            defer self.catalog_mutation_mutex.unlockShared(self.peer.io);
             return self.cutAt(try self.commitObservedAfter(cut, command));
         }
 

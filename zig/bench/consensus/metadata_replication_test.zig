@@ -172,6 +172,50 @@ const managed_read_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver
     .{ .managed_table_readiness = .{ .table_id = 42, .policy_id = @splat(1) } },
 };
 
+test "QuePaxa HTTP store reports yield to catalog admission and recheck their original cut" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Group = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(41, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/report-admission", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Group.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+
+    const stale = try mounted.readCut();
+    _ = try mounted.claimWork(0);
+    const current = try mounted.readCut();
+    try std.testing.expect(current.index > stale.index);
+    // Admission must finish before the prefix check. No report bytes
+    // should be encoded or proposed at this unavailable position.
+    const update: antfly.metadata.TransitionCommand = .{ .apply_store_report_update = "" };
+    const io = mounted.peer.io;
+    {
+        try mounted.catalog_mutation_mutex.lock(io);
+        defer mounted.catalog_mutation_mutex.unlock(io);
+        const request: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = antfly.platform_time.monotonicNs() + 100 * std.time.ns_per_ms,
+        };
+        try std.testing.expectError(error.DeadlineExceeded, adapter.runCatalogRequest(catalog.ReadCut, &mounted, request, Group.commitStoreReportAfter, .{ &mounted, stale, update }));
+    }
+    {
+        // Other reports can still proceed concurrently, but a waiter
+        // cannot relabel its old report with the new catalog position.
+        try mounted.catalog_mutation_mutex.lockShared(io);
+        defer mounted.catalog_mutation_mutex.unlockShared(io);
+        const request: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = antfly.platform_time.monotonicNs() + 2 * std.time.ns_per_s,
+        };
+        try std.testing.expectError(error.PrefixChanged, adapter.runCatalogRequest(catalog.ReadCut, &mounted, request, Group.commitStoreReportAfter, .{ &mounted, stale, update }));
+    }
+    try std.testing.expectEqualDeep(current, try mounted.readCut());
+}
+
 test "QuePaxa HTTP managed publication requires an authorized cut and every voter decoder" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

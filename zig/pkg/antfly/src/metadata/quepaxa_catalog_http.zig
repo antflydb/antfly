@@ -1316,8 +1316,9 @@ fn AdapterFor(comptime Group: type) type {
                 return &self.mutation.group.report_fragment_mutex;
             }
 
-            // Every proposal compares the complete catalog prefix used to
-            // prepare it, including changes committed by another proposer.
+            // Prepare reports outside the catalog gate. commitStoreReportAfter
+            // holds shared admission only through the prefix check and proposal,
+            // so neither telemetry-only reports nor apply waits block writers.
             pub fn lockReportProjection(_: *@This()) void {}
             pub fn unlockReportProjection(_: *@This()) void {}
             pub fn lockCatalogMutation(_: *@This()) void {}
