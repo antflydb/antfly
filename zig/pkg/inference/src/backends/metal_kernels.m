@@ -49924,6 +49924,58 @@ int antfly_metal_encode_qkv_heads(antfly_metal_decode_runtime *runtime,
     return rc == -2 ? 1 : rc;
 }
 
+// `antfly_metal_encode_qkv_heads` that also runs outside a frame: in an
+// active frame it encodes there; otherwise it dispatches the same kernel and
+// parameters on a command buffer of its own and waits. io is q, k, v, then
+// the three outputs. 1 declines (geometry, kernel or slots).
+int antfly_metal_apply_qkv_heads_any_frame(antfly_metal_decode_runtime *runtime,
+    const antfly_metal_routed_buffer *io, size_t q_slot, size_t k_slot, uint32_t heads,
+    uint32_t kv_heads, uint32_t width, uint32_t rotary_width, uint32_t position,
+    float theta, float freq_scale, float q_scale, float v_eps, float qk_eps) {
+    if (runtime == NULL || io == NULL) return 1;
+    if (runtime->active_frame_cb != nil)
+        return antfly_metal_encode_qkv_heads(runtime, io, q_slot, k_slot, heads, kv_heads, width, rotary_width, position, theta, freq_scale, q_scale, v_eps, qk_eps);
+    if (runtime->qkv_head_rms_rope_f32_sg32_pipeline == nil ||
+        !antfly_metal_qkv_heads_geometry_supported(heads, kv_heads, width, rotary_width) ||
+        q_slot >= ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY || k_slot >= ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY ||
+        !antfly_metal_rms_norm_slot_prepared(runtime, q_slot) || !antfly_metal_rms_norm_slot_prepared(runtime, k_slot) ||
+        runtime->rms_norm_hidden_sizes[q_slot] != width || runtime->rms_norm_hidden_sizes[k_slot] != width) return 1;
+    const size_t wb = width * sizeof(float), qb = heads * wb, kb = kv_heads * wb;
+    const size_t sizes[6] = { qb, kb, kb, qb, kb, kb };
+    @autoreleasepool {
+        id<MTLBuffer> buffers[6];
+        for (size_t i = 0; i < 6; ++i) {
+            if (io[i].handle == NULL) return -1;
+            buffers[i] = (__bridge id<MTLBuffer>)io[i].handle;
+            if (!antfly_metal_buffer_range_valid(buffers[i], io[i].offset, sizes[i])) return -1;
+        }
+        antfly_metal_head_rms_rope_params params[] = {
+            { heads, width, rotary_width, position, theta, freq_scale, qk_eps, q_scale, 0, heads, 0 },
+            { kv_heads, width, rotary_width, position, theta, freq_scale, qk_eps, 1, 0, kv_heads, 0 },
+            { kv_heads, width, 0, 0, 0, 0, v_eps, 1, 0, kv_heads, 0 },
+        };
+        id<MTLCommandBuffer> command_buffer = antfly_metal_new_command_buffer(runtime->queue, __func__);
+        if (command_buffer == nil) return -2;
+        id<MTLComputeCommandEncoder> encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
+        if (encoder == nil) return -2;
+        antfly_metal_set_compute_pipeline(encoder, runtime->qkv_head_rms_rope_f32_sg32_pipeline);
+        [encoder setBuffer:buffers[0] offset:io[0].offset atIndex:0];
+        [encoder setBuffer:buffers[1] offset:io[1].offset atIndex:1];
+        [encoder setBuffer:buffers[2] offset:io[2].offset atIndex:2];
+        [encoder setBuffer:runtime->rms_norm_weight_buffers[q_slot] offset:0 atIndex:3];
+        [encoder setBuffer:runtime->rms_norm_weight_buffers[k_slot] offset:0 atIndex:4];
+        [encoder setBuffer:buffers[3] offset:io[3].offset atIndex:5];
+        [encoder setBuffer:buffers[4] offset:io[4].offset atIndex:6];
+        [encoder setBuffer:buffers[5] offset:io[5].offset atIndex:7];
+        [encoder setBytes:params length:sizeof(params) atIndex:8];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((heads + 2u * kv_heads + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
+        [encoder endEncoding];
+        antfly_metal_commit(command_buffer);
+        antfly_metal_wait(command_buffer);
+        return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -3;
+    }
+}
+
 int antfly_metal_decode_runtime_apply_head_rms_rope_device(
     antfly_metal_decode_runtime *runtime,
     void *input_handle,

@@ -27867,15 +27867,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!self.frame_parallel_row_kernels or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) return null;
         if (!metal_runtime.qkvHeadsGeometrySupported(r.heads, r.kv_heads, r.head_dim, r.rope_dim)) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        // The kernel encodes into a frame. A call outside one (a plan's
-        // first, eager ask) runs in a frame of its own, so the answer is the
-        // same in and out of frames and the plan's guide holds.
-        const cb = self.computeBackend();
-        const own_frame = !metal_runtime.hasActiveFrame(runtime);
-        if (own_frame and !(try cb.decoderRuntimeBeginFrame())) return null;
-        var own_frame_open = own_frame;
-        defer if (own_frame_open) cb.decoderRuntimeCancelFrame() catch {};
-        if (!metal_runtime.antflyQkvHeadsAvailable(self.provider_impl)) return null;
         const q = denseDeviceF32(r.q) orelse return null;
         const k = denseDeviceF32(r.k) orelse return null;
         const v = denseDeviceF32(r.v) orelse return null;
@@ -27890,18 +27881,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const q_shape = [_]i32{ 1, std.math.cast(i32, r.heads * r.head_dim) orelse return null };
         const kv_shape = [_]i32{ 1, std.math.cast(i32, r.kv_heads * r.head_dim) orelse return null };
         var q_out = try MetalTensor.deviceAllocate(runtime, r.heads * r.head_dim * @sizeOf(f32), .private, &q_shape);
-        defer self.retireTemporaryWorkspaceValue(&q_out);
+        errdefer self.retireTemporaryWorkspaceValue(&q_out);
         var k_out = try MetalTensor.deviceAllocate(runtime, r.kv_heads * r.head_dim * @sizeOf(f32), .private, &kv_shape);
-        defer self.retireTemporaryWorkspaceValue(&k_out);
+        errdefer self.retireTemporaryWorkspaceValue(&k_out);
         var v_out = try MetalTensor.deviceAllocate(runtime, r.kv_heads * r.head_dim * @sizeOf(f32), .private, &kv_shape);
-        defer self.retireTemporaryWorkspaceValue(&v_out);
-        const result = (try metal_runtime.decoderRuntimeApplyQkvHeads(self.provider_impl, .{
+        errdefer self.retireTemporaryWorkspaceValue(&v_out);
+        // In a frame or, outside one (a plan's first, eager ask), on a
+        // command buffer of its own: the answer is the same either way, so
+        // the plan's guide holds.
+        if (!(try metal_runtime.applyQkvHeadsInto(self.provider_impl, .{
             .q = q,
             .k = k,
             .v = v,
-            .q_dest = @as(?MetalTensor, q_out),
-            .k_dest = @as(?MetalTensor, k_out),
-            .v_dest = @as(?MetalTensor, v_out),
+            .q_out = q_out,
+            .k_out = k_out,
+            .v_out = v_out,
             .q_slot = q_slot,
             .k_slot = k_slot,
             .heads = r.heads,
@@ -27914,18 +27908,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .q_scale = r.q_scale,
             .v_eps = r.eps,
             .qk_eps = r.eps,
-        })) orelse return null;
-        const triple = try self.takeTensorResults(ops.LinearNoBiasTripleResult, .{ .first = result.q, .second = result.k, .third = result.v });
-        if (own_frame) {
-            own_frame_open = false;
-            cb.decoderRuntimeSubmitAndWaitFrame() catch |err| {
-                cb.free(triple.first);
-                cb.free(triple.second);
-                cb.free(triple.third);
-                return err;
-            };
+        }))) {
+            self.retireTemporaryWorkspaceValue(&q_out);
+            self.retireTemporaryWorkspaceValue(&k_out);
+            self.retireTemporaryWorkspaceValue(&v_out);
+            return null;
         }
-        return triple;
+        return try self.takeTensorResults(ops.LinearNoBiasTripleResult, .{ .first = q_out, .second = k_out, .third = v_out });
     }
 
     fn ropePerItemOp(

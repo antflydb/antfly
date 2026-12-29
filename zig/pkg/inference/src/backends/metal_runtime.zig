@@ -3676,6 +3676,25 @@ pub fn qkvHeadsGeometrySupported(heads: usize, kv_heads: usize, width: usize, ro
 }
 extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32, qk_eps: f32) c_int;
 
+extern fn antfly_metal_apply_qkv_heads_any_frame(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32, qk_eps: f32) c_int;
+
+/// The fused Q/K/V head kernel into new outputs, in the active frame or,
+/// with none, on a command buffer of its own (so one call answers the same
+/// in and out of frames). Null where the kernel declines.
+pub fn applyQkvHeadsInto(self: anytype, r: anytype) !bool {
+    const runtime = self.raw_decode_runtime orelse return false;
+    if (r.position > std.math.maxInt(u32)) return false;
+    var views: [6]HeadBufferView = undefined;
+    for ([_]MetalTensor{ r.q, r.k, r.v, r.q_out, r.k_out, r.v_out }, &views) |t, *view| {
+        if (!t.isDevice() or t.dtype != .f32) return false;
+        view.* = .{ .handle = t.deviceHandle(), .offset = t.deviceByteOffset(), .bytes = t.deviceByteLen() };
+    }
+    const rc = antfly_metal_apply_qkv_heads_any_frame(runtime, &views, r.q_slot, r.k_slot, @intCast(r.heads), @intCast(r.kv_heads), @intCast(r.width), @intCast(r.rotary_width), @intCast(r.position), r.theta, r.freq_scale, r.q_scale, r.v_eps, r.qk_eps);
+    if (rc == 1) return false;
+    if (rc != 0) return error.MetalQkvHeadEncodeFailed;
+    return true;
+}
+
 pub fn antflyQkvHeadsAvailable(self: anytype) bool {
     return antfly_metal_qkv_heads_available(self.raw_decode_runtime);
 }
