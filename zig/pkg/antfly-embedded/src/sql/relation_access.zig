@@ -251,6 +251,9 @@ const State = struct {
         // edge. Never relay primary_keys, which can contain evaluated hints.
         point: ?[]const u8 = null,
         id_targets: u64 = 0,
+        // Native alias only. Each public column retains the first managed
+        // _id equated to it. The names borrow the bound table's schema.
+        native_peers: std.StringHashMapUnmanaged(usize) = .empty,
         bounds: catalog.Scan.ManagedPrimaryBounds = .{},
     };
 
@@ -350,7 +353,7 @@ const State = struct {
             if (input.terms.items.len == 0) continue;
             try checkpoint(self);
             const own: Graph.Lineage = .{ .scan = index, .column = "_id" };
-            self.bindJoinBounds(own, own);
+            try self.bindJoinBounds(own, own, null);
         }
         for (self.graph.entries, 0..) |entry, owner| {
             if (entry.node.operation != .join or entry.node.security_barrier or entry.node.row_filter != null) continue;
@@ -368,8 +371,8 @@ const State = struct {
                 if (left.scan == right.scan) continue;
                 // No ON restriction on the nullable input can discard rows
                 // from the preserved input. Leave the full residual in SQL.
-                if (join.kind != .right) self.bindJoinBounds(left, right);
-                if (join.kind != .left) self.bindJoinBounds(right, left);
+                if (join.kind != .right) try self.bindJoinBounds(left, right, join.kind);
+                if (join.kind != .left) try self.bindJoinBounds(right, left, join.kind);
             }
         }
         if (self.join_inputs.len > 2) try self.propagateIdBounds();
@@ -440,15 +443,29 @@ const State = struct {
         return .{ .scan = scan.index, .column = column.name };
     }
 
-    fn bindJoinBounds(self: *@This(), from: Graph.Lineage, to: Graph.Lineage) void {
+    fn bindJoinBounds(self: *@This(), from: Graph.Lineage, to: Graph.Lineage, kind: ?@import("ast.zig").JoinKind) !void {
         const entry = self.relation.scans[to.scan];
         if (entry.table.managed_relational == null or !std.mem.eql(u8, to.column, "_id")) return;
         const bounds = entry.request.managed_primary_bounds;
         if (entry.request.primary_key != null or bounds.lower != null or bounds.upper != null) return;
         const source = &self.join_inputs[from.scan];
-        if (from.scan != to.scan and self.relation.scans[from.scan].table.managed_relational != null and std.mem.eql(u8, from.column, "_id"))
-            source.id_targets |= @as(u64, 1) << @intCast(to.scan);
         const dest = &self.join_inputs[to.scan];
+        const managed_source = self.relation.scans[from.scan].table.managed_relational != null;
+        if (from.scan != to.scan and managed_source and std.mem.eql(u8, from.column, "_id")) {
+            source.id_targets |= @as(u64, 1) << @intCast(to.scan);
+        } else if (!managed_source and kind == .inner and self.join_inputs.len > 2) {
+            // l._id = n.item = r._id implies equality only for the same
+            // native scan and column. Connect the managed aliases directly
+            // so no inferred key is ever sent to the native owner.
+            const peer = try source.native_peers.getOrPut(self.a, from.column);
+            if (!peer.found_existing) {
+                peer.value_ptr.* = to.scan;
+            } else if (peer.value_ptr.* != to.scan) {
+                const first = peer.value_ptr.*;
+                self.join_inputs[first].id_targets |= @as(u64, 1) << @intCast(to.scan);
+                dest.id_targets |= @as(u64, 1) << @intCast(first);
+            }
+        }
         if (dest.point != null) return;
         for (source.terms.items) |term| {
             if (!std.mem.eql(u8, term.column, from.column)) continue;
@@ -671,7 +688,10 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                 .id = 2,
                 .physical_name = name.table,
                 .schema_version = 1,
-                .columns = &.{.{ .name = "item", .path = "item", .type = .string }},
+                .columns = &.{
+                    .{ .name = "item", .path = "item", .type = .string },
+                    .{ .name = "other_item", .path = "other_item", .type = .string },
+                },
             };
             return .{
                 .id = 1,
@@ -1002,6 +1022,87 @@ test "SQL relation access filters managed joins before decryption and preserves 
                 try std.testing.expectEqualStrings(value, scan.request.primary_key orelse return error.MissingManagedPrimaryKey);
             } else try std.testing.expect(scan.request.primary_key == null);
         }
+    }
+}
+
+test "SQL relation access narrows managed joins through the same native column only" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var prepared = try @import("compiler.zig").compile(a,
+        \\SELECT s.item, l.notes FROM scores s JOIN records l ON s.item=l._id
+        \\JOIN records r ON r._id=s.item WHERE l._id=$1 AND r.notes IS NOT NULL
+    , .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try @import("describe.zig").bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(3, scans.len);
+        try std.testing.expect(scans[0].request.primary_key == null and scans[0].request.conditions.len == 0);
+        for (scans[1..], 1..) |scan, index| {
+            try std.testing.expect(bound.relation.?.scans[index].request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqual(1, scan.table.managed_private_projections.len);
+            try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+            try std.testing.expectEqual(0, scan.request.conditions.len);
+        }
+    }
+
+    // Range terms can start on either protected side. Keep the native
+    // owner's scan free of inferred predicates in both directions.
+    var reverse = try @import("compiler.zig").compile(a,
+        \\SELECT l.notes, r.notes FROM scores s JOIN records l ON l._id=s.item
+        \\JOIN records r ON s.item=r._id WHERE r._id>='a' AND r._id<'d'
+    , .{});
+    defer reverse.deinit();
+    const bound = try @import("describe.zig").bind(owned, backend, &reverse, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    try std.testing.expect(scans[0].request.primary_key == null and scans[0].request.conditions.len == 0);
+    for (scans[1..]) |scan| {
+        const bounds = scan.request.managed_primary_bounds;
+        try std.testing.expectEqualStrings("a", (bounds.lower orelse return error.MissingManagedLowerBound).key);
+        try std.testing.expectEqualStrings("d", (bounds.upper orelse return error.MissingManagedUpperBound).key);
+        try std.testing.expect(bounds.lower.?.inclusive and !bounds.upper.?.inclusive);
+    }
+
+    // A key restricted only by the nullable side's ON clause must not
+    // narrow either of the two preserved inputs.
+    var outer = try @import("compiler.zig").compile(a,
+        \\SELECT l.notes, r.notes FROM scores s JOIN records l ON s.item=l._id
+        \\LEFT JOIN records r ON s.item=r._id AND r._id='only'
+    , .{});
+    defer outer.deinit();
+    const outer_plan = try @import("describe.zig").bind(owned, backend, &outer, &.{});
+    const preserved = try prepareScans(owned, a, backend, &outer_plan, &.{});
+    try std.testing.expect(preserved[0].request.conditions.len == 0 and preserved[1].request.primary_key == null);
+    try std.testing.expectEqualStrings("only", preserved[2].request.primary_key orelse return error.MissingManagedPrimaryKey);
+
+    for ([_][]const u8{
+        "JOIN records r ON s.other_item=r._id WHERE l._id='k'",
+        "JOIN scores t ON s.other_item=t.other_item JOIN records r ON t.item=r._id WHERE l._id='k'",
+        "JOIN records r ON lower(s.item)=r._id WHERE l._id='K'",
+        "JOIN records r ON s.item=r._id OR r.visits=5 WHERE l._id='k'",
+        "JOIN records r ON s.item=r._id WHERE l.private_tag='k'",
+        "JOIN records r ON s.item=r._id WHERE l._id=lower('K')",
+    }) |suffix| {
+        const sql = try std.mem.concat(owned, u8, &.{ "SELECT l.notes, r.notes FROM scores s JOIN records l ON l._id=s.item ", suffix });
+        errdefer std.debug.print("failed native join constraint {s}\n", .{sql});
+        var query = try @import("compiler.zig").compile(a, sql, .{});
+        defer query.deinit();
+        const plan = try @import("describe.zig").bind(owned, backend, &query, &.{});
+        const inputs = try prepareScans(owned, a, backend, &plan, &.{});
+        const target = inputs[inputs.len - 1].request;
+        try std.testing.expect(target.primary_key == null);
+        try std.testing.expect(target.managed_primary_bounds.lower == null and target.managed_primary_bounds.upper == null);
     }
 }
 
