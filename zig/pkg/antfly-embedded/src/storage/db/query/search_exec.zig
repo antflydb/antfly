@@ -262,6 +262,9 @@ pub const SearchTextQueryExecutor = struct {
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
+    /// Project selected rows on the same read view as residual predicates.
+    /// The provider's preselection callbacks still use its original context.
+    load_page_documents: ?LoadProjectedDocuments = null,
     /// Embedded direct-member counts still owe distinctness and physical
     /// visibility. This callback consumes native identities without projecting
     /// an unbounded hit list. Carry the remaining parent filters with the scan.
@@ -420,6 +423,9 @@ pub const DenseSearchExecutor = struct {
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
+    /// Project selected rows on the same read view as residual predicates.
+    /// The provider's preselection callbacks still use its original context.
+    load_page_documents: ?LoadProjectedDocuments = null,
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     /// The provider maps public document IDs exactly into its native identity space.
@@ -553,6 +559,9 @@ pub const SparseSearchExecutor = struct {
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
+    /// Project selected rows on the same read view as residual predicates.
+    /// The provider's preselection callbacks still use its original context.
+    load_page_documents: ?LoadProjectedDocuments = null,
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     score_spill: ?@import("../../../spill_sort.zig").Options = null,
@@ -20879,6 +20888,8 @@ fn searchDenseInternalScoped(
             defer _ = stage_io.enter(projection_stage);
             const source_profile = if (page.deferMembers())
                 try loadMissingProjectedHitDocuments(.primaries, alloc, postprocess_req, executor, result.hits)
+            else if (executor.load_page_documents != null)
+                try loadMissingProjectedHitDocuments(.all, alloc, postprocess_req, executor, result.hits)
             else
                 try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
             profile.load_projected_document_ns += source_profile.total_ns;
@@ -23225,6 +23236,10 @@ fn loadMissingProjectedHitDocuments(
     executor: anytype,
     hits: []types.SearchHit,
 ) !ProjectedSourceLoadProfile {
+    if (comptime @hasField(@TypeOf(executor), "load_page_documents")) {
+        if (executor.load_page_documents) |load_page|
+            return loadMissingProjectedHitBatches(sources, alloc, req, executor.postprocess_ctx orelse executor.ctx, load_page, hits);
+    }
     if (executor.load_projected_documents) |load_many| {
         return loadMissingProjectedHitBatches(sources, alloc, req, executor.ctx, load_many, hits);
     }
