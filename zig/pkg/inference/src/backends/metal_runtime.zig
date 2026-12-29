@@ -19349,13 +19349,6 @@ test "metal runtime JIT schedule validation enforces reflected device limits" {
         }
         @compileError("missing production Metal artifact");
     };
-    const decode = comptime blk: {
-        for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
-            if (artifact.backend == .metal and artifact.opKind() == .attention and
-                artifact.attentionOp().?.kind == .decode_1x) break :blk artifact;
-        }
-        @compileError("missing generated Metal decode attention artifact");
-    };
     const flash_hd512 = comptime blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
             if (artifact.backend == .metal and artifact.opKind() == .attention and
@@ -19378,8 +19371,8 @@ test "metal runtime JIT schedule validation enforces reflected device limits" {
     pipeline.max_total_threads_per_threadgroup = 1;
     try std.testing.expectError(error.MetalJitThreadgroupLimitExceeded, validateMetalJitSchedule(matmul, device, pipeline));
     pipeline.max_total_threads_per_threadgroup = 1024;
-    device.max_threadgroup_memory_length = 32 * 1024;
-    try std.testing.expectError(error.MetalJitThreadgroupMemoryLimitExceeded, validateMetalJitSchedule(decode, device, pipeline));
+    device.max_threadgroup_memory_length = 13_887;
+    try std.testing.expectError(error.MetalJitThreadgroupMemoryLimitExceeded, validateMetalJitSchedule(flash_hd512, device, pipeline));
     device.max_threadgroup_memory_length = 13_888;
     try validateMetalJitSchedule(flash_hd512, device, pipeline);
 
