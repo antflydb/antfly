@@ -9637,6 +9637,8 @@ test "public execution routing budgets translate the ingress executor clock" {
 
 test "SQL pgwire native metadata system catalog distinguishes preflight from accepted failures" {
     const a = std.testing.allocator;
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .realtime_ns = 100 * std.time.ns_per_s });
+    defer clock.deinit();
     const Fixture = struct {
         mode: enum { preflight, accepted, not_applied } = .preflight,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -9705,8 +9707,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
     for (calls) |call| {
         const body = try std.json.Stringify.valueAlloc(a, call, .{});
         defer a.free(body);
-        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
-        const grant = try authority.sign(a, secret, issuer, .admin, body, now);
+        const grant = try authority.sign(a, secret, issuer, .admin, body, 100);
         defer a.free(grant);
         for ([_]@FieldType(Fixture, "mode"){ .preflight, .accepted, .not_applied }) |mode| {
             fixture.mode = mode;
@@ -9718,7 +9719,7 @@ test "SQL pgwire native metadata system catalog distinguishes preflight from acc
             try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
             try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
             try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
-            var context = httpx.Context.init(a, std.testing.io, &request);
+            var context = httpx.Context.init(a, clock.io(), &request);
             defer context.deinit();
             var response = try server.metadataSystemCatalog(&context);
             defer response.deinit();

@@ -7,6 +7,30 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m38
+
+At `a1a49a7c45` the stripped Debug build passed the statement frontier,
+ranked cohort, retained and join suites, QuePaxa proof and metadata binding.
+The local public server passed sorted first pages (2/2), original retained
+capture and reranking (4/4), split-receiver recovery (2/2), metadata owner
+loss during copy (4/4), rollback (2/2) and the single-shard hourly case.
+Use the test names in `zig/e2e/antfly/test_statement_merge.py` and
+`test_distributed_query_finalization.py` with the fixture flags in the ladder.
+
+Cold quorum recovery passed 3/4. A Raft right-donor read immediately after
+replacement took 5.72 s in admission, including 2.51 s sleeping and 112
+rejected admissions. Several voters logged WAL appends over 2 s. Repeating
+that case three times passed twice and exposed a 503 after an acknowledged
+NotLeader rejection during fence acquisition. Do not treat a clean rerun
+as resolution. Keep the public read immediately after metadata recovery.
+
+Four expanded cases on the same binary reproduced missing retained relation
+metrics with one shard and 422 with two. All four public simulation cases
+failed. In baseline replay (24/25), choice 11928 had different HTTP headers
+for byte-identical 119-byte schema work requests. The catalog grant issuer
+and verifier consulted host time during simulation. Check exact replay and
+property success independently after the clock and driver changes.
+
 ## Main run 2127m34
 
 On `e6d4c34638`, both sorted first-page cases and all four cold

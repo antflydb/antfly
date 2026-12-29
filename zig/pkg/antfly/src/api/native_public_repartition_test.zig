@@ -39,7 +39,7 @@ test "native public retained cover merges old ranges once on a new owner" {
         defer donor.close();
         donor.backend_runtime.query_cut_repository = repository.capability();
         try donor.addIndex(.{ .name = "body_text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
-        try donor.batch(.{ .writes = &.{.{ .key = if (index == 0) "a" else "z", .value = "{\"body\":\"original\"}" }}, .sync_level = .full_index });
+        try donor.batch(.{ .writes = &.{.{ .key = if (index == 0) "a" else "z", .value = "{\"body\":\"original\",\"amount\":5}" }}, .sync_level = .full_index });
         try donor.captureQueryCut(.{ .id = &id, .table_id = 7, .expires_ms = expiry, .create = true, .cover = &origins, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{\"body_text\":{\"name\":\"body_text\",\"type\":\"full_text\",\"field\":\"body\"}}" } }, .none);
     }
     var carrier_directory = try local.common_test_directory.TestDirectory.init("public-retained-carrier");
@@ -106,6 +106,11 @@ test "native public retained cover merges old ranges once on a new owner" {
     direct.resident_db = .{ .ptr = &carrier, .lease_group = Carrier.lease };
     var replay = next.req;
     replay.native_query_cut = cut;
+    replay.include_all_fields = false;
+    replay.include_stored = false;
+    replay.relation_aggregations_json =
+        \\{"page":{"from":"$query_results","aggregation":{"type":"sum","field":"amount"}}}
+    ;
     var direct_page = (try direct.source().query(a, "docs", replay, .stale)) orelse return error.TableNotFound;
     defer direct_page.deinit(a);
     var decoded = try std.json.parseFromSlice(std.json.Value, a, direct_page.json, .{});
@@ -115,4 +120,7 @@ test "native public retained cover merges old ranges once on a new owner" {
     const rows = original.object.get("hits").?.object.get("hits").?.array.items;
     try std.testing.expectEqual(1, rows.len);
     try std.testing.expectEqualStrings("z", rows[0].object.get("_id").?.string);
+    if (rows[0].object.get("_source")) |source| try std.testing.expect(source == .null or source.object.count() == 0);
+    const page = original.object.get("aggregations").?.object.get("page").?.object.get("value").?;
+    try std.testing.expectEqual(@as(f64, 5), try std.json.parseFromValueLeaky(f64, a, page, .{}));
 }

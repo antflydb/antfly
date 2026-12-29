@@ -46,10 +46,10 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m32](published-search-reads-evidence.md#main-run-2127m32)
-passed the four cold-quorum merge cases, both rollback cases and both
-sorted page cases. These are checkpoints on main. Release acceptance
-requires the following checks on both branches.
+[Main run 2127m38](published-search-reads-evidence.md#main-run-2127m38)
+passed both sorted first pages, the original retained-page matrix and both
+split-receiver recoveries. Keep cold-quorum admission, retained relation
+metrics and deterministic replay open. Require the following on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote or an incomplete split receipt.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.

@@ -196,6 +196,34 @@ fn DistributedReadBoundary(comptime Source: type) type {
         ) !?query_api.QueryResponse {
             return Source.queryWithDelivery(ptr, alloc, table_name, req, consistency, requested_delivery) catch |err| return normalizeDistributedQueryOperationalError(err);
         }
+
+        fn readRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+            // A retained request can only reduce rows supplied by its original
+            // owner. Never resolve a fresh set of groups for a missing window.
+            try checkQueryDeadline(req);
+            if (req.native_query_cut != null) return error.UnsupportedQueryRequest;
+            const self: *Source = @ptrCast(@alignCast(ctx));
+            const group_ids = try table_catalog.resolveGroupsForSpanUntil(alloc, self.catalog, table_name, "", "", queryRoutingDeadline(self.catalog, req));
+            defer alloc.free(group_ids);
+            const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
+            const shard_generations = if (base.shard_identity_read_generations.len != 0)
+                try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
+            else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
+                null
+            else
+                return error.UnsupportedQueryRequest;
+            defer if (shard_generations) |generations| alloc.free(generations);
+            const search = if (Source == HostedProvisionedTableReadSource) queryHostedAcrossGroupsAtGenerations else queryProvisionedAcrossGroupsAtGenerations;
+            const reduce = if (Source == HostedProvisionedTableReadSource) applyHostedProvisionedQueryAggregations else applyProvisionedQueryAggregations;
+            var result = try search(self, alloc, group_ids, aggregation_req, table_name, .stale, shard_generations);
+            defer result.deinit();
+            var meta: query_api.QueryResponseMeta = .{};
+            defer meta.deinit(alloc);
+            try reduce(self, alloc, group_ids, table_name, aggregation_req, &result, &meta, null, null, .stale);
+            const out = meta.aggregation_results;
+            meta.aggregation_results = &.{};
+            return out;
+        }
     };
 }
 
@@ -3817,10 +3845,11 @@ pub const ProvisionedTableReadSource = struct {
                         .published
                     else
                         .fenced;
-                    self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, mode, self.telemetry_statement_id);
-                    // A published pin admits its own prefix. Joins and graph
-                    // reads acquire the companion proof before capture.
+                    // Published pins admit their own prefix. For a stronger
+                    // request, reject a stale route before allocating a remote
+                    // preparation or sending the query body to that owner.
                     if (mode != .published and self.consistency != .stale) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
+                    self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, mode, self.telemetry_statement_id);
                 },
             }
         }
@@ -6003,7 +6032,7 @@ pub const ProvisionedTableReadSource = struct {
             .remote_content = self.remote_content,
             .remote_capability_cache = if (comptime control_only_storage_sources) null else if (self.cache) |cache| &cache.remote_capability_cache else null,
             .graph_metric_scores = .{ .ctx = @constCast(self), .read = readProvisionedGraphMetricScores },
-            .relation_aggregations = .{ .ctx = @constCast(self), .read = readProvisionedRelationAggregations },
+            .relation_aggregations = .{ .ctx = @constCast(self), .read = DistributedReadBoundary(ProvisionedTableReadSource).readRelationAggregations },
         };
     }
 
@@ -8748,7 +8777,7 @@ pub const HostedProvisionedTableReadSource = struct {
             .remote_content = self.remote_content,
             .remote_capability_cache = self.remote_capability_cache,
             .graph_metric_scores = .{ .ctx = @constCast(self), .read = readHostedGraphMetricScores },
-            .relation_aggregations = .{ .ctx = @constCast(self), .read = readHostedRelationAggregations },
+            .relation_aggregations = .{ .ctx = @constCast(self), .read = DistributedReadBoundary(HostedProvisionedTableReadSource).readRelationAggregations },
         };
     }
 
@@ -11571,6 +11600,7 @@ fn decisionCollectionRequest(req: db_mod.types.SearchRequest) db_mod.types.Searc
         copy.limit = distributedSearchShardLimit(req);
         copy.offset = 0;
     }
+    if (retainedRowRelations(req)) requireFinalizationSource(&copy, req);
     return copy;
 }
 
@@ -12069,6 +12099,11 @@ fn prepareRetrievalWindow(copy: *db_mod.types.SearchRequest, req: db_mod.types.S
     copy.reranker_query_text = "";
     copy.inference_binding = null;
     copy.pruner = null;
+    if (retainedRowRelations(req)) {
+        copy.relation_aggregations_json = "";
+        copy.relation_aggregation_sources = .{};
+        copy.captured_relations = &.{};
+    }
     // Graph metrics live on the owning shard. Keep their expanded window.
     if (copy.graph_metric_rerank) |*rerank| rerank.candidate_count = copy.limit;
 }
@@ -12504,6 +12539,18 @@ fn projectRankedPage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
     }
 }
 
+// The retained window contains the original documents for the page and
+// both coordinator windows. Graph nodes and individual lists can lie outside it.
+fn retainedRowRelations(req: db_mod.types.SearchRequest) bool {
+    const cut = req.native_query_cut orelse return false;
+    return cut.cover.len != 0 and req.relation_aggregations_json.len != 0 and
+        !req.relationAggregationsNeedLists() and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
+        req.graph_metric_rerank == null and req.limit != 0 and !req.count_only and
+        req.hierarchy_group_level != .unit and !req.hierarchy_grouped_matches and req.hierarchy_children == null and
+        (req.return_mode == .parent or req.return_mode == .member) and
+        (req.include_all_fields or req.fields.len == 0 or req.defer_stored_projection);
+}
+
 // Recover list membership before global fusion discards losing rows.
 // Only the final page receives field projection.
 fn statementRelations(req: db_mod.types.SearchRequest) bool {
@@ -12541,13 +12588,7 @@ const StatementRelations = struct {
         const req = self.original;
         var rows = StatementRows{};
         defer rows.by_id.deinit(alloc);
-        for (parts) |part| for (part.hits) |*hit| {
-            try checkQueryDeadline(req);
-            if (hit.stored_data == null) return error.InvalidRemoteResponse;
-            const slot = try rows.by_id.getOrPut(alloc, hit.id);
-            if (slot.found_existing) return error.CatalogGenerationChanged;
-            slot.value_ptr.* = hit;
-        };
+        for (parts) |part| try rows.include(alloc, req, part.hits, false);
         if (!statement_fusion.enabled(req)) for (req.captured_relations) |name| {
             if (!db_mod.types.isRetrieverListRelation(name)) continue;
             if (!std.mem.eql(u8, name, "$full_text_results")) return error.InvalidQueryRequest;
@@ -12565,6 +12606,21 @@ const StatementRelations = struct {
 
 const StatementRows = struct {
     by_id: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty,
+
+    fn include(self: *StatementRows, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, hits: []const db_mod.types.SearchHit, comptime retain: bool) !void {
+        for (hits) |*hit| {
+            try checkQueryDeadline(req);
+            const source = hit.stored_data orelse return error.InvalidRemoteResponse;
+            const row = if (retain) blk: {
+                const saved = try alloc.create(db_mod.types.SearchHit);
+                saved.* = .{ .id = try alloc.dupe(u8, hit.id), .stored_data = try alloc.dupe(u8, source) };
+                break :blk saved;
+            } else hit;
+            const slot = try self.by_id.getOrPut(alloc, row.id);
+            if (slot.found_existing) return error.CatalogGenerationChanged;
+            slot.value_ptr.* = row;
+        }
+    }
 
     fn read(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
         const self: *StatementRows = @ptrCast(@alignCast(ctx));
@@ -12701,7 +12757,7 @@ fn coordinatorScoresHits(req: db_mod.types.SearchRequest) bool {
 }
 
 fn statementNeedsSource(req: db_mod.types.SearchRequest) bool {
-    return req.field_projection_json.len != 0 or req.reranker != null or req.hasHitEvaluation();
+    return req.field_projection_json.len != 0 or req.reranker != null or req.hasHitEvaluation() or retainedRowRelations(req);
 }
 
 // Use the same input for route checks, pin capture, scope binding and reduction.
@@ -16141,50 +16197,6 @@ fn relationAggregationRequest(req: db_mod.types.SearchRequest, ids: []const []co
         .limit = 0,
         .include_stored = false,
     });
-}
-
-fn readProvisionedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
-    const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
-    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
-    defer alloc.free(group_ids);
-    const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
-    const shard_generations = if (base.shard_identity_read_generations.len != 0)
-        try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
-    else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
-        null
-    else
-        return error.UnsupportedQueryRequest;
-    defer if (shard_generations) |generations| alloc.free(generations);
-    var result = try queryProvisionedAcrossGroupsAtGenerations(self, alloc, group_ids, aggregation_req, table_name, .stale, shard_generations);
-    defer result.deinit();
-    var meta: query_api.QueryResponseMeta = .{};
-    defer meta.deinit(alloc);
-    try applyProvisionedQueryAggregations(self, alloc, group_ids, table_name, aggregation_req, &result, &meta, null, null, .stale);
-    const out = meta.aggregation_results;
-    meta.aggregation_results = &.{};
-    return out;
-}
-
-fn readHostedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
-    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
-    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
-    defer alloc.free(group_ids);
-    const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
-    const shard_generations = if (base.shard_identity_read_generations.len != 0)
-        try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
-    else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
-        null
-    else
-        return error.UnsupportedQueryRequest;
-    defer if (shard_generations) |generations| alloc.free(generations);
-    var result = try queryHostedAcrossGroupsAtGenerations(self, alloc, group_ids, aggregation_req, table_name, .stale, shard_generations);
-    defer result.deinit();
-    var meta: query_api.QueryResponseMeta = .{};
-    defer meta.deinit(alloc);
-    try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, aggregation_req, &result, &meta, null, null, .stale);
-    const out = meta.aggregation_results;
-    meta.aggregation_results = &.{};
-    return out;
 }
 
 fn graphMetricScoresFromHits(alloc: std.mem.Allocator, ids: []const []const u8, hits: []const db_mod.types.SearchHit) !query_post_processing.GraphMetricScores {
@@ -21830,7 +21842,29 @@ fn collectHostedAggregationBackgroundTextStats(
     return try mergeDistributedBackgroundTextStats(alloc, shard_stats[0..initialized]);
 }
 
-pub const applyQueryPostProcessing = query_post_processing.applyQueryPostProcessing;
+pub fn applyQueryPostProcessing(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    if (!retainedRowRelations(req)) return query_post_processing.applyQueryPostProcessing(alloc, req, result, meta, runtime_cfg);
+
+    // Never resolve today's groups for a retained relation. Paging frees
+    // losing candidates, so preserve their documents only for window reads.
+    restoreFinalizationProjection(req, result);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var rows = StatementRows{};
+    const window = req.relationAggregationsNeedWindow();
+    if (window) try rows.include(arena.allocator(), req, result.hits, true);
+    try query_post_processing.applyHitPostProcessing(alloc, req, result, meta, runtime_cfg);
+    if (!window) try rows.include(arena.allocator(), req, result.hits, false);
+    var runtime = runtime_cfg;
+    runtime.relation_aggregations = .{ .ctx = &rows, .read = StatementRows.read };
+    try query_post_processing.applyGraphPostProcessing(alloc, req, result, meta, runtime);
+}
 const applyReranker = query_post_processing.applyReranker;
 const rerankerCandidateCount = query_post_processing.rerankerCandidateCount;
 const hasRenderedDirective = query_post_processing.hasRenderedDirective;
@@ -39071,6 +39105,50 @@ fn implementationTests() type {
                 try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, scratch.allocator(), req, &readers, &transfer, null, fold.covered));
                 for (readers, 0..) |reader, i| try std.testing.expectEqual(@as(usize, if (i % 2 == 0) 2 else 0), reader.value.scans);
             }
+        }
+
+        test "retained relation aggregates use private rows without a current group reader" {
+            const a = std.testing.allocator;
+            const id: [64]u8 = @splat('a');
+            const req: db_mod.types.SearchRequest = .{
+                .native_query_cut = .{
+                    .id = &id,
+                    .table_id = 7,
+                    .expires_ms = std.math.maxInt(u64),
+                    .cover = &.{.{ .group_id = 10, .namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 10 }, .start_key = "" }},
+                    .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" },
+                },
+                .order_by = &.{.{ .field = "_id" }},
+                .include_stored = false,
+                .include_all_fields = false,
+                .limit = 2,
+                .pruner = .{ .min_absolute_score = 1 },
+                .relation_aggregation_sources = .{ .candidates = true },
+                .relation_aggregations_json =
+                \\{"page":{"from":"$query_results","aggregation":{"type":"sum","field":"amount"}},
+                \\ "window":{"from":"$candidates","aggregation":{"type":"sum","field":"amount"}}}
+                ,
+            };
+            const worker = distributedSearchShardRequest(decisionCollectionRequest(req), &.{}, true);
+            try std.testing.expect(worker.include_stored and worker.include_all_fields);
+            try std.testing.expect(worker.relation_aggregations_json.len == 0 and !worker.relationAggregationsNeedWindow());
+            const hits = try a.alloc(db_mod.types.SearchHit, 2);
+            var result = db_mod.types.SearchResult{ .alloc = a, .hits = hits, .total_hits = 100 };
+            @memset(hits, .{ .id = &.{} });
+            defer result.deinit();
+            hits[0] = try testTableReadIdSortedHitAlloc(a, "alpha");
+            hits[0].stored_data = try a.dupe(u8, "{\"amount\":5}");
+            hits[0].score = 1.5;
+            hits[1] = try testTableReadIdSortedHitAlloc(a, "beta");
+            hits[1].stored_data = try a.dupe(u8, "{\"amount\":2}");
+            hits[1].score = 0.5;
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            try applyQueryPostProcessing(a, req, &result, &meta, .{});
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqual(@as(usize, 2), meta.aggregation_results.len);
+            try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+            try std.testing.expectEqual(@as(f64, 7), try std.fmt.parseFloat(f64, meta.aggregation_results[1].value_json.?));
         }
 
         test "aggregation completeness over pinned ranked rows revalidates live policy through routing sessions" {

@@ -28,12 +28,10 @@ const time = @import("antfly_platform").time;
 
 fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), status: u16, acknowledged: bool, body: []const u8) ?anyerror {
     if (status != 503 or !acknowledged) return null;
-    // A registered peer can be recovering a catalog group. Preserve
-    // its precise admission failure only before a handle exists. The
-    // caller must recertify the route, never reuse the rejected client.
-    if (operation == .admit) {
-        // A remote voter can lose leadership between discovery and its
-        // read barrier. Match local admission without replaying a cursor.
+    // Only an acknowledged rejection *before* the fence is issued can
+    // trigger owner rediscovery. A prepared handle is always discarded.
+    // Never reinterpret a failed cursor or an ambiguous delivery as a miss.
+    if (operation == .admit or operation == .ranked_prepare or operation == .ranked_fence) {
         inline for (.{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
             if (std.mem.eql(u8, body, @errorName(failure))) return failure;
         }
@@ -1318,7 +1316,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(?anyerror, if (expected) error.ReadUnavailable else null), unpublishedAdmissionError(operation, 503, true, "ReadUnavailable"));
                 try std.testing.expectEqual(@as(?anyerror, if (pressure) error.Backpressured else null), unpublishedAdmissionError(operation, 503, true, "Backpressured"));
                 for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
-                    try std.testing.expectEqual(@as(?anyerror, if (operation == .admit) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
+                    try std.testing.expectEqual(@as(?anyerror, if (operation == .admit or operation == .ranked_prepare or operation == .ranked_fence) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
                 }
                 for ([_][]const u8{ "ReadUnavailable", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable", "NotLeader", "GroupLeaderUnavailable", "LeaderUnavailable" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, false, reason) == null);

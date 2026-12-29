@@ -2071,7 +2071,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     hourly_run.has_side_effects = true;
     b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
 
-    const ranked_cohort_filters = &.{ "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "external lake native split cover" };
+    const ranked_cohort_filters = &.{ "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "api query contract ordered aggregates retain hidden inputs", "retained relation aggregates use private rows", "external lake native split cover" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
         .root_module = write_implementation_module,
@@ -2131,8 +2131,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // The consumer owns relational cursors and the catalog router. The
     // implementation-only cohort test root deliberately omits these suites.
     const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{
-        "retained read client",  "retained read owner",                                                     "relational statement retries unavailable capture",
-        "catalog backed router", "resolve group routes uses one router-owned snapshot callback for fanout",
+        "hosted retained local and remote carriers finalize",                      "retained single-carrier window moves",
+        "retained read client",                                                    "retained read owner",
+        "relational statement retries unavailable capture",                        "catalog backed router",
+        "resolve group routes uses one router-owned snapshot callback for fanout",
     });
     retained_snapshot_run.addArg("--require-no-skips");
     b.step("antfly-api-retained-snapshot-test", "Verify retained snapshot lifetimes, authenticated renewal and ambiguous transport cleanup")

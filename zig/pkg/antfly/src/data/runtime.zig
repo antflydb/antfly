@@ -24668,16 +24668,18 @@ pub const DataServer = struct {
     /// Cooperative tickers must not block their scheduler thread on a native
     /// mutex owned by a suspended control operation. Defer only this node's
     /// turn when busy; other nodes must remain free to advance consensus.
-    pub fn tryRunRaftProgressRoundOnly(self: *DataServer) !bool {
+    /// A wake drains pending work without advancing Raft's logical clock.
+    pub fn tryRunRaftTurn(self: *DataServer, tick: bool) !bool {
         const raft = self.data_raft orelse return false;
         // Preserve the blocking ticker's ordering: charging may suspend.
         if (self.work_cost_port) |port| try port.charge(.raft_round, 1);
         if (!self.data_raft_mutex.tryLock()) return false;
         {
             defer self.data_raft_mutex.unlock();
-            raft.runRound() catch |err| try handleRaftProgressError(err);
+            const result = if (tick) raft.runRound() else raft.runRaftProgressOnly();
+            result catch |err| try handleRaftProgressError(err);
         }
-        if (self.managed_raft_ranges) |ranges| try ranges.runRound(true);
+        if (self.managed_raft_ranges) |ranges| try ranges.runRound(tick);
         return true;
     }
 
@@ -24731,7 +24733,7 @@ pub const DataServer = struct {
             self.provisioned_index_repair_active.load(.acquire);
     }
 
-    fn raftProgressSource(self: *DataServer) antfly.raft.ProgressSource {
+    pub fn raftProgressSource(self: *DataServer) antfly.raft.ProgressSource {
         return .{
             .ptr = self,
             .run_once = runRaftProgressOnce,
@@ -73462,9 +73464,13 @@ fn consumerTests() type {
             {
                 lockAtomic(&server.data_raft_mutex);
                 defer server.data_raft_mutex.unlock();
-                try std.testing.expect(!try server.tryRunRaftProgressRoundOnly());
+                try std.testing.expect(!try server.tryRunRaftTurn(true));
+                try std.testing.expect(!try server.tryRunRaftTurn(false));
             }
-            try std.testing.expect(try server.tryRunRaftProgressRoundOnly());
+            const before_wake = data_raft.host.http_host.host.runtime_host.virtualTimeMs();
+            try std.testing.expect(try server.tryRunRaftTurn(false));
+            try std.testing.expectEqual(before_wake, data_raft.host.http_host.host.runtime_host.virtualTimeMs());
+            try std.testing.expect(try server.tryRunRaftTurn(true));
 
             {
                 const ChargeProbe = struct {
@@ -73484,10 +73490,10 @@ fn consumerTests() type {
                 var probe = ChargeProbe{ .mutex = &server.data_raft_mutex };
                 server.work_cost_port = .{ .ptr = &probe, .charge_fn = ChargeProbe.charge };
                 defer server.work_cost_port = null;
-                try std.testing.expect(try server.tryRunRaftProgressRoundOnly());
+                try std.testing.expect(try server.tryRunRaftTurn(true));
                 try server.runRaftProgressRoundOnly();
                 probe.cancel = true;
-                try std.testing.expectError(error.Canceled, server.tryRunRaftProgressRoundOnly());
+                try std.testing.expectError(error.Canceled, server.tryRunRaftTurn(true));
                 try std.testing.expectEqual(@as(usize, 3), probe.calls);
                 try std.testing.expect(server.data_raft_mutex.tryLock());
                 server.data_raft_mutex.unlock();

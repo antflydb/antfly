@@ -144,6 +144,13 @@ pub const MetadataHttpClient = struct {
     /// share the routing layer's absolute deadline.
     table_mutation_budget: ?RequestBudget = null,
 
+    // Issue and recheck catalog grants on the same clock as the
+    // authenticated transport, including borrowed simulation executors.
+    fn settingGrantSeconds(self: *const MetadataHttpClient) i64 {
+        const now = self.executor.realtimeNs() orelse platform_time.realtimeNs();
+        return @intCast(@divFloor(now, std.time.ns_per_s));
+    }
+
     pub fn withSettingAuthority(self: *MetadataHttpClient, secret: ?[]const u8, issuer: ?[]const u8) *MetadataHttpClient {
         self.setting_authority_secret = secret;
         self.setting_authority_issuer = issuer;
@@ -1560,7 +1567,7 @@ pub const MetadataHttpClient = struct {
         // Publication status is a principal-independent stamp. The internal
         // service credential authenticates this read; it must not require the
         // separate setting administrator/read grant used for policy contents.
-        const grant = if (input.requiresAdministrativeGrant() or input.requiresSettingAuthorityReadGrant()) try authority.sign(scratch, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (input.requiresAdministrativeGrant()) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
+        const grant = if (input.requiresAdministrativeGrant() or input.requiresSettingAuthorityReadGrant()) try authority.sign(scratch, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (input.requiresAdministrativeGrant()) .admin else .read, body, self.settingGrantSeconds()) else null;
         defer if (grant) |value| scratch.free(value);
         const headers = [_]http_common.RequestHeader{
             .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{budget_ms}) },
@@ -1800,7 +1807,7 @@ pub const MetadataHttpClient = struct {
         if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
         if (setting_admin != ledger.requiresAdmissionAuthority(command)) return error.Forbidden;
         const authority = @import("../system_catalog/setting_authority.zig");
-        return authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        return authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, self.settingGrantSeconds());
     }
 
     /// Uses a previously persisted grant without refreshing or rebinding it.
@@ -1822,7 +1829,7 @@ pub const MetadataHttpClient = struct {
         if (verify_grant) {
             if (grant.len > 256) return error.Forbidden;
             // Authenticate recovered bytes before allocating/parsing them.
-            try authority.verify(self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), grant);
+            try authority.verify(self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, self.settingGrantSeconds(), grant);
         }
         var parsed = ledger.parseCommand(self.alloc, command) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         defer parsed.deinit();
@@ -1845,7 +1852,7 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(command);
         if (command.len > wire.max_command_bytes) return error.CatalogCommandTooLarge;
         const authority = @import("../system_catalog/setting_authority.zig");
-        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, self.settingGrantSeconds());
         defer self.alloc.free(grant);
         var local_delivery: http_common.RequestDeliveryTracker = .{};
         return self.executeLifecycleSubmission(base_uri, routes.Routes.internal_query_population_job, command, grant, remaining_ms, control.cancellation, &local_delivery, wire.max_response_bytes, control.submitted);
@@ -1946,7 +1953,7 @@ pub const MetadataHttpClient = struct {
         var input = try wire.Input.parse(self.alloc, group, command);
         defer input.deinit();
         const authority = @import("../system_catalog/setting_authority.zig");
-        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, self.settingGrantSeconds());
         defer self.alloc.free(grant);
         var delivery: http_common.RequestDeliveryTracker = .{};
         const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_scope_retirement, command, grant, remaining_ms, control.cancellation, &delivery, 16384, control.submitted);
@@ -1970,7 +1977,7 @@ pub const MetadataHttpClient = struct {
         defer input.deinit();
         const expected = try @import("retirement/table/receipt.zig").Request.fromInput(&input);
         const authority = @import("../system_catalog/setting_authority.zig");
-        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, self.settingGrantSeconds());
         defer self.alloc.free(grant);
         var delivery: http_common.RequestDeliveryTracker = .{};
         const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_table_retirement, command, grant, remaining_ms, cancellation, &delivery, 32768, control.submitted);
@@ -2020,7 +2027,7 @@ pub const MetadataHttpClient = struct {
         var remaining_buf: [10]u8 = undefined;
         var forwards_buf: [3]u8 = undefined;
         const authority = @import("../system_catalog/setting_authority.zig");
-        const grant = if (setting_admin or input.requiresSettingAuthorityReadGrant()) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
+        const grant = if (setting_admin or input.requiresSettingAuthorityReadGrant()) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, body, self.settingGrantSeconds()) else null;
         defer if (grant) |value| self.alloc.free(value);
         const headers = [_]http_common.RequestHeader{
             .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{forwarding.remaining_ms}) },
@@ -6442,6 +6449,9 @@ test "system catalog schema validation client binds exact identity projection fr
         status: u16 = 200,
         calls: usize = 0,
         lose_reply: bool = false,
+        fn realtimeNs(_: *anyopaque) i128 {
+            return 100 * std.time.ns_per_s;
+        }
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
@@ -6450,7 +6460,9 @@ test "system catalog schema validation client binds exact identity projection fr
             try std.testing.expectEqualStrings("0", req.header(routes.Routes.raft_mutation_forwards_remaining_header).?);
             try std.testing.expectEqualStrings("false", req.header(routes.Routes.raft_mutation_campaign_allowed_header).?);
             const authority = @import("../system_catalog/setting_authority.zig");
-            try authority.verify("schema-grant-secret", "schema-test", .read, req.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), req.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const grant = req.header(authority.header_name) orelse return error.TestUnexpectedResult;
+            try authority.verify("schema-grant-secret", "schema-test", .read, req.body, 100, grant);
+            try std.testing.expectError(error.Forbidden, authority.verify("schema-grant-secret", "schema-test", .read, req.body, 161, grant));
             var parsed = try std.json.parseFromSlice(@import("../system_catalog/server_call.zig").Call, alloc, req.body, .{});
             defer parsed.deinit();
             if (self.work_expected) |expected| {
@@ -6488,7 +6500,7 @@ test "system catalog schema validation client binds exact identity projection fr
         }
     };
     var executor: Executor = .{ .expected = request, .body = control_bytes };
-    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute }, .realtime_ns_fn = Executor.realtimeNs });
     _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "schema-test");
     _ = client.withSettingAuthority("schema-grant-secret", "schema-test");
     var result = try client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null);

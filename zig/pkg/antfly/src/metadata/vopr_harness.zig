@@ -3838,7 +3838,7 @@ const StatementOwner = struct {
             const work = try store.relationReconciliationWork(self.metadata_group_id);
             if (work.foreign_key_backfill == null and
                 @import("standalone_relation_reconciliation.zig").startupPublicationReady(work)) return;
-            const command = switch (try worker.plan(store, work, self.metadata_group_id, proof, false, platform_time.monotonicNs())) {
+            const command = switch (try worker.plan(store, work, self.metadata_group_id, proof, false, platform_time.awakeNs(self.state.io))) {
                 .idle => return error.CatalogOccupancyNotReady,
                 .scanning => continue,
                 .command => |value| value,
@@ -7368,7 +7368,7 @@ pub const MetadataAdminVoprSource = struct {
         defer owner.close();
         try owner.ensureLinearizableReadWithContext(request);
         const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-        const budget = routingBudget(try request.platformDeadline());
+        const budget = routingBudget(request);
         const allowed = try metadata_service.selectedOwnersAllowIdentityRead(&owner, input, budget);
         var result = try store.ownerReadiness(owner.alloc, owner.metadata_group_id, input, budget);
         if (result.status == .ready and !allowed) result.status = .identity_unavailable;
@@ -7381,7 +7381,7 @@ pub const MetadataAdminVoprSource = struct {
         defer owner.close();
         try owner.ensureLinearizableReadWithContext(request);
         const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-        const result = try store.decisionAdmission(owner.alloc, owner.metadata_group_id, input, routingBudget(try request.platformDeadline()));
+        const result = try store.decisionAdmission(owner.alloc, owner.metadata_group_id, input, routingBudget(request));
         _ = try owner.statementLeaderTerm(request);
         return result;
     }
@@ -7424,11 +7424,16 @@ pub const MetadataAdminVoprSource = struct {
             owner.catalog_request = context;
             return @import("../system_catalog/operations.zig").mutate(&owner, alloc, context, input.mutate);
         }
+        // Gateway index lists and detail reads include catalog annotations
+        // even when no descriptions have been installed.
+        if (input == .sql_index_annotations)
+            try @import("../system_catalog/replicated_reads.zig").authorize(context, input);
         const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, null);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
+            .sql_index_annotations => |request| try store.getSqlIndexAnnotations(alloc, group_id, request),
             .shuffle_join_lease_read => |job| blk: {
                 if (job == 0) return error.InvalidRequest;
                 break :blk try std.json.Stringify.valueAlloc(alloc, try store.getShuffleJoinLease(group_id, job), .{});
@@ -7538,7 +7543,6 @@ pub const MetadataAdminVoprSource = struct {
             .relational_index_publish_status,
             .relational_index_cancel,
             .relational_index_cancel_status,
-            .sql_index_annotations,
             .sql_catalog_prepare,
             .sql_catalog_mutate,
             .sql_catalog_outcome,
@@ -9025,7 +9029,9 @@ pub const VoprPublicClusterFixture = struct {
         errdefer cluster.statements = null;
         var owner = try StatementOwner.open(cluster);
         defer owner.close();
-        try owner.requireDecoder(.{});
+        // Both deployment fixtures issue ordinary public writes. Complete
+        // incoming FK coverage before either can ask for trigger bindings.
+        try owner.preparePublicCatalog();
     }
 
     /// One control-round owner drives the same durable queue, barrier,
@@ -9040,6 +9046,10 @@ pub const VoprPublicClusterFixture = struct {
         };
         defer owner.close();
         return owner.step() catch |err| switch (err) {
+            // An install RPC can time out locally or return HTTP 503 when
+            // the selected voter is still converging. Keep the durable
+            // PREPARE for the next bounded control round.
+            error.GroupLeaderUnavailable, error.Timeout => false,
             error.NotLeader, error.ReadUnavailable, error.MetadataLinearizableReadTimeout, error.CatalogRoutingSnapshotTimeout, error.StatementPlacementChanged, error.InvalidTimelineOwner, error.SplitBootstrapIncomplete, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream => false,
             else => return err,
         };
@@ -16091,11 +16101,6 @@ const PublicDocumentScenario = struct {
             const http = if (server.http_server) |*value| value else return error.PublicScenarioServerMissing;
             if (http.cfg.statement_install == null or http.cfg.statement_participant == null)
                 return error.PublicScenarioStatementTransportMissing;
-        }
-        {
-            var owner = try StatementOwner.open(self.cluster());
-            defer owner.close();
-            try owner.preparePublicCatalog();
         }
         try scenario(self);
         if (self.fixture.driver_failure) |err| return err;

@@ -409,6 +409,7 @@ pub const Fixture = struct {
     driver_done: bool = false,
     raft_driver_done: [node_count]bool = @splat(false),
     raft_driver_active: [node_count]bool = @splat(false),
+    raft_wakes: [node_count]RaftWake = undefined,
     data_server_paused: [node_count]bool = @splat(false),
     driver_failure: ?anyerror = null,
     driver_rounds: u64 = 0,
@@ -1465,6 +1466,18 @@ pub const Fixture = struct {
         try self.bootstrapFor(.full_cluster);
     }
 
+    // The event lives with the fixture so replacing a data server never
+    // invalidates a waiting driver or its notification target.
+    const RaftWake = struct {
+        io: std.Io,
+        event: std.Io.Event = .unset,
+
+        fn notify(ptr: *anyopaque) void {
+            const wake: *@This() = @ptrCast(@alignCast(ptr));
+            wake.event.set(wake.io);
+        }
+    };
+
     /// Start the real servers, voters and control drivers. The calling
     /// scenario creates its own tables and drives its own public requests.
     pub fn startPublicScenario(self: *Fixture) !void {
@@ -1473,6 +1486,7 @@ pub const Fixture = struct {
     }
 
     fn bootstrapFor(self: *Fixture, comptime mode: enum { full_cluster, public_scenario }) !void {
+        for (&self.raft_wakes) |*wake| wake.* = .{ .io = self.sim.io() };
         if (self.phase != .created) return error.ProductionFixtureAlreadyBootstrapped;
         if (self.graph_hydration_enabled and !self.graph_enabled)
             return error.InvalidProductionClusterGraphHydrationMode;
@@ -1828,6 +1842,9 @@ pub const Fixture = struct {
             if (self.work_cost_ports) |ports| ports.graph[index] else null,
         );
         const data_raft = self.data_servers[index].data_raft orelse return error.MissingDataRaft;
+        const progress = self.data_servers[index].raftProgressSource();
+        try progress.acquire_owner.?(progress.ptr, .{ .ptr = &self.raft_wakes[index], .notify_fn = RaftWake.notify });
+        errdefer progress.release_owner.?(progress.ptr);
         self.data_raft_listeners[index] = try raft_transport.HttpxRuntime.startAt(
             self.alloc,
             self.sim.io(),
@@ -2766,6 +2783,8 @@ pub const Fixture = struct {
         // 1 ms control quantum accelerated election timeouts 100x relative to
         // the simulated network and production request deadlines.
         const cadence_ms = raft_runtime_loop.RuntimeCadence.default_raft_tick_ms;
+        const wake = &self.raft_wakes[index];
+        var next_tick_ns: i96 = 0;
         while (!self.driver_stop) {
             if (self.data_server_paused[index] or !self.data_server_live[index]) {
                 self.sim.io().sleep(.fromMilliseconds(1), .awake) catch |err| {
@@ -2776,8 +2795,31 @@ pub const Fixture = struct {
                 };
                 continue;
             }
+            // A three-voter ReadIndex needs an outbound heartbeat, the
+            // follower's reply and a leader turn to deliver the result.
+            // Service those wakes between ticks as ManagedProgressDriver
+            // does. Only the cadence deadline can advance election time.
+            const now = self.sim.monotonic_ns;
+            const tick = now >= next_tick_ns;
+            if (!tick and !wake.event.isSet()) {
+                wake.event.waitTimeout(wake.io, .{ .duration = .{
+                    .raw = .fromNanoseconds(next_tick_ns - now),
+                    .clock = .awake,
+                } }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => {
+                        if (!self.driver_stop) {
+                            self.driver_failure = err;
+                            self.driver_stop = true;
+                        }
+                        return;
+                    },
+                };
+                continue;
+            }
+            wake.event.reset();
             self.raft_driver_active[index] = true;
-            const advanced = self.data_servers[index].tryRunRaftProgressRoundOnly() catch |err| {
+            const advanced = self.data_servers[index].tryRunRaftTurn(tick) catch |err| {
                 std.debug.print("vopr data driver t={} node={} err={s}\n", .{ self.sim.monotonic_ns, index + 1, @errorName(err) });
                 self.raft_driver_active[index] = false;
                 self.driver_failure = err;
@@ -2785,8 +2827,16 @@ pub const Fixture = struct {
                 return;
             };
             self.raft_driver_active[index] = false;
-            if (advanced) self.raft_driver_rounds[index] +|= 1;
-            self.sim.io().sleep(.fromMilliseconds(cadence_ms), .awake) catch |err| {
+            if (advanced) {
+                if (tick) {
+                    self.raft_driver_rounds[index] +|= 1;
+                    next_tick_ns = now + cadence_ms * std.time.ns_per_ms;
+                }
+                continue;
+            }
+            // Keep a deferred turn pending while the suspended owner runs.
+            wake.event.set(wake.io);
+            wake.io.sleep(.fromMilliseconds(1), .awake) catch |err| {
                 if (err == error.Canceled and self.driver_stop) return;
                 self.driver_failure = err;
                 self.driver_stop = true;
@@ -3024,6 +3074,12 @@ pub const Fixture = struct {
         self.join_restart_recovered.post(self.sim.io());
     }
 
+    fn deinitDataServer(self: *Fixture, index: usize) void {
+        const progress = self.data_servers[index].raftProgressSource();
+        progress.release_owner.?(progress.ptr);
+        self.data_servers[index].deinit();
+    }
+
     fn stopDataServerForRestart(self: *Fixture, index: usize) !void {
         if (index >= self.data_server_count or !self.data_server_live[index])
             return error.ProductionDataRestartTargetUnavailable;
@@ -3046,7 +3102,7 @@ pub const Fixture = struct {
         self.noteStandbyScalingWait("Raft listener stopped", index + 1);
         self.data_raft_listeners[index].deinit();
         self.noteStandbyScalingWait("DataServer stopped", index + 1);
-        self.data_servers[index].deinit();
+        self.deinitDataServer(index);
         self.alloc.free(self.data_api_uris[index]);
         self.data_api_uri_live[index] = false;
         self.alloc.free(self.data_raft_uris[index]);
@@ -3075,7 +3131,7 @@ pub const Fixture = struct {
                 self.data_server_live[index] = false;
                 self.data_servers[index].beginTeardown();
                 self.data_servers[index].quiesceBackgroundWork();
-                self.data_servers[index].deinit();
+                self.deinitDataServer(index);
             }
             if (self.data_api_uri_live[index]) {
                 self.alloc.free(self.data_api_uris[index]);
@@ -6658,7 +6714,7 @@ pub const Fixture = struct {
         while (server_index > 0) {
             server_index -= 1;
             if (!self.data_server_live[server_index]) continue;
-            self.data_servers[server_index].deinit();
+            self.deinitDataServer(server_index);
             self.data_server_live[server_index] = false;
         }
         self.data_server_count = 0;

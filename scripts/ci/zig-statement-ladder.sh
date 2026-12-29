@@ -43,7 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
+    targets+=(grepaf lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
@@ -118,6 +118,7 @@ if [[ "$stage" == release ]]; then
         "time series pinned numeric timestamps share signed nanosecond projection across replay"
         "metadata table topology protocol requires timeline decoding before fresh CREATE"
         "metadata table topology protocol requires timeline decoding for system catalog reservations"
+        "native public retained cover merges old ranges once on a new owner"
         "statement recovery uses the owner clock for metadata and installation attempts"
         "statement recovery drains only completed fresh activations and yields on a bounded budget"
         "statement recovery requires timeline preparation and preserves activation across service rounds"
@@ -448,6 +449,11 @@ for required in \
     "metadata raft apply store statement frontier installs and recovers a two-parent native merge" \
     "metadata raft apply store statement frontier retains bounded reversible native merge lineage" \
     "retained read client search cohort never replaces a snapshot token with live text readers" \
+    "metadata state leaves terminal rows for cleanup after DROP on authority handoff" \
+    "metadata service can apply reconciliation plan proposals" \
+    "api query contract ordered aggregates retain hidden inputs without a reranker" \
+    "hosted retained local and remote carriers finalize short cursor windows once" \
+    "retained relation aggregates use private rows without a current group reader" \
     "retained read client search cohort requires exact ranked mode and reply shape" \
     "retained read client search cohort disambiguates published pins from exported fences" \
     "retained read client search cohort binds exported ranked windows to the catalog lineage" \

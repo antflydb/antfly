@@ -1650,7 +1650,7 @@ fn applyReconciliationPlanAndWaitAppliedWithContextMode(
     // contiguous append all finish before admission becomes visible. Once the
     // batch is accepted, cancellation remains observable only while waiting
     // for its exact terminal receipt and is reported as an ambiguous outcome.
-    const receipt = try service.proposeTransitionCommandsWithReceipt(commands.items);
+    const receipt = try proposeTransitionBatchWithContext(service, commands.items, request);
     if (catalog_locked) {
         if (comptime has_catalog_lock) service.unlockCatalogMutation();
         catalog_locked = false;
@@ -6011,6 +6011,70 @@ fn prepareEncodedTransitionBatch(
     return .{ .entries = try entries.toOwnedSlice(service.alloc) };
 }
 
+fn proposeTransitionBatchWithContext(
+    self: anytype,
+    commands: []const metadata_storage.TransitionCommand,
+    request: api_operation.RequestContext,
+) !MetadataProposalReceipt {
+    const is_http = @TypeOf(self.*) == MetadataHttpService;
+    if (comptime !is_http and @TypeOf(self.*) != MetadataService)
+        return self.proposeTransitionCommandsWithReceipt(commands);
+
+    try request.ensureActive();
+    const decoder = try prepareCoordinatedDecoderAdmissionWithContext(self, commands, request);
+    var batch = try prepareEncodedTransitionBatch(self, commands);
+    defer batch.deinit(self.alloc);
+
+    try lockProposalRuntime(self, request);
+    defer self.unlockRuntime();
+    try validateCoordinatedDecoderAdmissionLocked(self, decoder);
+    const proposer = if (comptime is_http) self.raft.host.http_host else self.raft.host.host;
+    const host = if (comptime is_http) proposer.host else proposer;
+    const raft_status = host.raftStatus(self.metadata_group_id) orelse
+        return error.NotLeader;
+    if (raft_status.soft.role != .leader or
+        raft_status.soft.leader_id == null or
+        raft_status.soft.leader_id.? != raft_status.id)
+        return error.NotLeader;
+    if (request.metadata_work) |token| {
+        const current = try raftCatalogTokenLocked(self, raft_status.id, raft_status.hard.current_term);
+        if (!std.meta.eql(current, token)) return error.NotLeader;
+    }
+    try host.prepareProposalReceiptTracking(self.metadata_group_id);
+    var accepted_first_index: ?u64 = null;
+    var accepted_last_index: ?u64 = null;
+    var dispatch_error: ?anyerror = null;
+    // Cancellation callbacks can take the runtime lock. Only sample the
+    // request clock here. Once accepted, report the exact receipt.
+    try request.ensureDeadlineActive();
+    proposer.proposeBatchWithReceipt(
+        self.metadata_group_id,
+        batch.entries,
+        &accepted_first_index,
+        &accepted_last_index,
+    ) catch |err| {
+        dispatch_error = err;
+    };
+    const index = try acceptedMetadataProposalIndex(accepted_last_index, dispatch_error);
+    const first_index = accepted_first_index orelse return error.MetadataMutationOutcomeUnknown;
+    if (first_index > index or
+        index - first_index + 1 != @as(u64, @intCast(commands.len)))
+        return error.MetadataMutationOutcomeUnknown;
+    try host.trackProposalReceipt(
+        self.metadata_group_id,
+        raft_status.hard.current_term,
+        index,
+    );
+    if (dispatch_error) |err| {
+        std.log.warn(
+            "metadata proposal batch accepted before dispatch failure group_id={} term={} first_index={} last_index={} entries={} err={s}",
+            .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
+        );
+    }
+    self.lifecycle_signal.notify();
+    return .{ .term = raft_status.hard.current_term, .index = index };
+}
+
 fn restoreProgressIdentityEqual(
     lhs: metadata_table_manager.RestoreProgressIdentity,
     rhs: metadata_table_manager.RestoreProgressIdentity,
@@ -6097,7 +6161,7 @@ pub fn syncRestoreProgressWithContext(
     if (@hasDecl(@TypeOf(service.*), "applyRestoreProgressCommands"))
         return service.applyRestoreProgressCommands(request, commands);
 
-    const receipt = try service.proposeTransitionCommandsWithReceipt(commands);
+    const receipt = try proposeTransitionBatchWithContext(service, commands, request);
     const observed = if (@hasDecl(@TypeOf(service.*), "waitForTransitionAppliedWithContext"))
         service.waitForTransitionAppliedWithContext(receipt, request)
     else
@@ -8620,49 +8684,7 @@ pub const MetadataService = struct {
         self: *MetadataService,
         commands: []const metadata_storage.TransitionCommand,
     ) !MetadataProposalReceipt {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, commands);
-        var batch = try prepareEncodedTransitionBatch(self, commands);
-        defer batch.deinit(self.alloc);
-
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        const raft_status = self.raft.host.host.raftStatus(self.metadata_group_id) orelse
-            return error.NotLeader;
-        if (raft_status.soft.role != .leader or
-            raft_status.soft.leader_id == null or
-            raft_status.soft.leader_id.? != raft_status.id)
-            return error.NotLeader;
-        try self.raft.host.host.prepareProposalReceiptTracking(self.metadata_group_id);
-        var accepted_first_index: ?u64 = null;
-        var accepted_last_index: ?u64 = null;
-        var dispatch_error: ?anyerror = null;
-        self.raft.host.host.proposeBatchWithReceipt(
-            self.metadata_group_id,
-            batch.entries,
-            &accepted_first_index,
-            &accepted_last_index,
-        ) catch |err| {
-            dispatch_error = err;
-        };
-        const index = try acceptedMetadataProposalIndex(accepted_last_index, dispatch_error);
-        const first_index = accepted_first_index orelse return error.MetadataMutationOutcomeUnknown;
-        if (first_index > index or
-            index - first_index + 1 != @as(u64, @intCast(commands.len)))
-            return error.MetadataMutationOutcomeUnknown;
-        try self.raft.host.host.trackProposalReceipt(
-            self.metadata_group_id,
-            raft_status.hard.current_term,
-            index,
-        );
-        if (dispatch_error) |err| {
-            std.log.warn(
-                "metadata proposal batch accepted before dispatch failure group_id={} term={} first_index={} last_index={} entries={} err={s}",
-                .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
-            );
-        }
-        self.lifecycle_signal.notify();
-        return .{ .term = raft_status.hard.current_term, .index = index };
+        return proposeTransitionBatchWithContext(self, commands, .{});
     }
 
     pub fn waitForTransitionApplied(
@@ -11331,49 +11353,7 @@ pub const MetadataHttpService = struct {
         self: *MetadataHttpService,
         commands: []const metadata_storage.TransitionCommand,
     ) !MetadataProposalReceipt {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, commands);
-        var batch = try prepareEncodedTransitionBatch(self, commands);
-        defer batch.deinit(self.alloc);
-
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        const raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id) orelse
-            return error.NotLeader;
-        if (raft_status.soft.role != .leader or
-            raft_status.soft.leader_id == null or
-            raft_status.soft.leader_id.? != raft_status.id)
-            return error.NotLeader;
-        try self.raft.host.http_host.host.prepareProposalReceiptTracking(self.metadata_group_id);
-        var accepted_first_index: ?u64 = null;
-        var accepted_last_index: ?u64 = null;
-        var dispatch_error: ?anyerror = null;
-        self.raft.host.http_host.proposeBatchWithReceipt(
-            self.metadata_group_id,
-            batch.entries,
-            &accepted_first_index,
-            &accepted_last_index,
-        ) catch |err| {
-            dispatch_error = err;
-        };
-        const index = try acceptedMetadataProposalIndex(accepted_last_index, dispatch_error);
-        const first_index = accepted_first_index orelse return error.MetadataMutationOutcomeUnknown;
-        if (first_index > index or
-            index - first_index + 1 != @as(u64, @intCast(commands.len)))
-            return error.MetadataMutationOutcomeUnknown;
-        try self.raft.host.http_host.host.trackProposalReceipt(
-            self.metadata_group_id,
-            raft_status.hard.current_term,
-            index,
-        );
-        if (dispatch_error) |err| {
-            std.log.warn(
-                "metadata proposal batch accepted before dispatch failure group_id={} term={} first_index={} last_index={} entries={} err={s}",
-                .{ self.metadata_group_id, raft_status.hard.current_term, first_index, index, commands.len, @errorName(err) },
-            );
-        }
-        self.lifecycle_signal.notify();
-        return .{ .term = raft_status.hard.current_term, .index = index };
+        return proposeTransitionBatchWithContext(self, commands, .{});
     }
 
     /// Admits a transition only while this node is still leader in the
@@ -23534,6 +23514,23 @@ test "metadata service can apply reconciliation plan proposals" {
     var reconciler = metadata_reconciler.Reconciler.init(std.testing.allocator);
     var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{});
     defer plan.deinit(std.testing.allocator);
+
+    // Stop between preparation and the runtime lock. A lost request would
+    // allow the batch to reach Raft before cancellation was observed.
+    const Stop = struct {
+        checks: usize = 0,
+        fn checkpoint(raw: *const anyopaque) anyerror!void {
+            const stop: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            stop.checks += 1;
+            if (stop.checks == 2) return error.Canceled;
+        }
+    };
+    var stop = Stop{};
+    try std.testing.expectError(error.Canceled, proposeTransitionBatchWithContext(&svc, &.{.{ .remove_restore_progress = .{
+        .table_id = 10,
+        .node_id = 1,
+        .group_id = 2101,
+    } }}, .{ .cancellation = .{ .ptr = &stop, .check_fn = Stop.checkpoint } }));
 
     try svc.applyReconciliationPlan(&plan);
     try runServiceRounds(&svc, 8);

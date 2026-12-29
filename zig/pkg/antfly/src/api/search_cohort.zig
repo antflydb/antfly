@@ -249,18 +249,13 @@ pub const CaptureQueue = struct {
         // failed discovery has no execution result to replay. Do not
         // generalize this to lost replies or errors during evaluation.
         pub fn canRediscoverOwner(self: *const Turn, err: anyerror) bool {
-            // Storage can become unavailable between admission and capture.
-            // The fence failed before a reader was returned. Re-admit the
-            // owner, never rediscover a pinned reader on this signal.
-            if (err == error.StorageReadTemporarilyUnavailable)
-                return self.phase == .admit or self.phase == .fence;
-            if (self.phase != .route and self.phase != .admit) return false;
+            // Admission and fence capture are separate RPCs. Leadership
+            // may change between them. An explicitly refused fence produced
+            // no reader and the cohort unwinds all other owners on return.
+            const acquiring = self.phase == .admit or self.phase == .fence;
             return switch (err) {
-                // A restarted voter may be registered before its local
-                // storage owner has remounted. Only the admission barrier
-                // may rediscover it under the original statement budget.
-                error.UnknownGroup => self.phase == .admit,
-                error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => true,
+                error.UnknownGroup, error.StorageReadTemporarilyUnavailable => acquiring,
+                error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => self.phase == .route or acquiring,
                 else => false,
             };
         }
@@ -444,14 +439,14 @@ test "retained read client search cohort rotates conflicting readers without blo
     try std.testing.expect(queue.waiting("orders", false) == null);
 }
 
-test "retained read client search cohort rediscovers missing leaders only before capture" {
+test "retained read client search cohort rediscovers missing leaders only through rejected fence capture" {
     var turn: CaptureQueue.Turn = .{};
     for (std.enums.values(CaptureQueue.Turn.Phase)) |phase| {
         turn.enter(phase, 7);
-        try std.testing.expectEqual(phase == .route or phase == .admit, turn.canRediscoverOwner(error.GroupLeaderUnavailable));
+        try std.testing.expectEqual(phase == .route or phase == .admit or phase == .fence, turn.canRediscoverOwner(error.GroupLeaderUnavailable));
         try std.testing.expectEqual(phase == .admit or phase == .fence, turn.canRediscoverOwner(error.StorageReadTemporarilyUnavailable));
         try std.testing.expectEqual(@as(u8, if (phase == .admit or phase == .fence) 1 else 3), captureFailurePriority(&turn, error.StorageReadTemporarilyUnavailable));
-        try std.testing.expectEqual(phase == .admit, turn.canRediscoverOwner(error.UnknownGroup));
+        try std.testing.expectEqual(phase == .admit or phase == .fence, turn.canRediscoverOwner(error.UnknownGroup));
         try std.testing.expect(!turn.canRediscoverOwner(error.ConnectionResetByPeer));
         try std.testing.expect(!turn.canRediscoverOwner(error.Canceled));
         try std.testing.expect(!turn.canRediscoverOwner(error.RowPolicyDenied));
@@ -518,7 +513,7 @@ pub const ParallelCapture = struct {
 };
 
 // Select the failure together with its phase. Discovery can restart
-// before capture, but losing a leader later may invalidate a capability.
+// through fence acquisition. A later rejection can invalidate a capability.
 // A retryable sibling must never mask a terminal rejection.
 fn captureFailurePriority(turn: *const CaptureQueue.Turn, err: anyerror) u8 {
     if (turn.canRediscoverOwner(err)) return 1;

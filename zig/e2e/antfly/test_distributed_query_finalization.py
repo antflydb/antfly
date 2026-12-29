@@ -160,7 +160,19 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         assert rejected.status_code == 409, rejected.text
         assert rejected.json()["error"] == "retained_query_snapshot_unavailable"
 
-    initial = _query(distributed_api_url, table, body, retain=True)
+    initial = _query(
+        distributed_api_url,
+        table,
+        {
+            **body,
+            "aggregations": {
+                "page": {"type": "sum", "field": "amount", "from": "$hits"}
+            },
+        },
+        retain=True,
+    )
+    assert initial["aggregations"]["page"]["value"] == 7
+    assert all("amount" not in hit["_source"] for hit in initial["hits"]["hits"])
     assert not initial.get("live_read")
     assert initial["profile"]["shards"]["total"] == num_shards
     token = initial["remote_snapshot"]
@@ -301,16 +313,58 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
             endpoint,
             table,
             {
-                **replay,
+                **snapshot,
+                "reranker": {**reranker, "candidate_count": 2},
                 "fields": [],
                 "limit": 1,
-                "aggregations": {"total": {"type": "sum", "field": "amount"}},
+                "aggregations": {
+                    "total": {"type": "sum", "field": "amount"},
+                    "page": {"type": "sum", "field": "amount", "from": "$hits"},
+                    "window": {"type": "sum", "field": "amount", "from": "$candidates"},
+                    "fused": {"type": "sum", "field": "amount", "from": "$fused"},
+                },
             },
         )
         assert page["remote_snapshot"] == token
         assert len(page["hits"]["hits"]) == 1
         assert not page["hits"]["hits"][0].get("_source")
+        assert page["hits"]["hits"][0]["_id"] == "doc-beta"
         assert page["aggregations"]["total"]["value"] == 7
+        assert page["aggregations"]["page"]["value"] == 5
+        assert page["aggregations"]["window"]["value"] == 7
+        assert page["aggregations"]["fused"]["value"] == 7
+        # A page-only metric also needs the private source without a model.
+        tail = _query(
+            endpoint,
+            table,
+            {
+                **snapshot,
+                "fields": [],
+                "search_after": ["doc-alpha"],
+                "aggregations": {
+                    "page": {"type": "sum", "field": "amount", "from": "$hits"}
+                },
+            },
+        )
+        assert tail["remote_snapshot"] == token
+        assert tail["aggregations"]["page"]["value"] == 5
+        assert not tail["hits"]["hits"][0].get("_source")
+        # The page itself is a complete population here. Private aggregate
+        # inputs are needed even when no reranker asks for the documents.
+        plain = _query(
+            endpoint,
+            table,
+            {
+                **snapshot,
+                "fields": [],
+                "limit": 2,
+                "aggregations": {"total": {"type": "sum", "field": "amount"}},
+            },
+        )
+        assert plain["remote_snapshot"] == token
+        assert plain["aggregations"]["total"]["value"] == 7
+        assert len(plain["hits"]["hits"]) == 2
+        assert all(not hit.get("_source") for hit in plain["hits"]["hits"])
         hidden = _hits(endpoint, table, {**replay, "fields": []})
         assert [hit["_id"] for hit in hidden] == ["doc-beta", "doc-alpha"]
         assert [hit["_score"] for hit in hidden] == pytest.approx([0.95, 0.6])

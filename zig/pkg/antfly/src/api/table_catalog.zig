@@ -2252,14 +2252,8 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
 };
 
 pub fn rangesCoverKeyspace(ranges: []const *const metadata_table_manager.RangeRecord) bool {
-    if (ranges.len == 0 or ranges[0].start_key.len != 0) return false;
-    for (ranges[0 .. ranges.len - 1], ranges[1..]) |left, right| {
-        const end_key = left.end_key orelse return false;
-        if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
-        if (!std.mem.eql(u8, end_key, right.start_key)) return false;
-    }
-    const last = ranges[ranges.len - 1];
-    return last.end_key == null;
+    metadata_table_manager.validateCompleteKeyspaceRanges(ranges) catch return false;
+    return true;
 }
 
 fn tableRoutingSnapshotFromOwned(

@@ -2333,38 +2333,70 @@ pub const TableManager = struct {
         hydrated.items.len = 0;
     }
 
-    /// Reconstruct topology changes whose terminal transition marker committed
-    /// before all range records. The marker is a write-ahead intent: replay is
-    /// idempotent across authority handoff and every partially published prefix.
+    /// Ordinary terminal markers can precede range writes. A signed
+    /// successor instead publishes the full routing partition in one entry.
+    /// Its terminal row is only awaiting cleanup. A later schema edit,
+    /// split, merge or DROP can already have superseded both endpoints.
     pub fn applyProjectedTerminalTransitions(
         self: *TableManager,
         split_records: []const transition_state.SplitTransitionRecord,
         merge_records: []const transition_state.MergeTransitionRecord,
     ) !void {
-        for (split_records) |record| switch (record.phase) {
-            .finalized => {
+        var checked: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer checked.deinit(self.alloc);
+        for (split_records) |record| {
+            if (!transitionTerminal(record.phase)) continue;
+            if (record.phase == .finalized and !try self.publishedTerminal(&checked, record.table_contract.table_id, record.source_group_id, record.destination_group_id, .split)) {
                 try self.materializeFinalizedSplit(record);
-                _ = self.removeSplitIntent(record.transition_id);
-            },
-            .rolled_back => {
+            } else {
                 try record.table_contract.validateForSplit();
-                _ = self.removeSplitIntent(record.transition_id);
-            },
-            else => {},
-        };
-        for (merge_records) |record| switch (record.phase) {
-            .finalized => {
+                if (record.phase == .finalized and (record.split_key orelse return error.MissingSplitKey).len == 0) return error.InvalidSplitKey;
+            }
+            _ = self.removeSplitIntent(record.transition_id);
+        }
+        for (merge_records) |record| {
+            if (!transitionTerminal(record.phase)) continue;
+            if (record.phase == .finalized and !try self.publishedTerminal(&checked, record.table_contract.table_id, record.donor_group_id, record.receiver_group_id, .merge)) {
                 try self.materializeFinalizedMerge(record);
-                _ = self.removeMergeIntent(record.transition_id);
-            },
-            .rolled_back => {
-                try record.table_contract.validateForMerge(
-                    record.allow_doc_identity_reassignment,
-                );
-                _ = self.removeMergeIntent(record.transition_id);
-            },
-            else => {},
+            } else {
+                try record.table_contract.validateForMerge(record.allow_doc_identity_reassignment);
+            }
+            _ = self.removeMergeIntent(record.transition_id);
+        }
+    }
+
+    fn publishedTerminal(
+        self: *const TableManager,
+        checked: *std.AutoHashMapUnmanaged(u64, void),
+        table_id: u64,
+        source: u64,
+        destination: u64,
+        kind: enum { split, merge },
+    ) !bool {
+        const table = self.tables.getPtr(table_id) orelse {
+            if (self.ranges.contains(source) or self.ranges.contains(destination))
+                return error.TransitionTableContractViolated;
+            return true;
         };
+        if (table.statement_timeline == null) return false;
+        if (kind == .merge and self.ranges.contains(source)) return error.TransitionTopologyConflict;
+        for ([_]u64{ source, destination }) |endpoint| {
+            if (self.ranges.getPtr(endpoint)) |live| if (live.table_id != table_id) return error.TransitionTopologyConflict;
+        }
+        if ((try checked.getOrPut(self.alloc, table_id)).found_existing) return true;
+
+        // Validate today's partition once per affected table. Never
+        // reconstruct yesterday's ranges from a partial history of markers.
+        const Ref = *const RangeRecord;
+        var cover: std.ArrayList(Ref) = .empty;
+        defer cover.deinit(self.alloc);
+        var it = self.ranges.valueIterator();
+        while (it.next()) |range| {
+            if (range.table_id == table_id) try cover.append(self.alloc, range);
+        }
+        sortKeyspaceRanges(Ref, cover.items);
+        validateCompleteKeyspaceRanges(cover.items) catch return error.TransitionTopologyConflict;
+        return true;
     }
 
     pub fn removeSplitIntent(self: *TableManager, transition_id: u64) bool {
