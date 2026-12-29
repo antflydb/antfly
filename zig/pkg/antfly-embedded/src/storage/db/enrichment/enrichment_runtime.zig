@@ -71352,6 +71352,18 @@ test "content aware OCR preserves the native transcript and binds a corroboratin
         try std.testing.expect(scan_proof.confirmed(agreed));
         try std.testing.expect(doc.pageQuality(agreed).status == .accepted);
         var changed = saved.unit;
+        changed.ocr_rendered_width = fixture.ocr_rendered_width.? + 1;
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        changed.ocr_rendered_height = fixture.ocr_rendered_height.? + 1;
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        changed = saved.unit;
+        const swapped = try std.mem.replaceOwned(u8, a, changed.ocr_output_quality.?, pin, "org/other@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        defer a.free(swapped);
+        changed.ocr_output_quality = swapped;
+        try std.testing.expect(!scan_proof.confirmed(changed));
+        try std.testing.expectEqualStrings("unverified_text_layer", doc.pageQuality(changed).reasons[0]);
+        changed = saved.unit;
         changed.text = @constCast("another reading");
         try std.testing.expect(!scan_proof.confirmed(changed));
         changed = saved.unit;
