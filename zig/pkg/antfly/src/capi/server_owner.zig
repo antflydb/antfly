@@ -13046,6 +13046,18 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     defer output.deinit();
     var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
     switch (command.value) {
+        .timeline_merge_documents => |page| {
+            if (page.group == 0 or page.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const rows = handle.db.timelineMergeDocumentsPage(alloc, page.group, page.range, page.after_key) catch |err| return storageOwnerStatusFromError(err);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.writeCompact(rows, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
+        .timeline_merge_progress => |group| {
+            if (group == 0 or group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const copy = handle.db.timelineMergeProgress(alloc, group) catch |err| return storageOwnerStatusFromError(err);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.write(copy, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
         .split_vectors => |request_page| {
             if (request_page.group == 0 or request_page.group != handle.storage_owner_group_id)
                 return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
@@ -13138,6 +13150,86 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     const encoded = output.toOwnedSlice() catch |err| return storageOwnerStatusFromError(err);
     out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
     return .ok;
+}
+
+test "storage owner merge transition reads preserve logical bytes and reject another group" {
+    const local = @import("antfly_local_sources");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/merge-read", .{tmp.sub_path});
+    defer a.free(path);
+    var table = "docs".*;
+    var handle: Handle = .{
+        .alloc = a,
+        .storage_owner_group_id = 41,
+        .storage_owner_table_name = &table,
+        .db = try db_mod.DB.open(a, path, .{
+            .identity_namespace = .{ .table_id = 7, .shard_id = 20, .range_id = 11 },
+            .online_source_authority = .raft,
+            .primary_backend = .{ .lsm = .{} },
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+            .start_independent_maintenance = false,
+        }),
+    };
+    defer handle.db.close();
+    const owner = try handleRegistry().register(&handle);
+    defer {
+        const claimed = handleRegistry().beginClose(owner).?;
+        handleRegistry().finishClose(claimed[1]);
+    }
+    const key = try local.storage_internal_keys.documentKeyAlloc(a, "a\x00\xff");
+    defer a.free(key);
+    const raw = "{\"n\":1.00e-3}";
+    try handle.db.core.store.put(key, raw);
+    _ = try handle.db.applyOrderedTimelineBaseline(.{
+        .owner = .{ .lineage = @splat(1), .incarnation = handle.db.statementBinding().domain().? },
+        .term = 1,
+        .index = 1,
+        .predecessor = 0,
+    }, @FieldType(local.storage_db_apply_receipts.visibility.Progress, "closed").tick(10), local.storage_statement_read_fence.RankedRead.rangeDigest("", ""));
+
+    const Request = local.storage_db_relational_transition_contract.Request;
+    const encode = local.storage_db_relational_integrity_handoff_contract.encode;
+    var page = Request{ .timeline_merge_documents = .{
+        .group = handle.storage_owner_group_id,
+        .range = .{ .start = "", .end = "" },
+        .after_key = "a\x00\xfe",
+    } };
+    const input = try encode(a, page);
+    defer a.free(input);
+    var result: kernel_owner_abi.OwnedBytes = .{};
+    {
+        try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerRelationalTransitionRead(owner, &.{
+            .table_name = .fromSlice(&table),
+            .request_json = .fromSlice(input),
+        }, &result));
+        defer storageOwnerBufferDestroy(&result);
+        var rows = try std.json.parseFromSlice([]const local.storage_db_merge_contract.TimelineDocument, a, result.slice(), .{});
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rows.value.len);
+        try std.testing.expectEqualSlices(u8, "a\x00\xff", rows.value[0].key);
+        try std.testing.expectEqualStrings(raw, rows.value[0].value);
+    }
+    {
+        const progress = try encode(a, @as(Request, .{ .timeline_merge_progress = handle.storage_owner_group_id }));
+        defer a.free(progress);
+        try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerRelationalTransitionRead(owner, &.{
+            .table_name = .fromSlice(&table),
+            .request_json = .fromSlice(progress),
+        }, &result));
+        defer storageOwnerBufferDestroy(&result);
+        try std.testing.expectEqualStrings("null", result.slice());
+    }
+    page.timeline_merge_documents.group += 1;
+    const foreign = try encode(a, page);
+    defer a.free(foreign);
+    try std.testing.expect(storageOwnerRelationalTransitionRead(owner, &.{
+        .table_name = .fromSlice(&table),
+        .request_json = .fromSlice(foreign),
+    }, &result) != .ok);
+    try std.testing.expectEqual(@as(u64, 0), result.len);
 }
 
 pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *const kernel_owner_abi.HiddenRestoreRequest, out_result: *kernel_owner_abi.OwnedBytes) !void {

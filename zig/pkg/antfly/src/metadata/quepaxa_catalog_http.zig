@@ -1707,7 +1707,6 @@ fn AdapterFor(comptime Group: type) type {
 
         fn requestMerge(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, req: http.MergeRequest) !void {
             const group: *Group = @ptrCast(@alignCast(raw));
-            if (!group.allow_online_merge_admissions) return error.UnsupportedOperation;
             const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
             var session = CatalogMutation.init(group, request);
             return retryUnapplied(&session, request, queueMerge, .{ a, name, req });
@@ -1719,23 +1718,15 @@ fn AdapterFor(comptime Group: type) type {
             const table = for (admin_view.tables) |table| {
                 if (std.mem.eql(u8, table.name, name)) break table;
             } else return error.TableNotFound;
-            const transition = req.transition_id orelse http.defaultMergeTransitionId(name);
-            if (transition == 0) return error.InvalidArgument;
-            for (admin_view.merge_transitions) |record| {
-                if (record.transition_id != transition) continue;
-                if (record.table_contract.table_id == table.table_id and record.donor_group_id == req.donor_group_id and
-                    record.receiver_group_id == req.receiver_group_id and record.phase != .rolled_back) return;
-                return error.ConflictingMergeTransition;
-            }
+            const merge = try http.RequestedMerge.init(&table, req);
             const store = session.projectedStore().?;
-            if ((try store.getTableTransitionFence(session.metadata_group_id, table.table_id)).active() or
-                try store.tableHasPendingQuePaxaSuccessor(session.metadata_group_id, table.table_id)) return error.TableTransitionActive;
+            if (try merge.observed(&admin_view)) return merge.confirm(a, store, session.metadata_group_id);
+            const cut = session.cut orelse return error.MetadataSnapshotUnavailable;
+            if ((try store.getTableTransitionFence(cut.group, table.table_id)).active() or
+                try store.tableHasPendingQuePaxaSuccessor(cut.group, table.table_id)) return error.TableTransitionActive;
             for ([_]u64{ req.donor_group_id, req.receiver_group_id }) |group_id| {
-                for (admin_view.placement_intents) |intent| {
-                    if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
-                        intent.serving_state == .serving and initial_placement.supportsHostedVoterCount(intent.peer_node_ids.len)) break;
-                } else return error.UnsupportedOperation;
-                if (try store.hasPendingQuePaxaSuccessor(session.metadata_group_id, group_id)) return error.TableTransitionActive;
+                if (!try @import("quepaxa_split_reconciliation.zig").canMergeSource(session.group, cut, &.{table}, group_id, admin_view.placement_intents))
+                    return error.UnsupportedOperation;
             }
 
             var planner = manager.TableManager.init(a);
@@ -1744,13 +1735,7 @@ fn AdapterFor(comptime Group: type) type {
             const reassign = try planner.mergeRequiresDocIdentityReassignment(req.donor_group_id, req.receiver_group_id);
             const normalized = try @import("table_workflow.zig").normalizeMergeIntentDocIdentity(
                 .{ .merged_group_statuses = admin_view.merged_group_statuses },
-                .{
-                    .transition_id = transition,
-                    .table_id = table.table_id,
-                    .donor_group_id = req.donor_group_id,
-                    .receiver_group_id = req.receiver_group_id,
-                    .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
-                },
+                merge.intent,
                 reassign,
             );
             try planner.requestMerge(normalized);
@@ -1760,11 +1745,7 @@ fn AdapterFor(comptime Group: type) type {
             try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
             try queued.table_contract.validateForMerge(queued.allow_doc_identity_reassignment);
             _ = try transition_commit.apply(session, session.request, .{ .upsert_merge_transition = queued });
-            const stored = (try store.getMergeTransition(a, session.metadata_group_id, transition)) orelse
-                return error.MetadataMutationNotApplied;
-            defer manager.freeMergeTransitionRecord(a, stored);
-            if (stored.table_contract.table_id != queued.table_contract.table_id or stored.donor_group_id != queued.donor_group_id or
-                stored.receiver_group_id != queued.receiver_group_id) return error.ConflictingMergeTransition;
+            try merge.confirm(a, store, session.metadata_group_id);
         }
 
         fn privacyAuthority(raw: *anyopaque) !?manager.PrivacyAuthority {

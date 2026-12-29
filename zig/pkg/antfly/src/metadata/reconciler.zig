@@ -816,6 +816,10 @@ pub const Reconciler = struct {
                     current_table,
                     desired.table_contract,
                 )) continue;
+                if (current_table.awaitingStatementTimeline()) continue;
+                if (current_table.statement_timeline != null and
+                    (active_transition_contracts.get(current_table.table_id) != null or
+                        desired.online != null or desired.phase != .prepare or desired.rollback_reason != null)) continue;
                 if (!mergeTransitionDocIdentityCompatibleIndexed(current, &evidence, desired, .disallow_active)) continue;
                 try merge_upserts.ensureUnusedCapacity(self.alloc, 1);
                 merge_upserts.appendAssumeCapacity(
@@ -824,6 +828,10 @@ pub const Reconciler = struct {
                 continue;
             }
 
+            // The signed successor owns every phase after nomination.
+            if (current_tables.get(existing.?.table_contract.table_id)) |table| {
+                if (usesStatementMerge(table)) continue;
+            }
             // As with splits, only rollback intent is mutable after admission.
             var effective_record = try cloneMergeRecord(self.alloc, existing.?);
             var effective_record_owned = true;
@@ -978,6 +986,15 @@ pub const Reconciler = struct {
         }
         for (current.merge_transitions) |record| {
             if (findMergeRecord(desired_merges, record.transition_id) != null) continue;
+            if (current_tables.get(record.table_contract.table_id)) |table| {
+                if (usesStatementMerge(table)) {
+                    // The signed decision has already performed all topology
+                    // changes. Reclamation removes only the terminal row.
+                    if (record.phase == .rolled_back or (record.phase == .finalized and current_ranges.get(record.donor_group_id) == null))
+                        try merge_removals.append(self.alloc, record.transition_id);
+                    continue;
+                }
+            }
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse defaultMergeObservation(record);
             if (!mergeTransitionCanRollback(record)) {
                 try merge_removals.append(self.alloc, record.transition_id);
@@ -1178,7 +1195,7 @@ pub const Reconciler = struct {
             // headroom for the opposite direction.
             var merge_slots = visible -| min_shards_per_table -| active.pending_merges;
             var split_slots = max_shards_per_table -| visible -| active.pending_splits;
-            if (self.config.allow_automatic_merges and merge_slots != 0) {
+            if (self.config.allow_automatic_merges and !table.awaitingStatementTimeline() and merge_slots != 0) {
                 var i: usize = 0;
                 while (i + 1 < table_ranges.len and merge_slots != 0 and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
                     const left = table_ranges[i];
@@ -1480,12 +1497,12 @@ pub const Reconciler = struct {
             }
         }
         for (current.merge_transitions) |record| {
-            if (self.config.automatic_transition_backend == .quepaxa) {
-                if (record.phase != .finalized and record.phase != .rolled_back) continue;
+            if (transitionPhaseTerminal(record.phase)) {
                 try self.shard_cooldowns.put(self.alloc, record.donor_group_id, cooldown_end_ms);
                 try self.shard_cooldowns.put(self.alloc, record.receiver_group_id, cooldown_end_ms);
                 continue;
             }
+            if (self.config.automatic_transition_backend == .quepaxa) continue;
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse continue;
             switch (observation.receiver.phase) {
                 .finalized, .rolled_back => {
@@ -4243,6 +4260,19 @@ const ActiveTransitionContractIndex = struct {
 
 fn transitionPhaseTerminal(phase: transition_state.TransitionPhase) bool {
     return phase == .finalized or phase == .rolled_back;
+}
+
+pub fn usesStatementMerge(table: table_manager.TableRecord) bool {
+    return table.requires_statement_timeline or table.statement_timeline != null;
+}
+
+// Both legacy drivers can see a plain prepare record. Resolve ownership
+// from the physical table before any observation, admission or cleanup.
+pub fn allowLegacyMerge(alloc: std.mem.Allocator, store: anytype, group: u64, record: transition_state.MergeTransitionRecord) !bool {
+    const contract = record.table_contract;
+    const table = try store.getTable(alloc, group, contract.table_id) orelse return false;
+    defer table_manager.freeTable(alloc, table);
+    return !usesStatementMerge(table) and std.mem.eql(u8, table.name, contract.table_name);
 }
 
 fn tableMatchesTransitionContract(
@@ -9069,6 +9099,68 @@ test "metadata reconciler allows explicit merge with doc identity reassignment o
     defer exhausted_plan.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 0), exhausted_plan.merge_upserts.len);
+}
+
+test "metadata reconciler nominates a statement merge once and leaves every phase to its owner" {
+    const a = std.testing.allocator;
+    const table: table_manager.TableRecord = .{
+        .table_id = 414,
+        .name = "docs",
+        .requires_statement_timeline = true,
+        .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(1) },
+    };
+    const ranges = [_]table_manager.RangeRecord{
+        .{ .group_id = 4141, .range_id = 4141, .table_id = 414, .start_key = "", .end_key = "m" },
+        .{ .group_id = 4142, .range_id = 4142, .table_id = 414, .start_key = "m" },
+    };
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    try manager.replaceTopology(&.{table}, &ranges);
+    try manager.requestMerge(.{
+        .transition_id = 41401,
+        .table_id = 414,
+        .donor_group_id = 4142,
+        .receiver_group_id = 4141,
+        .allow_doc_identity_reassignment = true,
+    });
+    var reconciler = Reconciler.init(a);
+    defer reconciler.deinit();
+    var state: CurrentMetadataState = .{
+        .tables = &.{table},
+        .ranges = &ranges,
+        .merged_group_statuses = &.{ .{ .group_id = 4141 }, .{ .group_id = 4142 } },
+    };
+    var admission = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+    defer admission.deinit(a);
+    try std.testing.expectEqual(1, admission.merge_upserts.len);
+    try std.testing.expectEqual(.prepare, admission.merge_upserts[0].phase);
+    try std.testing.expect(admission.merge_upserts[0].online == null);
+    state.merge_transitions = admission.merge_upserts;
+    // Lost status would normally latch an ordinary rollback. Exercise
+    // both a desired record and a handoff with no local merge intent.
+    state.merged_group_statuses = state.merged_group_statuses[0..1];
+    for ([_]bool{ true, false }) |desired| {
+        if (!desired) try std.testing.expect(manager.removeMergeIntent(41401));
+        for ([_]transition_state.TransitionPhase{ .prepare, .cutover_pending, .rolling_back, .rolled_back, .finalized }) |phase| {
+            admission.merge_upserts[0].phase = phase;
+            var replay = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+            defer replay.deinit(a);
+            try std.testing.expectEqual(0, replay.merge_upserts.len);
+            try std.testing.expectEqual(0, replay.merge_steps.len);
+            try std.testing.expectEqual(@as(usize, @intFromBool(!desired and phase == .rolled_back)), replay.merge_removals.len);
+        }
+    }
+
+    try std.testing.expect(manager.removeRange(4142));
+    const merged: table_manager.RangeRecord = .{ .group_id = 4141, .range_id = 4141, .table_id = 414, .start_key = "" };
+    try manager.upsertRange(merged);
+    state.ranges = &.{merged};
+    var retired = try reconciler.computePlan(&manager, &.{}, &.{}, state);
+    defer retired.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{41401}, retired.merge_removals);
+    try std.testing.expectEqual(0, retired.merge_steps.len);
+    try std.testing.expectEqual(0, retired.range_removals.len);
+    try std.testing.expectEqual(0, retired.range_upserts.len);
 }
 
 test "metadata reconciler blocks merge replay when one side lacks doc identity status" {

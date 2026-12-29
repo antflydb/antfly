@@ -77,6 +77,7 @@ pub const StatementPreparationRequest = struct {
 };
 
 pub const StatementParentReply = struct {
+    donor: ?@import("storage/statement_activation.zig").Split.Donor = null,
     receiver: u64,
     descriptor_base64: []const u8,
     retirement: ?[32]u8 = null,

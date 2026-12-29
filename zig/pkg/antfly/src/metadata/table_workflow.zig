@@ -160,13 +160,27 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.MergeIntent,
     ) !control_loop.ReconcileSummary {
+        return self.requestMergeWithBasis(service, intent, null);
+    }
+
+    pub fn requestMergeWithBasis(
+        self: *TableWorkflow,
+        service: anytype,
+        intent: table_manager.MergeIntent,
+        basis: ?table_manager.TableRecord,
+    ) !control_loop.ReconcileSummary {
         try prepareTopologyIntent(service);
-        const catalog_locked = lockCatalogMutation(service);
+        var catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
         self.bootstrapDesiredFromCommitted(service) catch |err| return beforeTopologyIntent(err);
         var current = self.loop.stateRef().captureCurrent(service) catch |err| return beforeTopologyIntent(err);
         defer current.deinit(self.loop.alloc);
-        const requires_reassignment = try self.loop.stateRef().tableManager().mergeRequiresDocIdentityReassignment(
+        const manager = self.loop.stateRef().tableManager();
+        if (basis) |expected| {
+            const table = manager.tables.get(intent.table_id) orelse return error.TableNotFound;
+            if (!table_manager.tableDefinitionsEqual(expected, table)) return error.ConflictingMergeTransition;
+        }
+        const requires_reassignment = try manager.mergeRequiresDocIdentityReassignment(
             intent.donor_group_id,
             intent.receiver_group_id,
         );
@@ -175,7 +189,8 @@ pub const TableWorkflow = struct {
             intent,
             requires_reassignment,
         );
-        try self.loop.stateRef().tableManager().requestMerge(normalized_intent);
+        try manager.requestMerge(normalized_intent);
+        if (basis != null) return self.loop.reconcilePreparedCatalogLockedWithContextAndGate(service, .{}, &catalog_locked);
         return try self.loop.reconcilePreparedCatalogLocked(service);
     }
 

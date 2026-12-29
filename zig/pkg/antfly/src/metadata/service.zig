@@ -1326,6 +1326,16 @@ pub fn statementCopyPhase(step: metadata_reconciler.PlannedSplitStep) ?transitio
     };
 }
 
+fn allowLegacyMergeDriver(comptime Service: type) *const fn (*anyopaque, transition_state.MergeTransitionRecord) anyerror!bool {
+    return struct {
+        fn allow(ptr: *anyopaque, record: transition_state.MergeTransitionRecord) !bool {
+            const self: *Service = @ptrCast(@alignCast(ptr));
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            return metadata_reconciler.allowLegacyMerge(self.alloc, store, self.metadata_group_id, record);
+        }
+    }.allow;
+}
+
 fn supportsStatementSplits(comptime Service: type) bool {
     return (Service == MetadataHttpService or @hasDecl(Service, "ensureMountedSplitActivation"));
 }
@@ -8161,9 +8171,10 @@ pub const MetadataService = struct {
     fn stepTransitions(self: *MetadataService) !void {
         self.lockTransitions();
         defer self.unlockTransitions();
-        if (self.online_merge_runtime) |runtime| if (self.raft.transition_svc) |*transitions| {
-            transitions.online_driver = runtime.driver;
-        };
+        if (self.raft.transition_svc) |*transitions| {
+            if (self.online_merge_runtime) |runtime| transitions.online_driver = runtime.driver;
+            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowLegacyMergeDriver(MetadataService) };
+        }
         _ = try self.raft.stepTransitions();
     }
 
@@ -12954,7 +12965,22 @@ pub const MetadataHttpService = struct {
             if (route.group == receiver) break;
         } else return error.InvalidTimelineOwner;
         const challenge = if (retire) try statementRetirementChallenge(self, term, grant.prior, grant.split.fence_generation, row, request) else null;
-        return .{ .descriptor = .{ .frozen = grant }, .retirement = challenge };
+        var out = TimelineActivation.Split.ParentGrant{ .descriptor = .{ .frozen = grant }, .retirement = challenge };
+        if (!retire and grant.split.kind == .merge and receiver == grant.split.destination.group) {
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            const stores = try store.listStores(a, self.metadata_group_id);
+            defer store.freeStores(a, stores);
+            const donor = for (grant.prior.ranges) |r| {
+                if (r.group == grant.split.source) break r.placement;
+            } else return error.InvalidTimelineOwner;
+            for (stores) |member| {
+                if (member.store_id != donor.store or member.node_id != donor.node or
+                    member.replica_root_incarnation != donor.root or !member.live) continue;
+                out.donor = .{ .key = member.replica_root_public_key, .uri = try a.dupe(u8, member.api_url) };
+                break;
+            } else return error.InvalidTimelineOwner;
+        }
+        return out;
     }
 
     /// Resolve a pending seal exclusively from this leader's replicated
@@ -15692,6 +15718,7 @@ pub const MetadataHttpService = struct {
             if (self.online_merge_runtime) |runtime| transitions.online_driver = runtime.driver;
             if (comptime supportsStatementSplits(MetadataHttpService))
                 transitions.split_driver_guard = .{ .ptr = self, .allow = allowSplitDriver };
+            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowLegacyMergeDriver(MetadataHttpService) };
             transitions.ordinary_merge_guard = .{ .ptr = self, .require = requireOrdinaryMergeSafe };
         }
         defer self.publishTransitionMetricsLocked();

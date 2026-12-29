@@ -259,8 +259,17 @@ pub const Reconciler = struct {
         var next: ?transitions.MergeTransitionRecord = null;
         var first: ?transitions.MergeTransitionRecord = null;
         for (records) |record| {
-            if (record.online == null and record.phase != .rolled_back and
-                (!allow_admission or record.phase != .prepare)) continue;
+            if (record.phase == .finalized and record.online == null) {
+                // Native publication retires the donor and commits the
+                // terminal row together. Only forget an already retired pair.
+                if (try group.store.getRange(a, cut.group, record.donor_group_id)) |donor| {
+                    metadata.freeRange(a, donor);
+                    continue;
+                }
+            } else if (record.phase != .finalized and record.phase != .rolled_back) {
+                if (record.online == null and (!allow_admission or record.phase != .prepare)) continue;
+                if (!try @import("reconciler.zig").allowLegacyMerge(a, group.store, cut.group, record)) continue;
+            }
             if (first == null or record.transition_id < first.?.transition_id) first = record;
             if (record.transition_id > self.previous and (next == null or record.transition_id < next.?.transition_id)) next = record;
         }

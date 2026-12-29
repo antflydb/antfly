@@ -1025,7 +1025,8 @@ pub const AdminSource = struct {
         const action = input.parent orelse return error.InvalidTableTransitionFence;
         const term = try svc.statementLeaderTerm(request);
         const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
-        const reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+        var reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+        reply.donor = grant.donor;
         if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return reply;
@@ -1303,23 +1304,20 @@ pub const AdminSource = struct {
         table_name: []const u8,
         req: MergeRequest,
     ) !void {
+        svc.ensureLinearizableReadWithContext(.{}) catch |err| return metadata_authority.beforeTopologyIntent(err);
         var snapshot = svc.adminSnapshot() catch |err| return metadata_authority.beforeTopologyIntent(err);
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        try group_ids.requireDataGroupId(req.donor_group_id);
-        try group_ids.requireDataGroupId(req.receiver_group_id);
-        try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
-
-        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
-        defer workflow.deinit();
-        try workflow.bootstrapDesiredFromCommitted(svc);
-        _ = try workflow.requestMerge(svc, .{
-            .transition_id = req.transition_id orelse defaultMergeTransitionId(table_name),
-            .table_id = table.table_id,
-            .donor_group_id = req.donor_group_id,
-            .receiver_group_id = req.receiver_group_id,
-            .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
-        });
+        const merge = try RequestedMerge.init(table, req);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        if (!try merge.observed(&snapshot)) {
+            if (table.statement_timeline != null and
+                (try store.getTableTransitionFence(svc.metadata_group_id, table.table_id)).active()) return error.TableTransitionActive;
+            var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+            defer workflow.deinit();
+            _ = try workflow.requestMergeWithBasis(svc, merge.intent, table.*);
+        }
+        try merge.confirm(alloc, store, svc.metadata_group_id);
     }
 
     fn metadataServiceReseedReplicationSourceExactCutover(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, source_ordinal: u32) !ReseedExactCutoverResult {
@@ -5189,6 +5187,59 @@ fn splitRequestMatches(
         std.mem.eql(u8, record.split_key.?, split_key);
 }
 
+// A receipt proves that apply ran. It may have rejected a stale topology
+// without writing a row. Both backends confirm the same immutable nomination.
+pub const RequestedMerge = struct {
+    table: *const metadata_table_manager.TableRecord,
+    intent: metadata_table_manager.MergeIntent,
+
+    pub fn init(table: *const metadata_table_manager.TableRecord, req: MergeRequest) !RequestedMerge {
+        try group_ids.requireDataGroupId(req.donor_group_id);
+        try group_ids.requireDataGroupId(req.receiver_group_id);
+        const id = req.transition_id orelse defaultMergeTransitionId(table.name);
+        if (id == 0 or req.donor_group_id == req.receiver_group_id) return error.InvalidMergeRequest;
+        if (table.awaitingStatementTimeline()) return error.TableTransitionActive;
+        return .{ .table = table, .intent = .{
+            .transition_id = id,
+            .table_id = table.table_id,
+            .donor_group_id = req.donor_group_id,
+            .receiver_group_id = req.receiver_group_id,
+            .allow_doc_identity_reassignment = req.allow_doc_identity_reassignment,
+        } };
+    }
+
+    fn requireMatch(self: RequestedMerge, record: metadata_transition_state.MergeTransitionRecord) !void {
+        const contract = record.table_contract;
+        // normalizeMergeIntentDocIdentity also records reassignment when
+        // committed identities differ but runtime populations permit it.
+        const reassign = self.intent.allow_doc_identity_reassignment or !contract.source_identity.eql(contract.target_identity);
+        if (record.transition_id != self.intent.transition_id or
+            contract.table_id != self.intent.table_id or !std.mem.eql(u8, contract.table_name, self.table.name) or
+            record.donor_group_id != self.intent.donor_group_id or record.receiver_group_id != self.intent.receiver_group_id or
+            record.allow_doc_identity_reassignment != reassign or record.rollback_reason != null or
+            record.phase == .rolling_back or record.phase == .rolled_back) return error.ConflictingMergeTransition;
+        if (self.table.statement_timeline != null and (record.online != null or
+            (record.phase != .prepare and record.phase != .cutover_pending and record.phase != .finalized)))
+            return error.ConflictingMergeTransition;
+    }
+
+    pub fn observed(self: RequestedMerge, snapshot: *const metadata_api.AdminSnapshot) !bool {
+        for (snapshot.merge_transitions) |record| {
+            if (record.transition_id != self.intent.transition_id) continue;
+            try self.requireMatch(record);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn confirm(self: RequestedMerge, alloc: std.mem.Allocator, store: anytype, group: u64) !void {
+        const row = (store.getMergeTransition(alloc, group, self.intent.transition_id) catch
+            return error.MetadataMutationOutcomeUnknown) orelse return error.MetadataMutationOutcomeUnknown;
+        defer metadata_table_manager.freeMergeTransitionRecord(alloc, row);
+        try self.requireMatch(row);
+    }
+};
+
 fn validateMergeDocIdentityCompatibility(
     snapshot: *const metadata_api.AdminSnapshot,
     donor_group_id: u64,
@@ -5209,7 +5260,11 @@ fn validateMergeDocIdentityCompatibility(
 fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, req: MergeRequest) !void {
     var snapshot = try source.adminSnapshot();
     defer source.freeAdminSnapshot(&snapshot);
-    _ = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+    const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+    // An accepted retry can arrive after the donor has stopped reporting.
+    // The backend still verifies the durable row before returning success.
+    const merge = try RequestedMerge.init(table, req);
+    if (try merge.observed(&snapshot)) return;
     try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
 }
 
@@ -8839,6 +8894,93 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
     );
     try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+}
+
+test "metadata merge admission acknowledges only the exact durable nomination after donor retirement" {
+    const Fake = struct {
+        tables: [1]metadata_table_manager.TableRecord = .{.{
+            .table_id = 10,
+            .name = "docs",
+            .requires_statement_timeline = true,
+            .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(1) },
+        }},
+        projected: [1]metadata_transition_state.MergeTransitionRecord = .{.{
+            .transition_id = 77,
+            .donor_group_id = 101,
+            .receiver_group_id = 102,
+            .phase = .finalized,
+            .allow_doc_identity_reassignment = true,
+            .table_contract = .{
+                .table_id = 10,
+                .table_name = "docs",
+                .indexes_json = "{}",
+                .source_identity = .{ .shard_id = 101, .range_id = 101 },
+                .target_identity = .{ .shard_id = 102, .range_id = 102 },
+            },
+        }},
+        durable: ?metadata_transition_state.MergeTransitionRecord = null,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
+        }
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .status = try status(ptr),
+                .tables = &self.tables,
+                .ranges = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &self.projected,
+                .merged_group_statuses = &.{},
+            };
+        }
+        fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn request(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, req: MergeRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const merge = try RequestedMerge.init(&self.tables[0], req);
+            return merge.confirm(a, self, 1);
+        }
+        fn getMergeTransition(self: *@This(), a: std.mem.Allocator, _: u64, _: u64) !?metadata_transition_state.MergeTransitionRecord {
+            return try metadata_table_manager.cloneMergeTransitionRecord(a, self.durable orelse return null);
+        }
+        fn post(self: *@This(), code: u16) !void {
+            var server = MetadataHttpServer.init(std.testing.allocator, .{}, .{
+                .ptr = self,
+                .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = release, .request_merge = request },
+            });
+            const params = [_]httpx.RouteParam{.{ .name = "table_name", .value = "docs" }};
+            var response = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &params,
+                \\{"transition_id":77,"donor_group_id":101,"receiver_group_id":102}
+            , MetadataHttpServer.metadataRequestTableMerge);
+            defer response.deinit();
+            try std.testing.expectEqual(code, response.status.code);
+        }
+    };
+    var fake = Fake{};
+    try fake.post(503);
+    fake.durable = fake.projected[0];
+    for ([_]metadata_transition_state.TransitionPhase{ .prepare, .cutover_pending, .finalized }) |phase| {
+        fake.durable.?.phase = phase;
+        try fake.post(202);
+    }
+    fake.durable.?.phase = .rolling_back;
+    try fake.post(409);
+    fake.durable.?.phase = .prepare;
+    fake.durable.?.rollback_reason = "retiring";
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    std.mem.swap(u64, &fake.durable.?.donor_group_id, &fake.durable.?.receiver_group_id);
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    fake.durable.?.table_contract.table_id += 1;
+    try fake.post(409);
+    fake.durable = fake.projected[0];
+    fake.projected[0].phase = .rolled_back;
+    try fake.post(409);
+    fake.tables[0].statement_timeline = null;
+    try fake.post(409);
 }
 
 test "metadata split admission rejects a duplicate after rollback is latched" {

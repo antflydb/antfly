@@ -32476,6 +32476,69 @@ pub const DB = struct {
     /// exhaustion is never accepted solely on a sender's assertion.
     pub const validateMergeCleanupPageLocked = local_mutation.validateMergeCleanupPageLocked;
 
+    /// Called with apply shared and a pinned primary view. Progress and
+    /// bounds come from the same image as the rows, including after reopen.
+    fn timelineMergeRead(self: *DB, alloc: Allocator, txn: *docstore_mod.DocStore.Txn, group: u64) !?TimelineCopy {
+        if (group == 0) return error.InvalidTimelineOwner;
+        if (self.sql_persistence != null or self.core.table_catalog.storage_mode != .document)
+            return error.UnsupportedTimelineEffect;
+        const binding = self.statementBinding();
+        _ = try apply_receipts.visibility.currentWindow(txn, binding) orelse return error.MissingTimelineBaseline;
+        const active = self.core.byteRange();
+        const durable = try range_state_mod.loadRangeTxn(alloc, txn);
+        defer range_state_mod.freeRange(alloc, durable);
+        if (!byteRangesEqual(active, durable)) return error.InvalidTimelineOwner;
+        var copy = try TimelineCopy.load(alloc, txn) orelse return null;
+        errdefer copy.state.deinit(alloc);
+        if (copy.state.receiver_group_id != group or copy.donor_namespace.table_id != binding.namespace.table_id)
+            return error.InvalidTimelineOwner;
+        _ = try copy.donorRange(active);
+        return copy;
+    }
+
+    pub fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) !?TimelineCopy {
+        if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeProgress", .{ self, alloc, group });
+        try self.lockApplySharedForPortableRuntime();
+        defer self.core.unlockApplyShared();
+        var txn = try self.core.store.beginReadTxn();
+        defer txn.abort();
+        return self.timelineMergeRead(alloc, &txn, group);
+    }
+
+    /// Transition-only access to exact stored document bytes. An inactive
+    /// interval may contain old split rows or an interrupted copy. It is
+    /// readable here only under the receiver's durable staging descriptor.
+    pub fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) ![]const TimelineDocument {
+        if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeDocumentsPage", .{ self, alloc, group, range, after_key });
+        if (after_key) |after| if (after.len == 0 or after.len > TimelineDocument.max_cursor_bytes or !range.contains(after))
+            return error.InvalidMergePage;
+        var txn = snapshot: {
+            try self.lockApplySharedForPortableRuntime();
+            defer self.core.unlockApplyShared();
+            var read = try self.core.store.beginReadTxn();
+            errdefer read.abort();
+            var copy = try self.timelineMergeRead(alloc, &read, group);
+            defer if (copy) |*held| held.state.deinit(alloc);
+            const active = self.core.byteRange();
+            if (!byteRangesEqual(active, range)) {
+                const held = copy orelse return error.MergeCopyFenced;
+                if (!byteRangesEqual(try held.donorRange(active), range)) return error.KeyOutOfRange;
+            }
+            break :snapshot read;
+        };
+        defer txn.abort();
+        var rows = std.ArrayListUnmanaged(TimelineDocument).empty;
+        errdefer {
+            for (rows.items) |row| {
+                alloc.free(row.key);
+                alloc.free(row.value);
+            }
+            rows.deinit(alloc);
+        }
+        try scanTimelineMergeRows(alloc, &txn, range, after_key, .{ .page = &rows });
+        return rows.toOwnedSlice(alloc);
+    }
+
     /// Raw primary outcomes for a transition snapshot. Do not use public scan
     /// projection here: it can hydrate derived fields into the returned JSON.
     pub fn mergeDocumentsPage(self: *DB, alloc: Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) ![]types.BatchWrite {
@@ -86423,31 +86486,69 @@ fn rebaseRangeCoverageMetadata(
 }
 
 const TimelineCopy = @import("merge_contract.zig").TimelineCopy;
+const TimelineDocument = @import("merge_contract.zig").TimelineDocument;
 
 /// Verify the actual primary rows, not the sender's page count or log
 /// watermark. A missed delete, an orphan or a changed byte fails the cut.
 fn verifyTimelineMergeRows(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, copy: TimelineCopy, active: types.ByteRange) !void {
-    const donor = try copy.donorRange(active);
-    const lower = try internal_keys.documentRangeLowerAlloc(alloc, donor.start);
+    var hash = @import("merge_contract.zig").CopyHasher.init();
+    try scanTimelineMergeRows(alloc, txn, try copy.donorRange(active), null, .{ .proof = &hash });
+    if (!std.meta.eql(hash.final(), copy.donor_copy)) return error.InvalidTimelineBaseline;
+}
+
+/// Keep the proof and transport on exactly the same keyspace. Hash the
+/// receiver in-place. A page must own its bytes before releasing the cursor.
+fn scanTimelineMergeRows(
+    alloc: Allocator,
+    txn: *docstore_mod.DocStore.Txn,
+    range: types.ByteRange,
+    after_key: ?[]const u8,
+    output: union(enum) { proof: *@import("merge_contract.zig").CopyHasher, page: *std.ArrayListUnmanaged(TimelineDocument) },
+) !void {
+    const lower = if (after_key) |key| try internal_keys.documentKeyAlloc(alloc, key) else try internal_keys.documentRangeLowerAlloc(alloc, range.start);
     defer alloc.free(lower);
-    const upper = try internal_keys.documentRangeEndAlloc(alloc, donor.end);
-    defer if (upper) |bytes| alloc.free(bytes);
-    var cursor = try txn.openCursor();
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, range.end);
+    defer if (upper) |bound| alloc.free(bound);
+    // DocStore resolves row-heap bodies here, but leaves external artifact
+    // references untouched. They must never be hydrated into copied JSON.
+    var cursor = try txn.openPhysicalCursorAdapter();
     defer cursor.close();
+    cursor.setUpperBound(upper);
     var scratch = std.ArrayListUnmanaged(u8).empty;
     defer scratch.deinit(alloc);
-    var hash = @import("merge_contract.zig").CopyHasher.init();
+    var bytes: usize = 0;
     var item = try cursor.seekAtOrAfter(lower);
     while (item) |row| : (item = try cursor.next()) {
         if (upper) |end| if (!std.mem.lessThan(u8, row.key, end)) break;
         if (!internal_keys.isInternalUserKey(row.key)) break;
-        if (internal_keys.isRelationalRowKey(row.key) or internal_keys.isGroupSourceRowKey(row.key))
+        // Only primary documents and their timestamps participate in this
+        // transfer. Rebuilt indexes and coverage counters live outside the
+        // document namespace. Never silently include old assets, vectors,
+        // graph state or group records when expanding a split receiver.
+        if (!internal_keys.isPrimaryDocumentKey(row.key)) {
+            if (internal_keys.isTtlKey(row.key) and !@import("group_source_transfer.zig").isKey(row.key)) continue;
             return error.UnsupportedTimelineEffect;
-        const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse continue;
-        if (!donor.contains(document)) return error.KeyOutOfRange;
-        hash.update(document, row.value);
+        }
+        const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse return error.InvalidInternalUserKey;
+        if (!range.contains(document)) return error.KeyOutOfRange;
+        if (after_key) |after| if (!std.mem.lessThan(u8, after, document)) continue;
+        switch (output) {
+            .proof => |hash| hash.update(document, row.value),
+            .page => |rows| {
+                const size = document.len +| row.value.len;
+                if (rows.items.len != 0 and bytes +| size > TimelineDocument.max_bytes) break;
+                if (document.len == 0 or document.len > TimelineDocument.max_cursor_bytes or size > TimelineDocument.max_row_bytes)
+                    return error.InvalidMergePage;
+                const key = try alloc.dupe(u8, document);
+                errdefer alloc.free(key);
+                const value = try alloc.dupe(u8, row.value);
+                errdefer alloc.free(value);
+                try rows.append(alloc, .{ .key = key, .value = value });
+                bytes += size;
+                if (rows.items.len == TimelineDocument.max_rows or bytes >= TimelineDocument.max_bytes) break;
+            },
+        }
     }
-    if (!std.meta.eql(hash.final(), copy.donor_copy)) return error.InvalidTimelineBaseline;
 }
 
 // The source uses the same history, graph ownership and index coverage
@@ -181876,6 +181977,66 @@ const TimelineMergeTest = struct {
     }
 };
 
+test "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-rows");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const f = F.init(true);
+    const group = f.context.receiver_group_id;
+    try std.testing.expectError(error.MissingTimelineBaseline, db.timelineMergeProgress(alloc, group));
+
+    // Seed exact physical bytes, including lexical JSON numbers, without
+    // running a document mapper that might normalize the test values.
+    const raw = "{\"n\":1.2300}";
+    const large = try alloc.alloc(u8, TimelineDocument.max_bytes);
+    @memset(large, ' ');
+    @memcpy(large[0..raw.len], raw);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        for (0..TimelineDocument.max_rows + 1) |i| {
+            const id = [_]u8{ 'a', 0, @intCast(i) };
+            try txn.put(try internal_keys.documentKeyAlloc(alloc, &id), raw);
+        }
+        try txn.put(try internal_keys.documentKeyAlloc(alloc, "b"), large);
+        try txn.put(try internal_keys.documentKeyAlloc(alloc, "m"), raw);
+        try txn.commit();
+    }
+    _ = try f.start(&db);
+    try std.testing.expectError(error.InvalidMergePage, db.timelineMergeDocumentsPage(alloc, group, f.base, "m"));
+    const first = try db.timelineMergeDocumentsPage(alloc, group, f.base, null);
+    try std.testing.expectEqual(@as(usize, TimelineDocument.max_rows), first.len);
+    for (first, 0..) |row, i| {
+        try std.testing.expectEqualSlices(u8, &.{ 'a', 0, @intCast(i) }, row.key);
+        try std.testing.expectEqualStrings(raw, row.value);
+    }
+    // A deleted cursor still resumes at the next logical document.
+    try db.core.store.delete(try internal_keys.documentKeyAlloc(alloc, first[first.len - 1].key));
+    const tail = try db.timelineMergeDocumentsPage(alloc, group, f.base, first[first.len - 1].key);
+    try std.testing.expectEqual(@as(usize, 1), tail.len);
+    try std.testing.expectEqualSlices(u8, &.{ 'a', 0, TimelineDocument.max_rows }, tail[0].key);
+    const oversized = try db.timelineMergeDocumentsPage(alloc, group, f.base, tail[0].key);
+    try std.testing.expectEqual(@as(usize, 1), oversized.len);
+    try std.testing.expectEqualStrings("b", oversized[0].key);
+    try std.testing.expectEqualSlices(u8, large, oversized[0].value);
+    try std.testing.expectEqual(@as(usize, 0), (try db.timelineMergeDocumentsPage(alloc, group, f.base, oversized[0].key)).len);
+
+    // The last document fills a page. Its sidecar must still be checked
+    // when resuming at that exact logical cursor.
+    const vector = try internal_keys.artifactNamedPrefixAlloc(alloc, "b", "embedding", "vec");
+    try db.core.store.put(vector, try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2 }));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, db.timelineMergeDocumentsPage(alloc, group, f.base, "b"));
+    try db.core.store.delete(vector);
+    try db.core.store.put(try internal_keys.relationalRowKeyAlloc(alloc, "c"), raw);
+    try std.testing.expectError(error.UnsupportedTimelineEffect, db.timelineMergeDocumentsPage(alloc, group, f.base, "b"));
+}
+
 test "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;
@@ -181898,6 +182059,8 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             // Retained physical rows left by a prior split are not a copy.
             try db.batch(.{ .writes = &.{ .{ .key = live, .value = "{}" }, .{ .key = stale, .value = "{}" } } });
             const initial = try f.start(&db);
+            try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
+            try std.testing.expectError(error.MergeCopyFenced, db.timelineMergeDocumentsPage(a, f.context.receiver_group_id, f.donor, null));
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 2, page));
             try F.apply(&db, 2, f.control(.begin_copy));
             var outside = page;
@@ -181910,6 +182073,18 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
         const frozen = blk: {
             var db = try DB.open(a, dir.path(), F.options);
             defer db.close();
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const group = f.context.receiver_group_id;
+            const pending = (try db.timelineMergeProgress(alloc, group)) orelse return error.TestUnexpectedResult;
+            try pending.requireSame(try TimelineCopy.fromCheckpoint(f.control(.begin_copy).merge_checkpoint.?, f.context, f.base));
+            try std.testing.expect(!pending.state.bootstrap_complete);
+            try std.testing.expectError(error.InvalidTimelineOwner, db.timelineMergeProgress(a, f.context.donor_group_id));
+            try std.testing.expectError(error.KeyOutOfRange, db.timelineMergeDocumentsPage(a, group, .{ .start = "", .end = "" }, null));
+            const hidden = try db.timelineMergeDocumentsPage(alloc, group, f.donor, null);
+            try std.testing.expectEqual(@as(usize, 2), hidden.len);
+            try std.testing.expectEqualStrings(stale, hidden[@intFromBool(retain_left)].key);
             var foreign = f.control(.begin_copy);
             foreign.merge_checkpoint.?.page_source.?.namespace.range_id += 1;
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 4, foreign));
@@ -181919,6 +182094,12 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             try F.apply(&db, 4, .{ .deletes = &.{stale}, .sync_level = .write, .timestamp_ns = 22, .merge_replication = f.context });
             try F.apply(&db, 5, f.control(.bootstrap_complete));
             try F.apply(&db, 5, f.control(.bootstrap_complete));
+            const complete = (try db.timelineMergeProgress(alloc, group)) orelse return error.TestUnexpectedResult;
+            try pending.requireSame(complete);
+            try std.testing.expect(complete.state.bootstrap_complete);
+            var hash = @import("merge_contract.zig").CopyHasher.init();
+            for (try db.timelineMergeDocumentsPage(alloc, group, f.donor, null)) |row| hash.update(row.key, row.value);
+            try std.testing.expectEqualDeep(complete.donor_copy, hash.final());
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 6, page));
             try std.testing.expectEqualDeep(f.base, db.getRange());
             try std.testing.expectEqual(@as(u64, 1), (try range_cardinality.load(a, db.core.store)).?);
@@ -181953,6 +182134,15 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             invalid = parents;
             invalid[1 - receiver.retained].position.term += 1;
             try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, union_digest, &invalid, receiver));
+            // The digest still matches the primary rows. Publishing a
+            // receiver with an independent orphan sidecar would expose it.
+            const orphan = try internal_keys.artifactNamedPrefixAlloc(a, stale, "asset", "preview");
+            defer a.free(orphan);
+            try db.core.store.put(orphan, "unowned");
+            try std.testing.expectError(error.UnsupportedTimelineEffect, db.timelineMergeDocumentsPage(a, f.context.receiver_group_id, f.donor, null));
+            try std.testing.expectError(error.UnsupportedTimelineEffect, db.checkOrderedTimelineSuccessor(entry, union_digest, &parents, receiver));
+            try std.testing.expectError(error.UnsupportedTimelineEffect, db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver));
+            try db.core.store.delete(orphan);
             // Simulate an orphan overwrite after the completion receipt.
             const key = try internal_keys.documentKeyAlloc(a, f.doc);
             defer a.free(key);
@@ -181978,6 +182168,7 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
         const value = (try db.get(a, f.doc)) orelse return error.TestUnexpectedResult;
         defer a.free(value);
         try std.testing.expectEqualStrings(F.payload, value);
+        try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
         try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 8, page));
     }
 }
@@ -182010,6 +182201,8 @@ test "db ordered timeline merge cancellation releases only the matching unsealed
     try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 6, other.control(.rollback)));
     try F.apply(&db, 6, f.control(.rollback));
     try F.apply(&db, 6, f.control(.rollback));
+    try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
+    try std.testing.expectError(error.MergeCopyFenced, db.timelineMergeDocumentsPage(a, f.context.receiver_group_id, f.donor, null));
     try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 7, f.control(.bootstrap_complete)));
     try std.testing.expectEqualDeep(f.base, db.getRange());
     const parent = try db.captureOrderedTimelineParent(initial.owner, seal.bounds);

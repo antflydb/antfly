@@ -267,7 +267,7 @@ pub fn planRanges(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, 
         try group.applyObservedWork(work, cut.?, command);
         return false;
     }
-    try admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
+    try admitAutomaticMerge(group, work, cut.?, snapshot.tables, plan.merge_upserts, planner);
     return plan.range_reallocation_complete and plan.split_admissions.len == 0 and plan.merge_upserts.len == 0;
 }
 
@@ -275,23 +275,61 @@ fn admitAutomaticMerge(
     group: anytype,
     work: jobs.WorkToken,
     cut: ReadCut,
+    tables: []const stores.TableRecord,
     candidates: []const transitions.MergeTransitionRecord,
     planner: *planning.Reconciler,
 ) !void {
     for (candidates) |record| {
-        if (!group.allow_online_merge_admissions) return;
-        if (record.phase != .prepare or record.online != null) continue;
-        try group.ensureOnlineMergeReady();
+        if (record.phase != .prepare or record.online != null or record.rollback_reason != null) continue;
         const table = record.table_contract.table_id;
+        const definition = for (tables) |candidate| {
+            if (candidate.table_id == table) break candidate;
+        } else continue;
+        if (definition.awaitingStatementTimeline()) continue;
+        if (definition.statement_timeline == null) {
+            if (!group.allow_online_merge_admissions) continue;
+            try group.ensureOnlineMergeReady();
+        }
         if ((try group.store.getTableTransitionFence(cut.group, table)).active() or
             try group.store.tableHasPendingQuePaxaSuccessor(cut.group, table)) continue;
 
         // A driver can roll back an ineligible donor and release its
         // queued record before the next planner scan.
         try group.applyObservedWork(work, cut, .{ .upsert_merge_transition = record });
+        if (definition.statement_timeline != null) {
+            const stored = try group.store.getMergeTransition(planner.alloc, cut.group, record.transition_id) orelse return;
+            defer stores.freeMergeTransitionRecord(planner.alloc, stored);
+            if (!stored.table_contract.eql(record.table_contract) or stored.online != null or
+                stored.donor_group_id != record.donor_group_id or stored.receiver_group_id != record.receiver_group_id or
+                stored.allow_doc_identity_reassignment != record.allow_doc_identity_reassignment) return;
+        }
         try planner.recordAutomaticMergeAttempt(record);
         return;
     }
+}
+
+// A successor can seal the serving configuration before its placement
+// changes. A later reservation also invalidates the observed proposal.
+fn available(a: std.mem.Allocator, group: anytype, cut: ReadCut, tables: []const stores.TableRecord, id: u64, intents: []const PlacementIntent) !?struct { source: Assignment, table: *const stores.TableRecord } {
+    if (try group.store.hasPendingQuePaxaSuccessor(cut.group, id)) return null;
+    const source = try admittedAssignment(a, group.store, cut.group, id, null, intents) orelse return null;
+    const count = source.genesis.members.len;
+    if (!placement.supportsHostedVoterCount(count) or (count == placement.max_hosted_voters and !group.allow_five_voter_shards)) return null;
+    for (tables) |*table| {
+        if (table.table_id == source.genesis.table_id and table.desired_replica_count == count)
+            return .{ .source = source, .table = table };
+    }
+    return null;
+}
+
+pub fn canMergeSource(group: anytype, cut: ReadCut, tables: []const stores.TableRecord, id: u64, intents: []const PlacementIntent) !bool {
+    var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
+    defer arena.deinit();
+    const admitted = try available(arena.allocator(), group, cut, tables, id, intents) orelse return false;
+    const table = admitted.table;
+    if (table.awaitingStatementTimeline() or (try group.store.getTableTransitionFence(cut.group, table.table_id)).active()) return false;
+    if (table.statement_timeline == null) return group.allow_online_merge_admissions;
+    return group.store.consensusQuorumEnrolled(cut.group, cut.incarnation, admitted.source.genesis.members);
 }
 
 fn AdmissionLookup(comptime Group: type) type {
@@ -301,36 +339,17 @@ fn AdmissionLookup(comptime Group: type) type {
         client: *ApiHttpClient,
         tables: []const stores.TableRecord,
 
-        // A successor can seal the serving configuration before its
-        // placement changes. Both transitions publish only at our read
-        // cut, so a later reservation also invalidates the proposal.
-        fn available(self: *@This(), a: std.mem.Allocator, intents: []const PlacementIntent) !?Assignment {
-            const id = intents[0].record.group_id;
-            if (try self.group.store.hasPendingQuePaxaSuccessor(self.cut.group, id)) return null;
-            const source = (try admittedAssignment(a, self.group.store, self.cut.group, id, null, intents)) orelse return null;
-            const count = source.genesis.members.len;
-            if (!placement.supportsHostedVoterCount(count) or (count == 5 and !self.group.allow_five_voter_shards)) return null;
-            const table = for (self.tables) |table| {
-                if (table.table_id == source.genesis.table_id) break table;
-            } else return null;
-            if (table.desired_replica_count != count) return null;
-            return source;
-        }
-
         fn canMerge(raw: *anyopaque, intents: []const PlacementIntent) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!self.group.allow_online_merge_admissions) return false;
-            var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
-            defer arena.deinit();
-            const source = (try self.available(arena.allocator(), intents)) orelse return false;
-            return !(try self.group.store.getTableTransitionFence(self.cut.group, source.genesis.table_id)).active();
+            return canMergeSource(self.group, self.cut, self.tables, intents[0].record.group_id, intents);
         }
 
         fn splitKey(raw: *anyopaque, a: std.mem.Allocator, intents: []const PlacementIntent, boundary: ?[]const u8) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var arena = std.heap.ArenaAllocator.init(self.group.peer.alloc);
             defer arena.deinit();
-            const source = (try self.available(arena.allocator(), intents)) orelse return null;
+            const admitted = try available(arena.allocator(), self.group, self.cut, self.tables, intents[0].record.group_id, intents) orelse return null;
+            const source = admitted.source;
             const group_id = source.genesis.group_id;
             const voters = try activeVoters(arena.allocator(), self.group.store, self.cut.group, source.genesis);
             if (!try readinessQuorum(self.group.store, self.client, group_id, voters, source.readiness(self.cut))) return null;
@@ -595,10 +614,25 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
         pq: [3]signing.PqIdentity = undefined,
         shifted: bool = false,
         withdrawn: bool = false,
+        pending_successor: bool = false,
+        transition_active: bool = false,
         restored: ?placement.RestoreOwner = null,
         timeout_first: bool = false,
         bounded_timeouts: usize = 0,
         calls: usize = 0,
+
+        pub fn hasPendingQuePaxaSuccessor(self: *@This(), _: u64, _: u64) !bool {
+            return self.pending_successor;
+        }
+
+        pub fn getTableTransitionFence(self: *@This(), _: u64, _: u64) !@import("storage/raft_apply_contract.zig").TableTransitionFence {
+            return .{ .active_count = @intFromBool(self.transition_active) };
+        }
+
+        pub fn consensusQuorumEnrolled(self: *@This(), _: u64, _: [32]u8, members: []const placement.Genesis.Member) !bool {
+            try std.testing.expectEqualDeep(@as([]const placement.Genesis.Member, &self.members), members);
+            return !self.withdrawn;
+        }
 
         pub fn getTable(_: *@This(), _: std.mem.Allocator, _: u64, table: u64) !?stores.TableRecord {
             return .{ .table_id = table, .name = "rows" };
@@ -673,6 +707,34 @@ test "metadata raft apply store statement frontier collects both enrolled QuePax
     }
     const reservation: placement.SplitReservation = .{ .source_group_id = 17, .transition_id = 5, .attempt_epoch = 1 };
     const incarnation: [32]u8 = @splat('7');
+    {
+        // A published split child can merge with the legacy online
+        // driver disabled. Both admission paths still require its quorum.
+        var group = .{
+            .peer = .{ .alloc = std.testing.allocator },
+            .store = &fixture,
+            .allow_five_voter_shards = false,
+            .allow_online_merge_admissions = false,
+        };
+        const cut = ReadCut{ .group = 1, .index = 4, .incarnation = incarnation, .prefix = @splat(2) };
+        const intents = try fixture.listShardPlacementIntents(a, 1, 17);
+        defer a.free(intents);
+        var table: stores.TableRecord = .{ .table_id = 9, .name = "rows", .desired_replica_count = 3 };
+        try std.testing.expect(!try canMergeSource(&group, cut, &.{table}, 17, intents));
+        table.requires_statement_timeline = true;
+        try std.testing.expect(!try canMergeSource(&group, cut, &.{table}, 17, intents));
+        table.statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(1) };
+        try std.testing.expect(try canMergeSource(&group, cut, &.{table}, 17, intents));
+        fixture.pending_successor = true;
+        try std.testing.expect(!try canMergeSource(&group, cut, &.{table}, 17, intents));
+        fixture.pending_successor = false;
+        fixture.transition_active = true;
+        try std.testing.expect(!try canMergeSource(&group, cut, &.{table}, 17, intents));
+        fixture.transition_active = false;
+        fixture.withdrawn = true;
+        try std.testing.expect(!try canMergeSource(&group, cut, &.{table}, 17, intents));
+        fixture.withdrawn = false;
+    }
     const mounted: cutover.Mounted = .{
         .scope = .{ .metadata_group = 1, .metadata_incarnation = incarnation, .table_id = 9, .reservation = reservation, .destination_group = 18, .sequence = 43 },
         .decision = @splat(8),

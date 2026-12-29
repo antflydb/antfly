@@ -674,7 +674,15 @@ pub const Split = struct {
     /// physical placements must survive a metadata leadership change.
     /// Resolved after capturing the data-leader prefix. Only rollback
     /// carries a challenge for an unsealed acknowledgment.
+    /// Discovery for a private receiver. The committed freeze binds the
+    /// donor and its signing root. The endpoint is only a routing hint.
+    pub const Donor = struct {
+        uri: []const u8,
+        key: [32]u8,
+    };
+
     pub const ParentGrant = struct {
+        donor: ?Donor = null,
         descriptor: ParentDescriptor,
         retirement: ?[32]u8,
     };

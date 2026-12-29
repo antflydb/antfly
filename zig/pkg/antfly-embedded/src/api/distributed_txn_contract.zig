@@ -35,6 +35,10 @@ pub const pre_decision_server_response_reserve_ms: u32 = 50;
 pub const status_remaining_ms_header = "X-Antfly-Txn-Status-Remaining-Ms";
 // A split successor carries both the mounted range and its signed prefix.
 pub const max_split_install_reply_bytes: usize = 1536;
+// The ordinary owner receipts stay small. Only authenticated bounded
+// donor page reads can carry a full document or document-key cursor.
+pub const max_merge_page_request_bytes: usize = 6 * 1024 * 1024;
+pub const max_merge_page_reply_bytes: usize = 23 * 1024 * 1024;
 pub const max_status_server_budget_ms: u32 = 5_000;
 /// Time retained by the caller after the server's read-barrier budget for
 /// response encoding, scheduling, and transport back to the coordinator.

@@ -2244,7 +2244,7 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
             self.rejection = reason;
             self.mounted.progress.position = position;
         }
-        pub fn applyOrderedTimelineMutationWithAdmission(self: *@This(), rows: Request, position: Position, clock: visibility.RowClock, bypass: bool, worker: bool) !?[16]u8 {
+        pub fn applyOrderedTimelineMutationWithAdmission(self: *@This(), rows: Request, position: Position, clock: visibility.RowClock, bypass: bool, worker: bool) anyerror!?[16]u8 {
             try rows.requireTimelineMerge();
             try std.testing.expect(bypass and worker);
             try std.testing.expectEqual(rows.timestamp_ns, clock.physical);

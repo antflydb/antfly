@@ -2486,6 +2486,14 @@ pub const TableManager = struct {
         try record.table_contract.validateForMerge(
             record.allow_doc_identity_reassignment,
         );
+        // A timeline decision has already installed the full successor.
+        // A later schema change or another merge can precede row cleanup.
+        if (self.tables.get(record.table_contract.table_id)) |table| {
+            if (table.statement_timeline != null) {
+                if (self.ranges.contains(record.donor_group_id)) return error.TransitionTopologyConflict;
+                return;
+            }
+        }
         try self.validateTransitionTable(record.table_contract);
         const receiver = self.ranges.get(record.receiver_group_id) orelse return error.UnknownReceiverRange;
         if (receiver.table_id != record.table_contract.table_id)
@@ -2494,7 +2502,6 @@ pub const TableManager = struct {
             return error.DocIdentityNamespaceMismatch;
 
         const donor = self.ranges.get(record.donor_group_id) orelse return;
-        if (self.tables.get(receiver.table_id).?.statement_timeline != null) return error.TransitionTopologyConflict;
         if (donor.table_id != record.table_contract.table_id)
             return error.TransitionTopologyConflict;
         if (!rangeMatchesTransitionIdentity(donor, record.table_contract.source_identity))
@@ -4148,6 +4155,23 @@ test "table manager replays terminal split and merge topology idempotently" {
             .target_identity = .{ .shard_id = 201, .range_id = 201 },
         },
     };
+    var published = TableManager.init(std.testing.allocator);
+    defer published.deinit();
+    try published.upsertTable(.{
+        .table_id = 20,
+        .name = "events",
+        .requires_statement_timeline = true,
+        .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(4) },
+    });
+    try published.upsertRange(.{ .group_id = 202, .table_id = 20, .start_key = "" });
+    try std.testing.expectError(error.TransitionTopologyConflict, published.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge}));
+    try std.testing.expect(published.removeRange(202));
+    // Even the old receiver can be retired by a later decision.
+    try published.upsertRange(.{ .group_id = 203, .table_id = 20, .start_key = "" });
+    try published.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
+    try std.testing.expectEqual(1, published.ranges.count());
+    try std.testing.expect(published.ranges.contains(203));
+
     try merge_manager.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
     try merge_manager.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
     const merge_ranges = try merge_manager.listRanges(std.testing.allocator);

@@ -4276,6 +4276,27 @@ pub const ProvisionedKernelOwnerSource = struct {
             return self.relationalRead([]const db_types.SplitReplicationContext.embeddings.Row, alloc, .{ .split_vectors = request });
         }
 
+        /// Use a fresh arena for each transition page. The final logical id
+        /// is an exclusive cursor. Only an empty page proves exhaustion.
+        pub fn mergeDocumentsPage(self: *TransitionLease, alloc: std.mem.Allocator, range: db_types.ByteRange, after_key: ?[]const u8) ![]db_types.BatchWrite {
+            const Document = @import("antfly_local_sources").storage_db_merge_contract.TimelineDocument;
+            const documents = try self.relationalRead([]const Document, alloc, .{ .timeline_merge_documents = .{
+                .group = self.lease.entry.group_id,
+                .range = range,
+                .after_key = after_key,
+            } });
+            const rows = try alloc.alloc(db_types.BatchWrite, documents.len);
+            for (documents, rows) |doc, *row| row.* = .{ .key = doc.key, .value = doc.value };
+            return rows;
+        }
+
+        /// Read only the durable receiver attempt on the leased generation.
+        /// The result borrows the caller's transition arena.
+        pub fn timelineMergeProgress(self: *TransitionLease, alloc: std.mem.Allocator) !?@import("antfly_local_sources").storage_db_merge_contract.TimelineCopy {
+            const Copy = @import("antfly_local_sources").storage_db_merge_contract.TimelineCopy;
+            return self.relationalRead(?Copy, alloc, .{ .timeline_merge_progress = self.lease.entry.group_id });
+        }
+
         pub fn mergeArtifactsPage(self: *TransitionLease, alloc: std.mem.Allocator, range: db_types.ByteRange, after_key: ?[]const u8) ![]db_types.BatchWrite {
             var response: abi.OwnedBytes = .{};
             try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_merge_artifacts_page(self.lease.owner().handle, &.{

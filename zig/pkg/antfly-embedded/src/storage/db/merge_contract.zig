@@ -88,6 +88,20 @@ pub const State = struct {
     }
 };
 
+/// A bounded native copy contains exactly the logical id and stored bytes.
+/// No prepared-domain pointers, generated values or projected JSON.
+pub const TimelineDocument = struct {
+    key: []const u8,
+    value: []const u8,
+
+    pub const max_rows = @import("merge_page_contract.zig").max_rows;
+    pub const max_bytes = @import("merge_page_contract.zig").max_bytes;
+    pub const max_cursor_bytes = @import("merge_page_contract.zig").max_cursor_bytes;
+    /// A single larger row can still progress within the command body cap.
+    /// The proposer must also check the actual encoded envelope size.
+    pub const max_row_bytes = 16 * 1024 * 1024 - 1024;
+};
+
 /// A statement receiver keeps the original live range throughout staging.
 /// The legacy accepting/finalize record changes ownership immediately and
 /// must never be used to authorize or expose these rows.

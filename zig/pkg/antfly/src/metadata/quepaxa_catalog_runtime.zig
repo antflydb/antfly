@@ -417,10 +417,10 @@ pub fn Server(comptime voters: usize) type {
             const catalog = &self.host.voter.catalog;
             var config = allocation;
             config.automatic_transition_backend = .quepaxa;
-            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: splitting.Reconciler = .{};
+            var parents: u64 = 0;
             var decided: u64 = 0;
             var last_decision_error: ?anyerror = null;
             var last_parent_error: ?anyerror = null;
@@ -457,10 +457,9 @@ pub fn Server(comptime voters: usize) type {
                                 std.log.warn("QuePaxa statement split publication deferred err={s}", .{@errorName(err)});
                             last_decision_error = err;
                         }
-                        // Use the same cursor position as the source controller.
-                        // A grant is valid only for this work generation.
-                        var before = cursor.after;
-                        if (Service.resumeStatementParents(&owner, &before, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
+                        // The source controller sees only splits. Parent work
+                        // must advance across both split and merge IDs.
+                        if (Service.resumeStatementParents(&owner, &parents, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
                             last_parent_error = null;
                         } else |err| {
                             if (err == error.Canceled or err == error.Cancelled) return;
@@ -539,7 +538,6 @@ pub fn Server(comptime voters: usize) type {
             };
             var config = allocation;
             config.automatic_transition_backend = .quepaxa;
-            config.allow_automatic_merges = catalog.allow_online_merge_admissions;
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: successor_reconciliation.Reconciler = .{

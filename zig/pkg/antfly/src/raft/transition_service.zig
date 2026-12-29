@@ -130,6 +130,10 @@ pub const TransitionService = struct {
         ptr: *anyopaque,
         allow: *const fn (*anyopaque, metadata.SplitTransitionRecord, bool) anyerror!bool,
     } = null,
+    merge_driver_guard: ?struct {
+        ptr: *anyopaque,
+        allow: *const fn (*anyopaque, metadata.MergeTransitionRecord) anyerror!bool,
+    } = null,
     ordinary_merge_guard: ?OrdinaryMergeGuard = null,
     alloc: std.mem.Allocator,
     retry_clock: RetryClock,
@@ -508,6 +512,14 @@ pub const TransitionService = struct {
         return transitionRecordEqual(current.*, expected);
     }
 
+    fn allowMergeDriver(self: *TransitionService, record: metadata.MergeTransitionRecord) !bool {
+        if (self.merge_driver_guard) |guard| {
+            if (!try guard.allow(guard.ptr, record)) return false;
+            if (!self.pendingRecordMatches(record)) return false;
+        }
+        return true;
+    }
+
     /// Refresh read-only observations outside status/planning request paths.
     /// Non-authority replicas retain a bounded, recent snapshot for takeover.
     pub fn refreshPendingObservations(self: *TransitionService) !void {
@@ -555,6 +567,7 @@ pub const TransitionService = struct {
             if (mergeObservationFresh(&self.cached_merge_observations, record.transition_id, now_ms)) continue;
             if (retryPending(&self.merge_observation_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(record)) continue;
+            if (!try self.allowMergeDriver(record)) continue;
             const observation = runtime.observeMerge(record) catch |err| {
                 if (!self.pendingRecordMatches(record)) continue;
                 try recordRetry(
@@ -671,6 +684,7 @@ pub const TransitionService = struct {
             if (record.phase == .finalized or record.phase == .rolled_back) continue;
             if (retryPending(&self.merge_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(expected)) continue;
+            if (!try self.allowMergeDriver(expected)) continue;
             if (record.online == null and record.phase == .prepare and record.rollback_reason == null) {
                 if (self.online_driver) |driver| if (driver.admit) |admit| {
                     const admitted = admit(driver.ptr, record.*) catch |err| {
@@ -904,6 +918,7 @@ pub const TransitionService = struct {
             }
             if (retryPending(&self.merge_retries, record.transition_id, now_ms)) continue;
             if (!self.pendingRecordMatches(record)) continue;
+            if (!try self.allowMergeDriver(record)) continue;
             const observation = runtime.observeMerge(record) catch |err| {
                 if (!self.pendingRecordMatches(record)) continue;
                 try recordRetry(
@@ -1301,6 +1316,9 @@ test "metadata transition driver online service never invokes ordinary merge fal
         recovered_durable: ?@import("../metadata/online_merge.zig").State = null,
         admission_mode: enum { transient, eligible, ineligible } = .transient,
         initial: @import("../metadata/online_merge.zig").State = undefined,
+        fn statementOwned(_: *anyopaque, _: metadata.MergeTransitionRecord) !bool {
+            return false;
+        }
         fn admit(ptr: *anyopaque, _: metadata.MergeTransitionRecord) !?@import("../metadata/online_merge.zig").State {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.admission_calls += 1;
@@ -1385,6 +1403,14 @@ test "metadata transition driver online service never invokes ordinary merge fal
     var capabilities: @import("../metadata/online_merge.zig").Capabilities = .{};
     inline for (comptime std.meta.fieldNames(@TypeOf(capabilities))) |reflected_name| @field(capabilities, reflected_name) = true;
     service.online_driver = .{ .ptr = &stub, .capabilities = capabilities, .observe = Stub.observe, .execute = Stub.execute, .compare_and_set = Stub.cas, .admit = Stub.admit };
+    // A statement nomination is also a plain prepare row. Neither a
+    // follower's observation nor a leader's admission may start legacy I/O.
+    service.merge_driver_guard = .{ .ptr = &stub, .allow = Stub.statementOwned };
+    try service.refreshPendingObservations();
+    try std.testing.expectEqual(0, (try service.stepPending()).stepped_merge);
+    try std.testing.expectEqual(0, stub.admission_calls);
+    try std.testing.expectEqual(0, stub.ordinary_calls);
+    service.merge_driver_guard = null;
     _ = try service.stepPending();
     try std.testing.expectEqual(@as(usize, 1), stub.admission_calls);
     try std.testing.expectEqual(@as(usize, 0), stub.ordinary_calls);

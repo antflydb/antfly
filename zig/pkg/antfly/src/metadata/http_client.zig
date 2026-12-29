@@ -546,7 +546,12 @@ pub const MetadataHttpClient = struct {
         const descriptor = try @import("storage/statement_activation.zig").Split.ParentDescriptor.read(a, bytes, retire);
         if (descriptor.cover().table != table) return error.InvalidTableTransitionFence;
         try ensureRoutingBudget(budget);
-        return .{ .descriptor = descriptor, .retirement = reply.value.retirement };
+        const requires_donor = !retire and descriptor == .frozen and descriptor.frozen.split.kind == .merge and
+            descriptor.frozen.split.destination.group == group;
+        if (requires_donor != (reply.value.donor != null)) return error.InvalidTableTransitionFence;
+        var donor = reply.value.donor;
+        if (donor) |*source| source.uri = try a.dupe(u8, source.uri);
+        return .{ .descriptor = descriptor, .retirement = reply.value.retirement, .donor = donor };
     }
 
     pub fn fetchStatementSplitDelivery(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.Delivery {

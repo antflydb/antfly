@@ -306,13 +306,17 @@ pub const MetadataState = struct {
             };
         }
         for (self.committed_merges.items, 0..) |record, i| {
+            const statement = if (self.projected.tables.get(record.table_contract.table_id)) |table|
+                metadata_reconciler.usesStatementMerge(table)
+            else
+                false;
             merge_observations[i] = .{
                 .transition_id = record.transition_id,
                 // Online merges have their own replicated receipts. Their
                 // driver holds the transition lock across bounded I/O; asking
                 // the ordinary observer here can recursively acquire it while
                 // building an admin/planning snapshot for route discovery.
-                .observation = if (record.online != null) defaultMergeObservation(record) else (service.observeMergeTransition(record.transition_id) catch |err| blk: {
+                .observation = if (statement or record.online != null) defaultMergeObservation(record) else (service.observeMergeTransition(record.transition_id) catch |err| blk: {
                     std.log.warn("merge transition observation failed transition_id={d} err={s}", .{ record.transition_id, @errorName(err) });
                     break :blk null;
                 }) orelse defaultMergeObservation(record),

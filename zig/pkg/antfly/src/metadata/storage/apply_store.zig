@@ -18837,11 +18837,12 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
     const metadata_group_id: u64 = 21;
+    const incarnation: metadata_incarnation.MetadataClusterIncarnation = @splat('2');
     // A cold catalog snapshot includes the authority that admitted CREATE.
     {
         var txn = try store.store.beginWriteTxn();
         errdefer txn.abort();
-        try writeMetadataIncarnationRecordTxn(&txn, metadata_group_id, .{ .incarnation = @splat(0x21), .statement_format = .native });
+        try writeMetadataIncarnationRecordTxn(&txn, metadata_group_id, .{ .incarnation = incarnation, .statement_format = .native });
         try txn.commit();
     }
     const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 2, .requires_statement_timeline = true };
@@ -19086,6 +19087,9 @@ test "table topology mutation atomically creates and drops catalog ranges" {
             5,
             snapshot,
         ));
+        const authority = try restored.statementProtocol(metadata_group_id, .{});
+        try std.testing.expectEqual(incarnation, authority.incarnation orelse return error.MissingMetadataIncarnation);
+        try std.testing.expectEqual(StatementFormat.native, authority.format);
         const restored_point = try restored.captureCatalogTableProjection(std.testing.allocator, metadata_group_id, table.name, null);
         defer restored.freeTables(std.testing.allocator, restored_point.tables);
         defer restored.freeRanges(std.testing.allocator, restored_point.ranges);

@@ -5659,7 +5659,12 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
     }
 
-    const TxnControlOperation = enum { status, participant, handoff, clock, install };
+    pub fn fetchStatementMergePage(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .merge_page);
+    }
+
+    const TxnControlOperation = enum { status, participant, handoff, clock, install, merge_page };
 
     fn fetchGroupTxnControl(
         self: *ApiHttpClient,
@@ -5705,7 +5710,7 @@ pub const ApiHttpClient = struct {
             .participant => "1",
             .handoff => statement_handoff_version,
             .clock => statement_clock_version,
-            .status, .install => null,
+            .status, .install, .merge_page => null,
         };
         if (version) |value| {
             status_headers[header_count] = .{ .name = statement_participant_header, .value = value };
@@ -5715,7 +5720,7 @@ pub const ApiHttpClient = struct {
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            if (operation == .install) routes.Routes.statement_install_suffix else routes.Routes.txn_status_suffix,
+            if (operation == .install or operation == .merge_page) routes.Routes.statement_install_suffix else routes.Routes.txn_status_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -5731,6 +5736,7 @@ pub const ApiHttpClient = struct {
             .headers = headers,
             .max_response_bytes = switch (operation) {
                 .install => txn_contract.max_split_install_reply_bytes,
+                .merge_page => txn_contract.max_merge_page_reply_bytes,
                 .clock => 1024,
                 else => null,
             },

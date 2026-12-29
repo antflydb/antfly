@@ -1200,6 +1200,14 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     return .{ .value = {} };
 }
 
+fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]const @import("db/merge_contract.zig").TimelineDocument) {
+    return .{ .value = self.timelineMergeDocumentsPage(alloc, group, range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) engine.Outcome(?@import("db/merge_contract.zig").TimelineCopy) {
+    return .{ .value = self.timelineMergeProgress(alloc, group) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn mergeDocumentsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
     return .{ .value = self.mergeDocumentsPage(alloc, byte_range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

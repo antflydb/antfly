@@ -228,6 +228,9 @@ pub const MetadataControlLoop = struct {
             }
         }
         for (current.current.merge_transitions, current.merge_observations) |record, observed| {
+            if (self.state.tableManager().tables.get(record.table_contract.table_id)) |table| {
+                if (metadata_reconciler.usesStatementMerge(table)) continue;
+            }
             switch (observed.observation.receiver.phase) {
                 .finalized => try self.state.tableManager().applyFinalizedMerge(record),
                 .rolled_back => self.state.tableManager().applyRolledBackMerge(record.transition_id),

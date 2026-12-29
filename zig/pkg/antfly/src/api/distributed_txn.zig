@@ -181,6 +181,7 @@ const FrozenWire = struct {
 };
 
 pub const InstallationReply = union(enum) {
+    merge_page: []const u8,
     installed: StatementInstallAck,
     owner: OwnerProof,
     successor: StatementSuccessorAck,
@@ -217,7 +218,26 @@ pub const InstallationReply = union(enum) {
     }
 };
 
+pub const MergePageRead = struct {
+    index: u64,
+    copy: [32]u8,
+    after_base64: []const u8 = "",
+
+    pub fn cursor(self: @This(), a: std.mem.Allocator) !?[]const u8 {
+        if (self.index == 0 or std.mem.allEqual(u8, &self.copy, 0)) return error.InvalidInstallRequest;
+        if (self.after_base64.len == 0) return null;
+        const decoder = std.base64.standard.Decoder;
+        const len = decoder.calcSizeForSlice(self.after_base64) catch return error.InvalidInstallRequest;
+        if (len == 0 or len > 4 * 1024 * 1024) return error.InvalidInstallRequest;
+        const raw = try a.alloc(u8, len);
+        errdefer a.free(raw);
+        decoder.decode(raw, self.after_base64) catch return error.InvalidInstallRequest;
+        return raw;
+    }
+};
+
 pub const StatementInstaller = struct {
+    merge_page: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, MergePageRead) anyerror![]const u8 = null,
     copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!CopyProof = null,
     parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
     successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
@@ -230,6 +250,7 @@ pub const StatementInstaller = struct {
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
 
     const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+        merge_page: @FieldType(StatementInstaller, "merge_page"),
         copy: @FieldType(StatementInstaller, "copy"),
         parent: @FieldType(StatementInstaller, "parent"),
         successor: @FieldType(StatementInstaller, "successor"),
@@ -242,6 +263,7 @@ pub const StatementInstaller = struct {
 /// The request identifies durable metadata. It never supplies the
 /// placement, predecessor, signing key or a purported Raft position.
 const StatementInstallRequest = struct {
+    merge_page: ?MergePageRead = null,
     // Older parents only release a seal. They must reject this request
     // instead of signing before the source restores its raw range.
     barrier: bool = false,
@@ -256,6 +278,8 @@ const StatementInstallRequest = struct {
     digest: [32]u8,
 
     fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if (self.merge_page != null and (self.barrier or self.copy or self.parent != null or self.successor or self.inspect or self.drain))
+            return error.InvalidInstallRequest;
         if (self.barrier and (self.copy or self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
         if (self.copy and (self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
         if (self.parent != null and (self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
@@ -269,11 +293,22 @@ const StatementInstallRequest = struct {
 };
 
 pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !InstallationReply {
-    if (body.len > 4096) return error.InvalidInstallRequest;
+    if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
     const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    if (parsed.value.merge_page) |page| {
+        const handle = installer.merge_page orelse return error.InvalidInstallRequest;
+        const raw = try StatementInstaller.Boundary.call("merge_page", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, page });
+        defer alloc.free(raw);
+        const encoder = std.base64.standard.Encoder;
+        const len = encoder.calcSize(raw.len);
+        if (len + 32 > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
+        const encoded = try alloc.alloc(u8, len);
+        return .{ .merge_page = encoder.encode(encoded, raw) };
+    }
+    if (body.len > 4096) return error.InvalidInstallRequest;
     if (parsed.value.barrier) {
         const barrier = installer.barrier orelse return error.InvalidInstallRequest;
         return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
@@ -338,6 +373,28 @@ pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri:
 
 /// The metadata leader verifies the signed proof against the selected
 /// parent slot. The endpoint accepts identifiers only, never a peer plan.
+pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group: u64, name: []const u8, table: u64, digest: [32]u8, deadline: u64, page: MergePageRead) ![]u8 {
+    const a = client.alloc;
+    const req = StatementInstallRequest{ .group = group, .table = name, .table_id = table, .digest = digest, .merge_page = page };
+    try req.validate(group, name);
+    const body = try std.json.Stringify.valueAlloc(a, req, .{ .emit_null_optional_fields = false });
+    defer a.free(body);
+    if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
+    var response = try client.fetchStatementMergePage(base_uri, group, name, body, try remainingDeadlineTimeoutMs(deadline));
+    defer response.deinit(a);
+    if (response.body.len > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
+    const parsed = try std.json.parseFromSlice(InstallationReply, a, response.body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .merge_page) return error.InvalidInstallRequest;
+    const encoded = parsed.value.merge_page;
+    const decoder = std.base64.standard.Decoder;
+    const raw = try a.alloc(u8, decoder.calcSizeForSlice(encoded) catch return error.InvalidInstallRequest);
+    errdefer a.free(raw);
+    decoder.decode(raw, encoded) catch return error.InvalidInstallRequest;
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    return raw;
+}
+
 pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, retire: bool) !ParentReply {
     const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (retire) .retire else .freeze);
     return reply.parentReply(retire);

@@ -42,6 +42,12 @@ pub const NativeRetirementStatusRequest = struct {
 };
 
 pub const Request = union(enum) {
+    timeline_merge_documents: struct {
+        group: u64,
+        range: @import("../../../byte_range.zig").ByteRange,
+        after_key: ?[]const u8,
+    },
+    timeline_merge_progress: u64,
     split_vectors: @import("../../split_embeddings.zig").Capture,
     sql_relation_binding: void,
     native_retirement_status: NativeRetirementStatusRequest,

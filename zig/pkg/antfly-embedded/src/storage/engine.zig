@@ -349,6 +349,8 @@ pub const VTable = struct {
     sealBackupCohort: *const fn (self: *DB, id: []const u8, expected: @import("db/relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) Outcome(@import("db/native_backup_seal_contract.zig").Handle),
     exportBackupCohort: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, id: []const u8, cancellation: types.CancellationToken) Outcome(u64),
     exportBackupCohortPortable: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, writer: WriterBorrow, options: PortableExportOptions, cancellation: types.CancellationToken) Outcome(void),
+    timelineMergeDocumentsPage: *const fn (*DB, Allocator, u64, types.ByteRange, ?[]const u8) Outcome([]const @import("db/merge_contract.zig").TimelineDocument),
+    timelineMergeProgress: *const fn (*DB, Allocator, u64) Outcome(?@import("db/merge_contract.zig").TimelineCopy),
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     mergeCleanupKeysPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     repairVerifiedPrimarySnapshot: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64) Outcome(void),
@@ -719,7 +721,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 105 passes the recipient LEANN mode to native snapshot repair
 /// and adds bounded split vector capture on the leased donor.
 /// Version 106 resolves grouped unit evidence on the captured ranked reader.
-pub const descriptor_version: u32 = 106;
+/// Version 107 adds bounded timeline merge pages and receiver progress.
+pub const descriptor_version: u32 = 107;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

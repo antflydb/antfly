@@ -184,7 +184,9 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     const H = transport.http_common;
     const Link = struct {
         inner: H.RequestExecutor,
+        target: []const u8,
         calls: usize = 0,
+        other: usize = 0,
         lost: usize = 1,
         mode: enum { deliver, expire, reject } = .deliver,
         tag: ?@import("quepaxa").wire.Tag = null,
@@ -192,6 +194,12 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: H.HttpRequest) !H.HttpResponse {
             const link: *@This() = @ptrCast(@alignCast(ptr));
+            // Probes run concurrently. Truncate replies from just one voter
+            // so a second voter cannot consume its retry or race its counter.
+            if (!std.mem.eql(u8, link.target, req.uri)) {
+                link.other += 1;
+                return link.inner.execute(alloc, req);
+            }
             link.calls += 1;
             if (link.mode == .reject) return .{ .status = 503 };
             if (link.mode == .expire) {
@@ -223,25 +231,26 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     }
     const peer = &cluster.peers[0];
     const upstream = peer.transport;
-    var link: Link = .{ .inner = upstream };
+    var link: Link = .{ .inner = upstream, .target = cluster.endpoints[1] };
     peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
     defer peer.transport = upstream;
 
     try peer.requireDecoderVersion(45);
-    try std.testing.expectEqual(3, link.calls); // Two attempts for voter 1, one for voter 2.
-    link = .{ .inner = upstream, .lost = 2 };
+    try std.testing.expectEqual(2, link.calls);
+    try std.testing.expectEqual(1, link.other);
+    link = .{ .inner = upstream, .target = cluster.endpoints[1], .lost = 2 };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(2, link.calls);
-    link = .{ .inner = upstream, .mode = .reject };
+    link = .{ .inner = upstream, .target = cluster.endpoints[1], .mode = .reject };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
-    link = .{ .inner = upstream, .mode = .expire };
+    link = .{ .inner = upstream, .target = cluster.endpoints[1], .mode = .expire };
     peer.config.request_timeout_ms = 1;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
 
     peer.config.request_timeout_ms = 2000;
-    link = .{ .inner = upstream };
+    link = .{ .inner = upstream, .target = cluster.endpoints[1] };
     var rng = std.Random.DefaultPrng.init(41);
     var proposal = try peer.log.proposeWithPayload(1, Log.digest(1, "value"), 1, "value");
     try std.testing.expectError(error.UpstreamResponseTruncated, peer.vote(1, try proposal.request(1, rng.random())));
