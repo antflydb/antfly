@@ -103,7 +103,7 @@ pub const Policy = struct {
     wire: Wire = .catalog,
     route: enum { forwardable, assigned_worker } = .forwardable,
     pre_admission: enum { propagate, not_applied } = .propagate,
-    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, write_validation } = .ordinary,
+    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, write_preparation, write_validation } = .ordinary,
 
     // An exact receipt can be served at any linearizable cut. Ordinary
     // operations additionally require a host able to accept proposals.
@@ -300,7 +300,7 @@ pub fn definition(tag: Tag) Policy {
         .graph_authority => .{ .access = .read, .grant = .service },
         .snapshot => .{ .access = .read, .grant = .service },
         .resolve => .{ .access = .read, .grant = .service },
-        .resolve_many => .{ .access = .read, .grant = .principal, .authority = .resolution_policy },
+        .resolve_many => .{ .read_strategy = .write_preparation, .access = .read, .grant = .principal, .authority = .resolution_policy },
         .sql_view_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .view },
         .sql_prepared_read => .{ .access = .read, .grant = .admin },
         .transaction_session_read => .{ .access = .read, .grant = .admin, .protocol = .replicated_session_journal },
@@ -367,10 +367,10 @@ pub fn definition(tag: Tag) Policy {
         .schema_validation_receipt_read => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation, .consistency = .linearizable_receipt },
         .schema_validation_status => .{ .access = .read, .grant = .admin, .authority = .schema_validation, .consistency = .linearizable_receipt },
         .schema_validation_submit => .{ .wire = .schema_validation, .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .pre_admission = .not_applied, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
-        .sql_graph_preparation_read => .{ .access = .read, .grant = .admin, .setting_read = true },
+        .sql_graph_preparation_read => .{ .read_strategy = .write_preparation, .access = .read, .grant = .admin, .setting_read = true },
         .sql_graph_preparation_admit => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
         .sql_graph_preparation_outcome => .{ .access = .read, .grant = .admin, .setting_read = true },
-        .sql_trigger_snapshot => .{ .access = .read, .grant = .admin },
+        .sql_trigger_snapshot => .{ .read_strategy = .write_preparation, .access = .read, .grant = .admin },
         .managed_raft_bootstrap_ticket => .{ .access = .read, .grant = .service, .token = .file_enrollment },
         .native_memory_drop => .{ .access = .native_drop, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .memory },
     };

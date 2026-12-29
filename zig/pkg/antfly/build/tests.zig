@@ -5447,6 +5447,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_test_mod,
         .filters = &.{
             "every catalog operation declares",
+            "catalog preparation waits for a published directory",
             "catalog delegation binds",
             "catalog delegation gates storage policy status before a replicated read",
             "SQL scope retirement population forwarding",
