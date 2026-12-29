@@ -3102,6 +3102,14 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             format=retained["format"],
         )
         digest = archive["sha256"]
+        if "media_request" in receipt:
+            # One GCS media GET can support overlapping inventories of the
+            # same restore, even if only one requires independent TLS evidence.
+            object_transport.media_interval(receipt, now, require_request_id=True)
+            request_id = receipt["media_request"]["request_id_sha256"]
+            scan.envelope_bindings.append(
+                (("gcs_media_request", request_id), pin["report_sha256"])
+            )
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
         scan.envelope_bindings.extend(
@@ -3912,17 +3920,21 @@ def reconcile(
                         result["tenant_backup_root_count"] = len(roots)
                         result["tenant_backup_count"] = len(entry["tenant_backups"])
             result["status"] = status
-            # Older inventory-only reports can omit the principal. Where
-            # observed, the same RoleId must identify one role across all
-            # audits. Keep known key dependencies if the principal is invalid.
+            # Older inventory-only reports can omit the principal. A role
+            # recreated under the same ARN has a new RoleId, so match both
+            # directions across audits while allowing STS session renewal.
             if fleet and entry["audit"] == S3 and "recovery_principal" in report:
                 try:
                     role = s3_recovery_role(report)
                 except ValueError as error:
                     result.update(status=UNVERIFIED, reason=str(error))
                 else:
-                    fleet.envelope_bindings.append(
-                        (("s3_recovery_role", report["recovery_role_id"]), role)
+                    role_id = report["recovery_role_id"]
+                    fleet.envelope_bindings.extend(
+                        [
+                            (("s3_recovery_role", role_id), role),
+                            (("s3_recovery_arn", role), role_id),
+                        ]
                     )
             if "archive_recoveries" in entry:
                 result["audit_status"] = report["status"]

@@ -8978,6 +8978,8 @@ def pin_gcs_lite_recovery(tmp_path, entry, audit, source):
     [
         {"incomplete_reasons": ["provider_confirmation_failed"]},
         {"restore_token": "soft-deleted-copy"},
+        {"credential_source": "unknown"},
+        {"media_request": None},
     ],
 )
 def test_gcs_restore_rejects_conflicting_generation_evidence(
@@ -9169,6 +9171,9 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
     [
         "overlap",
         "distinct",
+        "rotated_principal",
+        "overlap_without_route",
+        "changed_generation_without_route",
         "changed_generation",
         "changed_listing",
         "changed_principal",
@@ -9198,7 +9203,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     distinct = case in ("distinct", "changed_listing") or case.startswith(
         "changed_session_"
     )
-    same_object = not distinct and case != "changed_generation"
+    same_object = not distinct and not case.startswith("changed_generation")
     other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
     if not same_object:
         duplicate["copies"][0].update(name="warm/one", generation="13")
@@ -9206,6 +9211,8 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
         # Both GETs verify independently. The broader inventory omitted
         # the retained generation seen in the nested prefix.
         other["scope"]["prefix"] = duplicate["prefix"] = ""
+    # A new GET can use a separately approved recovery workload.
+    second_read = distinct or case == "rotated_principal"
     item = duplicate["copies"][0]
     inventory = tmp_path / other["inventory"]
     inventory.write_text(
@@ -9222,7 +9229,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     ).hexdigest()
     for scope, report, copy, request in (
         (entry, audit, source, "media-42"),
-        (other, duplicate, item, "media-43" if distinct else "media-42"),
+        (other, duplicate, item, "media-43" if second_read else "media-42"),
     ):
         folder = tmp_path / scope["id"]
         folder.mkdir()
@@ -9250,6 +9257,11 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             report=str(receipt.relative_to(tmp_path)),
             report_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
         )
+        if scope is other and case.endswith("_without_route"):
+            # A plan may omit TLS qualification and still include the media
+            # observation. One request ID still names one retained generation.
+            del scope["recovery_transport"]
+            continue
         route, events = gcs_transport_documents(
             pins,
             when,
@@ -9257,7 +9269,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             f"gs://test/{copy['name']}#{copy['generation']}",
             request,
         )
-        if scope is other and case == "changed_principal":
+        if scope is other and case in ("changed_principal", "rotated_principal"):
             for document in (route, events):
                 for side in ("client_request", "server_request"):
                     document["hops"][0][side]["principal_sha256"] = "aa" * 32
@@ -9283,6 +9295,10 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     if conflict:
         assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "other"}
         assert all("recovery_transport" not in row for row in result["scopes"])
+    elif case == "overlap_without_route":
+        assert {
+            row["id"] for row in result["scopes"] if "recovery_transport" in row
+        } == {"gcs"}
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -9896,7 +9912,8 @@ def pinned_managed_s3_receipt(audit, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "change", ["session", "account", "role", "independent", "invalid"]
+    "change",
+    ["session", "account", "role", "independent", "namesake", "replaced", "invalid"],
 )
 @pytest.mark.parametrize("retained", [False, True])
 def test_s3_fleet_recovery_role_agrees_across_prefixes(
@@ -9935,14 +9952,16 @@ def test_s3_fleet_recovery_role_agrees_across_prefixes(
 
     attach(parent, restored, path)
     # A new STS session is valid. Independently pinned cross-account
-    # recovery can use another role even for the same retained ciphertext.
-    account = "222222222222" if change in ("account", "independent") else "111111111111"
-    role = "recovery" if change in ("session", "account") else "other"
+    # recovery can use a namesake in another account. Replacing a role
+    # in the same account preserves the ARN but changes the immutable ID.
+    cross_account = change in ("account", "independent", "namesake")
+    account = "222222222222" if cross_account else "111111111111"
+    role = "other" if change in ("role", "independent") else "recovery"
     principal = f"arn:aws:sts::{account}:assumed-role/{role}/"
     nested["recovery_principal"] = (
         "invalid" if change == "invalid" else principal + "listing"
     )
-    if change == "independent":
+    if change in ("independent", "namesake", "replaced"):
         nested["recovery_role_id"] = child["scope"]["recovery_role_id"] = "recovery2"
     second = dict(
         restored,
@@ -9951,7 +9970,7 @@ def test_s3_fleet_recovery_role_agrees_across_prefixes(
     )
     attach(child, second, tmp_path / "nested-restore.json")
     result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
-    if change in ("session", "independent"):
+    if change in ("session", "independent", "namesake"):
         assert result["status"] == (evidence.DEPENDENCY if retained else evidence.CLEAR)
     else:
         assert result["status"] == evidence.UNVERIFIED
