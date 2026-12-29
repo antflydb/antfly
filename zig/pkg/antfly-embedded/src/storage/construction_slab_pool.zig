@@ -25,15 +25,20 @@ const Allocator = std.mem.Allocator;
 const unit = 32 * 1024;
 const large = 4 * unit;
 pub const capacity = 512 * 1024 * 1024;
+// The storage experiment includes long-lived LSM blocks as well as
+// transient builders. Reserve address space only. Memory is committed as
+// slabs are populated and discarded when workers release the last object.
+pub const storage_capacity = if (@sizeOf(usize) >= 8) 4 * capacity else capacity;
 const Word = std.atomic.Value(u64);
 
 region: []u8,
-used: [capacity / unit / 64]Word = @splat(.init(0)),
+used: [storage_capacity / unit / 64]Word = @splat(.init(0)),
+include_storage: bool = false,
 physical_origin: ?*const fn () callconv(.c) u8,
 misses: std.atomic.Value(usize) = .init(0),
 
 pub fn init(bytes: usize, physical: ?*const fn () callconv(.c) u8) !Self {
-    if (bytes == 0 or bytes > capacity or bytes % large != 0) return error.InvalidPoolSize;
+    if (bytes == 0 or bytes > storage_capacity or bytes % large != 0) return error.InvalidPoolSize;
     const raw = std.heap.page_allocator.rawAlloc(bytes, .fromByteUnits(large), @returnAddress()) orelse return error.OutOfMemory;
     return .{ .region = raw[0..bytes], .physical_origin = physical };
 }
@@ -48,19 +53,24 @@ pub fn owns(self: *const Self, ptr: [*]const u8) bool {
     return @intFromPtr(ptr) -% @intFromPtr(self.region.ptr) < self.region.len;
 }
 
-pub fn building(self: *const Self) bool {
+fn storageScope(tag: u8) bool {
+    return tag == @backingInt(Probe.Origin.lsm_read) or tag == @backingInt(Probe.Origin.source);
+}
+
+pub fn eligible(self: *const Self) bool {
     // The linked physical engine has its own thread-local scope. A local
     // query overrides an enclosing background task, including nested reads.
     if (Probe.current == .query) return false;
     if (self.physical_origin) |scope| {
         const tag = scope();
         if (tag == @backingInt(Probe.Origin.query)) return false;
+        if (self.include_storage and storageScope(tag)) return true;
         if (tag == @backingInt(Probe.Origin.dense_replay) or
             tag == @backingInt(Probe.Origin.text_replay) or
             tag == @backingInt(Probe.Origin.checkpoint) or
             tag == @backingInt(Probe.Origin.ingestion)) return true;
     }
-    return Probe.one_pass;
+    return Probe.one_pass or (self.include_storage and storageScope(@backingInt(Probe.current)));
 }
 
 pub fn allocator(self: *Self) Allocator {

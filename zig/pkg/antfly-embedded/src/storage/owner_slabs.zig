@@ -113,10 +113,20 @@ pub fn allocator(self: *Self) Allocator {
 /// Enable only before the first allocation. An unavailable reservation
 /// leaves the caller free to use its ordinary allocator.
 pub fn useConstructionPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8) !void {
+    if (bytes > ConstructionPool.capacity) return error.InvalidPoolSize;
+    return self.useScopedPool(bytes, physical, false);
+}
+
+pub fn useStoragePool(self: *Self, physical: ?*const fn () callconv(.c) u8) !void {
+    return self.useScopedPool(ConstructionPool.storage_capacity, physical, true);
+}
+
+fn useScopedPool(self: *Self, bytes: usize, physical: ?*const fn () callconv(.c) u8, include_storage: bool) !void {
     std.debug.assert(self.construction == null and self.committed.load(.monotonic) == 0);
     const pool = try std.heap.page_allocator.create(ConstructionPool);
     errdefer std.heap.page_allocator.destroy(pool);
     pool.* = try ConstructionPool.init(bytes, physical);
+    pool.include_storage = include_storage;
     self.construction = pool;
     self.pages = pool.allocator();
 }
@@ -124,7 +134,7 @@ pub fn useConstructionPool(self: *Self, bytes: usize, physical: ?*const fn () ca
 fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
     if (self.construction) |pool| {
-        if (len > max_size or !pool.building()) return self.fallback.rawAlloc(len, alignment, ra);
+        if (len > max_size or !pool.eligible()) return self.fallback.rawAlloc(len, alignment, ra);
     }
     const c = Class.of(len, alignment) orelse return self.fallback.rawAlloc(len, alignment, ra);
     const bin = &self.bins[c.index];
@@ -355,6 +365,45 @@ test "lifetime scratch owner slabs race optional trimming with workers" {
     const worker = try std.Thread.spawn(.{}, Worker.run, .{ &owner, 1 });
     Worker.run(&owner, 2);
     worker.join();
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}
+
+test "lifetime scratch storage slabs track source and LSM allocations without capturing ordinary query scratch" {
+    const Probe = @import("linked_allocation_probe.zig").Probe;
+    const Physical = struct {
+        var tag: Probe.Origin = .other;
+        fn scope() callconv(.c) u8 {
+            return @backingInt(tag);
+        }
+    };
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    try owner.useScopedPool(128 * 1024, &Physical.scope, true);
+    defer owner.deinit();
+    const a = owner.allocator();
+    const pool = owner.construction.?;
+    const ordinary = try a.alloc(u8, 64);
+    defer a.free(ordinary);
+    try std.testing.expect(!pool.owns(ordinary.ptr));
+    for ([_]Probe.Origin{ .source, .lsm_read, .text_replay, .checkpoint, .dense_replay, .ingestion }) |tag| {
+        const block = blk: {
+            const saved = Probe.enter(tag);
+            defer saved.leave();
+            break :blk try a.alloc(u8, 64);
+        };
+        defer a.free(block);
+        try std.testing.expect(pool.owns(block.ptr));
+    }
+    Physical.tag = .lsm_read;
+    defer Physical.tag = .other;
+    const transferred = try a.alloc(u8, 128);
+    try std.testing.expect(pool.owns(transferred.ptr));
+    const query = Probe.enter(.query);
+    defer query.leave();
+    a.free(transferred);
+    const scratch = try a.alloc(u8, 128);
+    defer a.free(scratch);
+    try std.testing.expect(!pool.owns(scratch.ptr));
     owner.releaseSpares();
     try std.testing.expectEqual(0, owner.committed.load(.monotonic));
 }

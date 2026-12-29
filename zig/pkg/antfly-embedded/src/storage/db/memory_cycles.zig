@@ -142,6 +142,7 @@ const Census = struct {
         var bytes: [ManagerProbe.origins.len]usize = @splat(0);
         var count: [ManagerProbe.origins.len]usize = @splat(0);
         var sizes: [3]usize = @splat(0);
+        var by_owner: [ManagerProbe.origins.len][3]usize = @splat(@splat(0));
         {
             self.lock();
             defer self.mutex.unlock();
@@ -150,7 +151,9 @@ const Census = struct {
             while (entries.next()) |b| {
                 bytes[@backingInt(b.owner)] += b.len;
                 count[@backingInt(b.owner)] += 1;
-                sizes[if (b.len <= 32768) @as(usize, 0) else if (b.len <= 1048576) @as(usize, 1) else @as(usize, 2)] += b.len;
+                const bin: usize = if (b.len <= 32768) 0 else if (b.len <= 1048576) 1 else 2;
+                sizes[bin] += b.len;
+                by_owner[@backingInt(b.owner)][bin] += b.len;
                 total += b.len;
             }
             try std.testing.expectEqual(counter.live.load(.monotonic), total);
@@ -163,6 +166,7 @@ const Census = struct {
             .bytes = bytes,
             .blocks = count,
             .sizes = sizes,
+            .sizes_by_owner = by_owner,
         }, .{})});
     }
 
@@ -525,6 +529,7 @@ const Sample = struct {
     capture_blocks: [3]u64 = @splat(0),
     hot_posting: u64 = 0,
     idle_workspace: u64 = 0,
+    cached_data_blocks: u64 = 0,
     scratch_current: [3]u64 = @splat(0),
     scratch_peak: [3]u64 = @splat(0),
     scratch_admitted: [3]u64 = @splat(0),
@@ -847,6 +852,7 @@ const Fixture = struct {
             .phase = phase,
             .charged = stats.memory.used_bytes,
             .cache = self.cache.currentBytes(),
+            .cached_data_blocks = self.cache.snapshotStats().data_block_used_bytes,
             .hbc = self.manager.sliceStats(.hbc_node_metadata_cache).used_bytes,
             .source_heap = if (source) |src| src.heap_bytes else null,
             .source_wal = if (source) |src| src.active_wal_bytes else null,
@@ -1391,9 +1397,10 @@ pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     const recycle = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RECYCLE");
     if (recycle and (selected != .small or exact != 0)) return error.InvalidFixture;
     const construction_only = platform.env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
-    if (construction_only) {
-        if (!recycle) return error.InvalidFixture;
-        try slabs.useConstructionPool(@TypeOf(slabs).ConstructionPool.capacity, null);
+    const storage_slabs = platform.env.getenvBool("ANTFLY_EXPERIMENT_STORAGE_SLABS");
+    if (construction_only or storage_slabs) {
+        if (!recycle or (construction_only and storage_slabs)) return error.InvalidFixture;
+        if (storage_slabs) try slabs.useStoragePool(null) else try slabs.useConstructionPool(@TypeOf(slabs).ConstructionPool.capacity, null);
         // Charge claimed slabs, never the untouched virtual reservation.
         pages.backing = slabs.pages;
         slabs.pages = pages.allocator();

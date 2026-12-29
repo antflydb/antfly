@@ -774,12 +774,18 @@ pub const Cache = struct {
         if (!isDataBlockKind(key.kind)) return false;
         const manager = self.resource_manager orelse return false;
         const ledger = &manager.lifetimes;
-        if (!ledger.adaptive_blocks) return false;
-        const level = ledger.blockAdmissionLevel();
-        if (level == 0) return false;
+        if (!ledger.adaptive_blocks and !ledger.ingest_cache_guard) return false;
+        const scan = resource_manager_mod.LinkedAllocationProbe.one_pass;
+        const level = if (ledger.adaptive_blocks) ledger.blockAdmissionLevel() else 0;
+        // Before the host starts thrashing, keep room for serving reads. Only
+        // probationary data blocks from builders need evidence of reuse.
+        // Pressure admission takes precedence, including its recovery ramp.
+        if (level == 0 and !(ledger.ingest_cache_guard and scan and
+            self.currentBytes() >= self.effectiveMaxBytes() / 2)) return false;
         const hash = (KeyContext{}).hash(key);
         const shard = &self.shards[@intCast(hash % self.shards.len)];
-        return ledger.bypassBlock(&shard.recent, level, hash, resource_manager_mod.LinkedAllocationProbe.one_pass);
+        if (level == 0) return ledger.bypassFirstUse(&shard.recent, hash);
+        return ledger.bypassBlock(&shard.recent, level, hash, scan);
     }
 
     fn putWithBlockCredit(self: *Cache, path: []const u8, run_id: u64, generation: u64, value: Value, byte_cost: usize, block_offset: u64, block_len: u32, force_transient: bool, credit: ?*resource_manager_mod.Reservation) !Handle {
@@ -2223,6 +2229,41 @@ test "lsm cache construction handoff cleans duplicate winners and allocation fai
         }
     };
     try std.testing.checkAllAllocationFailures(a, Fixture.run, .{});
+}
+
+test "lifetime pressure ingest guard protects demand blocks and admits repeated scan reads" {
+    const a = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var cache = Cache.init(a, 1024 * 1024);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    manager.lifetimes.ingest_cache_guard = true;
+    manager.lifetimes.adaptive_blocks = false;
+    const Probe = resource_manager_mod.LinkedAllocationProbe;
+    const scan = Probe.enter(.dense_replay);
+    defer scan.leave();
+    var seed = try cache.putRunTablePhysicalBlock("a", 1, 1, 0, 524288, try a.alloc(u8, 524288));
+    defer seed.release();
+    try std.testing.expect(seed.cache == &cache);
+    {
+        const read = Probe.enter(.lsm_read);
+        defer read.leave();
+        var first = try cache.putRunTablePhysicalBlock("b", 2, 1, 0, 1, try a.dupe(u8, "x"));
+        defer first.release();
+        try std.testing.expect(first.cache == null);
+        var reused = try cache.putRunTablePhysicalBlock("b", 2, 1, 0, 1, try a.dupe(u8, "x"));
+        defer reused.release();
+        try std.testing.expect(reused.cache == &cache);
+        var next = try cache.putRunTablePhysicalBlock("b", 2, 2, 0, 1, try a.dupe(u8, "y"));
+        defer next.release();
+        try std.testing.expect(next.cache == null);
+    }
+    const demand = Probe.enter(.query);
+    defer demand.leave();
+    var fresh = try cache.putRunTablePhysicalBlock("c", 3, 1, 0, 1, try a.dupe(u8, "z"));
+    defer fresh.release();
+    try std.testing.expect(fresh.cache == &cache);
 }
 
 test "lifetime pressure transient scan leaves room for reused demand data and keeps hits" {

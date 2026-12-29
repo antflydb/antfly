@@ -1607,6 +1607,7 @@ pub const ResourceManager = struct {
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
     post_ingest_reclaim: bool = true,
+    drain_idle_scratch: bool = false,
     post_replay_reclaim: bool = false,
     replay_trim_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     post_ingest_read_trim: bool = false,
@@ -1832,6 +1833,7 @@ pub const ResourceManager = struct {
             .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
+            .drain_idle_scratch = dense_perf.enabled("ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH"),
             .post_replay_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
@@ -2489,7 +2491,15 @@ pub const ResourceManager = struct {
         const state = &self.slices[sliceIndex(slice)];
         const local = state.budget.soft_limit_bytes;
         const host = self.memory.budget.soft_limit_bytes;
-        const local_debt = if (local == 0) 0 else state.used_bytes -| local;
+        // After ingestion, leave a small reusable workspace even when there
+        // is no soft-limit debt. Only the idle pass uses this target. Active
+        // leases are never requested back from a query.
+        const warm = 2 * 1024 * 1024;
+        const target: u64 = if (self.drain_idle_scratch and slice == .dense_search_working_set)
+            (if (local == 0) warm else @min(warm, local))
+        else
+            local;
+        const local_debt = if (target == 0) 0 else state.used_bytes -| target;
         const host_debt = if (host == 0) 0 else self.memory.used_bytes -| host;
         return @min(state.used_bytes, @max(local_debt, host_debt));
     }
@@ -7223,6 +7233,40 @@ test "post-ingest trim makes bounded progress in successive pressure episodes wi
     try std.testing.expectEqual(0, manager.trimForAnonymousAt(12 * second, mib / 2));
     try std.testing.expect(manager.trimForAnonymousAt(13 * second, 2 * mib) > 0);
     try std.testing.expect(cache.currentBytes() < initial);
+}
+
+test "lifetime scratch idle drain leaves warm capacity and respects foreground leases" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        accounted: u64 = 0,
+        fn trim(raw: *anyopaque, target: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.manager.observeUsage(.dense_search_working_set, &self.accounted, self.accounted - target);
+            return target;
+        }
+    };
+    const mib = 1024 * 1024;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    manager.drain_idle_scratch = true;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimerWithOptions(.dense_search_working_set, &owner, Owner.trim, .{ .trim = Owner.trim });
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 5 * mib);
+    defer manager.observeUsage(.dense_search_working_set, &owner.accounted, 0);
+    manager.beginForegroundQuery();
+    const busy = manager.trimAfterIdleForTest(1);
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(0, busy);
+    // The fixture advances the idle clock, while foreground quiet time
+    // normally uses the process clock.
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expectEqual(3 * mib, manager.trimAfterIdleForTest(1));
+    try std.testing.expectEqual(2 * mib, owner.accounted);
+    manager.observeUsage(.dense_search_working_set, &owner.accounted, 4 * mib);
+    try std.testing.expectEqual(0, manager.trimAfterIdleForTest(1));
+    try std.testing.expectEqual(2 * mib, manager.trimAfterIdleForTest(2));
 }
 
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {

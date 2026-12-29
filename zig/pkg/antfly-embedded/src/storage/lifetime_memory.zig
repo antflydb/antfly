@@ -240,6 +240,7 @@ pub const Ledger = struct {
     sampled_ns: Atomic = .init(0),
     admission_level: Atomic = .init(0),
     adaptive_blocks: bool = false,
+    ingest_cache_guard: bool = false,
     merge_scratch: bool = false,
     retain_postings: bool = false,
     retain_vector_directory: bool = false,
@@ -265,6 +266,7 @@ pub const Ledger = struct {
         return .{
             .io_signal = perf.enabled("ANTFLY_EXPERIMENT_IO_PRESSURE"),
             .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
+            .ingest_cache_guard = perf.enabled("ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD"),
             .merge_scratch = perf.enabled("ANTFLY_EXPERIMENT_LSM_MERGE_SCRATCH"),
             .retain_postings = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_POSTING_PAGES"),
             .retain_vector_directory = perf.enabled("ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY"),
@@ -366,6 +368,10 @@ pub const Ledger = struct {
             self.observeEvent(.transient_scan);
             return true;
         }
+        return self.bypassFirstUse(recent, hash);
+    }
+
+    pub fn bypassFirstUse(self: *Ledger, recent: *RecentBlocks, hash: u64) bool {
         const tag: u32 = @truncate((hash >> 10) | 1);
         const slot = &recent.tags[@intCast((hash >> 4) % recent.tags.len)];
         if (slot.swap(tag, .monotonic) == tag) {
