@@ -1013,7 +1013,8 @@
       "antfly_bf16_grouped_mm_staged",
       "antfly_bf16_grouped_gated_mm",
       "antfly_bf16_grouped_weighted_mm",
-      "antfly_bf16_route_sum"
+      "antfly_bf16_route_sum",
+      "antfly_bf16_grouped_mm_paired"
     ],
     "nvcc_flags": [
       "--fmad=false",

@@ -5030,6 +5030,9 @@ pub const CudaCompute = struct {
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     quant_plane: quant_plane_mod.Module = .{},
     grouped_bf16: grouped_bf16_mod.Module = .{},
+    /// Tests only: keep the unstaged 64-row BF16 expert tiles, the frozen
+    /// originals the paired canvas tiles are compared against.
+    grouped_bf16_unpaired: bool = false,
     bf16_logit_heads: bf16_logit_heads_mod.Module = .{},
     dense_bf16_tiles: dense_bf16_tiles_mod.Module = .{},
     dense_q4_0_i8_tiles: dense_q4_0_i8_tiles_mod.Module = .{},
@@ -32511,8 +32514,9 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         .source_out_dim = gate_rows,
         .row_offset = 0,
         // Full tiles (a prompt chunk) take the staged schedule; a canvas
-        // (about 16 rows an expert) the unstaged one.
+        // (about 16 rows an expert) the paired unstaged one.
         .staged = staged,
+        .paired = !staged and !self.grouped_bf16_unpaired,
     };
     try self.grouped_bf16.run(&self.ctx, base);
     var up_request = base;
@@ -32539,6 +32543,7 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         .source_out_dim = request.hidden_size,
         .row_offset = 0,
         .staged = base.staged,
+        .paired = base.paired,
     });
     self.stats.launch_linear += 3;
     var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
@@ -66986,6 +66991,84 @@ test "CUDA route selection and the logit softcap read logits as BF16 values" {
     defer a.free(want);
     tile.logit_softcap.reference(vocab_logits, want, 30.0);
     for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-4);
+}
+
+test "CUDA BF16 routed experts on paired canvas tiles match the 64-row tiles bit for bit" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    if (!grouped_bf16_mod.supportsDevice(&compute.ctx.info)) return error.SkipZigTest;
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    // 32 experts, top-4: 256 rows are 1,024 routes, under the staged
+    // threshold (64 an expert), so the canvas schedule runs. The router
+    // favours a few experts so they take two to five 64-row tiles (odd and
+    // even counts, so pairs and an unpaired last tile).
+    const experts: usize = 32;
+    const top_k: usize = 4;
+    const hidden: usize = 192;
+    const inner: usize = 128;
+    for ([_]usize{ 37, 256 }) |rows| {
+        var prng = std.Random.DefaultPrng.init(rows * 7 + 1);
+        const random = prng.random();
+        const x = try a.alloc(f32, rows * hidden);
+        defer a.free(x);
+        for (x) |*value| value.* = random.floatNorm(f32);
+        const gate_up = try a.alloc(u16, experts * 2 * inner * hidden);
+        defer a.free(gate_up);
+        const down = try a.alloc(u16, experts * hidden * inner);
+        defer a.free(down);
+        for ([_][]u16{ gate_up, down }) |bank| for (bank) |*w| {
+            w.* = @intCast(@as(u32, @bitCast(round(random.floatNorm(f32) * 0.1))) >> 16);
+        };
+        const logits = try a.alloc(f32, rows * experts);
+        defer a.free(logits);
+        for (logits, 0..) |*l, i| {
+            const e = i % experts;
+            l.* = random.floatNorm(f32) + @as(f32, if (e < 3) 4.0 else if (e < 6) 1.5 else 0.0);
+        }
+        const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(x, &.{ @intCast(rows), @intCast(hidden) }));
+        defer cb.free(input);
+        const logits_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(logits, &.{ @intCast(rows), @intCast(experts) }));
+        defer cb.free(logits_ct);
+        const gate_up_bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(gate_up), null, null, .projection);
+        defer cb.free(gate_up_bank);
+        const down_bank = try compute.uploadBf16Bank(std.mem.sliceAsBytes(down), null, null, .projection);
+        defer cb.free(down_bank);
+        const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = rows, .num_experts = experts, .top_k = top_k })) orelse return error.SkipZigTest;
+        defer cb.free(routes.ids);
+        defer cb.free(routes.weights);
+        var results: [2][]f32 = undefined;
+        for (0..2) |arm| {
+            compute.grouped_bf16_unpaired = arm == 0;
+            const out = (try cb.moeRoutedExperts(&.{
+                .layer_index = 0,
+                .input = input,
+                .route_ids = routes.ids,
+                .route_weights = routes.weights,
+                .w1 = gate_up_bank,
+                .w3 = gate_up_bank,
+                .w2 = down_bank,
+                .expert_scale = null,
+                .total = rows,
+                .hidden_size = hidden,
+                .inter_size = inner,
+                .num_experts = experts,
+                .top_k = top_k,
+                .activation = .gelu_new,
+                .packed_gate_up = true,
+            })) orelse return error.TestUnexpectedResult;
+            defer cb.free(out);
+            results[arm] = try cb.toFloat32(out, a);
+        }
+        compute.grouped_bf16_unpaired = false;
+        defer for (results) |r| a.free(r);
+        try std.testing.expectEqualSlices(u32, @ptrCast(results[0]), @ptrCast(results[1]));
+    }
 }
 
 test "CUDA routed experts over BF16 banks agree with a host reference" {
