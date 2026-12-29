@@ -5106,7 +5106,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
         const descriptor = decoded.applyDescriptor(target.descriptor);
-        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, rows != null or decoded.participant_body != null or decoded.merge_copy_body != null, position);
+        // The isolated fence and catalog commands install the certificate
+        // needed to open a newly declared DAG. Preparing its replay index
+        // first would park the committed entry behind its own publication.
+        // Keep the committed descriptor, including all graph definitions.
+        const graph_rows = if (decoded.rows) |r| r.req.dag_source_fence == null and r.req.artifact_catalog == null else false;
+        const needs_index_catalog = graph_rows or decoded.participant_body != null or decoded.merge_copy_body != null;
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, needs_index_catalog, position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
             if (decoded.topology_body != null) switch (err) {

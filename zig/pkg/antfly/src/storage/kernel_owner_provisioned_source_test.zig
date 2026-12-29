@@ -4424,7 +4424,7 @@ fn driveFixtureStatement(
     target: @import("../data/statement_entry.zig").Target,
     position: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
     bytes: []const u8,
-    participant: bool,
+    expected: enum { control, participant, activation_job },
 ) !void {
     const a = std.testing.allocator;
     const clock = @import("antfly_platform").time;
@@ -4448,9 +4448,113 @@ fn driveFixtureStatement(
             else => return err,
         };
         if (decoded.control_rejection) |err| return err;
-        try std.testing.expect(decoded.rows == null);
-        try std.testing.expectEqual(participant, decoded.participant_body != null);
+        try std.testing.expectEqual(expected == .participant, decoded.participant_body != null);
+        try std.testing.expectEqual(expected == .activation_job, decoded.rows != null);
+        if (decoded.rows) |rows| {
+            const command = rows.req.dag_source_fence orelse return error.MissingDagSourceFence;
+            try std.testing.expect(command.action == .activation_job);
+            try std.testing.expect(decoded.applied_row_commit == null);
+        }
         return;
+    }
+}
+
+test "compiled timeline owner applies and replays activation before the DAG index exists" {
+    const a = std.testing.allocator;
+    const client = @import("kernel_owner_client.zig");
+    const imports = @import("antfly_local_sources");
+    const ordered = @import("../data/statement_entry.zig");
+    const T = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "group-21/table-db");
+    const path = try std.fs.path.join(a, &.{ root, "group-21", "table-db" });
+    defer a.free(path);
+    const realm: [32]u8 = @splat('a');
+    const timeline = try imports.common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 2);
+    const fence: imports.metadata_catalog_route_contract.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 8,
+        .table_id = 7,
+        .topology_epoch = 5,
+        .statement_timeline = timeline,
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const open: abi.OpenRequest = .{ .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 21, .has_identity_namespace = 1, .identity_table_id = 7, .identity_shard_id = 21, .identity_range_id = 21, .lsm_root_generation = 1 };
+    const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("", "");
+    {
+        var native = try client.Owner.open(open);
+        defer native.deinit();
+        const held = try native.timelineOwner("docs", 21);
+        _ = try held.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = timeline.lineage, .incarnation = held.binding.domain().? },
+            .term = 1,
+            .index = 1,
+            .predecessor = 0,
+        }, T.tick(4), bounds);
+    }
+    // A committed catalog can name the DAG while its stateful activation
+    // still needs to stage the very first job on the authority shard.
+    const target: ordered.Target = .{
+        .table = "docs",
+        .fence = &fence,
+        .descriptor = .{
+            .lsm_root_generation = 1,
+            .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+            .indexes_json =
+            \\{"taxonomy":{"type":"graph","edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}}
+            ,
+        },
+    };
+    const ns = imports.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 7, .shard_id = 21, .range_id = 21 });
+    const plan =
+        \\{"domains":[{"roots":[{"index_name":"taxonomy","generation":41}]}]}
+    ;
+    const request = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_activation_job_plan }, .dag_activation_job_plan),
+        .dag_job = .{ .namespace = ns, .attempt = @as([32]u8, @splat(2)) },
+    }, .{ .emit_strings_as_arrays = true });
+    defer a.free(request);
+    const inspect = try table_reads.encodeStorageKernelLookupRequest(a, "", .{ .relational_topology_json = request });
+    defer a.free(inspect);
+    const bytes = try ordered.encode(a, target, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6 } }, .{
+        .dag_source_fence = .{
+            .namespace = ns,
+            .action = .activation_job,
+            .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            .activation_job = .{
+                .next = .{
+                    .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+                    .catalog_digest = @splat(4),
+                    .catalog_epoch = 8,
+                    .owner_epoch = 5,
+                },
+                .plan_json = plan,
+            },
+        },
+    });
+    defer a.free(bytes);
+    for (0..2) |_| {
+        {
+            var source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+            defer source.deinit();
+            try source.startApplyControl(std.testing.io);
+            try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 2 }, bytes, .activation_job);
+        }
+        var mounted = try client.Owner.open(open);
+        defer mounted.deinit();
+        const point = try readFixtureParent(try mounted.timelineOwner("docs", 21), timeline.lineage, bounds);
+        try std.testing.expectEqual(@as(u64, 2), point.position.index);
+        try std.testing.expectEqual(T.tick(4), point.last);
+        try std.testing.expectEqual(T.tick(4), point.closed);
+        var result = try mounted.lookupJson("docs", inspect);
+        defer result.deinit();
+        const stored = try std.json.parseFromSlice([]const u8, a, result.bytes(), .{});
+        defer stored.deinit();
+        try std.testing.expectEqualStrings(plan, stored.value);
     }
 }
 
@@ -4740,8 +4844,8 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer source.deinit();
         const bytes = try ordered.encode(a, target, .{ .close = T.tick(11) }, null);
         defer a.free(bytes);
-        try std.testing.expectError(error.InvalidTimelinePosition, driveFixtureStatement(&source, 22, target, .{ .term = 1, .index = 3 }, bytes, false));
-        try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 3 }, bytes, false);
+        try std.testing.expectError(error.InvalidTimelinePosition, driveFixtureStatement(&source, 22, target, .{ .term = 1, .index = 3 }, bytes, .control));
+        try driveFixtureStatement(&source, 21, target, .{ .term = 1, .index = 3 }, bytes, .control);
         // Exercise a surviving range on a table-wide topology change.
         // Neither a freeze nor a release assigns a new document timestamp.
         var change = ordered.SealCommand{
@@ -4753,7 +4857,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         for (4..6) |index| {
             const encoded = try change.encode(a, target);
             defer a.free(encoded);
-            for (0..2) |_| try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, encoded, false);
+            for (0..2) |_| try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, encoded, .control);
             // Cold verification after losing the host's catalog and owner cache.
             source.deinit();
             source = kernel_owner_source.ProvisionedKernelOwnerSource.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
@@ -4794,7 +4898,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(prepare);
         for ([_][]const u8{ begin, prepare }, 6..) |command, index| {
             for (0..2) |_| {
-                try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, command, true);
+                try driveFixtureStatement(&source, 21, target, .{ .term = 2, .index = index }, command, .participant);
             }
         }
     }
