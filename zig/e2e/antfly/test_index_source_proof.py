@@ -371,7 +371,156 @@ def _read_source(
         return None
     assert source.get("signed_source") and source.get("source_mldsa87")
     _verify_source(source, logical, position, **owner)
-    return logical
+    return logical, _fixed(observation["header"]["bytes"], 320)
+
+
+def _source_query(status, group):
+    return {
+        "table_id": int(status["table_id"]),
+        "group_id": group,
+        "id": list(bytes.fromhex(status["publication_id"])),
+    }
+
+
+def _retained_source(cluster, status, group, batch):
+    # This read checks the owner-directory hash and the canonical completion
+    # proof on the retained source record. Its head does not expose signatures.
+    query = _source_query(status, group)
+    result = _index_catalog_read(
+        cluster, {"relational_index_source_accept_status": query}
+    )
+    returned = result["query"]
+    assert returned["table_id"] == query["table_id"]
+    assert returned["group_id"] == group
+    assert _fixed(returned["id"], 16) == bytes(query["id"])
+    assert result["completed"] is True and result["replication_pending"] is False
+    head = result["head"]
+    assert head["state"] == "ready" and head["rows"] == 1
+    assert (
+        _fixed(head["metadata_incarnation"]) == status["metadata_incarnation"].encode()
+    )
+    assert _fixed(head["binding_digest"]) == batch[8:40]
+    assert _fixed(head["scope_digest"]) == batch[40:72]
+    assert all(
+        any(_fixed(head[key]))
+        for key in ("logical_digest", "accepted_root", "provenance", "decision_digest")
+    )
+    sequence = struct.unpack_from("<Q", batch, 121)[0]
+    if batch[184] == 1:
+        assert head["ordinal"] == 1 and head["source_sequence"] == sequence
+        assert head["batch_rows"] == 1 and head["previous_rows"] == 0
+        assert _fixed(head["batch_digest"]) == batch[288:]
+    else:
+        # A bounded producer can stop after the row and prove EOF on a
+        # later empty page. Its accepted prefix still contains that row.
+        assert batch[184] == 0 and head["ordinal"] > 1
+        assert head["source_sequence"] > sequence
+        assert head["batch_rows"] == 0 and head["previous_rows"] == 1
+    return head
+
+
+def _consumption_digest(record, head):
+    # SourceStream.Consumption retains the original producer header and the
+    # later position at which the accepted prefix was consumed.
+    assert record["accepted"] == {
+        key: value
+        for key, value in head.items()
+        if key
+        not in ("accepted_root", "provenance", "previous_rows", "previous_provenance")
+    }
+    raw = _fixed(record["header"]["bytes"], 320)
+    assert raw[:8] == b"AICB\x01\0\0\0"
+    assert raw[8:40] == _fixed(head["binding_digest"])
+    assert raw[40:72] == _fixed(head["scope_digest"])
+    assert raw[288:] == blake3(raw[:288]).digest() == _fixed(head["batch_digest"])
+    assert raw[112] == raw[184] == 1
+    assert struct.unpack_from("<Q", raw, 104)[0] == head["ordinal"]
+    assert struct.unpack_from("<I", raw, 96)[0] == head["batch_rows"]
+    term, index = struct.unpack_from("<QQ", raw, 113)
+    cut = record["position"]["raft"]
+    assert cut["term"] >= term > 0
+    assert cut["index"] > index == head["source_sequence"] > 0
+    position = cut["term"], cut["index"]
+    logical = blake3(
+        b"antfly/private-unique-source-consumed/v1"
+        + _fixed(head["metadata_incarnation"])
+        + _fixed(head["binding_digest"])
+        + _fixed(head["batch_digest"])
+        + _fixed(head["decision_digest"])
+        + struct.pack("<QQBQQ16x", head["ordinal"], head["rows"], 1, *position)
+    ).digest()
+    return logical, position
+
+
+def _check_consumption(
+    cluster, status, group, physical, owner, control, generation, head
+):
+    # Before requesting a fresh proof, read the exact already-committed
+    # consumption on the same held owner. Never supply a position or a grant.
+    source_reply = control("source")
+    assert source_reply.status_code == 200
+    source = source_reply.json()["raft_source"]
+    assert source["root_generation"] == generation
+    observation = source["observation"]
+    assert observation.get("header") is None and observation.get("payload_b64") is None
+    assert (
+        not observation["replication_pending"] and observation.get("error_name") is None
+    )
+    binding = observation["binding"]
+    assert _fixed(binding["id"], 16).hex() == status["publication_id"]
+    assert binding["fence"]["owner_group_id"] == group
+    assert binding["fence"]["namespace"]["table_id"] == int(status["table_id"])
+    assert blake3(_owner_binding(binding)).digest() == _fixed(head["binding_digest"])
+    record = observation["consumed"]
+    logical, position = _consumption_digest(record, head)
+
+    # The owner checks the same accepted ordinal against metadata and
+    # re-signs its existing consumption. Do not repeat an ambiguous request.
+    identity = owner["identity"]
+    voter = cluster.data_node_ids.index(identity["node_id"])
+    reply = requests.post(
+        f"{cluster.data_urls[voter]}/internal/v1/groups/{group}/tables/"
+        f"{quote(physical, safe='')}/relational-index-claims",
+        headers={
+            **internal_service_headers(),
+            "X-Antfly-Index-Claim-Remaining-Ms": "5000",
+        },
+        json={
+            **_source_query(status, group),
+            "consume": {
+                "ordinal": head["ordinal"],
+                "batch_digest": head["batch_digest"],
+            },
+        },
+        allow_redirects=False,
+        timeout=6,
+    )
+    assert reply.status_code == 200
+    value = reply.json()["raft_consumed"]
+    assert (
+        value.get("signing_failure") is None and value["root_generation"] == generation
+    )
+    assert value["binding"] == binding and value["record"] == record
+    proof = value["proof"]
+    cut = _completed_prefix(
+        owner["backend"], proof.get("quepaxa_prefix"), identity, position
+    )
+    commitment = _root_commitment(
+        proof,
+        logical,
+        identity,
+        owner["reporter"],
+        owner["replica"],
+        generation,
+        prefix=b"quepaxa-completed-prefix/v1\0" + cut if cut else b"",
+    )
+    _countersignature(
+        value["consumption_mldsa87"],
+        owner["pin"],
+        commitment,
+        logical,
+        context=b"antfly/index-source-consumption/mldsa87/v1",
+    )
 
 
 def _owner_receipt(receipt, action):
@@ -772,7 +921,7 @@ def test_index_source_requires_fresh_signatures_after_pending(monkeypatch):
         reply.json.return_value = {
             "raft_source": {
                 "root_generation": 1,
-                "observation": {"header": {}},
+                "observation": {"header": {"bytes": [1] * 320}},
                 **fields,
             }
         }
@@ -790,8 +939,100 @@ def test_index_source_requires_fresh_signatures_after_pending(monkeypatch):
         probe(signed_source={"proof": True}, source_mldsa87="complete")
     verify.assert_not_called()
     content.return_value = (digest, (1, 2))
-    assert probe(signed_source={"proof": True}, source_mldsa87="complete") == digest
+    assert probe(signed_source={"proof": True}, source_mldsa87="complete") == (
+        digest,
+        bytes([1]) * 320,
+    )
     verify.assert_called_once()
+
+
+def test_index_source_completion_checks_prefix_before_single_request(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    status = {
+        "table_id": "3",
+        "publication_id": "05" * 16,
+        "metadata_incarnation": "a" * 32,
+    }
+    binding = {
+        "id": [5] * 16,
+        "fence": {"namespace": {"table_id": 3}, "owner_group_id": 7},
+    }
+    monkeypatch.setitem(globals(), "_owner_binding", lambda _: b"owner")
+    batch = bytearray(320)
+    batch[:8] = b"AICB\x01\0\0\0"
+    batch[8:40] = blake3(b"owner").digest()
+    batch[40:72] = b"S" * 32
+    struct.pack_into("<IIQBQQ", batch, 96, 1, 32, 1, 1, 2, 7)
+    batch[184] = 1
+    batch[288:] = blake3(batch[:288]).digest()
+    accepted = {
+        "metadata_incarnation": status["metadata_incarnation"],
+        "binding_digest": list(batch[8:40]),
+        "scope_digest": list(batch[40:72]),
+        "batch_digest": list(batch[288:]),
+        "decision_digest": "D" * 32,
+        "logical_digest": "L" * 32,
+        "previous_decision": [0] * 32,
+        "state": "ready",
+        "ordinal": 1,
+        "rows": 1,
+        "batch_rows": 1,
+        "source_sequence": 7,
+    }
+    head = {
+        **accepted,
+        "previous_rows": 0,
+        "previous_provenance": [0] * 32,
+        "provenance": "P" * 32,
+        "accepted_root": "R" * 32,
+    }
+    query = _source_query(status, 7)
+    result = {
+        "query": query,
+        "head": head,
+        "completed": False,
+        "replication_pending": False,
+    }
+    monkeypatch.setitem(globals(), "_index_catalog_read", lambda *_: result)
+    with pytest.raises(AssertionError):
+        _retained_source(None, status, 7, batch)
+    result["completed"] = True
+    assert _retained_source(None, status, 7, batch) == head
+
+    record = {
+        "accepted": accepted,
+        "header": {"bytes": list(batch)},
+        "position": {"raft": {"term": 2, "index": 8}},
+    }
+    observation = {"binding": binding, "consumed": record, "replication_pending": False}
+    control = Mock(return_value=Mock(status_code=200))
+    control.return_value.json.return_value = {
+        "raft_source": {"root_generation": 11, "observation": observation}
+    }
+    cluster = SimpleNamespace(data_node_ids=[9], data_urls=["http://owner.invalid"])
+    owner = {"identity": {"node_id": 9}}
+    post = Mock(side_effect=requests.ReadTimeout())
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setitem(globals(), "internal_service_headers", lambda: {})
+
+    def probe():
+        _check_consumption(cluster, status, 7, "rows", owner, control, 11, head)
+
+    accepted["decision_digest"] = "X" * 32
+    with pytest.raises(AssertionError):
+        probe()
+    post.assert_not_called()
+    accepted["decision_digest"] = head["decision_digest"]
+    with pytest.raises(requests.ReadTimeout):
+        probe()
+    post.assert_called_once()
+    assert not post.call_args.kwargs["allow_redirects"]
+    assert post.call_args.kwargs["json"] == {
+        **query,
+        "consume": {"ordinal": 1, "batch_digest": head["batch_digest"]},
+    }
 
 
 def test_owner_validation_does_not_repeat_an_uncertain_page():
@@ -1036,15 +1277,42 @@ def test_encrypted_index_source_reproof_after_restart(
             _, owner, control = _index_owner(
                 cluster, session, table, group, snapshot, status, roots
             )
-            validation = _validate_owner(
+
+            def pinned_sources():
+                return {
+                    shard: _retained_source(cluster, status, shard, batch)
+                    for shard, (_, batch) in recovered.items()
+                }
+
+            def permission():
+                return _validation_permission(cluster, status, group, physical, owner)
+
+            grant = permission()
+            assert grant[2]["source_completed"] is True
+            delivery = _fixed(grant[2]["source_delivery"])
+            assert any(delivery)
+            completed = pinned_sources()
+            _check_consumption(
+                cluster,
+                status,
+                group,
+                physical,
+                owner,
                 control,
-                budget,
-                lambda: _validation_permission(cluster, status, group, physical, owner),
+                grant[0],
+                completed[group],
             )
+
+            def confirm_permission():
+                assert permission() == grant
+                return grant
+
+            validation = _validate_owner(control, budget, confirm_permission)
             logical, commitment = _verify_validation(validation, status, group, **owner)
             ack = validation["signed_ack"]
             pending = _ack_status(cluster, ack)
             assert pending["head"]["phase"] == "building"
+            assert _fixed(pending["owner"]["source_delivery"]) == delivery
             assert pending.get("validation_digest") is None
             assert _fixed(pending["owner"]["receipts"][2]) == bytes(32)
             assert _fixed(pending["owner"]["attestations"][2]) == bytes(32)
@@ -1063,6 +1331,9 @@ def test_encrypted_index_source_reproof_after_restart(
             )
             retained = _ack_status(cluster, ack)
             assert retained["head"]["phase"] == "published"
+            assert retained["owner"]["source_completed"] is True
+            assert _fixed(retained["owner"]["source_delivery"]) == delivery
+            assert pinned_sources() == completed
             assert (
                 retained["validation_digest"]
                 == ack["validation"]["signed"]["outcome_digest"]

@@ -19840,8 +19840,20 @@ behavior need separate review.
 
 The stripped Debug publication suite covers native and Raft receipts,
 activation between delivery and completion, tampering, cross-domain
-substitution, standby replay and recovery. Live multi-node qualification
-of the standalone proof paths and deployed peer transport remains open.
+substitution, standby replay and recovery.
+
+Stripped Debug CLI `efdef9185a8a` passed both encrypted
+[index source drills](e2e/antfly/test_index_source_proof.py) on local
+Raft and QuePaxa clusters. Each drill checked every completed source
+against the authenticated page and its retained catalog record. For a
+held owner it verified a fresh ML-DSA-87 signature over the already
+consumed prefix. It then checked that the validation receipt, delivery
+digest and source records survived publication and cold restart. A lost
+reply to the signature request fails the test without resubmission.
+
+The live owner returns a signed validation acknowledgment. Standalone
+physical audit signatures have unit coverage only. These local drills
+also leave deployed peer transport to the deployment qualification.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)
