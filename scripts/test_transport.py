@@ -1159,6 +1159,21 @@ def add_kms_route(route, templates, when, change):
                 origin["connection_id"] = "different-client-session"
         elif change == "kms_policy":
             terminal["policy"] = "require_hybrid"
+        if change and change.startswith("kms_window_"):
+            # Two requests can reuse a connection. A separate collector's
+            # earliest observation of its handshake must cover both.
+            if document is events:
+                later = "2026-12-17T11:59:25Z"
+                client["request_id"] = server["request_id"] = "other"
+                client["observed_at"] = server["observed_at"] = later
+                leg = terminal if change == "kms_window_terminal" else origin
+                leg["observed_at"] = when if change == "kms_window_touch" else later
+                if change == "kms_window_distinct":
+                    leg["connection_id"] = "other-session"
+            if change == "kms_window_link":
+                del origin["client_request"], terminal["server_request"]
+                if document is plan:
+                    plan["required_service_probes"].remove(probe)
         if change == "kms_resource":
             client["resource_sha256"] = server["resource_sha256"] = "bd" * 32
         if change in (
@@ -1186,6 +1201,11 @@ def add_kms_route(route, templates, when, change):
         ("compatible", False),
         ("shared_proxy", False),
         ("kms_alias", False),
+        ("kms_window_origin", True),
+        ("kms_window_terminal", True),
+        ("kms_window_link", True),
+        ("kms_window_distinct", False),
+        ("kms_window_touch", False),
         ("kms_other_request", False),
         ("kms_other_run", False),
         ("kms_other_deployment", False),
@@ -1401,6 +1421,12 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
     if claim.startswith("kms_"):
         add_kms_route(google_route, recovery_routes, when, None)
         add_kms_route((plan, events), recovery_routes, when, claim)
+        # Only the other endpoint's time proves the conflict.
+        origin, terminal = google_route[1]["hops"][-2:]
+        if claim == "kms_window_origin":
+            origin["client_request"]["observed_at"] = "2026-12-17T11:59:30Z"
+        elif claim == "kms_window_terminal":
+            terminal["server_request"]["observed_at"] = "2026-12-17T11:59:30Z"
     if claim == "shared_proxy":
         google_route = shared_proxy_routes(google_route, (plan, events))
         plan, events = google_route

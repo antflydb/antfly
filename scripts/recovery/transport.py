@@ -53,6 +53,8 @@ Within one deployment and run, use a distinct request_id for every service
 operation. Overlapping plans may give the same request different local
 probe and hop names. Its service scope and TLS connections with their
 required policies must agree, including for supporting KMS operations.
+A reused connection must cover the earliest request in every plan that
+observed that connection, even if another plan only qualified the TLS leg.
 
 This offline check cannot authenticate unsigned telemetry, discover omitted
 paths, or establish that an untested client enforces the same policy.
@@ -190,6 +192,12 @@ def identity_bindings(verified):
     """Reconcile TLS and service identities across independent fleet scopes."""
     bindings = {}
     routes = defaultdict(list)
+    first_request = {
+        request["probe_id"]: min(
+            request["client_observed_at"], request["server_observed_at"]
+        )
+        for request in verified.get("verified_requests", ())
+    }
     for row in verified["verified_hops"]:
         # Overlapping inventories can describe one TLS session under
         # different hop IDs. Its endpoints and negotiated parameters are
@@ -203,6 +211,11 @@ def identity_bindings(verified):
         bindings[session] = tuple(
             row[k] for k in ("channel", "client", "server", "endpoint", "key_exchange")
         )
+        # Collectors can run different controls and see different requests.
+        # Keep each interval for intersection across plans.
+        request_at = first_request.get(row.get("probe_id"))
+        window = ("recovery_tls_window", session, row["observed_at"], request_at)
+        bindings[window] = True
         if "probe_id" in row:
             routes[row["probe_id"]].append((row["connection_id"], row["policy"]))
         for field in (
@@ -306,15 +319,19 @@ def identity_conflicts(bindings, existing):
     from complete observations. Attribute conflicts to all contributors.
     """
     claims, origins, conflicts = {}, defaultdict(set), set()
-    for session in bindings:
-        if (
-            not isinstance(session, tuple)
-            or len(session) != 4
-            or session[0] != "recovery_tls_session"
-            or session in existing
-        ):
+    starts, requests = {}, {}
+    for binding in bindings:
+        if not isinstance(binding, tuple) or len(binding) != 4:
             continue
-        for key, value, fields in _session_claims(session, bindings):
+        if binding[0] == "recovery_tls_window":
+            _, session, start, request = binding
+            starts[session] = max(starts.get(session, start), start)
+            if request is not None:
+                requests[session] = min(requests.get(session, request), request)
+            continue
+        if binding[0] != "recovery_tls_session" or binding in existing:
+            continue
+        for key, value, fields in _session_claims(binding, bindings):
             if not existing.isdisjoint(fields):
                 continue
             origins[key].update(fields)
@@ -323,6 +340,9 @@ def identity_conflicts(bindings, existing):
                 or claims.setdefault(key, bindings.get(key, value)) != value
             ):
                 conflicts.add(key)
+    # Every leg was checked in isolation. A second plan may place the
+    # same handshake after a request even when the request IDs differ.
+    conflicts.update(key for key, when in requests.items() if starts[key] > when)
     return conflicts | {field for key in conflicts for field in origins[key]}
 
 
