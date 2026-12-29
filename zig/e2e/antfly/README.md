@@ -559,6 +559,17 @@ successful catalog reply. The gateway must confirm the original physical
 binding or report an unknown outcome if the observation is unavailable.
 Neither case allows resubmission. Both recover the original table ID on a
 cold quorum without the responding metadata process.
+
+The [partition tests](test_relational_integrity_recovery.py) create an
+UNLOGGED child under either an UNLOGGED or a replicated parent. The fault
+case blocks the new child's provisioning receipt after DDL admission and
+reopens two metadata voters on their original disks. Recovery must finish
+the reservation with the original table ID. A second gateway then checks
+constraint readiness, rejects a missing foreign key, inserts a valid row
+and reads both rows through the parent. The data owner stays up throughout
+these catalog restarts. A separate owner-crash case verifies that UNLOGGED
+data resets when its owner loses the active generation.
+
 The online merge scenarios interrupt
 snapshot transfer with an active graph index or a DAG whose cycle authority
 is on the receiver or a third shard. The foreign-key cases check retained

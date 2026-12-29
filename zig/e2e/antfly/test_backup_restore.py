@@ -1551,6 +1551,46 @@ def _remote_backup_location(backend: str) -> str:
     return f"{scheme}://{bucket}/{prefix}"
 
 
+def _native_lifecycle_reads(cluster, session, query):
+    yield from _lifecycle_catalog_reads(
+        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
+    )
+
+
+def _lifecycle_catalog_reads(origins, session, query):
+    body = json.dumps(query).encode()
+    for origin in origins:
+        response = session.post(
+            origin + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        if response.status_code in (409, 503, 504):
+            continue
+        assert response.ok, (response.status_code, response.text)
+        yield response.json()
+
+
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
+        boot = observed.get("record") or {}
+        if (
+            observed["registration_current"]
+            and boot.get("phase") == "ready"
+            and boot["generation"] > previous_generation
+        ):
+            return boot
+    return None
+
+
 def _create_native_archive(cluster, session, payload):
     # The decoder gate rejects preparation before publication and releases
     # the reservation. Never replay a timeout or an ambiguous write.
