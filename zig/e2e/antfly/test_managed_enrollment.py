@@ -1310,6 +1310,8 @@ def _managed_error_classes(offsets):
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
                     rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
                     rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
+                    rb"SQL command admission changed phase=[a-z_]+ revisions=[0-9]+ pending=[a-z_]+ "
+                    rb"renewed=(?:true|false) recovery=(?:true|false) advanced=|"
                     rb"transaction session proposal outcome unavailable err=|"
                     rb"pgwire enrollment unresolved phase=(?:discovery|connection|command|notification|finish) class=|"
                     rb"managed_read_failure "
@@ -1329,6 +1331,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     log.write_bytes(
         before
         + b"SQL command busy stage=begin phase=idle pending=none principal=private\n"
+        + b"SQL command admission changed phase=idle revisions=3 pending=renew renewed=true recovery=false advanced=false body=private\n"
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
@@ -1341,6 +1344,9 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
+    assert (
+        "revisions=3 pending=renew renewed=true recovery=false advanced=false" in result
+    )
     assert "private" not in result and "PreviousError" not in result
 
 
@@ -8248,9 +8254,26 @@ def _verified_managed_write(
         )
 
     def receipt(prefix):
-        nonlocal retryable
+        nonlocal retryable, writer, disconnects
         try:
             cursor = command(prefix)
+        except psycopg.errors.SerializationFailure as error:
+            # A scope conflict is terminal for this session. Only the
+            # autocommit fixture can restore the same database and principal
+            # on a fresh connection. Restart just this read, never EXECUTE.
+            if (
+                reconnect is None
+                or writer.autocommit is not True
+                or disconnects >= 2
+                or error.diag.message_primary
+                != "The SQL connection scope or setting overlay changed during this request. "
+                "Refresh the connection and retry only after checking the prior request outcome."
+            ):
+                raise
+            refusals["scope"] += 1
+            disconnects += 1
+            writer = reconnect()
+            return None
         except psycopg.errors.QueryCanceled:
             # PREPARE and OBSERVE only read authority and receipts. The
             # fixture sends no CancelRequest, so retry this read on expiry.
@@ -8449,6 +8472,53 @@ def test_managed_update_ticket_recovery(monkeypatch, statement, params, tag, out
         connection.execute.assert_called_once_with(
             f"MANAGED WRITE {observe} {statement}", params, prepare=False
         )
+
+    class ScopeChanged(psycopg.errors.SerializationFailure):
+        diag = Mock(
+            message_primary=(
+                "The SQL connection scope or setting overlay changed during this request. "
+                "Refresh the connection and retry only after checking the prior request outcome."
+            ),
+            message_detail='{"retryable":false}',
+        )
+
+    # The first read has no ticket yet. After a lost EXECUTE, the fresh
+    # session can only inspect the original ticket.
+    first, second, third = (Mock(autocommit=True) for _ in range(3))
+    first.execute.side_effect = ScopeChanged()
+    second.execute.side_effect = [prepare[1], lost[1], ScopeChanged()]
+    third.execute.return_value = committed[1]
+    reopen = Mock(side_effect=[second, third])
+    assert (
+        _verified_managed_write(first, statement, params, tag=tag, reconnect=reopen)
+        == 7
+    )
+    assert reopen.call_count == 2
+    first.execute.assert_called_once_with(
+        f"MANAGED WRITE PREPARE {statement}", params, prepare=True
+    )
+    assert second.execute.call_args_list == [
+        call(f"MANAGED WRITE PREPARE {statement}", params, prepare=True),
+        call(f"MANAGED WRITE EXECUTE 'original' {statement}", params, prepare=False),
+        call(f"MANAGED WRITE {observe} {statement}", params, prepare=False),
+    ]
+    third.execute.assert_called_once_with(
+        f"MANAGED WRITE {observe} {statement}", params, prepare=False
+    )
+    for autocommit, steps in (
+        (True, [psycopg.errors.SerializationFailure()]),
+        (False, [ScopeChanged()]),
+        (True, [prepare[1], ScopeChanged()]),
+    ):
+        writer = Mock(autocommit=autocommit)
+        writer.execute.side_effect = steps
+        reopen = Mock()
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            _verified_managed_write(
+                writer, statement, params, tag=tag, reconnect=reopen
+            )
+        reopen.assert_not_called()
+    run([("PREPARE", ScopeChanged())], ScopeChanged)
     # A typed rejection or a failure on a live connection cannot be
     # reinterpreted as a missing reply.
     for broken, failure in (

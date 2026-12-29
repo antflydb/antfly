@@ -4110,6 +4110,7 @@ test "managed write recovery requires read-specific retry evidence on the wire a
 
 const Job = struct {
     var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+    var connection_change_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     var enrollment_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
     alloc: std.mem.Allocator,
@@ -4307,10 +4308,14 @@ const Job = struct {
             if (managed_write) |request| {
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
+                // A failed receipt read can be immediately followed by a
+                // different admission or completion conflict. Preserve that
+                // boundary even when routine read refusals are rate limited.
+                const gate = if (mapped == error.SqlConnectionChanged) &connection_change_diagnostic_gate else &receipt_diagnostic_gate;
                 if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
                     mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged or
                     mapped == error.SqlConnectionBusy or mapped == error.ActiveSqlTransaction) and
-                    receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
             }
             return mapped;

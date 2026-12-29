@@ -890,9 +890,21 @@ fn renewalOf(a: A, prior: Record, current: Record, observed_expiry: ?u64) !bool 
     var normalized = current;
     if (current.pending != null and current.pending.?.operation == .renew) {
         const renewal = current.pending.?.operation.renew;
-        if (renewal.expected_expiry != prior.registration.lease.expires_at_ms or
-            current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
-        if (observed_expiry) |expiry| if (renewal.expires_at_ms != expiry) return false;
+        const previous_expiry = prior.registration.lease.expires_at_ms;
+        const acknowledged_expiry = current.registration.lease.expires_at_ms;
+        if (renewal.expected_expiry != acknowledged_expiry or renewal.expires_at_ms <= acknowledged_expiry) return false;
+        if (acknowledged_expiry != previous_expiry) {
+            // A slow admission read can span the stage and acknowledgement
+            // of one renewal, then the staging of another. The pending
+            // request must start at exactly the last acknowledged expiry.
+            if (advances < 3 or acknowledged_expiry < previous_expiry) return false;
+            normalized.registration.lease.expires_at_ms = previous_expiry;
+        }
+        if (observed_expiry) |expiry| {
+            // During FINISH the native cut must prove either the exact
+            // acknowledged renewal or the one still in the outbox.
+            if (expiry != renewal.expires_at_ms and expiry != acknowledged_expiry) return false;
+        }
     } else {
         if (advances < 2 or
             current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
