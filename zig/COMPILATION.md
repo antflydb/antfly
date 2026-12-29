@@ -466,7 +466,7 @@ measurement leaves the existing reservation in place.
 | Debug entry | 0.49 | — | — | — |
 | Mapped Fast entry | — | — | 0.53 | — |
 | Native compiler runtime | 0.19 | — | 0.19 | — |
-| Zig executable link | — | 4.47 | 1.14 | — |
+| Zig executable link | — | 4.47 | 1.99 | — |
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its
@@ -490,6 +490,12 @@ peak of 22,377,906,176 bytes. Zig reported the overrun of the previous
 steps. The table includes the higher measured peaks from this run and
 the compiler steps specific to the external link. The upper bound for
 the storage adapter uses the reported 17G bucket.
+
+The stripped Apple Silicon ReleaseFast link on the encryption follow-up
+(CLI SHA-256 prefix `ce6f01ba6d78`, `-Dlocal-inference=false -j1`) peaked
+at 1,778,221,056 bytes. Zig reported the overrun of the old link budget
+even though all 99 build steps completed. The executable link now reserves
+2,133,865,472 bytes with the same 20% margin and 256-byte rounding.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original

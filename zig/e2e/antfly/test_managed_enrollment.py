@@ -11829,11 +11829,13 @@ def test_clustered_managed_relational_range_reads(
             extra_keys if wide_join else (), read_mixed=read_after_election
         )
         if wide_join:
-            assert wide_outer() == expected_outer
+            # Each aggregate opens its own consistent read, even when a
+            # preceding prepared query succeeded on the same connection.
+            assert read_after_election(wide_outer) == expected_outer
             assert read_after_election(wide_ordered) == expected_top
-            assert sorted(wide_groups()) == expected_groups
-            assert wide_partition() == expected_partition
-            assert wide_conditional() == expected_conditional
+            assert sorted(read_after_election(wide_groups)) == expected_groups
+            assert read_after_election(wide_partition) == expected_partition
+            assert read_after_election(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         change_grant(2, grant=False)
         check_link_denied()

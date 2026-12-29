@@ -68,7 +68,7 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
         .{ .name = "antfly-native-executable-runtime", .darwin_debug = 169 * MB, .darwin_fast = 168 * MB },
-        .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_020_788_736 },
+        .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_778_221_056 },
     };
 
     pub fn reservation(self: StrippedRemote, name: []const u8, optimize: ?std.lang.Optimize) ?u64 {

@@ -295,6 +295,16 @@ protected value and respected grant revocation on both hits and
 misses. The receipt includes both mapping tests, leader failover,
 revocation of decryption, continued public access and spill cleanup.
 
+A stripped macOS arm64 ReleaseFast package with local inference disabled
+(CLI `ce6f01ba6d78`, library `ce79f2b52934`) passed the same six-process
+case on encrypted APFS in 563.09 seconds, including setup and teardown.
+The grant receipt recorded 547.817 seconds for the case, including
+537.46 seconds in its test body. This is one end-to-end measurement. The first attempt stopped at a retryable
+read during a post-election aggregate. The rerun used the same package
+and applied the existing 30-second read retry budget to all five wide
+read-only queries. A cancellation or permission denial still fails the
+read immediately. This case uses the CLI only.
+
 ### Recovery of each retained tenant generation
 
 The same CLI `5e456f6b1946` and Go tenant probe `510a4a14031c` passed
