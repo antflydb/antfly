@@ -658,12 +658,15 @@ precomputation took 1.033 ms versus 1.005 ms and staging took 1.002 ms versus
 2.417 ms at 48 heads and 2,048 tokens. These pilots used CUDA events on a
 shared device and are separate from the wall-clock comparison above.
 
-To regenerate the compute-80 PTX with NVRTC 12.8.93, point `CUDA12` at the
-CUDA 12.8 toolkit and run from the inference package.
+To regenerate the compute-80 PTX with NVRTC 13.0.88 (every checked-in PTX
+uses CUDA 13.0), point `CUDA13_0` at the CUDA 13.0 toolkit and run each kernel
+from the inference package.
 
 ```sh
-python3 tools/cuda/generate_decider_ptx.py --kernel decider_delta \
-    --nvrtc "$CUDA12/lib64/libnvrtc.so.12" --include "$CUDA12/include"
+for kernel in decider_activation decider_attention decider_delta; do
+  python3 tools/cuda/generate_decider_ptx.py --kernel "$kernel" \
+      --nvrtc "$CUDA13_0/lib64/libnvrtc.so.13" --include "$CUDA13_0/include"
+done
 ```
 
 The shipped image grew from 459,492 bytes at `2cb34699d2` to 690,292 for
