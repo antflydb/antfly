@@ -12241,15 +12241,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         group: u64,
         table: []const u8,
         descriptor: LoadedDescriptor,
-        deadline: u64,
+        budget: table_catalog.RoutingBudget,
         split_io: ?std.Io = null,
+
+        fn readControls(self: StatementVerifier) ReadControls {
+            return .{
+                .execution_deadline_ns = self.budget.deadline_ns,
+                .execution_io = self.budget.io,
+                .cancellation = if (self.budget.cancellation.ptr != null) self.budget.cancellation else null,
+                .recovery = .join,
+            };
+        }
 
         fn acquireOwner(self: StatementVerifier) !Lease {
             return self.acquireOwnerControlled(null);
         }
 
         fn acquireOwnerControlled(self: StatementVerifier, cancellation: ?db_types.CancellationToken) !Lease {
-            const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join, .cancellation = cancellation };
+            var controls = self.readControls();
+            if (cancellation) |token| controls.cancellation = token;
             try controls.check();
             // A committed SSD2 describes the successor before it appears
             // in the public catalog. Never replace that descriptor with
@@ -12260,12 +12270,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                     error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
                     else => return err,
                 };
-                var lease = try self.source.acquireDescriptorWithMode(self.group, self.table, self.descriptor.path, descriptor, false, .resident, .{
-                    .historical_raft_apply = true,
-                    .execution_deadline_ns = self.deadline,
-                    .cancellation = cancellation,
-                    .recovery = .join,
-                });
+                controls.historical_raft_apply = true;
+                var lease = try self.source.acquireDescriptorWithMode(self.group, self.table, self.descriptor.path, descriptor, false, .resident, controls);
                 errdefer lease.deinit();
                 try controls.check();
                 lock(&self.source.mutex.state);
@@ -12278,7 +12284,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             var held = try self.source.acquireWithControls(self.group, self.table, controls);
             errdefer held.deinit();
-            if (cancellation != null) try controls.check();
+            try controls.check();
             lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             if (held.entry.frozen_population_scope != null or !residentObservationMatches(held.entry, &self.descriptor))
@@ -12326,7 +12332,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer held.deinit();
             const timeline = try held.owner().timelineOwner(self.table, self.group);
             try timeline.checkOrderedTimelineSuccessor(entry, bounds, parents, receiver);
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
         }
 
         pub fn verifyOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
@@ -12344,7 +12350,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const timeline = try held.owner().timelineOwner(self.table, self.group);
             if (!std.meta.eql(expected, timeline.binding)) return error.InvalidTimelineOwner;
             const head = try timeline.replayHead(lineage, bounds) orelse return error.MissingTimelineBaseline;
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
             return head;
         }
 
@@ -12370,9 +12376,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .group = self.group,
                 .range = range,
                 .version_floor = version_floor,
-                .deadline_ns = self.deadline,
+                .deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(self.budget) orelse return error.Timeout,
             } });
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
             return image orelse error.UnsupportedTimelineEffect;
         }
 
@@ -12380,7 +12386,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             var held = TransitionLease{ .lease = try self.acquireOwner() };
             defer held.deinit();
             const page = try held.mergeDocumentsPage(a, range, after);
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
             return page;
         }
 
@@ -12395,7 +12401,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer held.deinit();
             const timeline = try held.owner().timelineOwner(self.table, self.group);
             const parent = try timeline.drainedParent(lineage, bounds);
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
             return parent;
         }
 
@@ -12407,7 +12413,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const timeline = try held.owner().timelineOwner(self.table, self.group);
             if (timeline.binding.root != root) return error.InvalidTimelineOwner;
             if (try timeline.replayHead(lineage, bounds) != null) return error.InvalidTimelinePosition;
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
         }
 
         pub fn baseline(self: StatementVerifier) !struct { binding: visibility.Binding, predecessor: u64 } {
@@ -12415,7 +12421,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer held.deinit();
             const timeline = try held.owner().timelineOwner(self.table, self.group);
             const position = try timeline.predecessor();
-            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            try self.readControls().check();
             return .{ .binding = timeline.binding, .predecessor = position };
         }
 
@@ -12424,8 +12430,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
-    pub fn statementVerifier(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64) StatementVerifier {
-        return .{ .source = self, .group = group, .table = table, .descriptor = descriptor, .deadline = deadline };
+    pub fn statementVerifier(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, budget: table_catalog.RoutingBudget) StatementVerifier {
+        return .{ .source = self, .group = group, .table = table, .descriptor = descriptor, .budget = budget };
     }
 
     // A decision lookup depends only on primary participant state. Read
@@ -20781,7 +20787,7 @@ test "owner descriptor admission refreshes stale point captures once before exec
             fixture.canceled.store(true, .release);
             try std.testing.expectError(error.Cancelled, source.acquireStatementOwner(2, "docs", fresh, controls, current));
             try std.testing.expectError(error.Cancelled, source.acquireHistoryProbe(route, "docs", &fresh, history_controls));
-            const verifier = source.statementVerifier(2, "docs", fresh, std.math.maxInt(u64));
+            const verifier = source.statementVerifier(2, "docs", fresh, .init(std.math.maxInt(u64)));
             try std.testing.expectError(error.Cancelled, verifier.statementBindingWithCancellation(controls.cancellation));
             try std.testing.expectEqual(@as(usize, 2), fixture.captures);
             try std.testing.expectEqual(@as(usize, 0), fixture.confirmations);

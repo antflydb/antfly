@@ -7410,13 +7410,17 @@ pub const AntflyApiHandler = struct {
         if (ctx.application_deadline_invalid or ctx.header(distributed_txn_contract.status_remaining_ms_header) == null or
             routes.matchGroupStatementInstall(ctx.request.uri.path) == null)
             return textResponse(ctx, 400, "invalid installation request");
-        const deadline_ns = @import("../request_deadline.zig").platformDeadline(ctx) orelse
-            return textResponse(ctx, 400, "missing installation deadline");
+        if (ctx.application_deadline_ns == null) return textResponse(ctx, 400, "missing installation deadline");
+        const request = operationContext(ctx, null);
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing installation request");
         const installer = self.api_server.cfg.statement_install orelse return textResponse(ctx, 503, "installation unavailable");
-        const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| {
+        const ack = distributed_txn.installStatement(installer, ctx.allocator, params.group_id, params.table_name, body, .{
+            .io = request.deadline_io,
+            .deadline_ns = request.deadline_ns,
+            .cancellation = request.cancellation,
+        }) catch |err| {
             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                 std.log.warn("statement installation deferred group={d} deadline={d} err={s}", .{ params.group_id, deadline_ns, @errorName(err) });
             switch (err) {

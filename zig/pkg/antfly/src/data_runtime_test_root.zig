@@ -6558,7 +6558,7 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             network.isolated.store(0, .release);
             try std.testing.expectEqual(17, request.fence.catalog_revision);
-            const verifier = request.owner.statementVerifier(group, binding.table, request.descriptor, request.deadline_ns);
+            const verifier = request.owner.statementVerifier(group, binding.table, request.descriptor, .init(request.deadline_ns));
             try std.testing.expectError(error.InvalidTimelineOwner, verifier.verifyUninstalledRange((try rebound.timeline()).lineage, @splat(8), recovered.primary_root));
             try std.testing.expectError(error.InvalidTableTransitionFence, successor.deliverBaseline(request, rebound, digest, signer));
             try std.testing.expectError(error.InvalidTimelineOwner, successor.deliverBaseline(request, plan, digest, signer));

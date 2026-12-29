@@ -235,8 +235,8 @@ pub const StatementInstaller = struct {
     copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!CopyProof = null,
     parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
     successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
-    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!OwnerProof = null,
-    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
+    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, table_catalog.RoutingBudget) anyerror!OwnerProof = null,
+    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, table_catalog.RoutingBudget, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
     install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
     // The data runtime owns these callbacks. Only the owning module can
@@ -285,13 +285,25 @@ const StatementInstallRequest = struct {
     }
 };
 
-pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !InstallationReply {
+pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !InstallationReply {
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
     const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
-    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    try budget.cancellation.check();
+    const deadline = budget.deadline_ns orelse return error.Timeout;
+    if (budget.nowNs() >= deadline) return error.Timeout;
     const action = parsed.value.action;
+    if (action == .barrier or action == .inspect or action == .drain) {
+        if (body.len > 4096) return error.InvalidInstallRequest;
+        if (action == .barrier) {
+            const barrier = installer.barrier orelse return error.InvalidInstallRequest;
+            return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
+        }
+        const inspect = installer.inspect orelse return error.InvalidInstallRequest;
+        return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, action == .drain }) };
+    }
+    const deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(budget).?;
     if (action == .merge_page) {
         const page = action.merge_page;
         const handle = installer.merge_page orelse return error.InvalidInstallRequest;
@@ -304,10 +316,6 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         return .{ .merge_page = encoder.encode(encoded, raw) };
     }
     if (body.len > 4096) return error.InvalidInstallRequest;
-    if (action == .barrier) {
-        const barrier = installer.barrier orelse return error.InvalidInstallRequest;
-        return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
-    }
     if (action == .copy) {
         const inspect = installer.copy orelse return error.InvalidInstallRequest;
         return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
@@ -328,10 +336,6 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns });
         if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
         return .{ .successor = ack };
-    }
-    if (action == .inspect or action == .drain) {
-        const inspect = installer.inspect orelse return error.InvalidInstallRequest;
-        return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .drain }) };
     }
     if (action != .installed) return error.InvalidInstallRequest;
     return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
@@ -712,14 +716,14 @@ test "retained read client search cohort transports statement failures through t
     var owner = Owner{ .failure = error.NotLeader };
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
     var installer = StatementInstaller{ .ptr = &owner, .install = Owner.install, .boundary_dispatch = Owner.reject };
-    try std.testing.expectError(error.InvalidArgument, installStatement(installer, a, 3, "docs", body, deadline));
+    try std.testing.expectError(error.InvalidArgument, installStatement(installer, a, 3, "docs", body, .init(deadline)));
     try std.testing.expectEqual(0, owner.calls);
 
     installer.boundary_dispatch = testOwnerDispatch(StatementInstaller);
     const failures = [_]anyerror{ error.NotLeader, error.ReadUnavailable, error.InvalidTableTransitionFence, error.ShardWorkChanged, error.Cancelled, error.Timeout };
     for (failures) |failure| {
         owner.failure = failure;
-        try std.testing.expectError(failure, installStatement(installer, a, 3, "docs", body, deadline));
+        try std.testing.expectError(failure, installStatement(installer, a, 3, "docs", body, .init(deadline)));
     }
     try std.testing.expectEqual(failures.len, owner.calls);
 }
@@ -8916,40 +8920,40 @@ fn implementationTests() type {
             const command = StatementInstallRequest{ .action = .installed, .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
             const body = try std.json.Stringify.valueAlloc(a, command, .{});
             defer a.free(body);
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, deadline));
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, deadline));
-            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, 0));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, .init(deadline)));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, .init(deadline)));
+            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, .init(0)));
             try std.testing.expectEqual(0, receiver.calls);
-            const ack = try installStatement(installer, a, 42, "docs", body, deadline);
+            const ack = try installStatement(installer, a, 42, "docs", body, .init(deadline));
             try std.testing.expectEqual(17, ack.installed.index);
             var copy_request = command;
             copy_request.action = .copy;
             try copy_request.validate(42, "docs");
             const copy_body = try std.json.Stringify.valueAlloc(a, copy_request, .{});
             defer a.free(copy_body);
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", copy_body, deadline));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", copy_body, .init(deadline)));
             const removed = try std.json.Stringify.valueAlloc(a, .{ .group = command.group, .table = command.table, .table_id = command.table_id, .digest = command.digest }, .{});
             defer a.free(removed);
             for ([_][]const u8{ "{}", "{\"copy\":{},\"freeze\":{}}", "{\"unknown\":{}}" }) |action| {
                 const invalid = try std.mem.concat(a, u8, &.{ "{\"action\":", action, ",", removed[1..] });
                 defer a.free(invalid);
-                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", invalid, deadline));
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", invalid, .init(deadline)));
             }
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", removed, deadline));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", removed, .init(deadline)));
             var split_request = command;
             split_request.action = .successor;
             const split_body = try std.json.Stringify.valueAlloc(a, split_request, .{});
             defer a.free(split_body);
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", split_body, deadline));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", split_body, .init(deadline)));
             var enabled = installer;
             enabled.successor = Receiver.receiveSplit;
             const mixed = try std.mem.concat(a, u8, &.{ "{\"inspect\":true,", split_body[1..] });
             defer a.free(mixed);
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, deadline));
-            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 41, "docs", split_body, deadline));
-            try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", split_body, 0));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, .init(deadline)));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 41, "docs", split_body, .init(deadline)));
+            try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", split_body, .init(0)));
             try std.testing.expectEqual(1, receiver.calls);
-            const reply = try installStatement(enabled, a, 42, "docs", split_body, deadline);
+            const reply = try installStatement(enabled, a, 42, "docs", split_body, .init(deadline));
             try std.testing.expectEqual(2, receiver.calls);
             try std.testing.expectEqual(42, reply.successor.mounted.group);
             const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
@@ -8983,13 +8987,13 @@ fn implementationTests() type {
                 const input = try std.json.Stringify.valueAlloc(a, parent, .{});
                 defer a.free(input);
                 const before = receiver.calls;
-                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", input, deadline));
-                try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", input, 0));
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", input, .init(deadline)));
+                try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", input, .init(0)));
                 const mixed_parent = try std.mem.concat(a, u8, &.{ "{\"successor\":true,", input[1..] });
                 defer a.free(mixed_parent);
-                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed_parent, deadline));
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed_parent, .init(deadline)));
                 try std.testing.expectEqual(before, receiver.calls);
-                const result = try installStatement(enabled, a, 42, "docs", input, deadline);
+                const result = try installStatement(enabled, a, 42, "docs", input, .init(deadline));
                 const wire = try std.json.Stringify.valueAlloc(a, result, .{});
                 defer a.free(wire);
                 try std.testing.expect(wire.len <= if (retire) @as(usize, 1024) else contract.max_split_install_reply_bytes);
@@ -9015,14 +9019,14 @@ fn implementationTests() type {
                 try std.testing.expectError(error.InvalidInstallRequest, ack.parentReply(retire));
                 try std.testing.expectError(error.InvalidInstallRequest, reply.parentReply(retire));
                 receiver.wrong_reply = true;
-                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, .init(deadline)));
                 receiver.wrong_reply = false;
                 receiver.moved = true;
                 defer receiver.moved = false;
                 if (retire) {
-                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, .init(deadline)));
                 } else {
-                    const moved = try installStatement(enabled, a, 42, "docs", input, deadline);
+                    const moved = try installStatement(enabled, a, 42, "docs", input, .init(deadline));
                     const bytes = try std.json.Stringify.valueAlloc(a, moved, .{});
                     defer a.free(bytes);
                     try std.testing.expect(bytes.len <= 1024);
