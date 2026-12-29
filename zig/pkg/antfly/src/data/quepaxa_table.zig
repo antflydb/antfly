@@ -613,6 +613,16 @@ pub const TableHost = struct {
         return self.deferredWorkLocked(group, std.Io.Clock.now(.awake, self.io).nanoseconds);
     }
 
+    /// Retryable document obligations may run with a previously captured
+    /// token. This hint cannot replace that token or clear its fence.
+    pub fn deferAuthoredDocumentControl(self: *TableHost, group: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock(self.io);
+        const slot = self.groups.get(group) orelse return false;
+        const entry = slot.entry orelse return false;
+        return entry.work.remote_probe.deferAuthoredControl(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+    }
+
     fn deferredWorkLocked(self: *TableHost, group: u64, control_ns: ?i128) !DeferredWork {
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
@@ -755,7 +765,7 @@ pub const TableHost = struct {
         defer self.release(entry);
         const artifact_control = req.dag_source_fence == null and ownedControlNamespace(req) != null;
         entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null) catch |err| {
-            // Apply backpressure only to scheduling from the local ledger.
+            // Apply backpressure only to retryable control scheduling.
             // Preserve the exact error and observed position for the caller.
             if (err == error.TopologyChanged and artifact_control)
                 entry.work.remote_probe.topologyBlocked(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);

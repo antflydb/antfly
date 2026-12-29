@@ -57,12 +57,23 @@ pub const RemoteWorkProbe = struct {
     // probe can only defer scheduling. Never wait for a peer, consult the
     // projection, or authorize a publication here.
     pub fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
-        if (!self.mutex.tryLock()) return true;
+        return self.deferSweep(io, now_ns, false);
+    }
+
+    /// A document sweep can also carry the original producer's work token.
+    /// Only topology backpressure applies. Keep normal admission and token
+    /// validation intact even if the remote ownership hint is stale or busy.
+    pub fn deferAuthoredControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
+        return self.deferSweep(io, now_ns, true);
+    }
+
+    fn deferSweep(self: *RemoteWorkProbe, io: std.Io, now_ns: i128, authored: bool) bool {
+        if (!self.mutex.tryLock()) return !authored;
         defer self.mutex.unlock(io);
         // The first retry reserves one turn. Keep the other callbacks in
         // the same sweep out of the queue until a control actually applies.
         // If that job is dropped, the next interval permits another probe.
-        if (self.local_owner.load(.acquire)) {
+        if (authored or self.local_owner.load(.acquire)) {
             const blocked = self.blocked_control_ns orelse return false;
             if (now_ns -| blocked >= WorkProbe.grace_ns) {
                 // No fresh rejection. An idle mount can resume normal work
@@ -165,4 +176,34 @@ test "QuePaxa slot admission distinguishes one topology retry from a burst of lo
     try std.testing.expect(probe.deferControl(io, expires - 1));
     try std.testing.expect(!probe.deferControl(io, expires));
     try std.testing.expect(!probe.deferControl(io, expires));
+}
+
+test "QuePaxa slot admission distinguishes authored document sweeps from new ownership probes" {
+    const io = std.testing.io;
+    const interval = WorkProbe.interval_ns;
+    var probe: RemoteWorkProbe = .{};
+    // A normal control with its own fence never claims the follower probe.
+    try std.testing.expect(!probe.deferControl(io, 0));
+    for (0..128) |_| try std.testing.expect(!probe.deferAuthoredControl(io, 0));
+    probe.topologyBlocked(io, 0);
+    try std.testing.expect(probe.deferAuthoredControl(io, interval - 1));
+    probe.local_owner.store(true, .release);
+    for (1..5) |i| {
+        const now = @as(i128, @intCast(i)) * interval;
+        if (i % 2 == 0) {
+            try std.testing.expect(!probe.deferAuthoredControl(io, now));
+        } else {
+            try std.testing.expect(!probe.deferControl(io, now));
+        }
+        for (0..128) |_| {
+            try std.testing.expect(probe.deferAuthoredControl(io, now));
+            try std.testing.expect(probe.deferControl(io, now));
+        }
+        probe.topologyBlocked(io, now);
+    }
+    probe.controlApplied(io);
+    try std.testing.expect(!probe.deferAuthoredControl(io, 4 * interval));
+    try probe.mutex.lock(io);
+    defer probe.mutex.unlock(io);
+    try std.testing.expect(!probe.deferAuthoredControl(io, 4 * interval));
 }

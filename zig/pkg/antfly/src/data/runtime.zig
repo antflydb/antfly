@@ -18933,6 +18933,12 @@ pub const DataServer = struct {
         const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferArtifactControl(group_id) catch return error.NotLeader else null;
         const require_control = authored_work == null and (route == .mounted or raft_work != null);
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
+        // One sweep can enqueue hundreds of independent completion controls
+        // under a single producer token. They share the fenced retry interval
+        // with ledger rediscovery. Provider results still enter immediately.
+        if (quepaxa_work != null and class == .control and
+            @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.documentControlAdmissionHint(command) and
+            route.mounted.deferAuthoredDocumentControl(group_id)) return error.ArtifactPublicationPending;
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
         errdefer if (receipt) |out| {
@@ -18986,6 +18992,10 @@ pub const DataServer = struct {
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
         scheduled: ?DeferredWork = null,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
+        // A topology change before routing has a different retry path from
+        // a batch the ordered destination has already inspected. Keep this
+        // diagnostic independent of proposal receipts and retry decisions.
+        failure_phase: enum { work, routing, prepare, submit } = .work,
 
         /// Complete one attempt and transfer the following task, if any,
         /// into the current worker. Upload handoff moves the entire slot.
@@ -19007,7 +19017,9 @@ pub const DataServer = struct {
         var completed: usize = 0;
         while (true) {
             runArtifactPublicationJobInner(job) catch |err| {
-                std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} error={s}", .{ job.proposal.group_id, job.next_chunk, @errorName(err) });
+                std.log.debug("artifact publication proposal deferred group_id={d} chunk={d} ledger={} phase={s} error={s}", .{
+                    job.proposal.group_id, job.next_chunk, job.scheduled != null, @tagName(job.failure_phase), @errorName(err),
+                });
                 return err;
             };
             if (!job.advance()) return;
@@ -19245,6 +19257,7 @@ pub const DataServer = struct {
             local.allow_remote_forward = false;
             local.fail_on_remote_leader = true;
             local.campaign_allowed = false;
+            errdefer job.failure_phase = .submit;
             return self.proposeRaftBatchGroup(self.alloc, group, table, request, local);
         };
         const host = self.quepaxa_shards orelse return error.TopologyChanged;
@@ -19257,6 +19270,7 @@ pub const DataServer = struct {
         defer if (route.local_proposal) |receipt| {
             if (position.index != 0) receipt.* = .{ .index = position.index, .term = position.term };
         };
+        errdefer job.failure_phase = .submit;
         try mounted.batchOwnedObserved(self.alloc, fence, table, request, route.visibility_cancellation, token, if (route.local_proposal != null) &position else null);
     }
 
@@ -19284,6 +19298,7 @@ pub const DataServer = struct {
 
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
+        job.failure_phase = .work;
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
@@ -19309,7 +19324,9 @@ pub const DataServer = struct {
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+        job.failure_phase = .routing;
         const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
+        job.failure_phase = .prepare;
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
         if (job.work_token == null and self.data_raft == null) return error.ArtifactCatalogDrift;
@@ -81972,7 +81989,12 @@ fn implementationTests() type {
             try std.testing.expect(!receipt.abandoned());
             const queued: *DataServer.ArtifactPublicationJob = @ptrCast(@alignCast(lane.pending.?.ptr));
             try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
+            try std.testing.expectEqual(.routing, queued.failure_phase);
             try std.testing.expect(queued.table_name == null);
+            // The probe canceled during routing. A retry while shutdown is
+            // still set must report its own admission failure.
+            try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
+            try std.testing.expectEqual(.work, queued.failure_phase);
             server.background_jobs_shutdown.store(false, .release);
 
             queued.upload_root = @splat(2);
@@ -81986,6 +82008,7 @@ fn implementationTests() type {
                 .vtable = &.{ .admin_snapshot = CatalogProbe.admin, .free_admin_snapshot = CatalogProbe.free, .acquire_routing_generation = CatalogProbe.capture },
             };
             try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
+            try std.testing.expectEqual(.routing, queued.failure_phase);
             try std.testing.expectEqual(@as(usize, 2), probe.calls);
             server.background_jobs_shutdown.store(false, .release);
             {

@@ -9064,7 +9064,7 @@ _REPLAY_CAUSES = {
         b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
     ),
     "publication_deferred": _PUBLICATION_DEFERRALS,
-    "proposal_deferred": _PUBLICATION_DEFERRALS,
+    "proposal_deferred": _PUBLICATION_DEFERRALS | {b"TopologyChanged"},
     "publication_rejected": frozenset(
         b"stale_source stale_catalog sealed_source invalid_output baseline_pending "
         b"graph_cycle graph_constraint_capacity graph_constraint_pending".split()
@@ -9270,6 +9270,14 @@ def _replay_observation(path, offset=0, *, groups=()):
                 if cause in _REPLAY_CAUSES[event]:
                     label = f"{event}_{cause.decode('ascii')}"
                     labels.append(label)
+                    if event == "proposal_deferred" and (
+                        phase := re.search(
+                            rb" ledger=(true|false) phase=(work|routing|prepare|submit) error=",
+                            line,
+                        )
+                    ):
+                        origin = "ledger" if phase[1] == b"true" else "direct"
+                        labels.append(f"{label}_{origin}_{phase[2].decode('ascii')}")
                     if event == "publication_rejected" and (
                         mode := re.search(
                             rb"artifact publication rejected mode=(publish|census|complete_streams|reconcile_units|append_chunks|prune_chunks|request_extraction) producer=",
@@ -9417,6 +9425,30 @@ def test_replay_observation_distinguishes_split_owners(tmp_path):
     assert summary == _replay_observation(path, cut)
     assert summary["publication_deferred"] == 3
     assert summary["generated_last"] == (2, 1)
+    assert "private" not in repr(summary)
+
+
+def test_replay_observation_attributes_topology_deferrals_to_the_failed_phase(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(
+        b"artifact publication proposal deferred group_id=31 chunk=0 ledger=true phase=routing error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=1 ledger=false phase=submit error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=31 chunk=2 ledger=true phase=private error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=0 ledger=true phase=work error=private\n"
+    )
+    summary = _replay_observation(path, groups=(31, 50))
+    assert summary["proposal_deferred"] == 4
+    assert summary["proposal_deferred_TopologyChanged"] == 3
+    assert summary["by_group"][31] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 2,
+        "proposal_deferred_TopologyChanged_ledger_routing": 1,
+    }
+    assert summary["by_group"][50] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 1,
+        "proposal_deferred_TopologyChanged_direct_submit": 1,
+    }
     assert "private" not in repr(summary)
 
 
