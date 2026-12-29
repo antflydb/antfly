@@ -502,6 +502,10 @@ pub fn encodeRuntimeRegion(allocator: std.mem.Allocator, body: []const u8) ![]u8
 pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
+    // The shared paged decode body and the ordered query pair are emitted
+    // here, ahead of the kernels that use them (the quant region's paging
+    // helper is defined earlier in the same library).
+    try out.appendSlice(allocator, helper_paged_decode_native.msl);
     try renderPagedAttention1xBody(allocator, &out, "paged_attention_f16_compact_window", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, true);
     try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
     try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
