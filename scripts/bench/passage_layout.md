@@ -790,6 +790,7 @@ pressure_study() {
 }
 pressure_study baseline
 pressure_study adaptive --control zig-out/baseline.json
+pressure_study guarded --control zig-out/baseline.json
 pressure_study tight75 --control zig-out/baseline.json
 pressure_study tight50 --control zig-out/baseline.json
 pressure_study certified --control zig-out/baseline.json
@@ -802,6 +803,10 @@ python3 "$probe" "$binary" zig-out/routing.json --study routing \
   bound. It gathers a page of potential witnesses first, then uses
   smaller batches to check the remaining tail. Each physical batch is
   sorted by vector ID and obeys the existing count and byte caps.
+  The guarded variant widens the remaining statistical intervals by
+  2.5 times for priority and early stopping only. Initial candidate
+  selection and deterministic projection intervals are unchanged.
+  The wider statistical interval still offers no exact guarantee.
 * The two width experiments multiply only extended four-bit bounds by
   0.75 and 0.50. These intervals are statistical. Changing the order
   of early stops can change results even without shrinking an interval.

@@ -274,7 +274,7 @@ class TestPressure(unittest.TestCase):
             launch.assert_not_called()
 
     def test_study_requires_executed_treatment_in_every_phase(self):
-        def probes(mode, adaptive, scale, reordered, refined):
+        def probes(mode, adaptive, scale, reordered, refined, tail_scale=1):
             return [
                 "passage_probe "
                 + json.dumps(
@@ -284,6 +284,7 @@ class TestPressure(unittest.TestCase):
                         "counters": {
                             "adaptive": adaptive,
                             "four_bit_scale": scale,
+                            "tail_scale": tail_scale,
                             "reordered": reordered,
                             "refined": refined,
                             "checked": 100,
@@ -296,8 +297,11 @@ class TestPressure(unittest.TestCase):
 
         adaptive = probes("adaptive", True, 1, 200, 1000)
         self.assertEqual(bench.study_evidence(adaptive, "adaptive")["name"], "adaptive")
+        guarded = probes("guarded", True, 1, 200, 1000, 2.5)
+        self.assertEqual(bench.study_evidence(guarded, "guarded")["name"], "guarded")
         for arm in (
             adaptive[:-1],
+            probes("guarded", True, 1, 200, 1000),
             probes("adaptive", True, 1, 0, 1000),
             probes("tight50", False, 0.5, 0, 0),
             probes("tight75", False, 0.5, 0, 1000),
