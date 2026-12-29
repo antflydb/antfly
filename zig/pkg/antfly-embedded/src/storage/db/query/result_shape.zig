@@ -1051,6 +1051,7 @@ pub const DirectMemberLoader = struct {
     load_stored: @FieldType(ChunkParentResultShaper, "load_stored"),
     load_many_stored: @FieldType(ChunkParentResultShaper, "load_many_stored"),
     artifact_derivation_digest: @FieldType(ChunkParentResultShaper, "artifact_derivation_digest") = null,
+    load_state_digests: ?*const fn (?*anyopaque, Allocator, []const MemberProducer, []?[32]u8) anyerror!void = null,
 
     fn read(self: @This(), alloc: Allocator, keys: []const []const u8) ![]?[]u8 {
         if (self.load_many_stored) |load| {
@@ -1068,7 +1069,39 @@ pub const DirectMemberLoader = struct {
 };
 
 const member_batch_size = 256;
-const ProducerDigests = std.StringHashMapUnmanaged(?[32]u8);
+
+/// Borrow immutable IDs from the result. A page with many siblings
+/// encodes the state key once, regardless of how many batches it spans.
+pub const MemberProducer = struct {
+    document_id: []const u8,
+    name: []const u8,
+
+    fn fromRef(ref: *const types.ArtifactRef) MemberProducer {
+        // Embeddings report the revision of the member they represent.
+        const name = if (ref.kind == .chunk and ref.source != null and ref.source.?.kind == .asset)
+            ref.source.?.name
+        else if (ref.kind == .embedding and ref.source != null and (ref.source.?.kind == .chunk or (ref.source.?.kind == .asset and ref.source.?.unit_id != null)))
+            ref.source.?.name
+        else
+            ref.name;
+        return .{ .document_id = ref.document_id, .name = name };
+    }
+
+    pub fn stateKey(self: MemberProducer, alloc: Allocator) ![]u8 {
+        return internal_keys.assetStateKeyAlloc(alloc, self.document_id, self.name);
+    }
+
+    const Context = struct {
+        pub fn hash(_: @This(), p: MemberProducer) u32 {
+            return @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, p.document_id), p.name));
+        }
+        pub fn eql(_: @This(), x: MemberProducer, y: MemberProducer, _: usize) bool {
+            return std.mem.eql(u8, x.document_id, y.document_id) and std.mem.eql(u8, x.name, y.name);
+        }
+    };
+};
+
+const ProducerDigests = std.ArrayHashMapUnmanaged(MemberProducer, ?[32]u8, MemberProducer.Context, true);
 
 /// The caller retains ownership on success and failure. The same digest
 /// cache covers every batch, even for thousands of chunks of one source.
@@ -1088,11 +1121,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
     else
         null;
     var states: ProducerDigests = .empty;
-    defer {
-        var keys = states.keyIterator();
-        while (keys.next()) |key| scratch.free(key.*);
-        states.deinit(scratch);
-    }
+    defer states.deinit(scratch);
 
     var first: usize = 0;
     while (first < hits.len) : (first += member_batch_size) {
@@ -1142,6 +1171,20 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         const payloads = try loader.read(body_alloc, keys[0..count]);
         defer freeOptionalOwnedBytes(body_alloc, payloads);
         try control.check();
+        if (loader.load_state_digests) |load| {
+            // Insertion order keeps all new producers contiguous. A
+            // missing state is a cached result too.
+            const start = states.count();
+            for (positions[0..count], payloads) |pos, payload| {
+                const hit = &window[pos];
+                if (payload == null and hit.stored_data == null) continue;
+                if (hit.artifact_ref) |*ref| _ = try states.getOrPutValue(scratch, MemberProducer.fromRef(ref), null);
+            }
+            if (start < states.count()) {
+                try load(loader.ctx, scratch, states.keys()[start..], states.values()[start..]);
+                try control.check();
+            }
+        }
         for (keys[0..count], positions[0..count], payloads, 0..) |key, pos, *stored, i| {
             const hit = &window[pos];
             const full = stored.*;
@@ -1218,6 +1261,12 @@ fn hydrateDirectAncestors(
     for (targets[0..count], values) |target, value| target.* = value;
 }
 
+pub fn memberStateDigest(raw: []const u8) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &bytes, .{});
+    return bytes;
+}
+
 // Content and derivation identity come from the same pinned storage view.
 fn hydrateArtifactRevision(
     alloc: Allocator,
@@ -1227,41 +1276,23 @@ fn hydrateArtifactRevision(
     loader: DirectMemberLoader,
     states: *ProducerDigests,
 ) !void {
-    if (loader.load_stored == null and loader.artifact_derivation_digest == null) return;
+    if (loader.load_stored == null and loader.load_state_digests == null and loader.artifact_derivation_digest == null) return;
     const ref = if (hit.artifact_ref) |*ref| ref else return;
     const state_digest: ?[32]u8 = if (loader.artifact_derivation_digest) |resolve|
         // Source units can have different inputs under the same parent and
         // producer. The storage port owns its derivation/cache identity.
         try resolve(loader.ctx, scratch, ref.*, payload)
     else native_state: {
+        const producer = MemberProducer.fromRef(ref);
+        if (states.get(producer)) |digest| break :native_state digest;
         const load = loader.load_stored orelse break :native_state null;
-        var state_key = std.ArrayListUnmanaged(u8).empty;
-        defer state_key.deinit(scratch);
-        try internal_keys.appendDocumentPrefix(&state_key, scratch, ref.document_id);
-        try state_key.append(scratch, internal_keys.asset_state_kind);
-        // Dense hits report the source chunk or document unit. Fingerprint
-        // the producer that owns that member's payload.
-        const producer = if (ref.kind == .chunk and ref.source != null and ref.source.?.kind == .asset)
-            ref.source.?.name
-        else if (ref.kind == .embedding and ref.source != null and (ref.source.?.kind == .chunk or (ref.source.?.kind == .asset and ref.source.?.unit_id != null)))
-            ref.source.?.name
-        else
-            ref.name;
-        try internal_keys.appendEncodedComponent(&state_key, scratch, producer);
-        break :native_state if (states.getEntry(state_key.items)) |cached| cached.value_ptr.* else blk: {
-            const state = try load(loader.ctx, scratch, state_key.items);
-            defer if (state) |value| scratch.free(value);
-            var digest: ?[32]u8 = null;
-            if (state) |value| {
-                var bytes: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(value, &bytes, .{});
-                digest = bytes;
-            }
-            const key = try scratch.dupe(u8, state_key.items);
-            errdefer scratch.free(key);
-            try states.put(scratch, key, digest);
-            break :blk digest;
-        };
+        const key = try producer.stateKey(scratch);
+        defer scratch.free(key);
+        const state = try load(loader.ctx, scratch, key);
+        defer if (state) |value| scratch.free(value);
+        const digest = if (state) |value| memberStateDigest(value) else null;
+        try states.put(scratch, producer, digest);
+        break :native_state digest;
     };
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("antfly-artifact-member-revision-v1");
