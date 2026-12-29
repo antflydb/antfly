@@ -128731,6 +128731,14 @@ test "passage replay inventory distinguishes absent reservations from unrelated 
     try std.testing.expectError(error.IncompleteForegroundReplay, PassageReplayInventory.inspect(&db, start, last, &.{ last, last }));
 }
 
+test "certified subgroup training from pinned source WAL survives reopen" {
+    if (!platform.env.getenvBool("ANTFLY_EXPERIMENT_SUBGROUPS_8") or
+        !platform.env.getenvBool("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS")) return error.SkipZigTest;
+    var dir = try TestDirectory.init("passage-subgroups");
+    defer dir.cleanup();
+    try @import("passage_pressure.zig").checkSubgroupPublication(DB, dir.path());
+}
+
 test "fixed-size post-ingest memory cycles" {
     var dir = try TestDirectory.init("memory-cycles");
     defer dir.cleanup();
