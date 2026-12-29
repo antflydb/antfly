@@ -30445,7 +30445,11 @@ pub const DataServer = struct {
                         if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
                         return err;
                     },
-                    else => return err,
+                    else => {
+                        if (antfly.db.types.write_stall_trace.enabled())
+                            std.log.info("antfly_stall_point group={d} phase=identified_batch_dispatch err={s}", .{ identity.group, @errorName(err) });
+                        return err;
+                    },
                 };
                 return;
             },
@@ -35187,6 +35191,8 @@ pub const DataServer = struct {
             encoded_route_fence,
             identity,
         ) catch |err| {
+            if (antfly.db.types.write_stall_trace.enabled())
+                std.log.info("antfly_stall_point group={d} phase=placement_batch_forward target={d} err={s}", .{ group_id, target_node_id, @errorName(err) });
             // The forwarding client requires an explicit not-proposed
             // marker before returning an owner admission refusal.
             if (route.row_dispatch != null and err == error.StorageReadTemporarilyUnavailable)

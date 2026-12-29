@@ -4613,11 +4613,15 @@ pub const ApiHttpClient = struct {
                 });
                 return error.RaftBatchWriteTransportOutcomeUnknown;
             }
-            // A peer may be rotating certificates or have no executor capacity.
-            // Rerouting is safe only with transport proof that the write was
-            // never sent. The next peer must meet the same TLS policy.
+            // An unclassified I/O error alone says nothing about delivery.
+            // Require explicit pre-send evidence before trying another peer
+            // under the same TLS and routing policy.
             if (forwarding != null and delivery == .not_sent) switch (err) {
-                error.TlsAlert, error.ConcurrencyUnavailable => return error.LeaderUnavailable,
+                error.TlsAlert, error.ConcurrencyUnavailable, error.Unexpected => {
+                    if (db_mod.types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_point group={d} phase=batch_forward_not_sent err={s}", .{ group_id, @errorName(err) });
+                    return error.LeaderUnavailable;
+                },
                 else => {},
             };
             return err;
@@ -8270,6 +8274,8 @@ fn consumerTests() type {
                     capacity_after_send,
                     tls_before_send,
                     tls_after_send,
+                    unexpected_before_send,
+                    unexpected_after_send,
                     refused_after_send,
                     failure_unknown,
                 };
@@ -8343,6 +8349,14 @@ fn consumerTests() type {
                             tracker.markMayHaveBeenSent();
                             return error.TlsAlert;
                         },
+                        .unexpected_before_send => {
+                            tracker.markNotSent();
+                            return error.Unexpected;
+                        },
+                        .unexpected_after_send => {
+                            tracker.markMayHaveBeenSent();
+                            return error.Unexpected;
+                        },
                         .refused_after_send => {
                             tracker.markMayHaveBeenSent();
                             return error.ConnectionRefused;
@@ -8405,6 +8419,11 @@ fn consumerTests() type {
             executor.mode = .tls_before_send;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
             executor.mode = .tls_after_send;
+            try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .unexpected_before_send;
+            try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .unexpected_after_send;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .refused_after_send;
