@@ -10572,11 +10572,9 @@ pub const KernelModule = struct {
         return true;
     }
 
-    fn launchDenseGqaD128(ctx: *context_mod.CudaContext, function: driver_mod.CUfunction, args: *GqaAttentionRequest.Wire, flash: bool) driver_mod.Error!void {
+    fn launchDenseGqaD128(ctx: *context_mod.CudaContext, function: driver_mod.CUfunction, args: *GqaAttentionRequest.Wire) driver_mod.Error!void {
         var params = launch_abi.addresses(.{ &args.dst, &args.q, &args.k, &args.v, &args.batch, &args.q_seq_len, &args.kv_seq_len, &args.num_heads, &args.num_kv_heads, &args.query_position_offset, &args.kv_position_offset });
-        const rows: usize = if (flash) dense_gqa.flash.rows else dense_gqa.tiled.rows;
-        const threads: usize = if (flash) dense_gqa.flash.threads else dense_gqa.tiled.threads;
-        try launch3d(function, ctx, (args.q_seq_len - 1) / rows + 1, args.num_heads, args.batch, threads, &params);
+        try launch3d(function, ctx, (args.q_seq_len - 1) / dense_gqa.tiled.rows + 1, args.num_heads, args.batch, dense_gqa.tiled.threads, &params);
     }
 
     /// Full (non-causal) multi-head F32 self-attention for the Memorilla span
@@ -10612,7 +10610,7 @@ pub const KernelModule = struct {
         };
         if (try request.preflight(.dense) == 0) return;
         var args = try request.wire(false);
-        try launchDenseGqaD128(ctx, function, &args, false);
+        try launchDenseGqaD128(ctx, function, &args);
     }
 
     pub fn launchGqaAttentionF32(
@@ -17419,7 +17417,7 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
 
-    const rows = dense_gqa.flash.rows + 1;
+    const rows = 2 * dense_gqa.tiled.rows + 1;
     const dim = dense_gqa.head_dim;
     var host: [rows * dim]f32 = undefined;
     const Buffer = buffer_mod.DeviceBuffer;
@@ -17454,7 +17452,7 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
         .head_dim = dim,
     };
     var causal_args = try causal.wire(false);
-    try KernelModule.launchDenseGqaD128(&ctx, module.memorilla_program.function(.tiled) orelse return error.CudaKernelUnavailable, &causal_args, false);
+    try KernelModule.launchDenseGqaD128(&ctx, module.memorilla_program.function(.tiled) orelse return error.CudaKernelUnavailable, &causal_args);
     try output.copyToHost(&ctx, std.mem.asBytes(&host));
     try ctx.synchronize();
     for (host, 0..) |x, i| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i / dim)) / 2, x, 1e-5);
@@ -17475,11 +17473,11 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
         .kv_position_offset = dense_gqa.tiled.rows,
     };
     var shifted_args = try shifted.wire(false);
-    inline for (.{ .tiled, .flash }) |entry| {
+    {
         @memset(&host, 123);
         try output.copyFromHost(&ctx, std.mem.asBytes(&host));
-        const function = module.memorilla_program.function(entry) orelse return error.CudaKernelUnavailable;
-        try KernelModule.launchDenseGqaD128(&ctx, function, &shifted_args, entry == .flash);
+        const function = module.memorilla_program.function(.tiled) orelse return error.CudaKernelUnavailable;
+        try KernelModule.launchDenseGqaD128(&ctx, function, &shifted_args);
         try output.copyToHost(&ctx, std.mem.asBytes(&host));
         try ctx.synchronize();
         for (host, 0..) |x, i| {

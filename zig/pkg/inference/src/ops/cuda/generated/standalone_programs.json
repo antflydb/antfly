@@ -1120,7 +1120,6 @@
     "producer": "memorilla_tiled_prefill.cu",
     "exports": [
       "memorilla_gqa_prefill_tiled_f32",
-      "memorilla_gqa_prefill_flash_bf16",
       "memorilla_lora_up_add_f32"
     ],
     "nvcc_flags": [

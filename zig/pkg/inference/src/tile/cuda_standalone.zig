@@ -518,7 +518,6 @@ pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "
 // the Memorilla runner. The attention and adapter schedules are independent.
 pub const memorilla_entries = .{
     .tiled = "memorilla_gqa_prefill_tiled_f32",
-    .flash = "memorilla_gqa_prefill_flash_bf16",
     .lora = "memorilla_lora_up_add_f32",
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
