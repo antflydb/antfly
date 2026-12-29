@@ -182210,6 +182210,11 @@ const TimelineMergeTest = struct {
         };
     }
 
+    fn merged(f: @This()) types.ByteRange {
+        if (f.base.start.len == 0) return .{ .start = "", .end = f.donor.end };
+        return .{ .start = f.donor.start, .end = f.base.end };
+    }
+
     fn control(f: @This(), kind: types.MergeReplicationCheckpoint.Kind) types.BatchRequest {
         return .{
             .sync_level = .write,
@@ -182223,8 +182228,8 @@ const TimelineMergeTest = struct {
                 .copy_attempt = f.context.copy_attempt,
                 .receiver_base_start = f.base.start,
                 .receiver_base_end = f.base.end,
-                .merged_start = "",
-                .merged_end = "",
+                .merged_start = f.merged().start,
+                .merged_end = f.merged().end,
                 .page_source = .{ .namespace = f.source, .applied_index = donor_position.index, .pin_digest = f.proof },
                 .page_receiver_namespace = namespace,
                 .timeline_version_floor = f.version_floor,
@@ -182238,7 +182243,7 @@ const TimelineMergeTest = struct {
         return .{
             .plan = plan,
             .bounds = bounds,
-            .copy = try visibility.SourceSeal.mergeCopy(f.context.transition_id, f.context.copy_attempt.sequence, f.context.donor_group_id, f.context.receiver_group_id, digest(f.donor.start, f.donor.end), bounds, digest("", ""), donor_position.index, f.proof),
+            .copy = try visibility.SourceSeal.mergeCopy(f.context.transition_id, f.context.copy_attempt.sequence, f.context.donor_group_id, f.context.receiver_group_id, digest(f.donor.start, f.donor.end), bounds, digest(f.merged().start, f.merged().end), donor_position.index, f.proof),
         };
     }
 
@@ -182506,7 +182511,10 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             try std.testing.expectEqual(other.closed, installed.progress.last);
             try std.testing.expectEqual(entry.index, installed.progress.position.index);
         }
-        var db = try DB.open(a, dir.path(), F.options);
+        // A restart before the metadata ACK still presents the old bounds.
+        var cold = F.options;
+        cold.initial_owner_range = .{ .namespace = F.namespace, .range = f.base };
+        var db = try DB.open(a, dir.path(), cold);
         defer db.close();
         const recovered = try db.verifyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
         const committed = db.core.nextDerivedSequence();
@@ -182548,6 +182556,9 @@ test "db ordered timeline merge charges both replay pages and recovers every don
         hash.update(.{ .key = row.key, .value = row.value, .timestamp = F.stamp });
     }
     var f = F.init(true);
+    // Keep a third range. A missing range marker would decode as full
+    // ownership and accidentally pass a two-range merge regression.
+    f.donor.end = "y";
     f.proof = hash.final(f.version_floor);
     const seal = try f.seal();
     const frozen = blk: {
@@ -182578,7 +182589,7 @@ test "db ordered timeline merge charges both replay pages and recovers every don
     } };
     const receiver = F.visibility.Receiver{ .retained = 0 };
     const entry = F.visibility.Entry{ .owner = frozen.owner, .term = 3, .index = 7, .predecessor = 6 };
-    const bounds = F.digest("", "");
+    const bounds = F.digest(f.merged().start, f.merged().end);
     const tip = blk: {
         var budgets = resource_manager_mod.Options.defaultBudgets();
         budgets[@backingInt(resource_manager_mod.Slice.derived_backlog)] = .{ .hard_limit_bytes = 65536 };
@@ -182632,8 +182643,14 @@ test "db ordered timeline merge charges both replay pages and recovers every don
     {
         var options = F.options;
         options.defer_derived_replay_on_open = true;
+        options.initial_owner_range = .{ .namespace = F.namespace, .range = f.base };
         var db = try DB.open(a, dir.path(), options);
         defer db.close();
+        try std.testing.expectEqualDeep(f.merged(), db.getRange());
+        // Read-only receipt recovery must work before any replay or write.
+        const receipt = try db.verifyOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+        try std.testing.expectEqual(entry.index, receipt.progress.position.index);
+        try std.testing.expectError(error.InvalidTimelineOwner, db.verifyOrderedTimelineSuccessor(entry, seal.bounds, &parents, receiver));
         _ = try db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
         try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
         const primary = try db.core.store.get(scratch, &internal_keys.primary_source_revision_key);

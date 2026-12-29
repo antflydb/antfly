@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A prepared cut is a migration record, never a search witness. It is
-//! retained only while legacy writers are fenced. The coordinator can
-//! recover the exact owner set and collect acknowledgments again.
+//! A prepared cut names the owners responsible for installing a baseline
+//! or successor. A new coordinator recovers those identities and collects
+//! acknowledgments again. Readers require the published owner proofs.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const Timeline = local.common_topology_records.TableRecord.StatementTimeline;

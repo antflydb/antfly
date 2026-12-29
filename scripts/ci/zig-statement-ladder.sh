@@ -566,6 +566,8 @@ for required in \
     "retained read client admission retries require an exact unpublished owner rejection" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "frozen proof never waits for apply owner" \
+    "statement protocol preflight parks and times out on the request clock" \
+    "statement protocol preflight distinguishes busy frozen captures from bounded maintenance" \
     "statement protocol preflight reuses only the exact ordered floor on the same owner" \
     "statement protocol preflight binds recovery to the participant's exact owner" \
     "statement protocol preflight rejects a borrowed participant route split during vote collection" \

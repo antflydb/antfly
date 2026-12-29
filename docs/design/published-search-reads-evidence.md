@@ -7,6 +7,31 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m32
+
+Tested `0a2af9583e` on Stinkbug with serial stripped Debug builds,
+statement fault injection and terminal tracing. The synthetic local
+three-voter tests used the same binary, verified by digest. The 240
+statement admission tests included eight merge cases. The 256-row case
+verified that a failed second page releases the earlier reservation
+and that a restart and replay recover all text keys. Both ranked groups
+(19 and 129), 44 frontier checks and 50 metadata checks passed.
+
+| Scenario | Outcome |
+| --- | --- |
+| `test_statement_merge_survives_cold_quorums` | Passed both merge directions on both engines, including a lost acknowledgment. |
+| Ineligible copy page | Both engines rolled back. |
+| Loss of metadata owner during copy | Three passed. The multi-page Raft case timed out on ranked admission with HTTP 504. |
+| Restart before publication | Raft could not reproduce the receiver acknowledgment. QuePaxa recovered the acknowledgment but rejected the new first-key range during a later restart. |
+| Typed first page and cross-coordinator cursor | Both passed. With the later explicit published-mode assertion, both returned HTTP 400. |
+| Reranking with hidden source fields | All four added cases produced the original order, including both one-shard cases. |
+| Public document simulation | 20 of 31 passed. Investigate the CREATE response when committed visibility is pending and complete catalog reconciliation before exercising writes. |
+
+The extended pagination assertions in `81b7905cde` ran against the
+earlier binary as negative controls. Qualify the fixes on a fresh build.
+A further 73 Python contract and reconciliation tests passed on the
+checkout after merging upstream `18e08d307e`.
+
 ## Main runs 2127m30 and 2127m31
 
 On main `c34162a6ca` (m30), the stripped serial build passed 44 frontier

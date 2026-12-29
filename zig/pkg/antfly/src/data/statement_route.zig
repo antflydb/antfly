@@ -172,7 +172,7 @@ pub const Record = struct {
 };
 
 /// Verify the raw control and the independently opened native checkpoint
-/// together. Missing evidence on either side of a migration is fatal.
+/// together. A timeline head and its installed route must agree.
 /// The applied index may include no-ops after the last primary receipt.
 pub fn verifyPrimary(record: ?*const Record, group: u64, applied: u64, db: anytype) !void {
     const visibility = local.storage_db_apply_receipts.visibility;

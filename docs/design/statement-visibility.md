@@ -12,16 +12,16 @@ CREATE reserves the table identity and writes a durable initialization
 key in the same metadata transaction. The key survives PREPARE, owner
 changes and metadata snapshots. The final transaction publishes the
 verified timeline, records the receipt and removes the key. A new
-coordinator resumes this bounded queue and the independent split queue.
+coordinator resumes the bounded initialization queue and any pending
+split or merge steps from their durable records.
 No table scan, name-based enrollment, read-triggered metadata write or
 inference from unrelated local counters is permitted.
 
 An eligible distributed table cannot serve while initialization is
 pending. Missing work, conflicting placement and incomplete decoder or
 ownership evidence fail closed. The owner registration authenticates a
-physical storage root. It is still required after removing the optional
-table activation policy. The same executable handles both initial
-creation and recovery. Rollback to a decoder unable to verify the
+physical storage root. The table reservation is mandatory. The same
+executable handles both initial creation and recovery. Rollback to a decoder unable to verify the
 persisted protocol is unsupported.
 
 A replicated document CREATE requires a generation fence and a timeline
@@ -360,13 +360,14 @@ transaction. It checks the reverse mapping before using the result.
 The range head binds the lineage, incarnation, last assignment, close,
 close position, local ordered receipt, outstanding count and oldest
 vote. Reject a mismatch between this minimum and the ordered index.
-The draft bounds unresolved votes at 65,536 per range. This provisional
-limit needs resource qualification before enabling the protocol. It supplies
-a visibility bound. Each physical reader separately proves the versions
-it can serve. Never infer those versions from the head.
+At 65,536 unresolved votes a range refuses another prepare. Qualify
+backpressure and reclamation at that limit before release. Each physical
+reader separately proves which versions it can serve. Never infer those
+versions from the head.
 
-An opted-in first prepare persists its vote in the batch that installs intents. Resolution
-retires both keys in the batch that installs or aborts those intents.
+The first PREPARE persists its vote in the batch that installs intents.
+Resolution retires both keys in the batch that commits or aborts those
+intents.
 The decision may predate a subsequent close because its reservation
 continues to cap visibility. Replaying the same ordered receipt is a
 no-op at the dispatcher. A discontinuity with the previous timeline
@@ -419,8 +420,10 @@ debt. Storage errors must propagate.
 
 An installed shard orders history consumers, source plans, scope changes,
 retirement and producer closure at the same physical prefix as rows.
-The control keeps its typed inner protocol. Its statement envelope binds
-the exact bytes to the route, table, root and admitted catalog revision.
+The control keeps its typed inner protocol. Every stamped command
+carries the route descriptor, admitted catalog revision and index
+projection. Replay rejects a missing projection even when the mounted
+descriptor still contains identical indexes.
 The admission point checks the live owner. Followers validate the
 replicated identity and descriptor without consulting a newer catalog.
 A legacy transaction resolver can change rows and cannot enter this path.
@@ -1607,17 +1610,18 @@ before a restored primary is allowed to serve.
 On snapshot transfer, verify the installation position against the
 snapshot cursor. Before publishing either owner, open the staged primary
 and compare its durable head, ordered receipt, namespace and physical
-visibility domain with the route. A legacy pair may have neither head
-nor binding. A one-sided migration must fail even on a fresh follower.
+visibility domain with the route. An installed owner requires both
+the route and the matching timeline head, even on a fresh follower.
+An uninitialized pair grants no permission to serve a reserved table.
 
-Activation still requires coordinated baseline installation, explicit
-all-member decoder negotiation and ordered topology transitions. Limit
+Initialization requires a coordinated baseline and a complete decoder
+proof. Ownership changes use ordered topology transitions. Limit
 raw-first row projection to literal changes. Conditional writes, policy
 checks and transforms require the durable native outcome, including
 rejections and resolved post-images, before publishing split deltas.
 A deterministic refusal cannot be treated as successful replay or
-retried indefinitely. Keep the capability off until the in-flight
-outcome survives a crash between the two stores.
+retried indefinitely. Before release, verify recovery of in-flight
+outcomes after a crash between the two stores.
 
 Recover the pending record from the metadata owner under a bounded read
 transaction. Check the logical cover even if a signer has moved. Rebind
@@ -1658,10 +1662,12 @@ the apply lock. Activated tables require the cluster decoder floor.
 Under the serialized install recheck compare each surviving active table
 ID with the incoming timeline. Missing activation or a different epoch
 invalidates the whole snapshot. Dropping an ID and creating a distinct
-ID is separate from changing a surviving table's lineage. A cold replica
-can check a supplied activation but still needs authenticated snapshot
-provenance to detect an omitted one. The decoder floor alone cannot prove
-which tables were activated.
+ID is separate from changing a surviving table's lineage. On a cold
+replica, classify the authored schema before projection. An unmarked
+local document table is invalid under the native format. An unmarked
+standalone image cannot seed a distributed replica. A pending CREATE
+must retain its reservation and initialization work across restore.
+Authenticated snapshot provenance remains necessary.
 
 Fence admission while installing matching owner receipts at the first
 baseline. Reject pre-baseline publications. Keep an interrupted

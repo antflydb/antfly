@@ -46,17 +46,15 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Runs 2127m30 and 2127m31](published-search-reads-evidence.md#main-runs-2127m30-and-2127m31)
-passed sorted first-page reads on both engines and six standalone retention
-checks. The expanded replay test exposed a remote projection failure. Both
-engines reached merge publication but failed discovery or text retrieval.
+[Main run 2127m32](published-search-reads-evidence.md#main-run-2127m32)
+passed the four cold-quorum merge cases, both rollback cases and both
+sorted page cases. These are checkpoints on main. Release acceptance
+requires the following checks on both branches.
 
-Keep these checks open on the next candidate.
-
-- [ ] Reject unmarked physical document tables on every CREATE, schema and restore path. Only one current decoder proof is needed for each admission.
-- [ ] Reopen a retained sort after update, delete and coordinator replacement with the same fields and ordering. A missing lease must fail explicitly.
-- [ ] Publish both parent cuts and the verified donor replay keys atomically. Recover the same receipt through a cold restart, retire the donor and verify every key in primary and text search in both directions. A failed reservation must leave zero charges.
-- [ ] Exercise split, membership, clock, replicated WAL and deterministic replay tests, including a restart between CREATE and initial timeline installation.
+- [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote or an incomplete split receipt.
+- [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.
+- [ ] Admit a donor image only if it fits the receiver’s replay capacity. Publish both parent cuts and every donor key together. Recover the same receipt after owner loss and before publication, then verify the old donor retires. Require zero stranded charges, mixed reads or timeouts.
+- [ ] Verify clock ownership, replay, split, membership and WAL recovery. Include a restart after CREATE and before a table has installed its timeline.
 
 The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
 are reference results. Requalify the native build with the standard test
