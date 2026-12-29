@@ -43,6 +43,7 @@ ACTIVITY = Path(__file__).resolve().parents[2] / "scripts/cache_gc_activity.sh"
 PROFILE_VERSION = "v9"
 INDEX = f"antfly-outputs-{PROFILE_VERSION}.json"
 OBSERVED = f"antfly-observed-{PROFILE_VERSION}-"
+DIRECT = f"antfly-direct-{PROFILE_VERSION}-"
 RETIRED = f"antfly-retired-{PROFILE_VERSION}-"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
 JOURNAL = "ANTFLY_ZIG_BUILD_JOURNAL"
@@ -122,20 +123,29 @@ def manifest_inputs(path: Path) -> list[str]:
     return sorted(d.decode() for d in refs)
 
 
-def idle(root: Path) -> bool:
+def idle(root: Path, maker: int | None = None) -> bool:
     # Also check direct zig invocations, which don't acquire our wrapper lock.
     probe = subprocess.run(
         [
             "bash",
             "-c",
-            'source "$1" || exit 2; build_active_in "$2"',
+            'source "$1" || exit 2; build_active_in "$2" "$3"',
             "gc",
             ACTIVITY,
             root,
+            str(maker or ""),
         ],
         capture_output=True,
     )
     return probe.returncode == 1 and not probe.stderr
+
+
+def cache_idle(cache: Path, maker: int | None = None) -> bool:
+    def available(path: Path) -> bool:
+        return idle(path) if maker is None else idle(path, maker)
+
+    cwd = Path.cwd()
+    return available(cache.parent) and (cache.parent == cwd or available(cwd))
 
 
 def validate(*digests: str) -> None:
@@ -149,6 +159,11 @@ def read_records(cache: Path, journal: Path) -> Targets:
     if journal.is_symlink():
         raise ValueError("redirected journal")
     for record in journal.iterdir():
+        if journal.name.startswith(DIRECT) and (
+            record.name == "receipt"
+            or (record.suffix == ".tmp" and record.stem.isdecimal())
+        ):
+            continue  # metadata or a write interrupted before publication
         if not record.name.isdecimal() or record.is_symlink() or not record.is_file():
             raise ValueError("unexpected compiler record")
         target, output, *inputs, sentinel, end = record.read_bytes().split(b"\0")
@@ -404,7 +419,42 @@ def interrupted_removal(cache: Path) -> Path | None:
     return None
 
 
-def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
+def index_identity(index: Path) -> str:
+    # Index updates replace the file atomically. Compare the snapshot the
+    # build started from, without relying on wall-clock ordering.
+    try:
+        st = index.stat()
+    except FileNotFoundError:
+        return "absent"
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}"
+
+
+def start_direct_journal(cache: Path, maker: int) -> Path:
+    journal = cache / f"{DIRECT}{maker}"
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staged = Path(tmp) / "records"
+        staged.mkdir(mode=0o700)
+        (staged / "receipt").write_text(
+            f"{uuid.uuid4().hex} {index_identity(cache / INDEX)}"
+        )
+        staged.rename(journal)
+    return journal
+
+
+def direct_journals(cache: Path) -> Iterator[Path]:
+    for path in cache.iterdir():
+        if path.name.startswith(DIRECT) and path.name[len(DIRECT) :].isdecimal():
+            yield path
+
+
+def collect(
+    zig: str,
+    cache: Path,
+    current: Targets,
+    *,
+    preview: bool = False,
+    maker: int | None = None,
+) -> bool | None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
         return
@@ -420,6 +470,54 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     backlog = observations(cache)
     receipts = set()
     observed = {digest for versions in current.values() for digest in versions}
+    # A wrapper can follow a plain build. Consume those records as history
+    # before applying the wrapper's newer observations. Never read or unlink
+    # another Maker's in-progress records.
+    direct = list(direct_journals(cache))
+    direct_busy = bool(direct) and maker is None and not cache_idle(cache)
+    for journal in direct:
+        if journal.is_symlink() or not journal.is_dir():
+            raise ValueError("invalid direct journal")
+        receipt = journal / "receipt"
+        if receipt.is_symlink():
+            raise ValueError("redirected direct receipt")
+        if not receipt.exists():
+            if any(journal.iterdir()):
+                raise ValueError("missing direct receipt")
+            continue
+        journal_id, _, snapshot = receipt.read_text().partition(" ")
+        if not DIGEST.fullmatch(journal_id) and all(
+            p == receipt for p in journal.iterdir()
+        ):
+            # An interrupted older recorder could leave a partial receipt.
+            continue
+        validate(journal_id)
+        # Receipts are immutable and published under the directory lock.
+        # Preserve a previous commit even if its record unlink failed and
+        # this pass cannot inspect the possibly live compiler records.
+        if journal_id in applied:
+            receipts.add(journal_id)
+            continue
+        if direct_busy:
+            continue
+        receipts.add(journal_id)
+        records = read_records(cache, journal)
+        # A wrapper may have advanced the index during this build. Treat
+        # unordered observations and legacy receipts as history only.
+        authoritative = (
+            maker is not None and not backlog and snapshot == index_identity(index)
+        )
+        for target, versions in records.items():
+            observed.update(versions)
+            # Preserve every observed consumer, including non-flat outputs
+            # that cannot themselves qualify as a successful replacement.
+            history = targets.setdefault(target, {})
+            for digest, inputs in versions.items():
+                merge_inputs(history, digest, inputs)
+                if authoritative:
+                    merge_inputs(current.setdefault(target, {}), digest, inputs)
+    if direct_busy:
+        direct = []
     for journal in backlog:
         if journal.is_symlink() or not journal.is_file():
             raise ValueError("invalid compiler journal")
@@ -523,8 +621,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     order.extend(victims)
     candidates = set(order)
     interrupted = interrupted_removal(cache)
-    busy = (bool(candidates) or interrupted is not None) and (
-        not idle(cache.parent) or (cache.parent != Path.cwd() and not idle(Path.cwd()))
+    busy = direct_busy or (
+        (candidates or interrupted is not None) and not cache_idle(cache, maker)
     )
     if busy:
         # We hold the exclusive launcher lock. Commit stable observations
@@ -555,6 +653,12 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         write_index(index, state)
         for journal in backlog:
             journal.unlink()
+        for journal in direct:
+            for record in journal.iterdir():
+                if record.name != "receipt":
+                    record.unlink()
+            (journal / "receipt").unlink(missing_ok=True)
+            journal.rmdir()
 
     if interrupted is not None and not busy:
         try:
@@ -603,6 +707,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         retries.discard(digest)
     report(planned, "busy, retired" if busy else "retired")
     commit_observations()
+    return True
 
 
 @contextmanager
@@ -746,3 +851,91 @@ def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
             return result
     finally:
         os.close(fd)
+
+
+def direct_build(
+    cache: Path, zig: str, maker: int, global_dir: str | None = None
+) -> None:
+    """Run once before compilation, with no selected targets racing the sweep."""
+    import fcntl
+
+    mode = os.environ.get("ANTFLY_ZIG_CACHE_GC", "1")
+    if mode not in ("1", "dry-run"):
+        return
+    cwd = Path.cwd()
+    if (
+        private_cache(
+            cwd, str(cache), global_dir or os.environ.get("ZIG_GLOBAL_CACHE_DIR")
+        )
+        != cache
+    ):
+        return
+    # The shell stays alive to prevent optional helper failures from
+    # failing the compile step. Only exempt its actual parent Maker.
+    if (
+        maker != os.getppid()
+        and int(
+            subprocess.check_output(
+                ["ps", "-p", str(os.getppid()), "-o", "ppid="], text=True
+            )
+        )
+        != maker
+    ):
+        return
+    # Watch and server invocations can execute the same graph repeatedly.
+    command = subprocess.check_output(
+        ["ps", "-ww", "-p", str(maker), "-o", "command="], text=True
+    )
+    if "/maker build " not in command or any(
+        arg.startswith(("--watch", "--listen", "--webui", "--fuzz"))
+        for arg in command.split()
+    ):
+        return
+    fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Wait out an active sweep, but do not serialize parallel builds.
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            return
+        if not os.path.samestat(os.fstat(fd), cache.stat()):
+            return
+        if not cache_idle(cache, maker):
+            return
+        preview = mode == "dry-run"
+        if any(direct_journals(cache)):
+            # macOS strips DYLD_* when invoking /bin/sh. Re-enter the same
+            # relocated Nix toolchain via its sibling launcher for cache-cat.
+            executable = Path(zig)
+            if (
+                sys.platform == "darwin"
+                and len(executable.parents) >= 4
+                and executable.parents[2].name == "store"
+            ):
+                launcher = executable.parents[3] / "bin/zig"
+                if launcher.is_file():
+                    zig = str(launcher)
+            if not collect(zig, cache, {}, preview=preview, maker=maker):
+                return
+        if not preview:
+            start_direct_journal(cache, maker)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        direct_build(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4])
+    except BlockingIOError:
+        pass
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"Skipping Zig cache cleanup: {exc}", file=sys.stderr)
