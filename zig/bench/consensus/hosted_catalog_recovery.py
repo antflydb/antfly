@@ -9942,21 +9942,8 @@ def assert_initial_placement(
                 # The public listener is still running, but this store has
                 # relinquished its local shard. Retry the exact original
                 # command and check that a changed body conflicts there too.
+                assert_original_receipt(stores[retired]["api_url"])
                 retired_url = stores[retired]["api_url"] + batch_path
-                status, body = json_request(
-                    retired_url, "POST", batch, headers=write_headers
-                )
-                assert status == 201 and json.loads(body)["status"] == "committed", (
-                    status,
-                    body,
-                )
-                status, body = json_request(
-                    retired_url,
-                    "POST",
-                    {"deletes": ["first"], "sync_level": "write"},
-                    headers=write_headers,
-                )
-                assert status == 409 and b"already used" in body, (status, body)
                 status, body = json_request(
                     retired_url,
                     "POST",
@@ -9971,6 +9958,27 @@ def assert_initial_placement(
                 )
                 print(
                     "The retiring listener forwarded public writes to the successor",
+                    flush=True,
+                )
+                # The original insert is durable. Once every successor is
+                # offline, the same listener can prove non-delivery of a
+                # retry, but cannot disprove the original commit.
+                for voter in successor:
+                    processes[voter].kill()
+                    processes[voter].wait(timeout=15)
+                status, body = json_request(
+                    retired_url, "POST", batch, headers=write_headers
+                )
+                assert status == 409, (status, body)
+                problem = json.loads(body)
+                assert (
+                    problem["code"] == "transaction_outcome_unknown"
+                    and problem["retryable"] is True
+                    and "same Idempotency-Key" in problem["message"]
+                    and problem.get("status") != "aborted"
+                ), problem
+                print(
+                    "The retired listener preserved the unknown receipt across total successor loss",
                     flush=True,
                 )
             finalize_drain(retired)

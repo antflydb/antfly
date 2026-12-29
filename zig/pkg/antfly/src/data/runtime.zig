@@ -34654,7 +34654,8 @@ pub const DataServer = struct {
         var peers = remote.acquireControlReadGeneration(budget) catch |err|
             return if (fresh_rows) classify(err, .{}) else err;
         defer peers.release();
-        for (0..2) |attempt| {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
             if (peers.hasQuePaxaReadRoster(group)) {
                 const candidates = try peers.readingNodes(alloc, group);
                 defer alloc.free(candidates);
@@ -34684,10 +34685,18 @@ pub const DataServer = struct {
                     if (forwarded) return true;
                 }
             }
-            if (attempt != 0 or clock.nowNs() >= deadline) break;
-            // A placement change can retire every cached target while this
-            // request is in flight. Refresh endpoint hints once, retaining
-            // the exact route fence and request identity.
+            // Only an empty roster, non-delivery or explicit pre-proposal
+            // refusals reach this point. A lost reply exits above. A newly
+            // activated roster can still be mounting when the old listeners
+            // retire. Keep the same request, identity, fence and deadline.
+            const admission = if (route.write_route_fence) |fence| fence.admission_cancellation else antfly.db.types.CancellationToken.none;
+            if (!try @import("quepaxa_placement_retry.zig").refreshAfterMiss(
+                attempt,
+                identity != null,
+                budget,
+                admission,
+                metadata_snapshot_cache_ttl_ms * std.time.ns_per_ms,
+            )) break;
             const refreshed = remote.refreshControlReadGenerationAfterMiss(peers, budget) catch |err|
                 return if (fresh_rows) classify(err, .{}) else err;
             peers.release();

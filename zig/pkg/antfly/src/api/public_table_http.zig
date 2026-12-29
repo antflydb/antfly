@@ -1954,6 +1954,17 @@ test "seed collector splices leader outcomes into a batch response" {
     try std.testing.expectEqualStrings("{}", unchanged);
 }
 
+fn batchFailureForRequest(request: operation.RequestContext, failure: TableApi.ExecuteBatchError) TableApi.ExecuteBatchError {
+    if (request.batch_identity == null) return failure;
+    // The dispatch evidence is local to this attempt. A previous gateway
+    // may already have committed the same key and lost its reply. Direct
+    // the caller to recover that receipt using the unchanged request.
+    return switch (failure) {
+        error.WriteDefinitelyAbortedUnavailable, error.WriteOutcomeUnknown => error.OutcomeUnknown,
+        else => failure,
+    };
+}
+
 fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batch_req: batch_api.OwnedBatchRequest, api: TableApi) !OwnedResponse {
     // The proposing leader reports per-item seed outcomes through this
     // process-local sink; writes without a seed packet report none.
@@ -1961,7 +1972,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     defer seed_collector.deinit();
     var execute_req = batch_req.req;
     execute_req.seed_report = seed_collector.sink();
-    api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
+    api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (batchFailureForRequest(api.request, err)) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
@@ -4331,6 +4342,24 @@ test "public table batch handler maps write unavailable errors" {
         try std.testing.expectEqualStrings(tc.body, resp.body);
         try std.testing.expectEqual(tc.json, resp.json);
         try std.testing.expectEqual(tc.retry_after_seconds, resp.retry_after_seconds);
+    }
+
+    // Rejecting today's attempt says nothing about an earlier submission
+    // of the same key, including a reply lost before a voter replacement.
+    for ([_]TableApi.ExecuteBatchError{ error.WriteDefinitelyAbortedUnavailable, error.WriteOutcomeUnknown, error.OutcomeUnknown }) |failure| {
+        var backend = Backend{ .err = failure };
+        var api = backend.iface();
+        api.request.batch_identity = .{ .group = 7, .id = 11 };
+        var resp = try handleTableBatch(std.testing.allocator, "docs",
+            \\{"inserts":{"doc-a":{"title":"alpha"}},"sync_level":"write"}
+        , api);
+        defer resp.deinit(std.testing.allocator);
+        try std.testing.expectEqual(409, resp.status);
+        try std.testing.expect(resp.json);
+        try std.testing.expectEqual(null, resp.retry_after_seconds);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"code\":\"transaction_outcome_unknown\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "same Idempotency-Key") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "aborted") == null);
     }
 }
 
