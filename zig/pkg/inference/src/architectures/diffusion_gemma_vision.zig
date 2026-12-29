@@ -356,6 +356,7 @@ fn mpsPlaneChunks(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k:
 }
 
 test "Metal source attention keeps one call for every 280-token image and splits larger budgets' heads" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     // 280 tokens: 2,520 patches, sixteen heads in one call at any cohort size.
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 2520));
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), scorePlaneChunk(16, 630));
@@ -365,3 +366,5 @@ test "Metal source attention keeps one call for every 280-token image and splits
     try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 10080));
     try std.testing.expectEqual(@as(usize, 1), scorePlaneChunk(16, 20000));
 }
+
+const built_architectures = @import("built.zig");

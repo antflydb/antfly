@@ -1641,6 +1641,8 @@ pub fn preservesMappedF32(arch: ArchConfig, mf: manifest_mod.ModelManifest) bool
 }
 
 test "PJRT admission mapped F32 preservation excludes rewriting architectures" {
+    try built_architectures.skipUnlessPayload(.bert);
+    try built_architectures.skipUnlessPayload(.modern_bert);
     var mf = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
     try std.testing.expect(!preservesMappedF32(.{ .modern_bert = .{} }, mf));
     mf.jina_adapter_selection_captured = true;
@@ -2290,6 +2292,7 @@ test "Jina legacy adapter discovery owns incomplete pair cleanup" {
 }
 
 fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
+    try built_architectures.skipUnlessPayload(.gpt);
     var dimensions = [_]u64{ 32, 32 };
     var tensors = [_]gguf_mod.format.TensorInfo{
         .{ .name = "token_embd.weight", .dimensions = &dimensions, .tensor_type = .{ .known = .F32 }, .offset = 0, .data_offset = 0 },
@@ -2330,10 +2333,12 @@ fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
 }
 
 test "GGUF inspection report owns names across container growth and duplicate normalized keys" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try inspectionReportNameOwnershipScenario(std.testing.allocator);
 }
 
 test "GGUF inspection report unwinds every owned name and container allocation failure" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionReportNameOwnershipScenario, .{});
 }
 
@@ -2378,3 +2383,5 @@ pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []con
     if (std.meta.activeTag(arch) != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
     return ple.estimateParsedBytes(&file);
 }
+
+const built_architectures = @import("../architectures/built.zig");

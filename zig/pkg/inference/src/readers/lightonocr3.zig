@@ -105,6 +105,7 @@ pub fn pageWeight(cfg: @import("../models/gpt.zig").Config, name: []const u8) ?P
 }
 
 test "image-page working set follows active decoder and projector blocks" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = try @import("../models/gpt.zig").parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
     try std.testing.expectEqual(PageWeight.shared_matrix, pageWeight(cfg, "model.language_model.embed_tokens.weight").?);
     var untied = cfg;
@@ -135,6 +136,7 @@ pub fn resolvePrompt(prompt: ?[]const u8) ![]const u8 {
 }
 
 test "LightOnOCR3 uses image-only transcription and the trained grounding prompt" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings("", try resolvePrompt(null));
     try std.testing.expectEqualStrings("", try resolvePrompt(" \n\t"));
     try std.testing.expectEqualStrings("grounding", try resolvePrompt("grounding"));
@@ -142,9 +144,12 @@ test "LightOnOCR3 uses image-only transcription and the trained grounding prompt
 }
 
 test "LightOnOCR3 installs its reader profile only for the canonical integrated checkpoint" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(isHubSource("lightonai", "LightOnOCR-3-0.8B", "auto"));
     try std.testing.expect(isHubSource("lightonai", "LightOnOCR-3-0.8B", "safetensors"));
     try std.testing.expect(!isHubSource("other", "LightOnOCR-3-0.8B", "safetensors"));
     try std.testing.expect(isHubSource("lightonai", "LightOnOCR-3-4B", "safetensors"));
     try std.testing.expect(!isHubSource("lightonai", "LightOnOCR-3-0.8B", "gguf"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -1417,6 +1417,7 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
 }
 
 test "CUDA resident weight cache teardown respects borrowed storage without a driver" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var compute = metadataOnlyTestCompute();
     compute.allocator = a;
@@ -1461,6 +1462,7 @@ test "CUDA resident weight cache teardown respects borrowed storage without a dr
 }
 
 test "CUDA immutable resident eligibility follows metadata identity rather than allocation ownership" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var compute = metadataOnlyTestCompute();
     compute.resident_weights = .empty;
@@ -1502,6 +1504,7 @@ test "CUDA immutable resident eligibility follows metadata identity rather than 
 }
 
 test "LightOnOCR3 CUDA batched attention preserves page bindings and validates before KV mutation" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -1622,6 +1625,7 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings and validates b
 }
 
 test "LightOnOCR3 CUDA fused recurrent input projections preserve four BF16 GEMMs and immutable source identity" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const domain = try TestCacheFunding.Domain.create();
@@ -1742,6 +1746,7 @@ test "LightOnOCR3 CUDA fused recurrent input projections preserve four BF16 GEMM
 }
 
 test "LightOnOCR3 CUDA norm weight cache preserves bits readonly sources detached borrowers and admission fallback" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const domain = try @import("../../../../../runtime/tier/admission_domain.zig").Domain.create();
@@ -1851,6 +1856,7 @@ test "LightOnOCR3 CUDA norm weight cache preserves bits readonly sources detache
 }
 
 test "LightOnOCR3 CUDA fused vision MLP preserves the original BF16 boundaries and F32 residual math" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_][2]usize{ .{ 768, 3072 }, .{ 1024, 4096 } }) |geometry| {
@@ -1933,10 +1939,12 @@ test "LightOnOCR3 CUDA fused vision MLP preserves the original BF16 boundaries a
 }
 
 test "LightOnOCR3 CUDA recurrent state recycling keeps independent cache admission and immutable resident weights" {
+    try built_architectures.skipUnless(.gpt);
     try checkLightOnStateRecycling(false);
 }
 
 test "LightOnOCR3 CUDA deferred state reuse preserves exact owners and independent admission" {
+    try built_architectures.skipUnless(.gpt);
     if (!cudaDeferredFreeEnabled() or cudaDeferredFreeConfiguredBytes() == 0) return error.SkipZigTest;
     try checkLightOnStateRecycling(true);
 }
@@ -2176,6 +2184,7 @@ fn checkLightOnStateRecycling(deferred_only: bool) !void {
 }
 
 test "LightOnOCR3 CUDA token burst keeps dependent IDs on device and preserves suppressed ties embeddings and ownership" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const vocab = 257;
@@ -2298,6 +2307,7 @@ test "LightOnOCR3 CUDA token burst keeps dependent IDs on device and preserves s
 }
 
 test "CUDA bounded decoder drains a failed receipt transfer before returning" {
+    try built_architectures.skipUnless(.gpt);
     const Fake = struct {
         var copies: usize = 0;
         var waits: usize = 0;
@@ -2402,6 +2412,7 @@ test "CUDA bounded decoder drains a failed receipt transfer before returning" {
 }
 
 test "LightOnOCR3 CUDA compact vision norm QKV preserves rounded normalization F32 projection and readonly inputs" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_]usize{ 768, 1024 }) |dim| {
@@ -2498,6 +2509,7 @@ test "LightOnOCR3 CUDA compact vision norm QKV preserves rounded normalization F
 }
 
 test "LightOnOCR3 CUDA attention projection residual preserves original F32 outputs readonly inputs and prelaunch bounds" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_][2]usize{ .{ 2048, 1024 }, .{ 4096, 2560 } }) |dims| {
@@ -2569,6 +2581,7 @@ test "LightOnOCR3 CUDA attention projection residual preserves original F32 outp
 }
 
 test "LightOnOCR3 CUDA fused attention inputs preserve original F32 partial Mrope gates and readonly inputs" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -2703,6 +2716,7 @@ test "LightOnOCR3 CUDA fused attention inputs preserve original F32 partial Mrop
 }
 
 test "CUDA typed recurrent SDK failure retains original allocating root and PAGE quota until checked retry" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const Memory = @import("../../../../../runtime/tier/memory.zig");
     const Sink = @import("../../../../../execution/retirement_sink.zig");
@@ -2764,6 +2778,7 @@ test "CUDA typed recurrent SDK failure retains original allocating root and PAGE
 }
 
 test "CUDA NativeState teardown publishes KV retirement and preserves host owners until failed recurrent SDK root retries" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const StateRuntime = @import("../../../../../execution/decode_state_runtime.zig");
     const Manager = @import("../../../../../runtime/kv/manager.zig").KvManager;
@@ -2828,6 +2843,7 @@ test "CUDA NativeState teardown publishes KV retirement and preserves host owner
 }
 
 test "CUDA derived BF16 input and gate-up caches cold fund exact sources before numerical ownership and keep warm pointers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Cache = @import("../../../prepared_cache.zig");
@@ -3009,3 +3025,5 @@ test "CUDA derived BF16 input and gate-up caches cold fund exact sources before 
     try std.testing.expectEqual(@as(usize, 0), owner.controller.snapshot().backend_weight_bytes);
     try std.testing.expect(!probe.under_gate);
 }
+
+const built_architectures = @import("../../../../../architectures/built.zig");

@@ -300,6 +300,7 @@ fn layerParam(bld: *Builder, layer: u32, suffix: []const u8, dims: anytype) !Nod
 }
 
 test "buildForwardGraph constructs BERT graph with correct parameter count" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -344,6 +345,7 @@ test "buildForwardGraph constructs BERT graph with correct parameter count" {
 }
 
 test "shared BERT encoder block gradients match finite differences for every activation" {
+    try built_architectures.skipUnless(.bert);
     const interpreter = @import("../graph/interpreter.zig");
     const a = std.testing.allocator;
     const Activation = @import("../models/bert.zig").HiddenActivation;
@@ -419,6 +421,7 @@ test "shared BERT encoder block gradients match finite differences for every act
 }
 
 test "shared full BERT encoder gradients cross embeddings and masked attention" {
+    try built_architectures.skipUnless(.bert);
     const interpreter = @import("../graph/interpreter.zig");
     const Tensor = @import("../backends/tensor.zig").Tensor;
     const a = std.testing.allocator;
@@ -509,3 +512,5 @@ test "shared full BERT encoder gradients cross embeddings and masked attention" 
         }
     }
 }
+
+const built_architectures = @import("built.zig");

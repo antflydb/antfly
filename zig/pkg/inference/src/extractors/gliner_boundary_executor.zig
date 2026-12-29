@@ -96,6 +96,7 @@ const RowCheck = struct {
 };
 
 test "gliner microbatch complete device planning rejects oversized heads before dispatch" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"entities":["person"]},"inputs":[{"content":"Ada"},{"content":"Bob"}]}
@@ -116,6 +117,7 @@ test "gliner microbatch complete device planning rejects oversized heads before 
 }
 
 test "gliner microbatch reuses prepared short rows through cohort planning and serial fallback" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"entities":["person"]},"inputs":[{"content":"Ada met Bob"},{"content":"Bob"}]}
@@ -697,6 +699,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
 }
 
 test "extraction observability executor preserves scalar diagnostics without exposing outputs" {
+    try built_architectures.skipUnless(.gliner);
     const Capture = struct {
         sample: ?observation.Sample = null,
         fn receive(raw: ?*anyopaque, event: observation.Event) void {
@@ -718,6 +721,7 @@ test "extraction observability executor preserves scalar diagnostics without exp
 }
 
 test "gliner boundary executor preflight rejects unsupported later items and cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"boundary","schema":{"entities":["person"]},"inputs":[{"content":"John"},{"content":"Mary","options":{"decoder":{"beam_width":1024}}}]}
@@ -736,6 +740,7 @@ test "gliner boundary executor preflight rejects unsupported later items and can
 }
 
 test "gliner boundary executor device scratch admits simultaneous owners and rejects invalid ceilings" {
+    try built_architectures.skipUnless(.gliner);
     const options = Options{};
     const expected = options.device.max_encoder_device_bytes + options.device.head.max_device_bytes;
     try std.testing.expectEqual(expected, try deviceScratchUpperBound(options));
@@ -748,16 +753,19 @@ test "gliner boundary executor device scratch admits simultaneous owners and rej
 }
 
 test "gliner boundary executor pinned small production session and wire parity" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try testPinnedSmallExecutor(directory, false, false);
 }
 
 test "gliner boundary executor pinned small converted FP32 session and wire parity" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_FP32_BUNDLE_DIR") orelse return error.SkipZigTest;
     try testPinnedSmallExecutor(directory, true, false);
 }
 
 test "gliner boundary executor pinned small Metal converted FP32 session and wire parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_FP32_BUNDLE_DIR") orelse return error.SkipZigTest;
     try testPinnedSmallExecutor(directory, true, true);
@@ -865,6 +873,7 @@ fn testPinnedSmallExecutor(directory: []const u8, converted: bool, metal: bool) 
 }
 
 test "gliner boundary executor output count includes attribute labels at every value occurrence" {
+    try built_architectures.skipUnless(.gliner);
     const label = pipeline.Label{ .label = "selected", .confidence = 0.9 };
     const attributed = pipeline.Value{ .text = "item", .confidence = 0.9, .source = null, .token_span = null, .attributes = &.{.{ .name = "tags", .multi_label = true, .labels = &.{ label, label } }} };
     var entities = [_]pipeline.Value{attributed};
@@ -883,11 +892,13 @@ test "gliner boundary executor output count includes attribute labels at every v
 }
 
 test "gliner boundary executor pinned small window batch shares admission and recovers atomically" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try testWindowBatch(directory, false);
 }
 
 test "gliner boundary executor pinned small Metal window batch shares admission and recovers atomically" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try testWindowBatch(directory, true);
@@ -983,6 +994,7 @@ fn testWindowBatch(directory: []const u8, metal: bool) !void {
 }
 
 test "boundary qualification serving wrapper rejects before tokenizer model and scratch work" {
+    try built_architectures.skipUnless(.gliner);
     const native = @import("../ops/native_compute.zig");
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"entities":["person"]},"inputs":[{"content":"Ada"}]}
@@ -1258,10 +1270,12 @@ const QualificationGeometryTest = struct {
 };
 
 test "boundary qualification quiet geometry covers complete request and all owned Unicode windows" {
+    try built_architectures.skipUnless(.gliner);
     try QualificationGeometryTest.exercise(std.testing.allocator, .success);
 }
 
 test "boundary qualification serving uses full context beyond measured composition profiles" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const policy = @import("../models/gliner_boundary_qualification.zig");
     // Request the artifact's full word capacity, beyond both historical token
@@ -1313,6 +1327,7 @@ test "boundary qualification serving uses full context beyond measured compositi
 }
 
 test "boundary qualification exact prompt limit and model body limit remain distinct" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const text = try a.alloc(u8, 4096 * 2);
     defer a.free(text);
@@ -1352,6 +1367,7 @@ test "boundary qualification exact prompt limit and model body limit remain dist
 }
 
 test "boundary qualification real base tokenizer fits full encoded context" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const c_file = @import("../util/c_file.zig");
@@ -1409,24 +1425,29 @@ test "boundary qualification real base tokenizer fits full encoded context" {
 }
 
 test "boundary full context learned Metal base serving uses word and token capacity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try learnedFullContext(.metal, .both, false);
 }
 
 test "boundary full context learned CUDA base serving uses word and token capacity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     try learnedFullContext(.cuda, .both, false);
 }
 
 test "boundary full context learned native base word capacity" {
+    try built_architectures.skipUnless(.gliner);
     try learnedFullContext(.native, .words, false);
 }
 
 test "boundary full context learned native base token capacity" {
+    try built_architectures.skipUnless(.gliner);
     try learnedFullContext(.native, .tokens, false);
 }
 
 test "boundary full context learned native grouped words" {
+    try built_architectures.skipUnless(.gliner);
     try learnedFullContext(.native, .words, true);
 }
 
@@ -1614,14 +1635,17 @@ const PreparationReuseTest = struct {
 };
 
 test "boundary qualification padded work and repeated planning reuse bounded samples" {
+    try built_architectures.skipUnless(.gliner);
     try PreparationReuseTest.exercise(std.testing.allocator);
 }
 
 test "boundary qualification retained preparation releases every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, PreparationReuseTest.exercise, .{});
 }
 
 test "boundary preparation benchmark isolates request-local tokenizer reuse" {
+    try built_architectures.skipUnless(.gliner);
     const env = @import("antfly_platform").env;
     if (!env.getenvBool("ANTFLY_GLINER_PREPARATION_BENCH")) return error.SkipZigTest;
     const directory = env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
@@ -1680,14 +1704,17 @@ test "boundary preparation benchmark isolates request-local tokenizer reuse" {
 }
 
 test "boundary qualification later item and window rejection cancels quietly and retries cleanly" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]QualificationGeometryTest.Mode{ .late_item, .late_window, .cancelled, .sequence_limit }) |mode| try QualificationGeometryTest.exercise(std.testing.allocator, mode);
 }
 
 test "boundary qualification quiet geometry releases every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, QualificationGeometryTest.exercise, .{.success});
 }
 
 test "GPU boundary request groups distinct ragged inputs within physical limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"geometry-only","schema":{"entities":["person"]},"inputs":[{"content":"Ada"},{"content":"Ada visited 東京 with Grace"},{"content":"last","options":{"word_splitter":"char"}}]}
@@ -1756,6 +1783,7 @@ test "GPU boundary request groups distinct ragged inputs within physical limits"
 }
 
 test "GPU boundary classification windows fit backend-specific reference reservations" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"geometry-only","schema":{"classifications":[{"name":"intent","labels":["refund","support"]}]},"inputs":[{"content":"Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada Ada"}]}
@@ -1814,6 +1842,7 @@ test "GPU boundary classification windows fit backend-specific reference reserva
 }
 
 test "CUDA boundary managed Multi-Decide batches windows and recovers after cancellation" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_MULTI_DECIDE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1992,14 +2021,17 @@ fn exerciseNonmonotonicFitting(a: Allocator) !void {
 }
 
 test "boundary qualification fitting preserves valid nonmonotonic partitions" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseNonmonotonicFitting(std.testing.allocator);
 }
 
 test "boundary qualification token fitting releases every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseNonmonotonicFitting, .{});
 }
 
 test "boundary qualification indexed fitting matches exhaustive tokenized partitions" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const documents = @import("../pipelines/gliner_boundary_long_document.zig");
     const texts = [_][]const u8{ "İΣ a bc def 😀 https://x.test @owner a@b.test a bb ccc dddd ", "a bb ccc dddd eeeee ffffff ggggggg h i j k l!", "https://x.test a b c d e f https://y.test" };
@@ -2059,6 +2091,7 @@ test "boundary qualification indexed fitting matches exhaustive tokenized partit
 }
 
 test "boundary end-to-end CUDA benchmark measures complete warm requests" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     if (!env.getenvBool("ANTFLY_GLINER_E2E_BENCH")) return error.SkipZigTest;
@@ -2158,6 +2191,7 @@ fn exerciseFragmentFitting(a: Allocator) !void {
 }
 
 test "boundary qualification fragment fitting respects the default cap with pinned base tokenizer" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
@@ -2193,14 +2227,17 @@ test "boundary qualification fragment fitting respects the default cap with pinn
 }
 
 test "boundary qualification fragment fitting preserves valid partitions" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseFragmentFitting(std.testing.allocator);
 }
 
 test "boundary qualification fragment fitting releases every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseFragmentFitting, .{});
 }
 
 test "boundary qualification fragment fitting rejects invalid schema before source indexing" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"probe","schema":{"entities":["oversized_entity_label"]},"options":{"long_document":{"mode":"window","window_words":6,"overlap_words":0}},"inputs":[{"content":"a b c d https://xxxx e f g"}]}
@@ -2217,6 +2254,7 @@ test "boundary qualification fragment fitting rejects invalid schema before sour
 }
 
 test "boundary qualification native full-context groups fit head budgets before encoding" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const config_path = try std.fs.path.join(a, &.{ directory, "config.json" });
@@ -2282,6 +2320,7 @@ test "boundary qualification native full-context groups fit head budgets before 
 }
 
 test "GLiNER CUDA long document preflight shrinks groups to fit the encoder budget" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"probe","schema":{"entities":["x"]},"options":{"long_document":{"mode":"window","window_words":5,"overlap_words":0}},"inputs":[{"content":"Ada met Bob and Carl met Dan today"}]}
@@ -2330,6 +2369,7 @@ test "GLiNER CUDA long document preflight shrinks groups to fit the encoder budg
 }
 
 test "gliner microbatch preflight includes record callback downloads" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"structures":{"record":{"mode":"latent","fields":{"name":"str"}}}},"inputs":[{"content":"Ada"},{"content":"Bob"}]}
@@ -2362,6 +2402,7 @@ test "gliner microbatch preflight includes record callback downloads" {
 }
 
 test "gliner microbatch callback planning covers every frozen schema route" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const bytes = try fixtures.fixtureBytes(a, "pipeline_cases_base.json");
@@ -2400,3 +2441,5 @@ test "gliner microbatch callback planning covers every frozen schema route" {
     }
     try std.testing.expect(checked >= 7);
 }
+
+const built_architectures = @import("../architectures/built.zig");

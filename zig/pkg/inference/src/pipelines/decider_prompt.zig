@@ -504,6 +504,7 @@ pub fn pythonFloatRepr(a: std.mem.Allocator, f: f64) ![]u8 {
 const test_codes = [_][]const u8{ "A", "B", "C", "D", "E", "F" };
 
 test "Decider systemone parsing matches prompt.py options_for, as_text and JSON states" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -537,6 +538,7 @@ test "Decider systemone parsing matches prompt.py options_for, as_text and JSON 
 }
 
 test "Decider Python float repr" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     for ([_]struct { f64, []const u8 }{
         .{ 1.0, "1.0" },          .{ 0.1, "0.1" },                 .{ 1e-4, "0.0001" },           .{ 1e-5, "1e-05" },
@@ -550,6 +552,7 @@ test "Decider Python float repr" {
 }
 
 test "Decider public decision contract maps choice, predicate and score questions" {
+    try built_architectures.skipUnless(.gpt);
     const decisions = @import("antfly_decisions");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -581,6 +584,7 @@ test "Decider public decision contract maps choice, predicate and score question
 }
 
 test "Decider answers present through the public typed-decision response" {
+    try built_architectures.skipUnless(.gpt);
     const decisions = @import("antfly_decisions");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -614,6 +618,7 @@ test "Decider answers present through the public typed-decision response" {
 }
 
 test "Decider micro-batches follow the reference padded-token budget" {
+    try built_architectures.skipUnless(.gpt);
     const lengths = [_]usize{ 68, 87, 88, 106, 122, 128, 263, 287, 729, 743, 753, 2078, 2088, 5129, 20000 };
     var ends: [lengths.len]usize = undefined;
     var count: usize = 0;
@@ -628,6 +633,7 @@ test "Decider micro-batches follow the reference padded-token budget" {
 }
 
 test "Decider joint prompt neutralizes markers and numbers questions from zero" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
@@ -644,6 +650,7 @@ test "Decider joint prompt neutralizes markers and numbers questions from zero" 
 }
 
 test "joint readouts require the exact number of ordered markers" {
+    try built_architectures.skipUnless(.gpt);
     const tokens = [_]i32{ 1, decider.marker_id, 2, 3, decider.marker_id, 4 };
     var markers: [2]i64 = undefined;
     try readoutIndices(&tokens, &markers);
@@ -651,3 +658,5 @@ test "joint readouts require the exact number of ordered markers" {
     try std.testing.expectError(error.InvalidDeciderReadoutIndex, readoutIndices(tokens[0..4], &markers));
     try std.testing.expectError(error.InvalidDeciderReadoutIndex, readoutIndices(&tokens, markers[0..1]));
 }
+
+const built_architectures = @import("../architectures/built.zig");

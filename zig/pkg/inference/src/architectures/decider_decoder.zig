@@ -283,6 +283,7 @@ pub fn attendsPerKvHead(kind: @import("../graph/backend_contracts.zig").BackendK
 }
 
 test "only Metal attends a long Decider segment one KV head at a time" {
+    try built_architectures.skipUnless(.gpt);
     // Decider's full-attention layers: 16 query heads over 4 KV heads of 256.
     // With a 128-row tile the grouped call needs 16 KiB per token plus 4 MiB,
     // so past 130,816 tokens it outgrows the 2 GiB GEMM workspace; one KV
@@ -883,6 +884,7 @@ const Forward = struct {
 };
 
 test "Decider decoder plan packs right-padded rows without padding" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const ids = [_]i64{ 5, 6, 7, 0, 8, 9, 0, 0 };
     const mask = [_]i64{ 1, 1, 1, 0, 1, 1, 0, 0 };
@@ -905,6 +907,7 @@ test "Decider decoder plan packs right-padded rows without padding" {
 }
 
 test "Decider decoder plan rejects left padding and out-of-row readouts" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const ids = [_]i64{ 0, 6, 7, 8 };
     try std.testing.expectError(error.InvalidAttentionMask, Plan.init(allocator, &ids, &.{ 0, 1, 1, 1 }, 1, 4, &.{3}));
@@ -912,6 +915,7 @@ test "Decider decoder plan rejects left padding and out-of-row readouts" {
 }
 
 test "Decider dense attention workspace stays within the Metal cap for long rows" {
+    try built_architectures.skipUnless(.gpt);
     // 8 query heads, 2 KV heads, head_dim 256 (a 0.8B Qwen3.5 backbone).
     try std.testing.expect(gemmAttentionWorkspace(256, 160000, 160000, 8, 2, 256) <= gemm_attention_workspace_cap);
     try std.testing.expect(gemmAttentionWorkspace(256, 180000, 180000, 8, 2, 256) > gemm_attention_workspace_cap);
@@ -920,6 +924,7 @@ test "Decider dense attention workspace stays within the Metal cap for long rows
 }
 
 test "Decider CUDA joint marker queries keep original positions and only their own keys" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const ids = [_]i64{ 1, 2, 3, 4, 0, 5, 6, 7, 0, 0 };
     const mask = [_]i64{ 1, 1, 1, 1, 0, 1, 1, 1, 0, 0 };
@@ -934,3 +939,5 @@ test "Decider CUDA joint marker queries keep original positions and only their o
     try std.testing.expectError(error.InvalidDeciderReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 1, 0, 1 }));
     try std.testing.expectError(error.InvalidDeciderReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 2, 0, 3 }));
 }
+
+const built_architectures = @import("built.zig");

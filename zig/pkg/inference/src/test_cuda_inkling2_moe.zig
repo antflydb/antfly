@@ -26,6 +26,7 @@ fn readBf16(bytes: []const u8, i: usize) f32 {
 }
 
 test "CUDA Inkling 2 replays a captured expert backward pass" {
+    try built_architectures.skipUnless(.inkling2);
     const env = @import("antfly_platform").env;
     const input_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_INPUT") orelse return error.SkipZigTest;
     const output_path = env.getenv("ANTFLY_INKLING2_EXPERT_ADJOINT_OUTPUT") orelse return error.Inkling2FixtureRequired;
@@ -105,6 +106,7 @@ test "CUDA Inkling 2 replays a captured expert backward pass" {
 }
 
 test "CUDA Inkling 2 loads and executes both resident MoE formats" {
+    try built_architectures.skipUnless(.inkling2);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(std.testing.allocator, dir);
     defer source.deinit();
@@ -174,6 +176,7 @@ test "CUDA Inkling 2 loads and executes both resident MoE formats" {
 }
 
 test "CUDA Inkling 2 loads and executes same-expert groups with identical BF16 output" {
+    try built_architectures.skipUnless(.inkling2);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -244,3 +247,5 @@ test "CUDA Inkling 2 loads and executes same-expert groups with identical BF16 o
         }
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

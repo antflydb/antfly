@@ -218,6 +218,7 @@ fn usage() !void {
 }
 
 test "Inkling logits file header round-trips and counts rows per chunk" {
+    try built_architectures.skipUnless(.inkling2);
     const header: Header = .{ .context = 512, .vocab = 200058, .chunks = 40 };
     const bytes = header.encode();
     try std.testing.expectEqualStrings(magic, bytes[0..8]);
@@ -233,8 +234,11 @@ test "Inkling logits file header round-trips and counts rows per chunk" {
 }
 
 test "Inkling logits chunks are whole windows from the start like llama-perplexity" {
+    try built_architectures.skipUnless(.inkling2);
     try std.testing.expectEqual(@as(u32, 40), chunkCount(300_000, 512, 40));
     try std.testing.expectEqual(@as(u32, 3), chunkCount(2047, 512, 40));
     try std.testing.expectEqual(@as(u32, 4), chunkCount(2048, 512, 40));
     try std.testing.expectEqual(@as(u32, 0), chunkCount(511, 512, 40));
 }
+
+const built_architectures = @import("architectures/built.zig");

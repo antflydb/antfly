@@ -26,6 +26,7 @@ const parity = @import("boundary_parity_test.zig");
 const Precision = ops.gliner_boundary_device.WeightPrecision;
 
 test "gliner boundary device reduced weight ownership survives failed preparation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -88,6 +89,7 @@ fn quantType(precision: Precision) gguf.TensorType {
 }
 
 test "gliner boundary device Metal reduced linear and embedding preserve native bytes" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -165,3 +167,5 @@ test "gliner boundary device Metal reduced linear and embedding preserve native 
         try std.testing.expectEqual(checkpoint, math.stats.result_download_bytes);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

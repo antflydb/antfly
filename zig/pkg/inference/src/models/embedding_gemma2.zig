@@ -350,6 +350,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, bytes: []const u8) !Config {
 }
 
 test "official config resolves alternating layer geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const json =
         \\{"model_type":"embedding_gemma2",
         \\"vision_config":{"hidden_size":768,"num_hidden_layers":16,"num_attention_heads":12,"patch_size":16,"pooling_kernel_size":3,"position_embedding_size":10240,"rms_norm_eps":0.000001,"rope_parameters":{"rope_theta":100}},
@@ -385,6 +386,7 @@ test "official config resolves alternating layer geometry" {
 }
 
 test "config rejects incomplete layer schedules" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const json =
         \\{"model_type":"embedding_gemma2",
         \\"vision_config":{"hidden_size":768,"num_hidden_layers":16,"num_attention_heads":12,"patch_size":16,"pooling_kernel_size":3,"position_embedding_size":10240,"rms_norm_eps":0.000001,"rope_parameters":{"rope_theta":100}},
@@ -399,6 +401,7 @@ test "config rejects incomplete layer schedules" {
 }
 
 test "official task prefixes preserve separators and trailing spaces" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqualStrings("title: none | text: ", try taskPrefix("RETRIEVAL_DOCUMENT"));
     try std.testing.expectEqualStrings("task: fact checking | query: ", try taskPrefix("FACT_CHECKING"));
     try std.testing.expectEqualStrings("task: fact checking | query: ", try taskPrefix("FACT_VERIFICATION"));
@@ -406,3 +409,5 @@ test "official task prefixes preserve separators and trailing spaces" {
     try std.testing.expectEqualStrings("task: code retrieval | query: ", try taskPrefix("CODE_RETRIEVAL_QUERY"));
     try std.testing.expectError(error.UnsupportedEmbeddingTaskType, taskPrefix("GENERATION"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

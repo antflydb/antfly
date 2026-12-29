@@ -118,6 +118,7 @@ fn expectAgreement(label: []const u8, reference: []const f32, candidate: []const
 }
 
 test "Inkling 2 ops appends prompt rows at once as it steps them one at a time" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
     const h = try Harness.init(allocator, dir);
@@ -214,6 +215,7 @@ test "Inkling 2 ops appends prompt rows at once as it steps them one at a time" 
 }
 
 test "Inkling 2 ops prompt lookup verification after a wide append agrees with one-row steps" {
+    try built_architectures.skipUnless(.inkling2);
     // The ops session's prompt lookup: a sequence of 8-row steps whose
     // prompt goes in as one planned wide append, a several-row
     // verification step of which only a prefix is kept, then one-row
@@ -272,6 +274,7 @@ test "Inkling 2 ops prompt lookup verification after a wide append agrees with o
 }
 
 test "Inkling 2 ops wide appends past the local window agree with narrower ones" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
     const h = try Harness.init(allocator, dir);
@@ -372,6 +375,7 @@ fn residentImageRows(h: *Harness, allocator: std.mem.Allocator, pixels: []const 
 }
 
 test "Inkling 2 ops vision tower gives the resident encoder's image rows" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
     const h = try Harness.init(allocator, dir);
@@ -478,6 +482,7 @@ fn readF32File(allocator: std.mem.Allocator, dir: []const u8, size: []const u8, 
 }
 
 test "Inkling 2 ops vision tower layers follow the F32 reference" {
+    try built_architectures.skipUnless(.inkling2);
     // `ANTFLY_INKLING2_VISION_REFERENCE`: the output directory of
     // scripts/inkling2/vision_reference.py (vLLM's tower restated in F32);
     // every `fixture:<x>x<y>` directory in it is checked layer by layer.
@@ -556,6 +561,7 @@ test "Inkling 2 ops vision tower layers follow the F32 reference" {
 }
 
 test "Inkling 2 ops image prompt in one wide append agrees with one-row appends" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
     const h = try Harness.init(allocator, dir);
@@ -603,3 +609,5 @@ test "Inkling 2 ops image prompt in one wide append agrees with one-row appends"
     }
     for (variants[0].items, variants[1].items) |serial, wide| try expectAgreement("image prompt, 30-row append against one-row appends", serial, wide, vocab, 4);
 }
+
+const built_architectures = @import("architectures/built.zig");

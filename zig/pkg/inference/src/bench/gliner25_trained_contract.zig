@@ -455,6 +455,7 @@ fn testSidecarPins() [4]bundle.Digest {
 }
 
 test "trained execution exact input-only contract pins all ten schemas with owned parsing" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const inputs = try testInputs(a);
     defer a.free(inputs);
@@ -478,6 +479,7 @@ test "trained execution exact input-only contract pins all ten schemas with owne
 }
 
 test "trained execution rejects changed source receipt inputs malformed and truncated envelopes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const inputs = try testInputs(a);
     defer a.free(inputs);
@@ -519,6 +521,7 @@ test "trained execution rejects changed source receipt inputs malformed and trun
 }
 
 test "trained execution admission distinguishes borrowed CPU and owned Metal weight copies" {
+    try built_architectures.skipUnless(.gliner);
     const receipt = testReceipt(.{ .size_bytes = 295567748, .sha256 = @as([64]u8, @splat('0')) }, testSidecarPins());
     var envelope = testEnvelope(receipt, "receipt");
     const cpu = try admission(envelope);
@@ -544,6 +547,7 @@ test "trained execution admission distinguishes borrowed CPU and owned Metal wei
 }
 
 test "trained execution parser reclaims every allocation failure and admits a retry" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const inputs = try testInputs(a);
     defer a.free(inputs);
@@ -581,6 +585,7 @@ fn writeTestFile(io: std.Io, directory: std.Io.Dir, name: []const u8, bytes: []c
     try file.writeStreamingAll(io, bytes);
 }
 test "trained execution preloader and final verification reject same size substitutions and cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -644,3 +649,5 @@ test "trained execution preloader and final verification reject same size substi
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Test.run, .{ io, directory, envelope });
 }
+
+const built_architectures = @import("../architectures/built.zig");

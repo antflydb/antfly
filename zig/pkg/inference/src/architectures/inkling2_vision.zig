@@ -75,6 +75,7 @@ fn tensorElements(shape: []const i64) usize {
 }
 
 test "Inkling 2 vision weight bytes count every stored BF16 tensor once" {
+    try built_architectures.skipUnless(.inkling2);
     // About 607 MiB on the GB10 in the 2026-12-25 memory measurement.
     const bytes = weightBytes();
     try std.testing.expect(bytes > 500 << 20 and bytes < 700 << 20);
@@ -468,6 +469,7 @@ pub const AttentionFixture = struct {
 };
 
 test "Inkling image grid pads each dimension to complete merge blocks" {
+    try built_architectures.skipUnless(.inkling2);
     const rgb: [41 * 79 * 3]u8 = undefined;
     const geometry = try Geometry.fromRgb(&rgb, 41, 79);
     try std.testing.expectEqual(@as(u32, 4), geometry.grid_x);
@@ -479,6 +481,7 @@ test "Inkling image grid pads each dimension to complete merge blocks" {
 }
 
 test "Inkling vision workspaces keep live planes disjoint at each phase" {
+    try built_architectures.skipUnless(.inkling2);
     for ([_]Geometry{ .fromDimensions(1, 1), .fromDimensions(41, 79), .fromDimensions(max_image_side, max_image_side) }) |geometry| {
         const plan = WorkspacePlan.init(geometry);
         for ([_][]const Plane{
@@ -499,3 +502,5 @@ test "Inkling vision workspaces keep live planes disjoint at each phase" {
         try std.testing.expectEqual(plan.offsets.get(.q), plan.offsets.get(.wide));
     }
 }
+
+const built_architectures = @import("built.zig");

@@ -150,6 +150,7 @@ fn truncateAndNormalize(bld: *Builder, full: NodeId, rows: u32, full_dim: u32, d
 }
 
 test "EmbeddingGemma2 paired trainer context builds true contrastive gradients" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var graph = ml.graph.Graph.init(allocator);
     defer graph.deinit();
@@ -192,7 +193,10 @@ test "EmbeddingGemma2 paired trainer context builds true contrastive gradients" 
 }
 
 test "EmbeddingGemma2 targets support hard negatives and masked alternate positives" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const targets = try makeTargets(std.testing.allocator, 2, 4, &.{ 1, 3 }, &.{ 1, 1, 0, 1, 1, 0, 1, 1 });
     defer std.testing.allocator.free(targets);
     try std.testing.expectEqualSlices(f32, &.{ 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1 }, targets);
 }
+
+const built_architectures = @import("../architectures/built.zig");

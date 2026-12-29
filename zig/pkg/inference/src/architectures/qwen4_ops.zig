@@ -1168,6 +1168,7 @@ fn printTop5(values: []const f32) void {
 }
 
 test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
+    try built_architectures.skipUnless(.qwen4);
     // One Q5_0 block: scale 2.0, no high bits set, every nibble 5 (so the
     // decoded value q = 5, matching ggml's `(q - 16) * d`).
     var q5_block: [22]u8 = undefined;
@@ -1203,6 +1204,7 @@ test "dequantizePleRow decodes Q5_0 and IQ4_NL rows per ggml's block formulas" {
 }
 
 test "dequantizePleRow decodes E4M3 rows with the checkpoint scale, matching the CUDA ple_lookup_e4m3 kernel" {
+    try built_architectures.skipUnless(.qwen4);
     // Row 0: byte 0x00 (+0.0), 0x38 (code 0x38: sign=0,exp=0b0111=7,mant=0,
     // normal value (1+0/8)*2^(7-7)=1.0), 0xB8 (same magnitude, sign bit set,
     // so -1.0), 0x01 (subnormal: fraction=1, value=1/512).
@@ -1232,12 +1234,14 @@ test "dequantizePleRow decodes E4M3 rows with the checkpoint scale, matching the
 }
 
 test "pleTableFormatFromTensorType accepts exactly the two known PLE encodings" {
+    try built_architectures.skipUnless(.qwen4);
     try std.testing.expectEqual(PleTableFormat.q5_0, try pleTableFormatFromTensorType(.{ .known = .Q5_0 }));
     try std.testing.expectEqual(PleTableFormat.iq4_nl, try pleTableFormatFromTensorType(.{ .known = .IQ4_NL }));
     try std.testing.expectError(error.UnsupportedTensorType, pleTableFormatFromTensorType(.{ .known = .Q4_K }));
 }
 
 test "Qwen4 layer kinds and state indices" {
+    try built_architectures.skipUnless(.qwen4);
     var attention: usize = 0;
     for (0..layers) |layer| {
         if (isAttentionLayer(layer)) {
@@ -1248,3 +1252,5 @@ test "Qwen4 layer kinds and state indices" {
     try std.testing.expectEqual(@as(usize, 10), attention);
     try std.testing.expectEqual(@as(usize, 8192), conv_channels);
 }
+
+const built_architectures = @import("built.zig");

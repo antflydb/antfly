@@ -1067,6 +1067,8 @@ const cudaSupportsArch = cuda_weights.cudaSupportsArch;
 const cudaProfileForArch = cuda_weights.cudaProfileForArch;
 
 test "cuda support gate admits only supported model roles" {
+    try built.skipUnlessPayload(.clip);
+    try built.skipUnlessPayload(.gpt);
     const generic_manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
     const qwen3_embedder = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
@@ -1289,6 +1291,7 @@ pub const ggufInspectionSupportsBackend = backend_compatibility.ggufInspectionSu
 const normalizeWeightKey = host_weights.normalizeWeightKey;
 
 test "GLiNER ModernBERT composite heads and Laya decision heads keep their own namespaces" {
+    try built.skipUnlessPayload(.modern_bert);
     const span = ArchConfig{ .modern_bert = .{} };
     const laya = ArchConfig{ .modern_bert = .{ .laya = .{} } };
     var buf: [256]u8 = undefined;
@@ -1395,6 +1398,7 @@ test "Metal exact profile scope ignores unrelated oversized formats and keeps tu
 }
 
 test "Metal JIT scope discovers quantized weights in a secondary GGUF store" {
+    try built.skipUnlessPayload(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const allocator = std.testing.allocator;
 
@@ -1580,6 +1584,7 @@ const recommendedGpuHostedLargeDenseSafetensorsBudgetFloor = device_weights.reco
 const glinerCudaBudgetFloor = cuda_weights.glinerCudaBudgetFloor;
 
 test "GLiNER Ettin CUDA budget admits checkpoint and full decision batch workspace" {
+    try built.skipUnlessPayload(.gliner_modern_bert);
     const cfg = modern_bert_arch.Config{ .hidden_size = 1792, .intermediate_size = 3840, .num_hidden_layers = 28, .num_attention_heads = 28, .max_position_embeddings = 7999 };
     const weights = 4755208228;
     const floor = try glinerCudaBudgetFloor(.{ .gliner_modern_bert = cfg }, weights);
@@ -1602,6 +1607,7 @@ const isBgeM3DenseEncoder = device_weights.isBgeM3DenseEncoder;
 const isLargeGlinerSpanEncoder = device_weights.isLargeGlinerSpanEncoder;
 
 test "large GLiNER span encoder takes the dense F32 encoder budget" {
+    try built.skipUnlessPayload(.gliner);
     var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
     try std.testing.expect(isLargeGlinerSpanEncoder(manifest, .{ .gliner = .{ .hidden_size = 1024, .num_hidden_layers = 24, .num_attention_heads = 16 } }));
     try std.testing.expect(!isLargeGlinerSpanEncoder(manifest, .{ .gliner = .{} }));
@@ -1626,6 +1632,7 @@ const recommendedGpuHostedBgeM3BudgetFloor = device_weights.recommendedGpuHosted
 const recommendedGpuHostedBgeM3SharedCacheBudget = device_weights.recommendedGpuHostedBgeM3SharedCacheBudget;
 
 test "BGE-M3 dense encoder budget is exact-geometry qualified" {
+    try built.skipUnlessPayload(.bert);
     const manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
         .config_model_arch = "xlm-roberta",
@@ -2168,6 +2175,7 @@ test "detectArchitecture recognizes generic deberta classifier configs" {
 }
 
 test "legacy GLiNER architecture reads local encoder sidecar and preserves label overrides" {
+    try built.skipUnlessPayload(.gliner);
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2203,6 +2211,7 @@ test "legacy GLiNER architecture reads local encoder sidecar and preserves label
 }
 
 test "legacy GLiNER absent encoder sidecar keeps defaults while malformed present config rejects" {
+    try built.skipUnlessPayload(.gliner);
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2398,6 +2407,7 @@ test "detectArchitecture and weight normalization recognize HuggingFace ModernBE
 }
 
 test "ModernBERT Laya head weights share the encoder runtime namespace" {
+    try built.skipUnlessPayload(.modern_bert);
     const arch: ArchConfig = .{ .modern_bert = .{ .laya = .{} } };
     var key_buf: [256]u8 = undefined;
     const keys = [_]struct { source: []const u8, runtime: []const u8 }{
@@ -3497,6 +3507,7 @@ test "canonical Native task permit adoption constructor allocation failures pres
 }
 
 test "synchronous Native task adoption rejects foreign and started permits before opaque receivers and leaves cancellation ownership intact" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
@@ -4123,6 +4134,7 @@ pub fn endMetalWorkloadProfile(
 }
 
 test "attachIo reaches native compute backend" {
+    try built.skipUnlessPayload(.gpt);
     const allocator = std.testing.allocator;
     var arch_session = ArchSession{
         .allocator = allocator,
@@ -6169,6 +6181,7 @@ pub fn prepareColdNativeFlorence(session: Session, allocator: std.mem.Allocator,
 }
 
 pub fn prepareColdNativeFlorenceWithHostFloor(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: florence_arch.Config, encoder_rows: usize, capacity: usize, base: *const @import("../backends/session.zig").RunPermit, host_floor_bytes: usize) !?*ColdNativeFlorence {
+    if (comptime !model_definition.hasPayload(.florence)) return built.notBuilt(.florence);
     return prepareColdNativeFlorenceImpl(session, allocator, control, config, encoder_rows, capacity, base, host_floor_bytes) catch |err| switch (err) {
         // This entire optional cold attempt, including the literal Owner/header
         // reservation, unwinds before any encoder/decoder numerical work. The
@@ -6480,6 +6493,7 @@ fn createResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
 }
 
 fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, construction_observation: *WhisperConstructionObservation, options: IncrementalDecoderAdapter.PreparationOptions) !WhisperNativeDecoder {
+    if (comptime !model_definition.hasPayload(.whisper)) return built.notBuilt(.whisper);
     var cleanup: ?ReceiverCleanup = null;
     var transferred = false;
     defer if (!transferred) if (cleanup) |*owner| owner.finish();
@@ -7210,6 +7224,7 @@ pub fn getGlinerSpanConfig(session: Session) !GlinerSpanConfig {
 }
 
 test "ModernBERT extractor requires the declared GLiNER span wrapper" {
+    try built.skipUnlessPayload(.modern_bert);
     var arch = ArchSession{
         .allocator = std.testing.allocator,
         .arch_config = .{ .modern_bert = .{} },
@@ -7224,6 +7239,7 @@ test "ModernBERT extractor requires the declared GLiNER span wrapper" {
 }
 
 test "declared ModernBERT GLiNER session runs the marker decision head" {
+    try built.skipUnlessPayload(.modern_bert);
     const a = std.testing.allocator;
     const Fixture = struct {
         fn put(store: *NativeData, name: []const u8, shape: []const i64, values: []const f32) !void {
@@ -7360,6 +7376,7 @@ pub fn getGlinerDecisionIdentity(session: Session) !gliner_decide_qualification.
 }
 
 test "GLiNER decision identity seals only the exact tokenizer snapshot" {
+    try built.skipUnlessPayload(.modern_bert);
     const digest = gliner_decide_qualification.Digest.of("tokenizer");
     const other = gliner_decide_qualification.Digest.of("other");
     var arch = ArchSession{
@@ -7391,6 +7408,7 @@ test "GLiNER decision identity seals only the exact tokenizer snapshot" {
 }
 
 test "CUDA backend identity handoff preserves bytes but requires fresh tokenizer sealing" {
+    try built.skipUnlessPayload(.modern_bert);
     const tokenizer = gliner_decide_qualification.Digest.of("tokenizer");
     const other = gliner_decide_qualification.Digest.of("other");
     const identity = gliner_decide_qualification.Identity{
@@ -7517,6 +7535,8 @@ pub const TestGlinerBoundaryMetalOwner = if (@import("builtin").is_test) struct 
 } else struct {};
 
 test "gliner boundary persistent Metal owner observation rejects foreign cold and busy sessions without construction" {
+    try built.skipUnlessPayload(.gpt);
+    try built.skipUnlessPayload(.gliner_boundary);
     var unrelated: u8 = 0;
     var other_vtable = arch_vtable;
     other_vtable.independentBatchRows = null;
@@ -10882,6 +10902,7 @@ const layaCudaWorkspace = cuda_weights.layaCudaWorkspace;
 const attentionFfnWorkspace = @import("stage_workspace.zig").attentionFfn;
 
 test "native stage geometry resolves Whisper encoder and decoder output residency" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     var arch = ArchSession{
         .allocator = a,
@@ -10919,6 +10940,7 @@ fn archForwardBatchPolicy(ptr: *anyopaque, inputs: []const Tensor) @import("../b
 }
 
 test "tensor microbatch Whisper collection policy belongs only to the CUDA encoder stage" {
+    try built.skipUnlessPayload(.whisper);
     var arch = ArchSession{ .allocator = std.testing.allocator, .arch_config = .{ .whisper = .{} }, .backend_type = .cuda, .backend_data = undefined };
     const encoder = Tensor{ .data = &.{}, .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false, .dtype = .f32, .shape = &.{ 1, 80, 3000 }, .name = "input_features" };
     const selected = archForwardBatchPolicy(&arch, &.{encoder});
@@ -10978,6 +11000,7 @@ pub fn textInvocationInputs(session: Session) []const TensorInfo {
 }
 
 test "a BERT cross-encoder takes token types and a BERT embedder does not" {
+    try built.skipUnlessPayload(.bert);
     for ([_]SessionTask{ .classifier, .generic }) |task| {
         var owner = ArchSession{
             .allocator = std.testing.allocator,
@@ -11004,6 +11027,8 @@ test "a BERT cross-encoder takes token types and a BERT embedder does not" {
 }
 
 test "native CLIP and CLAP expose separate text invocation and modality discovery inputs" {
+    try built.skipUnlessPayload(.clap);
+    try built.skipUnlessPayload(.clip);
     for ([_]ArchConfig{ .{ .clip = .{} }, .{ .clap = .{} } }) |config| {
         var owner = ArchSession{
             .allocator = std.testing.allocator,
@@ -11215,6 +11240,7 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
 }
 
 test "architecture close retires prefetch before destroying weight maps" {
+    try built.skipUnlessPayload(.gpt);
     const allocator = std.testing.allocator;
     inline for (.{ BackendType.native, BackendType.pjrt, BackendType.metal }) |backend_type| {
         if (comptime backend_type == .metal and !build_options.enable_metal) continue;
@@ -11286,6 +11312,7 @@ test "large multimodal gemma gpu_hosted budget floor widens dense limits" {
 }
 
 test "CUDA A4B serving policy is attached to the returned session" {
+    try built.skipUnlessPayload(.gpt);
     var owner = ArchSession{
         .allocator = std.testing.allocator,
         .arch_config = .{ .gpt = .{ .family = .gemma } },
@@ -11321,6 +11348,7 @@ test "CUDA A4B hosted policy keeps construction budget independent of staging" {
 }
 
 test "Qwen3-VL reranker BF16 budget covers mapped and backend weight domains" {
+    try built.skipUnlessPayload(.gpt);
     const weight_bytes = gib(4);
     const floor = recommendedGpuHostedLargeDenseSafetensorsBudgetFloor(weight_bytes);
     try std.testing.expectEqual(weight_bytes + mib(256), floor.host_limit_bytes);
@@ -11350,6 +11378,7 @@ test "Qwen3 text and vision families share generative reranker session output" {
 }
 
 test "Qwen3-VL reranker GGUF budget reserves image projector host envelope" {
+    try built.skipUnlessPayload(.gpt);
     const decoder_bytes = @as(u64, 1_834_438_720);
     const floor = recommendedGpuHostedQwen3VlRerankerGgufBudgetFloor(decoder_bytes);
     try std.testing.expectEqual(gib(3), floor.host_limit_bytes);
@@ -11530,6 +11559,7 @@ test "qwen3 gguf weights normalize onto hf names" {
 }
 
 test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contracts" {
+    try built.skipUnlessPayload(.gpt);
     const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
     // The full tokenizer metadata has hundreds of thousands of strings.
     const a = std.heap.smp_allocator;
@@ -11942,6 +11972,7 @@ test "deepseek v4 flash gguf tensor dump aliases map to canonical runtime names"
 }
 
 test "deepseek v4 gguf packed moe names map to routed expert lazy keys" {
+    try built.skipUnlessPayload(.gpt);
     const gate = parsePackedMoeTensor("blk.2.ffn_gate_exps.weight").?;
     try std.testing.expectEqual(@as(usize, 2), gate.layer);
     try std.testing.expectEqualStrings("gate_proj", deepseek_v4_arch.moeProjectionName(gate.proj).?);
@@ -12049,6 +12080,7 @@ test "gemma4 gguf shared expert weight names map correctly" {
 }
 
 test "gemma4 packed moe tensors are tracked but not reported as unmapped" {
+    try built.skipUnlessPayload(.gpt);
     const allocator = std.testing.allocator;
     var tensors = [_]gguf_mod.format.TensorInfo{
         .{
@@ -12091,6 +12123,7 @@ test "gemma4 packed moe tensors are tracked but not reported as unmapped" {
 }
 
 test "defaultResidentExpertsPerLayer returns 24 for 128-expert top_k=8 model" {
+    try built.skipUnlessPayload(.gpt);
     const cfg: gpt_mod.Config = .{
         .num_local_experts = 128,
         .num_experts_per_tok = 8,
@@ -12101,6 +12134,7 @@ test "defaultResidentExpertsPerLayer returns 24 for 128-expert top_k=8 model" {
 }
 
 test "defaultResidentExpertsPerLayer returns 4 for 8-expert top_k=2 model" {
+    try built.skipUnlessPayload(.gpt);
     const cfg: gpt_mod.Config = .{
         .num_local_experts = 8,
         .num_experts_per_tok = 2,
@@ -12111,6 +12145,7 @@ test "defaultResidentExpertsPerLayer returns 4 for 8-expert top_k=2 model" {
 }
 
 test "defaultResidentExpertsPerLayer returns 0 for non-MoE model" {
+    try built.skipUnlessPayload(.gpt);
     const cfg: gpt_mod.Config = .{};
     const resident = defaultResidentExpertsPerLayer(.{ .gpt = cfg });
     try std.testing.expectEqual(@as(usize, 0), resident);
@@ -12200,6 +12235,7 @@ test "unsupported families keep their gguf weight mapping" {
 }
 
 test "LightOnOCR3 4B budget covers both weight domains and preserves explicit limits" {
+    try built.skipUnlessPayload(.gpt);
     const cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
     var capabilities = [_][]const u8{"lightonocr3"};
     var tasks = [_][]const u8{ "read", "generate" };
@@ -12227,6 +12263,7 @@ test "LightOnOCR3 4B budget covers both weight domains and preserves explicit li
 }
 
 test "embeddinggemma2 coefficient cache relinquishes device credit before recovery and readmits before publication" {
+    try built.skipUnlessAnyPayload();
     if (!build_options.enable_metal) return error.SkipZigTest;
     const Cache = @import("antfly_video").preparation.CoefficientCache;
     const device = metal_runtime.antfly_metal_video_preparation_device() orelse return error.SkipZigTest;
@@ -12266,6 +12303,7 @@ test "embeddinggemma2 coefficient cache relinquishes device credit before recove
 }
 
 test "resolved decoder contract survives wrappers and common CPU executor preparation" {
+    try built.skipUnlessPayload(.gpt);
     const a = std.testing.allocator;
     var owner = ArchSession{
         .allocator = a,
@@ -12288,6 +12326,7 @@ test "resolved decoder contract survives wrappers and common CPU executor prepar
 }
 
 test "LightOnOCR3 CUDA loader profile requires the reader role and supported recurrent geometry" {
+    try built.skipUnlessPayload(.gpt);
     const a = std.testing.allocator;
     const cfg = try gpt_mod.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     var capabilities = [_][]const u8{"lightonocr3"};
@@ -12311,6 +12350,7 @@ test "LightOnOCR3 CUDA loader profile requires the reader role and supported rec
 }
 
 test "device weight preparation and final session ownership unwind every allocation failure" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -12347,6 +12387,7 @@ const whisper_fixture = @import("testing/incremental_encoder_decoder.zig");
 
 const IncrementalFixture = struct {
     fn session(a: std.mem.Allocator) !Session {
+        try built.skipUnlessPayload(.whisper);
         var store = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
         errdefer store.deinitOwned();
         try @import("testing/incremental_encoder_decoder.zig").populate(&store);
@@ -12372,6 +12413,7 @@ const IncrementalFixture = struct {
 };
 
 test "imported ONNX activation reaches native incremental Whisper through producer retirement" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const stages = @import("encoder_decoder_runtime.zig");
     const stage_decoder = @import("decoder_stage.zig");
@@ -12447,6 +12489,7 @@ test "imported ONNX activation reaches native incremental Whisper through produc
 }
 
 test "native incremental resident source matches actual host encoder and KV steps after source and destination close" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const encoder = try IncrementalFixture.session(a);
     var encoder_open = true;
@@ -12500,6 +12543,7 @@ test "native incremental resident source matches actual host encoder and KV step
 }
 
 test "native incremental same-session receiver owns private compute and keeps zero-copy source alive" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const session = try IncrementalFixture.session(a);
     var open = true;
@@ -12529,6 +12573,7 @@ test "native incremental same-session receiver owns private compute and keeps ze
 }
 
 test "native incremental host receiver retains model through actual KV steps after Session close" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const session = try IncrementalFixture.session(a);
     var open = true;
@@ -12545,6 +12590,7 @@ test "native incremental host receiver retains model through actual KV steps aft
 }
 
 test "native incremental constructor unwinds every allocation failure preserving complete resident source" {
+    try built.skipUnlessPayload(.whisper);
     const Probe = struct {
         fn run(failing: std.mem.Allocator) !void {
             const a = std.testing.allocator;
@@ -12566,6 +12612,7 @@ test "native incremental constructor unwinds every allocation failure preserving
 }
 
 test "native incremental actual cache tensors match canonical geometry and remain admitted through decoder destruction" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     var controller = runtime.tier.memory.AdmissionController{};
     defer controller.deinit();
@@ -12598,6 +12645,7 @@ test "native incremental actual cache tensors match canonical geometry and remai
 }
 
 test "native incremental private cache is denied before actual cache weight lookup and releases base request" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     var controller = runtime.tier.memory.AdmissionController{};
     defer controller.deinit();
@@ -12630,6 +12678,7 @@ test "native incremental private cache is denied before actual cache weight look
 }
 
 test "Native encoder hands its published activation to an independent Metal Whisper decoder" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -12647,6 +12696,7 @@ test "Native encoder hands its published activation to an independent Metal Whis
 }
 
 test "strided Native Whisper encoder fills the private Metal decoder input" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -12742,6 +12792,7 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
 }
 
 test "Native Whisper cache retires the projected host input before the first decoder step" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     var destination = try IncrementalFixture.session(a);
     defer destination.close();
@@ -12765,6 +12816,7 @@ test "Native Whisper cache retires the projected host input before the first dec
 }
 
 test "native incremental stage receiver qualifies explicitly and keeps real source through task encoder retirement" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const stages = @import("encoder_decoder_runtime.zig");
     const decoder_stage = @import("decoder_stage.zig");
@@ -12809,6 +12861,7 @@ test "native incremental stage receiver qualifies explicitly and keeps real sour
 }
 
 test "native incremental host constructor unwinds actual backend and cache allocation failures" {
+    try built.skipUnlessPayload(.whisper);
     const Probe = struct {
         fn run(failing: std.mem.Allocator) !void {
             const session = try IncrementalFixture.session(std.testing.allocator);
@@ -12822,6 +12875,7 @@ test "native incremental host constructor unwinds actual backend and cache alloc
 }
 
 test "native incremental cancellation at actual destination gate preserves source owner and gate ownership" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const encoder = try IncrementalFixture.session(a);
     defer encoder.close();
@@ -12955,6 +13009,7 @@ fn incrementalMetalFixtureSession(a: std.mem.Allocator) !Session {
 }
 
 fn incrementalMetalFixtureSessionWithCapacity(a: std.mem.Allocator, comptime capacity: usize) !Session {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     var config = @import("testing/incremental_encoder_decoder.zig").config;
@@ -12990,6 +13045,7 @@ fn incrementalMetalFixtureSessionWithCapacity(a: std.mem.Allocator, comptime cap
 }
 
 test "native incremental actual Metal owned provider preserves source lease and two KV steps across retries" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     const session = try incrementalMetalFixtureSessionWithCapacity(a, 132);
@@ -13212,6 +13268,7 @@ test "native incremental real CompositeAssets destruction cannot retire retained
 }
 
 fn retainedDecoderFixtureSession(allocator: std.mem.Allocator) !Session {
+    try built.skipUnlessPayload(.gpt);
     var store = NativeData{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
     errdefer store.deinitOwned();
     try @import("testing/decoder.zig").populate(&store);
@@ -13244,6 +13301,7 @@ fn writeRetainedDecoderConfig(dir: std.Io.Dir) !void {
 }
 
 test "owned decoder runtime retains actual Native model across executor and LoadedModel destruction" {
+    try built.skipUnlessPayload(.gpt);
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -13305,6 +13363,7 @@ test "owned decoder runtime retains actual Native model across executor and Load
 }
 
 fn retainedDecoderMetalFixtureSession(a: std.mem.Allocator) !Session {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     var native_weights = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -13333,6 +13392,7 @@ fn retainedDecoderMetalFixtureSession(a: std.mem.Allocator) !Session {
 }
 
 test "owned decoder ModelOutput retains actual Metal model after runtime and LoadedModel destruction" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});
@@ -13567,6 +13627,7 @@ test "Whisper pending owner observes submit await cancel failures and disabled p
 }
 
 test "actual Native Whisper numerical decoder publishes rejected pending operations through its retained model owner" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const session = try IncrementalFixture.session(a);
@@ -13600,6 +13661,7 @@ test "actual Native Whisper numerical decoder publishes rejected pending operati
 }
 
 test "actual opt-in Metal Whisper pipelined numerical step preserves encoded submit await observation phases" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -13652,6 +13714,7 @@ test "actual opt-in Metal Whisper pipelined numerical step preserves encoded sub
 }
 
 test "CUDA incremental receiver qualification requires exact live primary context and device before submission" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     var source_compute: cuda_compute_mod.CudaCompute = undefined;
     var target_compute: cuda_compute_mod.CudaCompute = undefined;
@@ -13750,6 +13813,7 @@ const ReceiverCleanup = struct {
 };
 
 test "owned incremental input keeps both real encoder roots across cancelled and repeated decoder attempts" {
+    try built.skipUnlessPayload(.whisper);
     const a = std.testing.allocator;
     const Root = @import("owned_incremental_input.zig");
     const stages = @import("encoder_decoder_runtime.zig");
@@ -13847,6 +13911,7 @@ test "optional receiver cleanup capacity declines before work and releases its r
 }
 
 test "decoder owned current B retires real foreign Metal source before two provider and model reentry" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -14000,6 +14065,7 @@ pub fn getGlinerSpecialtyIdentity(session: Session) !gliner_specialty.Identity {
 }
 
 test "GLiNER specialty sealed identity accepts native Metal and CUDA sessions" {
+    try built.skipUnlessPayload(.deberta);
     inline for (.{ gliner_specialty.Profile.pii, gliner_specialty.Profile.gliguard }) |profile| {
         var arch = ArchSession{
             .allocator = std.testing.allocator,
@@ -14202,6 +14268,7 @@ test "dense stage promotion preserves actual Metal buffer through original Engin
 }
 
 test "Metal Whisper resident publication binds one provider retirement guard" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const session = try incrementalMetalFixtureSession(allocator);
@@ -14226,6 +14293,7 @@ test "Metal Whisper resident publication binds one provider retirement guard" {
 }
 
 test "foreign Metal public Whisper encoder final norm promotes before receiver admission without transport" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     const encoder = try incrementalMetalFixtureSession(a);
@@ -14288,6 +14356,8 @@ test "foreign Metal public Whisper encoder final norm promotes before receiver a
 }
 
 fn mediaTextEntryFixtureSession(a: std.mem.Allocator, clap: bool) !Session {
+    try built.skipUnlessPayload(.clip);
+    try built.skipUnlessPayload(.clap);
     const fixture = @import("../ops/media_residency_test.zig");
     var weights = NativeData{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     errdefer weights.deinitOwned();
@@ -14321,6 +14391,7 @@ fn mediaTextEntryFixtureSession(a: std.mem.Allocator, clap: bool) !Session {
 }
 
 test "actual Native architecture CLIP and CLAP resident entries preserve current B quota lifetime cancellation and graph decline" {
+    try built.skipUnlessPayload(.clip);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const cleanup_mod = @import("cleanup_owner.zig");
@@ -14391,6 +14462,9 @@ test "actual Native architecture CLIP and CLAP resident entries preserve current
 }
 
 test "native media geometry protects actual projected rows for both text and image audio inputs" {
+    try built.skipUnlessPayload(.clap);
+    try built.skipUnlessPayload(.clip);
+    try built.skipUnlessAnyPayload();
     var owner: ArchSession = undefined;
     owner.task = .generic;
     owner.backend_type = .native;
@@ -16384,6 +16458,7 @@ test "actual Metal staged fresh output keeps physical identity and quota through
 }
 
 test "actual CUDA staged quota boundaries let same model reenter while owned snapshots survive" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const Case = struct {
         fn run(scheduling: bool) !void {
@@ -16825,6 +16900,7 @@ test "CUDA staged policy equality uses quota identity and semantic limits not de
 }
 
 test "actual Metal nested stage retain preserves model before provider ordering for queued peer" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -16985,6 +17061,7 @@ test "Gemma 4 CUDA KV defaults preserve full precision across architecture varia
 }
 
 test "actual Native media source prepaid lease funds synchronous consumers then surviving host arrays" {
+    try built.skipUnlessPayload(.clip);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const source_mod = @import("../backends/session.zig");
     const Admitted = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
@@ -17155,6 +17232,8 @@ test "resident encoder source refuses unprepared stage before inspecting backend
 }
 
 test "actual Native source geometry preserves declared packed rows and refuses unfunded full padded execution" {
+    try built.skipUnlessPayload(.clip);
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const source_mod = @import("../backends/session.zig");
     const Admitted = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
@@ -17368,6 +17447,7 @@ pub const VisionPublicationStorage = struct {
 };
 
 test "first Metal vision publication constructs its receiver outside execution under the genuine page admission" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     var session = try incrementalMetalFixtureSession(a);
@@ -18250,6 +18330,7 @@ test "actual Native source final host backing survives source Model and settles 
 }
 
 fn ownedTextOutputFixtureSession(a: std.mem.Allocator) !Session {
+    try built.skipUnlessPayload(.bert);
     const fixture = @import("../ops/media_residency_test.zig");
     var weights = NativeData{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     errdefer weights.deinitOwned();
@@ -18268,6 +18349,7 @@ fn ownedTextOutputFixtureSession(a: std.mem.Allocator) !Session {
 }
 
 test "actual text pipeline tokenized owned final export preserves host reference after source teardown" {
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Pipeline = @import("../pipelines/embedding.zig").EmbeddingPipeline;
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
@@ -18354,6 +18436,7 @@ test "owned final source cohorts concatenate without new quota model pins or bac
 }
 
 test "actual owned text cold entry rejects foreign consumer before tokenizer or reservation" {
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Pipeline = @import("../pipelines/embedding.zig").EmbeddingPipeline;
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
@@ -18401,6 +18484,7 @@ test "actual owned text cold entry rejects foreign consumer before tokenizer or 
 }
 
 test "actual owned text batches preserve original text numerics and close all cohort credits" {
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Pipeline = @import("../pipelines/embedding.zig").EmbeddingPipeline;
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
@@ -18601,6 +18685,7 @@ test "admitted inherited eager table refuses actual Session and RunPermit dispat
 }
 
 test "generic Metal receiving constructor attests provider before casts and classifies actual forwarded owner before SDK" {
+    try built.skipUnlessAnyPayload();
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const Probe = struct {
         calls: usize = 0,
@@ -18645,6 +18730,7 @@ test "generic Metal receiving constructor attests provider before casts and clas
 }
 
 test "unadmitted canonical Metal receiving rejects inherited copied host table before Source metadata and invalid public ptr" {
+    try built.skipUnlessAnyPayload();
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const Noop = struct {
         fn destroy(_: *anyopaque) void {}
@@ -18669,6 +18755,8 @@ test "unadmitted canonical Metal receiving rejects inherited copied host table b
 }
 
 test "Qwen lane capability uses actual provider before opaque forwarded metadata and cannot relabel another model" {
+    try built.skipUnlessPayload(.gpt);
+    try built.skipUnlessAnyPayload();
     var owner: ArchSession = undefined;
     owner.backend_type = .metal;
     const cfg = gpt_mod.Config{ .family = .qwen3, .norm_type = .rms_norm, .activation = .silu, .position_encoding = .rope, .hidden_size = 128, .intermediate_size = 256, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .attention_head_dim = 128, .vocab_size = 64 };
@@ -18695,6 +18783,8 @@ test "Qwen lane capability uses actual provider before opaque forwarded metadata
 }
 
 test "Qwen canonical Model with absent or foreign admission domain refuses before backend or input inspection" {
+    try built.skipUnlessPayload(.gpt);
+    try built.skipUnlessAnyPayload();
     const Pipeline = @import("../pipelines/embedding.zig").EmbeddingPipeline;
     const Noop = struct {
         fn destroy(_: *anyopaque) void {}
@@ -18730,6 +18820,7 @@ test "Qwen canonical Model with absent or foreign admission domain refuses befor
 }
 
 test "canonical host attempt marker is private to exact table provider and implementation before any cast or callback" {
+    try built.skipUnlessAnyPayload();
     const Noop = struct {
         fn close(_: *anyopaque) void {}
         fn cancel(_: ?*anyopaque) !void {
@@ -18758,6 +18849,8 @@ test "canonical host attempt marker is private to exact table provider and imple
 }
 
 test "Gemma actual forwarded Model lane policy cannot be relabelled by copied metadata" {
+    try built.skipUnlessPayload(.embedding_gemma2);
+    try built.skipUnlessAnyPayload();
     const Probe = struct {
         fn run(_: *anyopaque, _: []const Tensor, _: std.mem.Allocator) anyerror![]Tensor {
             return error.UnexpectedGemmaLaneMath;
@@ -19129,6 +19222,7 @@ test "CUDA Stage optional denial preserves metadata-only warm owner upgrades wit
 }
 
 fn nativeCanonicalSourceColdSelectedCase(peer_embedding: bool) !void {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
@@ -19338,14 +19432,17 @@ fn nativeCanonicalSourceColdSelectedCase(peer_embedding: bool) !void {
 }
 
 test "Native canonical Qwen Source prepares actual selected resident layouts outside Model and quantized owner then preserves warm math" {
+    try built.skipUnlessPayload(.gpt);
     try nativeCanonicalSourceColdSelectedCase(false);
 }
 
 test "Native actual Source matrix receive prepares same embedding-loaded lazy peer before numerical entry" {
+    try built.skipUnlessPayload(.gpt);
     try nativeCanonicalSourceColdSelectedCase(true);
 }
 
 test "cooperative backend declaration uses eager weight inventory independently of BERT mirror counters" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     var compute: cuda_compute_mod.CudaCompute = undefined;
     compute.capability_profile = .gemma4;
@@ -19448,6 +19545,7 @@ fn nativeAuthoredSourceObservedCase(cfg: gpt_arch.Config, packed_singles: bool, 
     return nativeAuthoredSourceFormatCase(cfg, packed_singles, packed_pairs, packed_rows, observed, .q4q5);
 }
 fn nativeAuthoredSourceFormatCase(cfg: gpt_arch.Config, packed_singles: bool, packed_pairs: bool, packed_rows: bool, observed: bool, mode: @import("native_decoder_program.zig").Testing.MatrixFixture) !void {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const authored = @import("native_decoder_program.zig");
     const a = std.testing.allocator;
@@ -19815,6 +19913,7 @@ test "native authored larger layered public Runtime and Source retain exact admi
 }
 
 fn nativeGroupedEncoderCheckpointCase(comptime kind: @import("../gguf/tensor_types.zig").KnownTensorType, comptime peer_winner: bool, comptime preexisting_raw: bool) !void {
+    try built.skipUnlessPayload(.deberta);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const process = std.heap.c_allocator;
@@ -20055,6 +20154,7 @@ fn nativeGroupedEncoderCheckpointCase(comptime kind: @import("../gguf/tensor_typ
 }
 
 test "canonical DeBERTa host Source cold grouped QKV preserves actual Q4K Q5K programs and later alias death" {
+    try built.skipUnlessPayload(.deberta);
     inline for (.{ @import("../gguf/tensor_types.zig").KnownTensorType.Q4_K, .Q5_K }) |kind| {
         try nativeGroupedEncoderCheckpointCase(kind, false, false);
         try nativeGroupedEncoderCheckpointCase(kind, true, false);
@@ -20063,6 +20163,7 @@ test "canonical DeBERTa host Source cold grouped QKV preserves actual Q4K Q5K pr
 }
 
 test "Native generic source adapter includes BERT while preserving strict grouped policy" {
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     var arch = ArchSession{ .allocator = std.testing.allocator, .arch_config = .{ .bert = .{ .hidden_size = 512, .intermediate_size = 512, .num_hidden_layers = 1, .num_attention_heads = 8, .vocab_size = 8 } }, .backend_type = .native, .backend_data = .{ .native = .{ .allocator = std.testing.allocator, .resident_weights = .empty, .lazy_weights = .empty } } };
     defer arch.backend_data.native.deinitOwned();
@@ -20073,6 +20174,8 @@ test "Native generic source adapter includes BERT while preserving strict groupe
 }
 
 fn nativeDenseEncoderCheckpointCase(comptime is_bert: bool, comptime cache_limit: usize, comptime peer_dense: bool, comptime cancel_after_first: bool, comptime peer_clear: bool) !void {
+    try built.skipUnlessPayload(.bert);
+    try built.skipUnlessPayload(.deberta);
     const kind = @import("../gguf/tensor_types.zig").KnownTensorType.Q4_K;
     const preexisting_raw = false;
     if (comptime !build_options.enable_native) return error.SkipZigTest;
@@ -20359,6 +20462,8 @@ fn nativeDenseEncoderCheckpointCase(comptime is_bert: bool, comptime cache_limit
 }
 
 test "canonical Native BERT and DeBERTa Source default dense cache cold warm denial preserves original programs" {
+    try built.skipUnlessPayload(.bert);
+    try built.skipUnlessPayload(.deberta);
     inline for (.{ false, true }) |is_bert| {
         try nativeDenseEncoderCheckpointCase(is_bert, 32 * 1024 * 1024, false, false, false);
         try nativeDenseEncoderCheckpointCase(is_bert, 32 * 1024 * 1024, true, false, false);
@@ -20367,6 +20472,7 @@ test "canonical Native BERT and DeBERTa Source default dense cache cold warm den
 }
 
 fn nativeClipEncoderCheckpointCase() !void {
+    try built.skipUnlessPayload(.clip);
     const cache_limit = 32 * 1024 * 1024;
     const kind = @import("../gguf/tensor_types.zig").KnownTensorType.Q4_K;
     const peer_winner = false;
@@ -20586,14 +20692,18 @@ fn nativeClipEncoderCheckpointCase() !void {
 }
 
 test "canonical Native CLIP Source uses actual default grouped QKV without dense policy override" {
+    try built.skipUnlessPayload(.clip);
     try nativeClipEncoderCheckpointCase();
 }
 
 test "canonical Native dense Source cancellation after first cache publication unwinds before explicit recovery" {
+    try built.skipUnlessPayload(.deberta);
     try nativeDenseEncoderCheckpointCase(true, 32 * 1024 * 1024, false, true, false);
 }
 
 test "Native operation source adapter rejects missing admitted owners and leaves raw expert graph contracts unchanged" {
+    try built.skipUnlessPayload(.gpt);
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     var arch = ArchSession{ .allocator = std.testing.allocator, .arch_config = .{ .bert = .{ .hidden_size = 512, .intermediate_size = 512, .num_hidden_layers = 1, .num_attention_heads = 8, .vocab_size = 8 } }, .backend_type = .native, .backend_data = .{ .native = .{ .allocator = std.testing.allocator, .resident_weights = .empty, .lazy_weights = .empty } } };
     defer arch.backend_data.native.deinitOwned();
@@ -20735,6 +20845,7 @@ fn populateBertTaskWeights115(store: *NativeData) !void {
 }
 
 fn bertPublicTaskCase115a(comptime use_metal: bool) !void {
+    try built.skipUnlessPayload(.bert);
     if (comptime use_metal) {
         if (comptime !build_options.enable_metal) return error.SkipZigTest;
         if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -20838,10 +20949,12 @@ fn bertPublicTaskCase115a(comptime use_metal: bool) !void {
 }
 
 test "BERT actual Native architecture classifier and extractor preserve original host-materialized logits" {
+    try built.skipUnlessPayload(.bert);
     try bertPublicTaskCase115a(false);
 }
 
 test "BERT actual Metal architecture classifier and extractor preserve F32 parity exact repeats and final-only readback" {
+    try built.skipUnlessPayload(.bert);
     try bertPublicTaskCase115a(true);
 }
 
@@ -20914,6 +21027,8 @@ fn populateWideQuantizedLayout118(store: *NativeData, width: usize) !void {
 }
 
 fn wideQuantizedLayoutTask118(comptime use_metal: bool, width: usize, comptime deberta_extract: bool) !void {
+    try built.skipUnlessPayload(.deberta);
+    try built.skipUnlessPayload(.layoutlmv3);
     if (comptime use_metal) {
         if (comptime !build_options.enable_metal) return error.SkipZigTest;
         if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -21000,11 +21115,15 @@ fn wideQuantizedLayoutTask118(comptime use_metal: bool, width: usize, comptime d
 }
 
 test "LayoutLM actual Native Q8 encoder classifier extractor preserve host boundary at H512 and H768" {
+    try built.skipUnlessPayload(.deberta);
+    try built.skipUnlessPayload(.layoutlmv3);
     try wideQuantizedLayoutTask118(false, 512, false);
     try wideQuantizedLayoutTask118(false, 768, false);
 }
 
 test "LayoutLM actual Metal Q8 encoder classifier extractor preserve F32 parity and exact repeats at H512 and H768" {
+    try built.skipUnlessPayload(.deberta);
+    try built.skipUnlessPayload(.layoutlmv3);
     try wideQuantizedLayoutTask118(true, 512, false);
     try wideQuantizedLayoutTask118(true, 768, false);
 }
@@ -21057,11 +21176,15 @@ test "resident task head F32 boundary preserves actual Native input and custom u
 }
 
 test "DeBERTa actual Native Q8 encoder extractor preserves host boundary at H512 and H768" {
+    try built.skipUnlessPayload(.deberta);
+    try built.skipUnlessPayload(.layoutlmv3);
     try wideQuantizedLayoutTask118(false, 512, true);
     try wideQuantizedLayoutTask118(false, 768, true);
 }
 
 test "DeBERTa actual Metal Q8 encoder extractor preserves F32 parity and exact repeats at H512 and H768" {
+    try built.skipUnlessPayload(.deberta);
+    try built.skipUnlessPayload(.layoutlmv3);
     try wideQuantizedLayoutTask118(true, 512, true);
     try wideQuantizedLayoutTask118(true, 768, true);
 }
@@ -21079,6 +21202,8 @@ fn expectResidentHeadParity118(comptime use_metal: bool, expected: []const f32, 
 }
 
 test "canonical Native dense Source refuses peer-cleared grouped selection before math then explicit recovery" {
+    try built.skipUnlessPayload(.bert);
+    try built.skipUnlessPayload(.deberta);
     try nativeDenseEncoderCheckpointCase(false, 32 * 1024 * 1024, false, false, true);
 }
 
@@ -21090,6 +21215,7 @@ test "native authored parsed Llama actual Source and public Runtime exact cap cu
 }
 
 test "native authored trace missing q k norm queries refuse maintained insertion before Source KV or output mutation" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const authored = @import("native_decoder_program.zig");
     const a = std.testing.allocator;
@@ -21214,6 +21340,7 @@ test "native authored trace missing q k norm queries refuse maintained insertion
 }
 
 test "native authored maintained replacement staging metadata and payload unwind all OOM" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -21483,6 +21610,7 @@ test "native Definition template actual two public runtimes preserve private KV 
     try nativeDefinitionRuntimes148(@import("program.zig").Testing.statelessAllocator(), false);
 }
 fn nativeDefinitionRuntimes148(a: std.mem.Allocator, expect_shared: bool) !void {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const authored = @import("native_decoder_program.zig");
     const cfg = authored.Testing.config();
@@ -21603,6 +21731,7 @@ test "Native full resident Q8 Source and public Runtime exact caps current B can
 }
 
 test "Native default large resident Q8 Runtime preserves original dispatcher fallback and owned constructor decline reason" {
+    try built.skipUnlessPayload(.gpt);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const T = @import("native_decoder_program.zig").Testing;
     const Native = @import("../ops/native_compute.zig");
@@ -21668,6 +21797,7 @@ test "generic CUDA Gemma owned text geometry rejects copied callback table befor
 }
 
 test "generic CUDA Gemma owned text geometry requires actual Model before canonical opaque receiver access" {
+    try built.skipUnlessPayload(.clip);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const genuine = try mediaTextEntryFixtureSession(std.testing.allocator, false);
     defer genuine.close();
@@ -21682,6 +21812,7 @@ test "generic CUDA Gemma owned text geometry requires actual Model before canoni
 }
 
 test "actual Native Source Q6_K singles row and tied head keep exact original floor cap and current B" {
+    try built.skipUnlessPayload(.gpt);
     const T = @import("native_decoder_program.zig").Testing;
     for ([_]bool{ false, true }) |tied| {
         const cfg = try T.parsedQ8Config(std.testing.allocator, .llama, tied, 2);
@@ -21691,6 +21822,7 @@ test "actual Native Source Q6_K singles row and tied head keep exact original fl
 }
 
 test "actual Native Source Q6_K active packed-input and head banks preserve exact cap floor and current B" {
+    try built.skipUnlessPayload(.gpt);
     const T = @import("native_decoder_program.zig").Testing;
     const cfg = try T.parsedQ6ActivationConfig(std.testing.allocator);
     try nativeAuthoredSourceFormatCase(cfg, true, false, true, true, .q6_rows);
@@ -21702,6 +21834,7 @@ fn nativePanelActualStageCase(a: std.mem.Allocator, cancel_during_fund: bool) !v
 
 const NativeStageCacheCase = enum { panels, audio, audio_denied };
 fn nativeCacheActualStageCase(a: std.mem.Allocator, cancel_during_fund: bool, mode: NativeStageCacheCase) !void {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     if (mode == .panels and @import("../backends/native.zig").useBlas()) return error.SkipZigTest;
     const names = if (mode == .panels)
@@ -21929,12 +22062,14 @@ test "actual managed Native panel Stage restores original Model and lane after c
 }
 
 test "actual managed Native panel Stage construction and cold operation unwind every allocation failure" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     if (@import("../backends/native.zig").useBlas()) return error.SkipZigTest;
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelActualStageCase, .{false});
 }
 
 test "Native panel receiver uses actual Model binding when copied wrappers clear or change policy" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var actual = ArchSession{ .allocator = a, .arch_config = .{ .embedding_gemma2 = .{} }, .backend_type = .native, .backend_data = .{ .native = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty } } };
@@ -21987,6 +22122,7 @@ test "Native panel receiver uses actual Model binding when copied wrappers clear
 }
 
 test "Native cache source versions bind exact maintained slots refuse live source claim and saturate before ownership move" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var actual = ArchSession{ .allocator = a, .arch_config = .{ .embedding_gemma2 = .{} }, .backend_type = .native, .backend_data = .{ .native = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = @import("../runtime/tier/cache.zig").SharedCache.init(.{ .host_limit_bytes = 4096 }) } } };
@@ -22091,6 +22227,7 @@ fn addSecondWhisperFixtureLayer(owner: *ArchSession, a: std.mem.Allocator) !void
 }
 
 test "Native Whisper cross-cache construction cancels between layers without adopting weights" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var session = try IncrementalFixture.session(a);
@@ -22121,6 +22258,7 @@ test "Native Whisper cross-cache construction cancels between layers without ado
 }
 
 test "Native Whisper late required layer weight failure fails the decoder construction and releases the gate" {
+    try built.skipUnlessPayload(.whisper);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var session = try IncrementalFixture.session(a);
@@ -22329,6 +22467,8 @@ fn checkDenseDefinitionReuseGuards(slot: *@import("dense_decoder_schedule.zig").
 // owns a stable allocator and therefore a safely independent shared cache.
 
 test "Native Whisper constructor diagnostics report cancelled and invalid construction without a program" {
+    try built.skipUnlessPayload(.whisper);
+    try built.skipUnlessPayload(.florence);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     var session = try IncrementalFixture.session(a);
@@ -22370,6 +22510,7 @@ pub const FlorenceScheduleTesting = if (@import("builtin").is_test) struct {
         return owner.dense_decoder_definitions.stats;
     }
     pub fn session(a: std.mem.Allocator) !Session {
+        try built.skipUnlessPayload(.florence);
         var store = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
         var transferred_store = false;
         defer if (!transferred_store) store.deinitOwned();
@@ -22715,15 +22856,18 @@ test "GLiNER CUDA bound source retains reduced precision release gates" {
 }
 
 test "actual managed Native audio BF16 getter Stage keeps current B and supplier callbacks outside the lane" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     try nativeCacheActualStageCase(std.testing.allocator, false, .audio);
     try nativeCacheActualStageCase(std.testing.allocator, false, .audio_denied);
 }
 
 test "actual managed Native audio BF16 getter Stage restores cancellation before explicit recovery" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     try nativeCacheActualStageCase(std.testing.allocator, true, .audio);
 }
 
 test "actual managed Native audio BF16 getter Stage unwinds every allocation failure and optional cache denial" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     const Case = struct {
         fn cached(a: std.mem.Allocator) !void {
             try nativeCacheActualStageCase(a, false, .audio);
@@ -22763,6 +22907,7 @@ test "CUDA operation profile formatting retains all role counters without trunca
 }
 
 test "supplemental request policy preserves actual Model primary and zero-unset narrower denial" {
+    try built.skipUnlessPayload(.bert);
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const Prepared = @import("prepared_storage_admission.zig").Prepared;
     const Supplement = VisionPublicationStorage;
@@ -22926,6 +23071,7 @@ pub fn getGlinerMetalRuntimeStats(session: Session) ?GlinerMetalRuntimeStats {
 }
 
 test "Decider decoder budget charges the checkpoint's resident weights" {
+    try built.skipUnlessPayload(.gpt);
     const cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     const manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
@@ -22971,6 +23117,7 @@ test "Decider decoder load owns its mapped weights once, as backend bytes" {
 }
 
 test "Decider CUDA qualification admits the supported decoder geometry and rejects incompatible heads" {
+    try built.skipUnlessPayload(.gpt);
     var manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
         .decider_declared = true,
@@ -23026,6 +23173,8 @@ test "Decider CUDA qualification admits the supported decoder geometry and rejec
 }
 
 test "Decider CUDA admission covers chunk scratch and bounds long attention" {
+    try built.skipUnlessPayload(.gpt);
+    try built.skipUnlessAnyPayload();
     var session: ArchSession = undefined;
     session.backend_type = .cuda;
     session.arch_config = .{ .gpt = .{
@@ -23049,6 +23198,7 @@ test "Decider CUDA admission covers chunk scratch and bounds long attention" {
 }
 
 test "GLiNER Decide Metal policy leaves native CUDA and changed artifacts untouched" {
+    try built.skipUnlessPayload(.gliner);
     const identity = gliner_decide_qualification.pinned_legacy_fp32_identity;
     inline for (.{ BackendType.native, BackendType.cuda }) |backend| {
         var config = ArchConfig{ .gliner = .{} };
@@ -23072,6 +23222,7 @@ test "GLiNER Decide Metal policy leaves native CUDA and changed artifacts untouc
 }
 
 test "model program frontend captures the complete official EG2 encoder and pooled projection" {
+    try built.skipUnlessPayload(.embedding_gemma2);
     const a = std.testing.allocator;
     const ml = @import("ml");
     const tracing = @import("../graph/tracing_compute.zig");
@@ -23185,6 +23336,7 @@ pub fn getGlinerDecideExecutionBatchPolicy(session: Session) ?gliner_decide_qual
 }
 
 test "Decide CUDA execution batches require a sealed session identity" {
+    try built.skipUnlessPayload(.deberta);
     for ([_]gliner_decide_qualification.Identity{ gliner_decide_qualification.pinned_legacy_fp32_identity, gliner_decide_qualification.pinned_legacy_q8_identity }) |identity| {
         var arch = ArchSession{
             .allocator = std.testing.allocator,

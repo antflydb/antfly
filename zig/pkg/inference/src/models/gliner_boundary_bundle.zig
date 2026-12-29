@@ -92,6 +92,7 @@ pub fn validateLoadedGguf(allocator: Allocator, receipt: Receipt, config: model.
 }
 
 test "gliner boundary bundle rejects missing duplicate unsafe and changed sidecars" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const zero = z17RepeatString("0", 64);
     const source = [_]FilePin{
@@ -127,6 +128,7 @@ test "gliner boundary bundle rejects missing duplicate unsafe and changed sideca
 }
 
 test "gliner boundary bundle rehashes actual bytes and checks cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const pin = FilePin{ .path = model_name, .size_bytes = 3, .sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
     try verifyBytes(pin, "abc", null);
     try std.testing.expectError(error.GlinerBoundaryArtifactMismatch, verifyBytes(pin, "abd", null));
@@ -139,6 +141,7 @@ test "gliner boundary bundle rehashes actual bytes and checks cancellation" {
 }
 
 test "gliner boundary identity binds artifact precision and the consumed sidecar snapshots" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     _ = a;
     const config = Digest.of("config");
@@ -166,3 +169,5 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+const built_architectures = @import("../architectures/built.zig");

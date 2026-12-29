@@ -49,6 +49,7 @@ pub fn layout(tokens: usize, heads: usize) !Layout {
 }
 
 test "Decider CUDA chunk workspace bounds and aligned nonoverlapping regions" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 1, 31, 32, 33, 256, 5129, 40000, 65535, 65536, 262144 }) |tokens| {
         const value = try layout(tokens, 32);
         try std.testing.expect(value.total <= std.mem.alignForward(usize, tokens, 32) * 34944 + 1280);
@@ -109,3 +110,5 @@ pub const Module = struct {
         }
     }
 };
+
+const built_architectures = @import("../../../../../architectures/built.zig");

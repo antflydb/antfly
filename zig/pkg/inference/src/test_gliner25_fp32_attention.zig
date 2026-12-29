@@ -15,6 +15,7 @@
 
 const std = @import("std");
 test "GLiNER FP32 attention focused ownership root" {
+    try built_architectures.skipUnless(.gliner);
     std.testing.refAllDecls(@import("ops/cuda/families/gliner/gliner25_fp32_attention.zig"));
     _ = @import("architectures/gliner/boundary_ops.zig");
     _ = @import("extractors/gliner_boundary_executor.zig");
@@ -22,3 +23,5 @@ test "GLiNER FP32 attention focused ownership root" {
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("architectures/gliner/boundary_request_device_test.zig");
 }
+
+const built_architectures = @import("architectures/built.zig");

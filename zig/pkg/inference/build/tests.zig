@@ -204,7 +204,9 @@ pub fn create(ctx: Context) Suite {
         .test_runner = runtime_filter_test_runner,
         .max_rss = tests.step.max_rss,
     });
-    ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary").dependOn(&test_check.step);
+    const check_tests_step = ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary (honors -Dtest-architectures)");
+    check_tests_step.dependOn(&test_check.step);
+    check_tests_step.dependOn(&@import("commands.zig").addArchConfigAudit(ctx).step);
 
     // Keep the standalone server's CLI and configuration parsing covered too.
     // `src/inference.zig` does not import `src/main.zig`, so tests declared by

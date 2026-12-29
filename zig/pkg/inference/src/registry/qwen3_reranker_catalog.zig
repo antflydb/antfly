@@ -194,6 +194,7 @@ pub fn validate() !void {
 }
 
 test "Qwen3-Reranker artifact catalog is immutable and internally consistent" {
+    try built_architectures.skipUnless(.gpt);
     try validate();
     try std.testing.expectEqual(@as(usize, 2), bundles.len);
 
@@ -219,3 +220,5 @@ test "Qwen3-Reranker artifact catalog is immutable and internally consistent" {
     try std.testing.expectEqualStrings("reranker", parsed.value.object.get("type").?.string);
     try std.testing.expectEqualStrings("generative_yes_no", parsed.value.object.get("capabilities").?.array.items[0].string);
 }
+
+const built_architectures = @import("../architectures/built.zig");

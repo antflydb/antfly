@@ -609,6 +609,7 @@ pub fn prefetchInstalled(
 }
 
 test "prepared pack validates source identity geometry bounds and shards" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -669,6 +670,7 @@ test "prepared pack validates source identity geometry bounds and shards" {
 }
 
 test "prepared pack digest helper is stable" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings(
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         &digestHex("abc"),
@@ -676,6 +678,7 @@ test "prepared pack digest helper is stable" {
 }
 
 test "prepared pack mapped digest matches the whole-buffer digest across windows" {
+    try built_architectures.skipUnless(.gpt);
     const payload = try std.testing.allocator.alloc(u8, 3 * 4096 + 17);
     defer std.testing.allocator.free(payload);
     for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% (index >> 7));
@@ -687,6 +690,7 @@ test "prepared pack mapped digest matches the whole-buffer digest across windows
 }
 
 test "prepared pack hot load rejects corruption outside sampled identity windows" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -731,3 +735,5 @@ test "prepared pack hot load rejects corruption outside sampled identity windows
         load(allocator, root, source_path, geometry),
     );
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

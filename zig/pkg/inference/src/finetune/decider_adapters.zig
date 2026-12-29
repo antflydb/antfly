@@ -356,6 +356,7 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
 }
 
 test "plan compute decision capture retains seeded CUDA gradients for the gated decoder" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     {
         var tail = Tail{
@@ -379,3 +380,5 @@ test "plan compute decision capture retains seeded CUDA gradients for the gated 
         }
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

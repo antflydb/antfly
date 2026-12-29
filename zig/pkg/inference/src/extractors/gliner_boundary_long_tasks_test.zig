@@ -743,6 +743,7 @@ fn sameSample(a: pipeline.Sample, b: pipeline.Sample) bool {
 }
 
 test "gliner boundary learned multi window comparator retains multiplicity and confidence bounds" {
+    try built_architectures.skipUnless(.gliner);
     var first = pipeline.Value{ .text = "Ada", .confidence = 0.8, .source = .{ .start = 0, .end = 3, .unit = .utf16_codeunits, .byte_start = 0, .byte_end = 3 }, .token_span = null };
     var nearby = first;
     nearby.confidence += 4e-4;
@@ -763,6 +764,7 @@ test "gliner boundary learned multi window comparator retains multiplicity and c
 }
 
 test "gliner boundary learned multi window fixed source profiles plan original endpoints with Unicode overlap" {
+    try built_architectures.skipUnless(.gliner);
     const corpus = try Corpus.create(std.testing.allocator);
     defer corpus.destroy();
     for (corpus.cases) |case| {
@@ -776,6 +778,7 @@ test "gliner boundary learned multi window fixed source profiles plan original e
 }
 
 test "gliner boundary learned multi window native pinned small task ownership and retry" {
+    try built_architectures.skipUnless(.gliner);
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const corpus = try Corpus.create(std.testing.allocator);
     defer corpus.destroy();
@@ -785,12 +788,14 @@ test "gliner boundary learned multi window native pinned small task ownership an
 }
 
 test "gliner boundary learned multi window Metal pinned small semantic task parity and retry" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     try compareDevice(.metal, directory);
 }
 
 test "gliner boundary learned multi window CUDA pinned small semantic task parity and retry" {
+    try built_architectures.skipUnless(.gliner);
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse {
         if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaModelUnavailable;
@@ -823,3 +828,5 @@ fn compareDevice(comptime backend: Backend, directory: []const u8) !void {
         try std.testing.expect(sameSample(cpu.sample, gpu.sample));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

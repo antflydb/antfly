@@ -153,6 +153,7 @@ fn testRecord(id: []const u8, positive: data.EncodedDocument, negatives: []const
     return .{ .query_id = id, .query_content_sha256 = id, .query_ids = &.{ 2, 8, 1 }, .positive = positive, .negatives = negatives, .known_positive_ids = &.{}, .task = .retrieval, .split = .train, .group_id = "" };
 }
 test "EG2 batch deduplicates shared positives and negative aliases" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const records = [_]data.Record{ testRecord("q1", doc("p1", "hash1"), &.{doc("p2", "hash2")}), testRecord("q2", doc("p2", "hash2"), &.{doc("p1", "hash1")}) };
     var batch = try prepare(std.testing.allocator, &records, 1);
     defer batch.deinit();
@@ -161,6 +162,7 @@ test "EG2 batch deduplicates shared positives and negative aliases" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, batch.validity);
 }
 test "EG2 batch masks known alternate positives and rejects conflicting identities" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var first = testRecord("q1", doc("p1", "hash1"), &.{doc("n", "hash3")});
     first.known_positive_ids = &.{"p2"};
     const second = testRecord("q2", doc("p2", "hash2"), &.{});
@@ -171,9 +173,12 @@ test "EG2 batch masks known alternate positives and rejects conflicting identiti
     try std.testing.expectError(error.CandidateIdentityMismatch, prepare(std.testing.allocator, &.{ first, testRecord("q2", doc("p1", "wrong"), &.{}) }, 1));
 }
 test "EG2 microbatch padding trims to active maximum and retains masks" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var padded = try pad(std.testing.allocator, &.{ .{ .ids = &.{ 2, 5, 1 }, .task = .retrieval }, .{ .ids = &.{ 2, 1 }, .task = .code_retrieval } }, 512);
     defer padded.deinit();
     try std.testing.expectEqual(@as(u32, 3), padded.sequence);
     try std.testing.expectEqualSlices(i32, &.{ 1, 1, 1, 1, 1, 0 }, padded.mask);
     try std.testing.expectEqual(@as(u64, 5), padded.token_count);
 }
+
+const built_architectures = @import("../architectures/built.zig");

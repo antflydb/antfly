@@ -346,6 +346,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
 }
 
 test "Decider CUDA validates the teacher fraction before loading weights" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output" };
     for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |bad| {
         cfg.teacher_weight = bad;
@@ -358,6 +359,7 @@ test "Decider CUDA validates the teacher fraction before loading weights" {
 }
 
 test "Decider CUDA readout objective scales and masks the gradient for each row" {
+    try built_architectures.skipUnless(.gpt);
     const width = decider.max_options;
     var scores: [2 * width]f32 = @splat(10000);
     scores[0..2].* = .{ 0, 0 };
@@ -372,8 +374,11 @@ test "Decider CUDA readout objective scales and masks the gradient for each row"
 }
 
 test "Decider CUDA training split identity is the token digest" {
+    try built_architectures.skipUnless(.gpt);
     const ids = [_]i32{ 3, 9, 12 };
     var expected: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(&ids), &expected, .{});
     try std.testing.expectEqual(expected, exampleDigest(&ids));
 }
+
+const built_architectures = @import("../architectures/built.zig");

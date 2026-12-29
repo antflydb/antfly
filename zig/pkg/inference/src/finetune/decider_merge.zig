@@ -478,6 +478,7 @@ const Fixture = struct {
 };
 
 test "consolidated Decider merge repairs stale index and preserves nested sidecars" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -512,6 +513,7 @@ test "consolidated Decider merge repairs stale index and preserves nested sideca
 }
 
 test "indexed QLoRA reconstructs frozen projections and preserves unrelated shard bytes" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -548,6 +550,7 @@ test "indexed QLoRA reconstructs frozen projections and preserves unrelated shar
 }
 
 test "invalid Decider merges never publish partial output" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -573,6 +576,7 @@ test "invalid Decider merges never publish partial output" {
 }
 
 test "Decider export rejects invalid adapter rank, quantization and nonfinite factors" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -597,6 +601,7 @@ test "Decider export rejects invalid adapter rank, quantization and nonfinite fa
 }
 
 test "Decider export detects source changes and preserves a concurrent destination" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -614,3 +619,5 @@ test "Decider export detects source changes and preserves a concurrent destinati
     try testing.expectError(error.PathAlreadyExists, staging.publish(f.output));
     try testing.expectEqual(owner.inode, (try Dir.cwd().statFile(io, f.output, .{})).inode);
 }
+
+const built_architectures = @import("../architectures/built.zig");

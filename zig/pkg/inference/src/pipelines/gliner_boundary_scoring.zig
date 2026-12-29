@@ -313,6 +313,7 @@ pub const NativeContext = struct {
 };
 
 test "gliner microbatch record admission distinguishes row ceilings before scorer execution" {
+    try built_architectures.skipUnless(.gliner);
     const DeviceLimits = @import("../architectures/gliner/boundary_tasks_device.zig").Limits;
     const fields = [_]RecordFieldRoute{.{ .query_id = 0, .pool_indices = &.{ 0, 1 } }};
     var request = RecordRequest{ .sample_index = 0, .mode = .latent, .fields = &fields };
@@ -332,6 +333,7 @@ test "gliner microbatch record admission distinguishes row ceilings before score
 }
 
 test "gliner microbatch explicit admission honors tighter device-only ceilings" {
+    try built_architectures.skipUnless(.gliner);
     const DeviceLimits = @import("../architectures/gliner/boundary_device_math.zig").Limits;
     const request = ExplicitRequest{ .sample_index = 0, .query_ids = &.{0}, .capacity = 2, .indices = &.{ .{ .start = 0, .end = 1 }, .{ .start = 1, .end = 2 } } };
     try request.validate(head.Limits{});
@@ -341,3 +343,5 @@ test "gliner microbatch explicit admission honors tighter device-only ceilings" 
     try std.testing.expectError(error.ExtractionCandidateLimitExceeded, request.validate(DeviceLimits{ .max_queries = 0 }));
     try std.testing.expectError(error.ExtractionCandidateLimitExceeded, request.validate(head.Limits{ .max_intermediate_bytes = @sizeOf(head.SignedSpan) }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

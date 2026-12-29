@@ -96,6 +96,7 @@ fn synthesizePublicManifest(a: Allocator, temporary: *std.testing.TmpDir, profil
 }
 
 test "specialty full load rejects wrong tokenizer sidecars and added special-token metadata" {
+    try built_architectures.skipUnless(.gliner);
     try requireEnabled();
     const a = std.testing.allocator;
 
@@ -124,6 +125,7 @@ test "specialty full load rejects wrong tokenizer sidecars and added special-tok
 }
 
 test "specialty config replacements atomically remove the candidate identity" {
+    try built_architectures.skipUnless(.gliner);
     try requireEnabled();
     const a = std.testing.allocator;
     inline for (.{
@@ -155,6 +157,7 @@ test "specialty config replacements atomically remove the candidate identity" {
 }
 
 test "specialty pull synthesis rejects tiny and non-F32 weight inventories" {
+    try built_architectures.skipUnless(.gliner);
     try requireEnabled();
     const a = std.testing.allocator;
     inline for (.{ pii_directory, guard_directory }) |profile| {
@@ -189,6 +192,7 @@ test "specialty pull synthesis rejects tiny and non-F32 weight inventories" {
 }
 
 test "specialty public manifests reject task capability and input overclaims" {
+    try built_architectures.skipUnless(.gliner);
     try requireEnabled();
     const a = std.testing.allocator;
     inline for (.{
@@ -209,3 +213,5 @@ test "specialty public manifests reject task capability and input overclaims" {
         try expectFullAndListingError(error.UnsupportedGlinerSpecialtyArtifact, a, directory);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

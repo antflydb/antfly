@@ -123,14 +123,17 @@ const Call = struct {
 };
 
 test "GLiNER family CUDA typed decisions through concurrent HTTP sockets" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(false, "ANTFLY_GLINER25_FAMILY_MODEL_DIR");
 }
 
 test "GLiNER production CUDA typed decisions through concurrent HTTP sockets" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(true, "ANTFLY_GLINER25_FAMILY_MODEL_DIR");
 }
 
 test "GLiNER production CUDA typed decisions through concurrent HTTP sockets Q8" {
+    try built_architectures.skipUnless(.gliner);
     try typedDecisions(true, "ANTFLY_GLINER_DECIDE_Q8_MODEL");
 }
 
@@ -340,6 +343,7 @@ fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []con
 }
 
 test "GLiNER production CUDA extraction through concurrent HTTP sockets base" {
+    try built_architectures.skipUnless(.gliner);
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const base_dir = platform.env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -356,6 +360,7 @@ test "GLiNER production CUDA extraction through concurrent HTTP sockets base" {
 }
 
 test "GLiNER production CUDA extraction through concurrent HTTP sockets multi" {
+    try built_architectures.skipUnless(.gliner);
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const multi_dir = platform.env.getenv("ANTFLY_GLINER25_MULTI_V1_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -697,20 +702,27 @@ fn directDecideBatch32(node: *Node, directory: []const u8) !void {
 }
 
 test "GLiNER production CUDA distinct input batches base" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER25_BASE_MODEL_DIR", .base);
 }
 test "GLiNER production CUDA distinct input batches multi" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", .multi);
 }
 test "GLiNER production CUDA distinct input batches Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER_DECIDE_MODEL", .decide);
 }
 test "Decide CUDA serving required artifact" {
+    try built_architectures.skipUnless(.gliner);
     if (!platform.env.getenvBool("ANTFLY_GLINER_DECIDE_REQUIRE_SERVING_TESTS")) return error.SkipZigTest;
     if (!build_options.enable_cuda) return error.CudaRequired;
     _ = platform.env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.DecideModelRequired;
     _ = platform.env.getenv("ANTFLY_GLINER_DECIDE_Q8_MODEL") orelse return error.DecideQ8ModelRequired;
 }
 test "GLiNER production CUDA distinct input batches Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try distinctInputBatches("ANTFLY_GLINER_DECIDE_Q8_MODEL", .decide);
 }
+
+const built_architectures = @import("../architectures/built.zig");

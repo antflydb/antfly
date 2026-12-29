@@ -1440,26 +1440,31 @@ fn serviceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 Decide-1B exact PJRT F32 direct and HTTP classification parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_pjrt) return error.SkipZigTest;
     if (!platform.env.getenvBool("ANTFLY_GLINER25_DECIDE_1B_PJRT_PARITY")) return error.SkipZigTest;
     try serviceParity(.pjrt);
 }
 
 test "GLiNER2.5 Decide-1B exact CUDA direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!platform.env.getenvBool("ANTFLY_GLINER25_DECIDE_1B_CUDA_PARITY")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
     try serviceParity(.cuda);
 }
 
 test "GLiNER2.5 Decide-1B exact native direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try serviceParity(.native);
 }
 
 test "GLiNER2.5 Decide-1B exact Metal direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try serviceParity(.metal);
 }
 
 test "GLiNER2.5 Decide-1B Metal direct-only kernel performance" {
+    try built_architectures.skipUnless(.gliner);
     try directKernelPerformance();
 }
 
@@ -1604,3 +1609,5 @@ fn productionBenchmark(a: Allocator, io: std.Io, comptime backend: BackendType, 
     }
     try shared.verifyFiles(a, directory, pins);
 }
+
+const built_architectures = @import("../architectures/built.zig");

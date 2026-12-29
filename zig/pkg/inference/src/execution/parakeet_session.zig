@@ -319,6 +319,7 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
 }
 
 test "Parakeet admission covers host preprocessing and bounds tiled GPU scores" {
+    try built_architectures.skipUnless(.parakeet);
     var config = parakeet.Config{
         .subsampling_conv_channels = 2,
         .num_hidden_layers = 4,
@@ -337,3 +338,5 @@ test "Parakeet admission covers host preprocessing and bounds tiled GPU scores" 
     try std.testing.expect(more_rows.sequence > 1024);
     try std.testing.expect(more_rows.workspace_bytes < more_rows.sequence * more_rows.sequence * config.num_attention_heads * @sizeOf(f32));
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -249,6 +249,7 @@ fn normalizedContentDigest(text: []const u8) ![32]u8 {
 }
 
 test "EG2 normalized content digest matches pinned Python full casefold and whitespace" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqualStrings("3.11", casefold.python_version);
     try std.testing.expectEqualStrings("14.0.0", casefold.unicode_version);
     const cases = [_]struct { text: []const u8, sha256: []const u8 }{
@@ -741,6 +742,7 @@ fn fakeEncode(_: *anyopaque, a: std.mem.Allocator, text: []const u8, maximum: us
 }
 
 test "EG2 dataset shards roundtrip, bounded reads authenticate every record" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -779,6 +781,7 @@ test "EG2 dataset shards roundtrip, bounded reads authenticate every record" {
 }
 
 test "EG2 source manifest binds exact bytes and declared record inventory" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -860,6 +863,7 @@ test "EG2 source manifest binds exact bytes and declared record inventory" {
 }
 
 test "EG2 source inventories enforce the inclusive bounded size limit" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -875,6 +879,7 @@ test "EG2 source inventories enforce the inclusive bounded size limit" {
 }
 
 test "EG2 data refuses false negatives and split leakage" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -886,6 +891,7 @@ test "EG2 data refuses false negatives and split leakage" {
 }
 
 test "EG2 preparation rejects duplicate queries and globally conflicting document IDs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -912,3 +918,5 @@ test "EG2 preparation rejects duplicate queries and globally conflicting documen
         try std.testing.expectError(fixture.failure, prepare(a, io, source_path, output_path, .{ .context = &dummy, .encode = fakeEncode }, .{}));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

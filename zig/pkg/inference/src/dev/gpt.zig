@@ -235,6 +235,7 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) any
 }
 
 test "gpt generate's own flags leave the session flags to direct.Common" {
+    try built_architectures.skipUnless(.gpt);
     const opts = try Options.parse(&.{ "--prompt-file", "p.txt", "--max-tokens", "8", "--draft-model", "d", "--speculative-k", "3", "--speculation-unpipelined", "--ignore-eos" });
     try std.testing.expectEqualStrings("p.txt", opts.prompt_file.?);
     try std.testing.expectEqualStrings("d", opts.draft_model.?);
@@ -242,3 +243,5 @@ test "gpt generate's own flags leave the session flags to direct.Common" {
     try std.testing.expect(opts.speculation_unpipelined and opts.ignore_eos and !opts.speculation_plain_first);
     try std.testing.expectEqual(@as(usize, 2), opts.rest_count);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -474,33 +474,43 @@ fn parity(comptime role: Role, environment: [:0]const u8, comptime lifecycle_onl
 }
 
 test "GLiNER production Metal distinct input batches base FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.base, "ANTFLY_GLINER25_BASE_MODEL_DIR", false);
 }
 
 test "GLiNER production Metal distinct input batches Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_MODEL", false);
 }
 
 test "GLiNER production Metal distinct input batches multilingual FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.multi, "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", false);
 }
 
 test "GLiNER production Metal batch lifecycle base FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.base, "ANTFLY_GLINER25_BASE_MODEL_DIR", true);
 }
 
 test "GLiNER production Metal batch lifecycle multilingual FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.multi, "ANTFLY_GLINER25_MULTI_V1_MODEL_DIR", true);
 }
 
 test "GLiNER production Metal batch lifecycle Decide FP32" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_MODEL", true);
 }
 
 test "GLiNER production Metal distinct input batches Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_Q8_MODEL", false);
 }
 
 test "GLiNER production Metal batch lifecycle Decide Q8" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.decide, "ANTFLY_GLINER_DECIDE_Q8_MODEL", true);
 }
+
+const built_architectures = @import("../architectures/built.zig");

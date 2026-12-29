@@ -1812,6 +1812,7 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
 }
 
 test "Inkling ops schedule leaves the stack full" {
+    try built_architectures.skipUnless(.inkling2);
     // The schedule's block boundaries: layers 0, 6, 12 and 18 open blocks;
     // core passes rewind by two. Starting from the embedding at depth 0, the
     // final depth must be the last of the five slots.
@@ -2146,3 +2147,5 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         Compare.rowsEqual("indexedRowRms", wide_norm, narrow_values[0..rows], hidden);
     }
 }
+
+const built_architectures = @import("built.zig");

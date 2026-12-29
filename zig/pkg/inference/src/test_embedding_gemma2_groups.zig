@@ -14,7 +14,10 @@
 // limitations under the License.
 
 test {
+    try built_architectures.skipUnless(.embedding_gemma2);
     _ = @import("pipelines/embedding_gemma2.zig");
     _ = @import("pipelines/embedding_gemma2_video.zig");
     _ = @import("ops/cuda/video.zig");
 }
+
+const built_architectures = @import("architectures/built.zig");

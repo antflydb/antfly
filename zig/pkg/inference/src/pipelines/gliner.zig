@@ -2318,6 +2318,7 @@ fn cloneEntities(alloc: std.mem.Allocator, entities: []const Entity) ![]Entity {
     return cloned;
 }
 test "scoreLabelsFromLogits returns sigmoid of max logit per label" {
+    try built_architectures.skipUnless(.gliner);
     const alloc = std.testing.allocator;
     const logits = [_]f32{
         0.1,  0.5,
@@ -2333,6 +2334,7 @@ test "scoreLabelsFromLogits returns sigmoid of max logit per label" {
 }
 
 test "decision decoding preserves task ranges and upstream activation semantics" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const labels = [_]DecisionLabel{ .{ .name = "low" }, .{ .name = "high" }, .{ .name = "other" } };
     const tasks = [_]DecisionTask{
@@ -2358,6 +2360,7 @@ test "decision decoding preserves task ranges and upstream activation semantics"
 }
 
 test "decision task validation rejects ambiguous and invalid decoding contracts" {
+    try built_architectures.skipUnless(.gliner);
     const duplicate = [_]DecisionLabel{ .{ .name = "yes" }, .{ .name = "yes" } };
     try std.testing.expectError(error.InvalidDecisionTask, validateDecisionTask(.{ .name = "answer", .labels = &duplicate }));
     const valid = [_]DecisionLabel{ .{ .name = "yes" }, .{ .name = "no" } };
@@ -2366,6 +2369,7 @@ test "decision task validation rejects ambiguous and invalid decoding contracts"
 }
 
 test "decision schema planner greedily packs whole tasks and rejects indivisible overflow" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     // fixed=60 includes [SEP_TEXT] and the complete text. A separator is
     // charged only between tasks in the same row.
@@ -2380,6 +2384,7 @@ test "decision schema planner greedily packs whole tasks and rejects indivisible
 }
 
 test "gliner classification microbatch matches singleton scores without padded-word contamination" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn encode(_: *anyopaque, allocator: std.mem.Allocator, _: []const u8) ![]i32 {
@@ -2478,6 +2483,7 @@ test "gliner classification microbatch matches singleton scores without padded-w
 }
 
 test "gliner preparation compacts tokenless words and stops at its token limit" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
 
@@ -2519,6 +2525,7 @@ test "gliner preparation compacts tokenless words and stops at its token limit" 
 }
 
 test "gliner batch output validation rejects incomplete backend results" {
+    try built_architectures.skipUnless(.gliner);
     const layout = try GlinerPipeline.validateBatchOutputLayout(&.{ 2, 3, 4, 3 }, 72, 2, 3, 4, 3);
     try std.testing.expectEqual(@as(usize, 3), layout.num_words);
     try std.testing.expectEqual(@as(usize, 4), layout.max_width);
@@ -2556,6 +2563,7 @@ test "gliner batch output validation rejects incomplete backend results" {
 }
 
 test "gliner whitespace classification returns one zero score per label" {
+    try built_architectures.skipUnless(.gliner);
     var pipeline = GlinerPipeline{
         .allocator = std.testing.allocator,
         .session = undefined,
@@ -2568,6 +2576,7 @@ test "gliner whitespace classification returns one zero score per label" {
 }
 
 test "gliner word iterator preserves punctuation, emails, and UTF-8 word spans" {
+    try built_architectures.skipUnless(.gliner);
     const text = "José García hired @alice in São Paulo. Email alice@example.com.";
     var words = WordIterator{ .text = text };
     const expected = [_][]const u8{ "José", "García", "hired", "@alice", "in", "São", "Paulo", ".", "Email", "alice@example.com", "." };
@@ -2579,6 +2588,7 @@ test "gliner word iterator preserves punctuation, emails, and UTF-8 word spans" 
 }
 
 test "gliner entity decoding releases allocations on failure" {
+    try built_architectures.skipUnless(.gliner);
     const Check = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var spans = [_]WordSpan{ .{ .start = 0, .end = 5 }, .{ .start = 6, .end = 11 }, .{ .start = 12, .end = 15 } };
@@ -2605,6 +2615,7 @@ test "gliner entity decoding releases allocations on failure" {
 }
 
 test "gliner dedups repeated entity text per label" {
+    try built_architectures.skipUnless(.gliner);
     const alloc = std.testing.allocator;
     var entities = try alloc.alloc(Entity, 4);
     entities[0] = .{ .text = try alloc.dupe(u8, "Apple Inc."), .label = "organization", .start = 0, .end = 10, .score = 1.0 };
@@ -2626,6 +2637,7 @@ test "gliner dedups repeated entity text per label" {
 }
 
 test "gliner supportsClassification checks model type and capabilities" {
+    try built_architectures.skipUnless(.gliner);
     var pipeline = GlinerPipeline{
         .allocator = std.testing.allocator,
         .session = undefined,
@@ -2642,6 +2654,7 @@ test "gliner supportsClassification checks model type and capabilities" {
 }
 
 test "gliner supportsExtraction checks model type and capabilities" {
+    try built_architectures.skipUnless(.gliner);
     var pipeline = GlinerPipeline{
         .allocator = std.testing.allocator,
         .session = undefined,
@@ -2658,6 +2671,7 @@ test "gliner supportsExtraction checks model type and capabilities" {
 }
 
 test "gliner supportsRelationExtraction checks model type and capabilities" {
+    try built_architectures.skipUnless(.gliner);
     var pipeline = GlinerPipeline{
         .allocator = std.testing.allocator,
         .session = undefined,
@@ -2674,6 +2688,7 @@ test "gliner supportsRelationExtraction checks model type and capabilities" {
 }
 
 test "gliner relation matching keeps labels scores and nearest non-overlapping tail" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var pipeline = GlinerPipeline{
         .allocator = allocator,
@@ -2711,6 +2726,7 @@ test "gliner relation matching keeps labels scores and nearest non-overlapping t
 }
 
 test "gliner relation matching preserves synthetic head label for unmatched head span" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var pipeline = GlinerPipeline{
         .allocator = allocator,
@@ -2742,6 +2758,7 @@ test "gliner relation matching preserves synthetic head label for unmatched head
 }
 
 test "gliner relation results include synthetic endpoint entities" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const labels = [_][]const u8{ "person", "organization" };
 
@@ -2801,6 +2818,7 @@ test "gliner relation results include synthetic endpoint entities" {
 }
 
 test "gliner relation matching skips exact head span with mismatched entity label" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var pipeline = GlinerPipeline{
         .allocator = allocator,
@@ -2824,6 +2842,7 @@ test "gliner relation matching skips exact head span with mismatched entity labe
 }
 
 test "gliner relation matching honors qualified tail labels" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var pipeline = GlinerPipeline{
         .allocator = allocator,
@@ -2853,6 +2872,7 @@ test "gliner relation matching honors qualified tail labels" {
 }
 
 test "gliner relation candidate labels support qualified head labels" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var labels = std.ArrayListUnmanaged([]const u8).empty;
     defer {
@@ -2876,6 +2896,7 @@ test "gliner relation candidate labels support qualified head labels" {
 }
 
 test "gliner distributed GPU-hosted helpers mirror pipeline/session state" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const FakeSession = struct {
         fn session() backends.Session {
@@ -2924,6 +2945,7 @@ test "gliner distributed GPU-hosted helpers mirror pipeline/session state" {
 }
 
 test "decision batching pads distinct rows and scatters split tasks in request order" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Probe = struct {
         calls: usize = 0,
@@ -2992,6 +3014,7 @@ test "decision batching pads distinct rows and scatters split tasks in request o
 }
 
 test "decision text normalization matches Fastino punctuation and Unicode lowercase" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Probe = struct {
         seen: std.ArrayListUnmanaged([]u8) = .empty,
@@ -3027,6 +3050,7 @@ test "decision text normalization matches Fastino punctuation and Unicode lowerc
 }
 
 test "decision preparation reuses exact tasks and texts with unchanged tokens" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3072,6 +3096,7 @@ test "decision preparation reuses exact tasks and texts with unchanged tokens" {
 }
 
 test "decision preparation batching preserves complete singleton encoder rows" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a,
         \\{"added_tokens":[{"id":1,"content":"[P]","special":true},{"id":2,"content":"[L]","special":true},{"id":3,"content":"[SEP_STRUCT]","special":true},{"id":4,"content":"[SEP_TEXT]","special":true},{"id":5,"content":"[DESCRIPTION]","special":true},{"id":6,"content":"[EXAMPLE]","special":true},{"id":7,"content":"[OUTPUT]","special":true}],"model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"[P]":1,"[L]":2,"[SEP_STRUCT]":3,"[SEP_TEXT]":4,"[DESCRIPTION]":5,"[EXAMPLE]":6,"[OUTPUT]":7}}}
@@ -3111,3 +3136,5 @@ test "decision preparation batching preserves complete singleton encoder rows" {
         try std.testing.expectEqualSlices(DecisionTaskRange, singleton.task_ranges[0], batched.task_ranges[request_index]);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

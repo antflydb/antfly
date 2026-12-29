@@ -175,6 +175,7 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
 }
 
 test "Decider CUDA joint distillation preserves public ordering and mixes only labeled questions" {
+    try built_architectures.skipUnless(.gpt);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -204,6 +205,7 @@ test "Decider CUDA joint distillation preserves public ordering and mixes only l
 }
 
 test "Decider CUDA soft targets match finite differences and ignore masked logits" {
+    try built_architectures.skipUnless(.gpt);
     const labels = [_]train.Label{
         .{ .options = 3, .target = 2, .distribution = &.{ 0.25, 0.125, 0.625 } },
         .{ .options = 2, .target = 0 },
@@ -224,3 +226,5 @@ test "Decider CUDA soft targets match finite differences and ignore masked logit
     const extreme = try train.objective(&.{ 1000, -1000 }, 2, &.{.{ .options = 2, .target = 0, .distribution = &.{ 0.75, 0.25 } }}, 1, null);
     try std.testing.expectEqual(500, extreme.nll);
 }
+
+const built_architectures = @import("../architectures/built.zig");

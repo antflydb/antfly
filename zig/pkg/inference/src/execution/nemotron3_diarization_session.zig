@@ -286,6 +286,7 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
 }
 
 test "nemotron3 diarization admission grows with the step length" {
+    try built_architectures.skipUnless(.parakeet);
     const c = model_config.Config{};
     const short = try estimateRun(c, .step, 64);
     const long = try estimateRun(c, .step, 684);
@@ -297,6 +298,7 @@ test "nemotron3 diarization admission grows with the step length" {
 }
 
 test "nemotron3 diarization step is admitted as one sequence" {
+    try built_architectures.skipUnless(.parakeet);
     const memory = @import("../runtime/tier/memory.zig");
     const c = model_config.Config{};
     // The offline profile's longest step: speaker cache, FIFO, chunk and
@@ -333,6 +335,7 @@ test "nemotron3 diarization step is admitted as one sequence" {
 }
 
 test "diarization session admits a partial Sortformer tail and budgets its convolution" {
+    try built_architectures.skipUnless(.parakeet);
     const c = model_config.Config{ .encoder = .sortformer };
     for ([_]usize{ 1, 7, 8, 9, 17 }) |rows| {
         const selected = try operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 1, @intCast(rows), c.num_mel_bins } });
@@ -343,3 +346,5 @@ test "diarization session admits a partial Sortformer tail and budgets its convo
     }
     try std.testing.expectError(error.InvalidInputShape, operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 1, 7, 1 } }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

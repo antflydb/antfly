@@ -326,6 +326,7 @@ fn expectDeviceWork(before: metal_tensor.MemoryStats, after: metal_tensor.Memory
 }
 
 test "gliner boundary socket pinned small Metal queued cancellation releases admission before unlock and retries" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -471,3 +472,5 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
     );
     try shared.verifyFiles(a, directory, pins);
 }
+
+const built_architectures = @import("../architectures/built.zig");

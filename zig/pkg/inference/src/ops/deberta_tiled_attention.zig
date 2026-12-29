@@ -376,6 +376,7 @@ fn scalarTestReference(a: std.mem.Allocator, shape: Shape, input: Input) ![]f32 
 }
 
 test "tiled DeBERTa SIMD softmax matches scalar oracle across score ranges masks and tails" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     for ([_]f32{ 0.0625, 2.0 }) |amplitude| {
         const shape = Shape{ .batch = 3, .sequence = 17, .heads = 2, .head_dim = 64 };
@@ -409,6 +410,7 @@ test "tiled DeBERTa SIMD softmax matches scalar oracle across score ranges masks
 }
 
 test "tiled DeBERTa SIMD finite scan preserves logical bounds and cancellation chunks" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     const count = 16384 + primitives.vec_len + 1;
     const values = try a.alloc(f32, count + 1);
@@ -445,6 +447,7 @@ test "tiled DeBERTa SIMD finite scan preserves logical bounds and cancellation c
 }
 
 test "tiled DeBERTa SIMD softmax preserves amplified subnormal probabilities" {
+    try built_architectures.skipUnless(.deberta);
     // Place the tiny probability inside a SIMD block, with a scalar tail too.
     // Accumulate the oracle in f64 so this tests exponential preservation
     // independently of the platform BLAS policy for subnormal operands.
@@ -470,6 +473,7 @@ test "tiled DeBERTa SIMD softmax preserves amplified subnormal probabilities" {
 }
 
 test "tiled DeBERTa BLAS attention matches portable reference across ragged tiles" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     for ([_]usize{ 1, 5, 131, 257 }) |sequence| {
         const shape = Shape{ .batch = 2, .sequence = sequence, .heads = 2, .head_dim = 4 };
@@ -503,6 +507,7 @@ test "tiled DeBERTa BLAS attention matches portable reference across ragged tile
 }
 
 test "tiled DeBERTa BLAS attention workspace is bounded independently of sequence" {
+    try built_architectures.skipUnless(.deberta);
     const short = try plan(.{ .batch = 1, .sequence = 256, .heads = 12, .head_dim = 64 }, .{});
     const long = try plan(.{ .batch = 2, .sequence = 16384, .heads = 12, .head_dim = 64 }, .{});
     try std.testing.expectEqual(short.scratch_bytes, long.scratch_bytes);
@@ -515,6 +520,7 @@ test "tiled DeBERTa BLAS attention workspace is bounded independently of sequenc
 }
 
 test "tiled DeBERTa BLAS attention allocations cancellation and finite validation" {
+    try built_architectures.skipUnless(.deberta);
     const a = std.testing.allocator;
     const shape = Shape{ .batch = 1, .sequence = 5, .heads = 1, .head_dim = 4 };
     const workspace = try plan(shape, .{});
@@ -556,3 +562,5 @@ test "tiled DeBERTa BLAS attention allocations cancellation and finite validatio
     // The scratch allocation was released; only the returned output remains.
     try std.testing.expectEqual(workspace.output_bytes, bounded.end_index);
 }
+
+const built_architectures = @import("../architectures/built.zig");

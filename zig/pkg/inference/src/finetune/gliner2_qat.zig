@@ -92,6 +92,7 @@ pub const Export = struct {
 };
 
 test "QAT GLiNER selection ignores preactivation scores and patience on resume" {
+    try built_architectures.skipUnless(.gliner);
     var state: EvalSelectionState = .{};
     try std.testing.expect(!try state.observeStep(1, 0.1, 0, 80, 100));
     try std.testing.expect(!try state.observeStep(2, 0.4, 0, 100, 100));
@@ -104,6 +105,7 @@ test "QAT GLiNER selection ignores preactivation scores and patience on resume" 
 }
 
 test "QAT GLiNER reexport switches both artifacts together and preserves the last complete generation" {
+    try built_architectures.skipUnless(.gliner);
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -163,6 +165,7 @@ pub fn verifyProjection(io: std.Io, root: []const u8, metadata: std.json.Value) 
 }
 
 test "QAT GLiNER manifest detects changed or missing packed projections" {
+    try built_architectures.skipUnless(.gliner);
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -184,3 +187,5 @@ test "QAT GLiNER manifest detects changed or missing packed projections" {
 }
 
 pub const Format = @import("qat_codec.zig").Format;
+
+const built_architectures = @import("../architectures/built.zig");

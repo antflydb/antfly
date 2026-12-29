@@ -1585,6 +1585,7 @@ fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []cons
 }
 
 test "Metal weights take the bare language model prefix of a Qwen3_5Model checkpoint" {
+    try built.skipUnlessPayload(.gpt);
     var config: ArchConfig = .{ .gpt = .{ .weight_prefix = "model.language_model" } };
     unwrapBareLanguageModelPrefix(&config, &.{ "language_model.embed_tokens.weight", "visual.patch_embed.proj.weight" });
     try std.testing.expectEqualStrings("language_model", config.gpt.weight_prefix);

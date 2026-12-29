@@ -603,6 +603,7 @@ const test_records = [_]targets.RecordTarget{
 const test_logits = Logits{ .objects = &.{ 0, 0, 0 }, .assignments = &(@as([30]f32, @splat(0))) };
 
 test "boundary training matching agrees with pinned targets costs and assignments" {
+    try built_architectures.skipUnless(.gliner);
     const Fixture = struct {
         format_version: u32,
         provenance: struct { upstream_commit: []const u8 },
@@ -683,6 +684,7 @@ test "boundary training matching agrees with pinned targets costs and assignment
 }
 
 test "boundary training matching owns target identity and rejects stale scored bindings" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var spans = test_layout.candidate_spans[0..4].*;
     var identity = "first".*;
@@ -706,6 +708,7 @@ test "boundary training matching owns target identity and rejects stale scored b
 }
 
 test "boundary training matching excludes masked hypotheses before high cost assignment" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var layout = test_layout;
     layout.instance_mask = &.{ true, false, true };
@@ -729,6 +732,7 @@ test "boundary training matching excludes masked hypotheses before high cost ass
 }
 
 test "boundary training matching validates masked logits and complete retained gold" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var target = try compile(a, test_layout, &test_records, .{});
     defer target.deinit();
@@ -775,10 +779,12 @@ fn allocationLifecycle(a: Allocator) !void {
     defer natural_matched.deinit();
 }
 test "boundary training matching releases allocations on all failure points" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{});
 }
 
 test "boundary training matching bounds cancellation and empty supervision" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
@@ -811,3 +817,5 @@ test "boundary training matching bounds cancellation and empty supervision" {
     try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0 }, empty_match.object_targets);
     try std.testing.expectEqualSlices(bool, &.{ true, true, true }, empty_match.object_mask);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

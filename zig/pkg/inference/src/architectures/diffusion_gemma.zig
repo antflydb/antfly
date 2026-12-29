@@ -381,6 +381,7 @@ fn sumCudaExpertRanks(contributions: []const f32, result: []f32, rows: usize, wi
 }
 
 test "DiffusionGemma CUDA grouped expert sums against the reference capture" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_EXPERT_SUMS") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_][]const u8{ "encoder", "decoder" }) |side| {
@@ -796,6 +797,7 @@ pub fn partitionTopEight(probabilities: *const [128]f32) [8]u32 {
 }
 
 test "partition top eight preserves pinned BF16 expert ties" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     var scores: [128]f32 = @splat(1);
     try std.testing.expectEqual([8]u32{ 84, 87, 86, 85, 82, 81, 88, 83 }, partitionTopEight(&scores));
     for (&scores, 0..) |*score, i| score.* = @floatFromInt((13 * i + 57) % 7);
@@ -803,6 +805,7 @@ test "partition top eight preserves pinned BF16 expert ties" {
 }
 
 test "DiffusionGemma CUDA reference router weights against captured probabilities" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const env = @import("antfly_platform").env;
     const directory = env.getenv("ANTFLY_DIFFUSIONGEMMA_ROUTER_TABLES") orelse return error.SkipZigTest;
     const model = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
@@ -1618,6 +1621,7 @@ pub fn attentionBlockRows(heads: usize, rows: usize, keys: usize) usize {
 threadlocal var test_attention_block_bytes: ?usize = null;
 
 test "DiffusionGemma blocked attention matches one block bit for bit" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a) catch return error.SkipZigTest;
@@ -1861,6 +1865,7 @@ fn compareCudaAttentionProducts(cb: *const ops.ComputeBackend, directory: []cons
 }
 
 test "DiffusionGemma source CUDA BF16 batched attention products" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_ATTENTION_FIXTURES") orelse return error.SkipZigTest;
     try checkOnDevice(directory, compareCudaAttentionProducts);
 }
@@ -1938,6 +1943,7 @@ fn checkOnDevice(fixture: []const u8, comptime compare: anytype) !void {
 }
 
 test "DiffusionGemma device self-conditioning matches real checkpoint activations" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareFixture);
 }
@@ -2175,6 +2181,7 @@ fn checkFirstLayerBoundaries(cb: *const ops.ComputeBackend, directory: []const u
 }
 
 test "DiffusionGemma first layer BF16 projection boundaries against reference" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const dir = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_FIRST_LAYER_FIXTURES") orelse return error.SkipZigTest;
     try checkOnDevice(dir, checkFirstLayerBoundaries);
 }
@@ -2207,6 +2214,7 @@ fn compareReferenceValues(cb: *const ops.ComputeBackend, data: []const f32, refe
 }
 
 test "DiffusionGemma bidirectional grouped decoder attention matches real checkpoint" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_ATTENTION_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareAttentionFixture);
 }
@@ -2225,6 +2233,7 @@ fn compareCheckpointConditioning(cb: *const ops.ComputeBackend, fixture: []const
 }
 
 test "DiffusionGemma GGUF conditioning weights reproduce real checkpoint activations" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareCheckpointConditioning);
 }
@@ -2326,6 +2335,7 @@ fn compareIsolatedExperts(cb: *const ops.ComputeBackend, fixture: []const u8) !v
 }
 
 test "DiffusionGemma routed experts on reference residual and routes" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_ISOLATED_EXPERT_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareIsolatedExperts);
 }
@@ -2384,6 +2394,7 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
 }
 
 test "DiffusionGemma shared feed-forward layers match checkpoint activations" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_LAYER_FIXTURE_DIR") orelse return error.SkipZigTest;
     try checkOnDevice(directory, compareLayerFixtures);
 }
@@ -2433,6 +2444,7 @@ fn compareCompleteLayers(cb: *const ops.ComputeBackend, directory: []const u8) !
 }
 
 test "DiffusionGemma complete layer computes expert and attention contributions with committed encoder cache" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMPLETE_LAYER_FIXTURES") orelse return error.SkipZigTest;
     try checkOnDevice(directory, compareCompleteLayers);
 }
@@ -2937,6 +2949,7 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     }
 }
 test "DiffusionGemma Metal reference scratch includes packed projections and ranked experts" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const Estimate = @import("../runtime/tier/memory.zig").Estimate;
     var estimate = Estimate{ .prompt_tokens = 22, .retained_tokens = 278, .kv_bytes = 9, .kv_tier = .backend, .scratch_bytes = 13, .scratch_tier = .backend, .host_metadata_bytes = 17 };
     mps_reference.reserveWorkspace(&estimate, 2816, 262144, 8);
@@ -2952,6 +2965,7 @@ test "DiffusionGemma Metal reference scratch includes packed projections and ran
 }
 
 test "DiffusionGemma whole text model first refinement from real prompt and canvas IDs" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareFirstTextRefinement);
 }
@@ -3012,6 +3026,7 @@ fn compareSoftInput(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
 }
 
 test "DiffusionGemma projects previous processed logits into next canvas soft embeddings" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_SIGNAL_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareSoftInput);
 }
@@ -3064,6 +3079,7 @@ fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !v
 }
 
 test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -3124,6 +3140,7 @@ test "DiffusionGemma chunked prompt prefill fills the encoder cache of one chunk
 }
 
 test "DiffusionGemma real text request refines two blocks and commits the first into every layer" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareCommittedBlocks);
 }
@@ -3183,11 +3200,13 @@ fn checkCancelledThenLimitedRequest(cb: *const ops.ComputeBackend, fixture: []co
 }
 
 test "DiffusionGemma real cancellation after publication and bounded retry share loaded weights" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_COMMITTED_FIXTURE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, checkCancelledThenLimitedRequest);
 }
 
 test "DiffusionGemma vision projector matches checkpoint image embeddings" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_REFERENCE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareVisionProjection);
 }
@@ -3218,6 +3237,7 @@ fn projectFixtureImage(cb: *const ops.ComputeBackend, allocator: std.mem.Allocat
 }
 
 test "DiffusionGemma projects the committed invoice and counting clip on the device" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const allocator = std.testing.allocator;
     const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
     defer allocator.free(projector);
@@ -3250,6 +3270,7 @@ fn projectCommittedMedia(cb: *const ops.ComputeBackend, projector: []const u8) !
 }
 
 test "DiffusionGemma Metal source tower projects an image at each budget and charges a request its largest pass" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -3311,6 +3332,7 @@ test "DiffusionGemma Metal source tower projects an image at each budget and cha
 }
 
 test "DiffusionGemma CUDA source vision tower keeps its projected bits with resident BF16 weights, BF16 score planes and shared inputs" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const projector = (try @import("diffusion_gemma_session.zig").testProjectorPath(allocator)) orelse return error.SkipZigTest;
@@ -3463,11 +3485,13 @@ fn compareSourceVisionOptions(cb: *const ops.ComputeBackend, projector: []const 
 }
 
 test "DiffusionGemma image conditioned first refinement" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_IMAGE_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareInvoiceRefinement);
 }
 
 test "DiffusionGemma keeps image peers inside their own delimited span" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const v: VisionPrompt = .{ .start_id = 1, .soft_id = 2, .end_id = 3, .rows = .{ .rows_per_item = &.{ 2, 3 }, .width = 1, .source = .{ .host = &.{ 0, 0, 0, 0, 0 } } } };
     const ids = [_]i64{ 0, 1, 2, 2, 3, 1, 2, 2, 2, 3 };
     const starts = try v.offsets(std.testing.allocator, &ids);
@@ -3483,6 +3507,7 @@ test "DiffusionGemma keeps image peers inside their own delimited span" {
 }
 
 test "DiffusionGemma video projector matches ordered checkpoint frame embeddings" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_REFERENCE") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareVideoProjection);
 }
@@ -3519,6 +3544,7 @@ fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !v
 }
 
 test "DiffusionGemma video conditioned first refinement" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareVideoRefinement);
 }
@@ -3530,6 +3556,7 @@ fn compareVideoRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !v
 }
 
 test "DiffusionGemma media refinement with source projector rows" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_MEDIA_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareSourceVisionRefinement);
 }
@@ -3565,3 +3592,5 @@ fn compareSourceVisionRefinement(cb: *const ops.ComputeBackend, fixture: []const
         .source = .{ .host = embeddings.asFloat32() },
     } });
 }
+
+const built_architectures = @import("built.zig");

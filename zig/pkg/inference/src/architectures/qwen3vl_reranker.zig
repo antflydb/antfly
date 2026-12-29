@@ -352,6 +352,7 @@ pub fn truncateForScoringWithProtectedSuffix(
 }
 
 test "Qwen3-VL reranker score is the stable yes-minus-no pointwise probability" {
+    try built_architectures.skipUnless(.gpt);
     const hidden = [_]f32{ 0.5, -2.0, 1.5 };
     const yes = [_]f32{ 2.0, 1.0, -0.5 };
     const no = [_]f32{ 1.0, -1.0, 0.25 };
@@ -371,6 +372,7 @@ test "Qwen3-VL reranker score is the stable yes-minus-no pointwise probability" 
 }
 
 test "Qwen3-VL reranker text prompt exactly matches the pinned chat template" {
+    try built_architectures.skipUnless(.gpt);
     const prompt = try renderTextPromptAlloc(
         std.testing.allocator,
         "Retrieve relevant text.",
@@ -392,6 +394,7 @@ test "Qwen3-VL reranker text prompt exactly matches the pinned chat template" {
 }
 
 test "Qwen3 text reranker prompt preserves the official thinking suffix" {
+    try built_architectures.skipUnless(.gpt);
     const prompt = try renderTextPromptForProfileAlloc(
         std.testing.allocator,
         .qwen3_text,
@@ -413,6 +416,7 @@ test "Qwen3 text reranker prompt preserves the official thinking suffix" {
 }
 
 test "Qwen3-VL reranker multimodal prompt preserves interleaved image order" {
+    try built_architectures.skipUnless(.gpt);
     const document = "before" ++ image_marker ++ "middle" ++ image_marker ++ "after";
     const prompt = try renderMultimodalPromptAlloc(
         std.testing.allocator,
@@ -449,6 +453,7 @@ test "Qwen3-VL reranker multimodal prompt preserves interleaved image order" {
 }
 
 test "Qwen3-VL reranker strict truncation preserves markers suffix and hard bound" {
+    try built_architectures.skipUnless(.gpt);
     const ids = [_]u32{ 10, 101, 11, 12, 102, 13, 14, 15, 201, 202, 203, 204, 205 };
     const specials = [_]u32{ 101, 102, 201, 202, 203, 204, 205 };
     const strict = try truncateForScoring(std.testing.allocator, &ids, 10, &specials, .strict_bounded);
@@ -473,3 +478,5 @@ test "Qwen3-VL reranker strict truncation preserves markers suffix and hard boun
     try std.testing.expectEqualSlices(u32, &.{ 10, 101, 102, 13, 14, 15, 201, 202, 203, 204, 205 }, text_suffix);
     try std.testing.expectEqual(@as(usize, 11), text_suffix.len);
 }
+
+const built_architectures = @import("built.zig");

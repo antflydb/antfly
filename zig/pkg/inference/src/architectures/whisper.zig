@@ -122,6 +122,7 @@ fn rowPositionIds(allocator: std.mem.Allocator, batch: usize, sequence: usize, m
 }
 
 test "tensor microbatch Whisper encoder and decoder rows retain independent position IDs beyond the old stack ceiling" {
+    try built_architectures.skipUnless(.whisper);
     const a = std.testing.allocator;
     const one = try rowPositionIds(a, 1, 1500, 1500);
     defer a.free(one);
@@ -2282,21 +2283,25 @@ fn checkIncrementalResidentEncoder(cb: ComputeBackend, reference: ComputeBackend
 }
 
 test "incremental resident encoder and real Native KV steps match host reference without hidden roundtrip" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkIncrementalResidentEncoder);
 }
 
 test "incremental resident encoder and real Metal KV steps match Native reference without hidden roundtrip" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkIncrementalResidentEncoder);
 }
 
 test "whisper decode steps through a plan match eager steps over the same cache" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
 }
 
 test "whisper decode steps through a plan on Metal match eager steps" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
 }
@@ -2403,6 +2408,7 @@ fn populateHd64(store: *@import("../ops/native_compute.zig").WeightStore) !void 
 }
 
 test "CUDA Whisper decode steps through a plan relaunch one recording and match eager steps bit for bit" {
+    try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const native = @import("../ops/native_compute.zig");
@@ -2484,11 +2490,13 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
 }
 
 test "a rewound decode cache decodes another continuation as a fresh cache does" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkRewoundDecodeCache);
 }
 
 test "a rewound decode cache on Metal decodes another continuation as a fresh cache does" {
+    try built_architectures.skipUnless(.whisper);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkRewoundDecodeCache);
 }
@@ -2526,6 +2534,7 @@ fn checkRewoundDecodeCache(cb: ComputeBackend, reference: ComputeBackend) !void 
 }
 
 test "incremental canonical cache geometry bounds full encoder constructor and rejects overflow" {
+    try built_architectures.skipUnless(.whisper);
     const config: Config = .{ .d_model = 64, .decoder_layers = 2, .decoder_attention_heads = 2, .decoder_ffn_dim = 128, .max_target_positions = 8, .vocab_size = 4 };
     const geometry = try CacheGeometry.init(config, 1024);
     const decode_workspace = try geometry.workspaceBytes(config, 1);
@@ -2545,6 +2554,7 @@ test "incremental canonical cache geometry bounds full encoder constructor and r
 }
 
 test "CUDA optional convolution preflight preserves direct default and composes actual unfolded dense slots" {
+    try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const Tensor = @import("../backends/tensor.zig").Tensor;
     const a = std.testing.allocator;
@@ -2595,3 +2605,5 @@ test "CUDA optional convolution preflight preserves direct default and composes 
     };
     try std.testing.expect(compute.decoder_runtime_linear_slots.count() > slots);
 }
+
+const built_architectures = @import("built.zig");

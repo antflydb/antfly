@@ -776,10 +776,12 @@ fn checkBlockDecoderOps(backend: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "block decoder ops match host references on Metal" {
+    try built_architectures.skipUnless(.inkling2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
 }
 
 test "block decoder ops match host references on CUDA" {
+    try built_architectures.skipUnless(.inkling2);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
 }
 
@@ -787,3 +789,5 @@ fn declined(comptime src: std.builtin.SourceLocation) error{UnsupportedOperation
     std.log.err("inkling2 dspark: declined op at {s}:{d}", .{ src.file, src.line });
     return error.UnsupportedOperation;
 }
+
+const built_architectures = @import("built.zig");

@@ -1415,6 +1415,7 @@ fn cudaDecideQ8MirrorAdmission(man: manifest_mod.ModelManifest) runtime.tier.mem
 }
 
 test "automatic native load admission uses parsed inventory independent of generator marker" {
+    try built_architectures.skipUnlessPayload(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const platform = @import("antfly_platform");
     const path = platform.env.getenv("ANTFLY_CUDA_NATIVE_MODEL") orelse return error.SkipZigTest;
@@ -1451,3 +1452,5 @@ test "automatic native load admission uses parsed inventory independent of gener
     try std.testing.expectEqual(plan.peak.backend_weight_bytes - mirrors, mandatory.peak.backend_weight_bytes);
     try std.testing.expectEqual(plan.resident.backend_weight_bytes - mirrors, mandatory.resident.backend_weight_bytes);
 }
+
+const built_architectures = @import("../architectures/built.zig");

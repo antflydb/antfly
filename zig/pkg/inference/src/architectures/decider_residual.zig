@@ -52,12 +52,14 @@ const Probe = struct {
 };
 
 test "Decider residual frees attention when the pruned gather fails" {
+    try built_architectures.skipUnless(.gpt);
     var probe = Probe{ .fail_gather = true };
     try std.testing.expectError(error.InjectedGatherFailure, add(&probe, Probe.Tensor.mixed, .hidden, true, &probe));
     try std.testing.expectEqualSlices(usize, &.{ 0, 1, 0, 0 }, &probe.freed);
 }
 
 test "Decider residual releases inputs on addition failure and before feed-forward work" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]bool{ false, true }) |prune| {
         for ([_]bool{ false, true }) |fail| {
             var probe = Probe{ .fail_add = fail };
@@ -71,3 +73,5 @@ test "Decider residual releases inputs on addition failure and before feed-forwa
         }
     }
 }
+
+const built_architectures = @import("built.zig");

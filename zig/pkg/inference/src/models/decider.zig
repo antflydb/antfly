@@ -313,6 +313,7 @@ pub fn optionProbabilities(logits: []const f32, n: usize, temperature: f64, out:
 }
 
 test "Decider decision config parses joint checkpoints" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var codes_json: std.ArrayList(u8) = .empty;
     defer codes_json.deinit(allocator);
@@ -370,6 +371,7 @@ test "Decider decision config parses joint checkpoints" {
 }
 
 test "Decider option softmax honours option count and temperature" {
+    try built_architectures.skipUnless(.gpt);
     const logits = [_]f32{ 2.0, 1.0, 0.0, 100.0 };
     var probs: [3]f64 = undefined;
     try optionProbabilities(&logits, 3, 1.0, &probs);
@@ -378,3 +380,5 @@ test "Decider option softmax honours option count and temperature" {
     try optionProbabilities(&logits, 3, 2.0, &probs);
     try std.testing.expectApproxEqAbs(@as(f64, 0.506480391055654), probs[0], 1e-12);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -704,14 +704,17 @@ fn familyExtractionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual family pinned native extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual family pinned Metal extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual family pinned CUDA extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.cuda);
 }
 
@@ -851,13 +854,18 @@ fn familyDecisionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual Decide pinned native direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual Decide pinned Metal direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual Decide pinned CUDA direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

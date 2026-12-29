@@ -847,6 +847,7 @@ fn layerNormForLayerWithSlot(
 }
 
 test "BERT resident slot layout is stable and non-overlapping" {
+    try built_architectures.skipUnless(.bert);
     try std.testing.expectEqual(@as(usize, 143), bertLinearSlot(23, .output));
     try std.testing.expectEqual(@as(usize, 47), bertLayerNormSlot(23, .output));
     try std.testing.expectEqual(@as(usize, 48), bertEmbeddingLayerNormSlot(24));
@@ -916,6 +917,7 @@ const EmbeddingLayerNormResidentProbe = struct {
 };
 
 test "BERT Metal resident slot probe is allocation-free and detects invalidation" {
+    try built_architectures.skipUnless(.bert);
     const config = Config{
         .hidden_size = 4,
         .intermediate_size = 8,
@@ -938,6 +940,7 @@ test "BERT Metal resident slot probe is allocation-free and detects invalidation
 }
 
 test "BERT resident embedding LayerNorm does not materialize fallback weights" {
+    try built_architectures.skipUnless(.bert);
     var probe = EmbeddingLayerNormResidentProbe{};
     const cb = ComputeBackend{ .ptr = &probe, .vtable = &EmbeddingLayerNormResidentProbe.vtable };
     const input: CT = @ptrCast(&probe.input_marker);
@@ -950,6 +953,7 @@ test "BERT resident embedding LayerNorm does not materialize fallback weights" {
 }
 
 test "RoBERTa position ids preserve padding indices" {
+    try built_architectures.skipUnless(.bert);
     const config = Config{ .position_id_mode = .roberta_padding, .pad_token_id = 1 };
     const input_ids = [_]i64{ 0, 42, 1, 9, 1, 1, 5, 6 };
     const positions = try buildPositionIds(std.testing.allocator, config, &input_ids, input_ids.len, 4);
@@ -958,6 +962,7 @@ test "RoBERTa position ids preserve padding indices" {
 }
 
 test "RoBERTa position ids stay within the embedding table" {
+    try built_architectures.skipUnless(.bert);
     const config = Config{
         .position_id_mode = .roberta_padding,
         .pad_token_id = 1,
@@ -978,6 +983,7 @@ test "RoBERTa position ids stay within the embedding table" {
 }
 
 test "BERT forward input validation rejects unsafe public inputs" {
+    try built_architectures.skipUnless(.bert);
     const config = Config{
         .vocab_size = 16,
         .hidden_size = 8,
@@ -1009,6 +1015,7 @@ test "BERT forward input validation rejects unsafe public inputs" {
 }
 
 test "BGE-M3 exact geometry admits the F32 rollback ceiling" {
+    try built_architectures.skipUnless(.bert);
     const config = Config{
         .model_type = .roberta,
         .vocab_size = 250002,
@@ -1033,6 +1040,7 @@ test "BGE-M3 exact geometry admits the F32 rollback ceiling" {
 }
 
 test "RoBERTa cropped GGUF positions preserve padding and full context" {
+    try built_architectures.skipUnless(.bert);
     const allocator = std.testing.allocator;
     const config = Config{
         .position_id_mode = .roberta_padding,
@@ -1045,3 +1053,5 @@ test "RoBERTa cropped GGUF positions preserve padding and full context" {
     defer allocator.free(ids);
     try std.testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3, 0, 0, 1, 0 }, ids);
 }
+
+const built_architectures = @import("built.zig");

@@ -459,6 +459,7 @@ fn markerMlp(cb: *const compute.ComputeBackend, a: std.mem.Allocator, input: CT,
 }
 
 test "legacy span overlap is confidence-first greedy rather than weighted flat" {
+    try built_architectures.skipUnless(.gliner);
     var greedy_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer greedy_arena.deinit();
     const candidates = [_]decode.Candidate{
@@ -479,6 +480,7 @@ test "legacy span overlap is confidence-first greedy rather than weighted flat" 
 }
 
 test "legacy span overlap ties retain source enumeration order" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const candidates = [_]decode.Candidate{
@@ -566,6 +568,7 @@ const SpanV1CountFixture = struct {
 };
 
 test "GLiNER specialty v1 real span run honors zero count and entity slot zero semantics" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema.compile(a,
         \\{"entities":["thing"]}
@@ -635,6 +638,7 @@ test "GLiNER specialty v1 real span run honors zero count and entity slot zero s
 }
 
 test "gliner specialty PII confidence greedy differs from explicit flat and preserves ties" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const candidates = [_]decode.Candidate{
         .{ .start = 0, .end = 8, .probability = 0.9, .source_index = 0 },
@@ -655,6 +659,7 @@ test "gliner specialty PII confidence greedy differs from explicit flat and pres
 }
 
 test "gliner specialty PII threshold equality cross-label overlap and Unicode offsets" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const sample = processor.Sample{
         .original_text = "é é",
@@ -744,6 +749,7 @@ const CountGateFixture = struct {
 };
 
 test "gliner specialty PII zero count gates spans and positive count never caps mentions" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema.compile(a, "{\"entities\":[\"person\"]}", .{ .schema_version = 2 });
     defer compiled.deinit();
@@ -793,6 +799,7 @@ fn oracleNumber(value: std.json.Value) f32 {
 }
 
 test "gliner specialty PII physical head batch preserves ragged labels words Unicode and count gates" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var first_schema = try schema.compile(a, "{\"entities\":[\"person\",\"alias\"]}", .{ .schema_version = 2 });
     defer first_schema.deinit();
@@ -867,6 +874,7 @@ test "gliner specialty PII physical head batch preserves ragged labels words Uni
 }
 
 test "gliner specialty frozen upstream decoder oracle covers greedy thresholds count and Unicode" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const bytes = try @import("../architectures/gliner/boundary_parity_test.zig").fixtureBytes(a, "specialty/decoder_oracle.json");
     defer a.free(bytes);
@@ -955,3 +963,5 @@ test "gliner specialty frozen upstream decoder oracle covers greedy thresholds c
         }
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -1065,6 +1065,7 @@ fn layerParam1D(
 // ──────── Tests ────────
 
 test "deberta relative gather constants preserve integer coordinate layouts" {
+    try built_architectures.skipUnless(.deberta);
     var g = Graph.init(std.testing.allocator);
     defer g.deinit();
     var bld = Builder.init(&g);
@@ -1090,6 +1091,7 @@ test "deberta relative gather constants preserve integer coordinate layouts" {
 }
 
 test "deberta fused long context graph construction has bounded constant memory" {
+    try built_architectures.skipUnless(.deberta);
     if (!fusedDisentangledAttentionEnabledForProduction()) return error.SkipZigTest;
     // This constructs the real 4096-position graph without allocating model
     // weights or activations. The old eager index tables needed hundreds of MB.
@@ -1119,6 +1121,7 @@ test "deberta fused long context graph construction has bounded constant memory"
 }
 
 test "buildForwardGraph constructs DeBERTa graph with correct output shape" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -1164,6 +1167,7 @@ test "buildForwardGraph constructs DeBERTa graph with correct output shape" {
 }
 
 test "buildForwardGraph uses v3 parameter names by default" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -1210,6 +1214,7 @@ test "buildForwardGraph uses v3 parameter names by default" {
 }
 
 test "buildForwardGraph has no position_embeddings parameter" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -1251,6 +1256,7 @@ test "buildForwardGraph has no position_embeddings parameter" {
 }
 
 test "buildForwardGraph parameter count is reasonable" {
+    try built_architectures.skipUnless(.deberta);
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -1315,3 +1321,5 @@ test "buildForwardGraph parameter count is reasonable" {
     try std.testing.expect(found_rel_emb);
     try std.testing.expect(found_enc_ln);
 }
+
+const built_architectures = @import("built.zig");

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 test "Decider CUDA focused test closure" {
+    try built_architectures.skipUnless(.gpt);
     _ = @import("architectures/session_factory.zig");
     _ = @import("models/load_plan.zig");
     _ = @import("finetune/decider_training.zig");
@@ -25,6 +26,7 @@ test "Decider CUDA focused test closure" {
 // The suite's filters drop the closure above, and with it the imports'
 // tests; this closure's name passes the LightOnOCR-3 suite's filter.
 test "LightOnOCR3 focused test closure" {
+    try built_architectures.skipUnless(.gpt);
     _ = @import("architectures/qwen3vl_projector.zig");
     _ = @import("architectures/gpt.zig");
     _ = @import("execution/planned_batch.zig");
@@ -33,6 +35,7 @@ test "LightOnOCR3 focused test closure" {
 }
 
 test "Decider CUDA decoder training row sums retain the small residual in the reference warp order" {
+    try built_architectures.skipUnless(.gpt);
     const std = @import("std");
     const program = @import("ops/resident_program_ops.zig");
     const allocator = std.testing.allocator;
@@ -71,6 +74,7 @@ test "Decider CUDA decoder training row sums retain the small residual in the re
 }
 
 test "Decider CUDA offloaded NF4 expansion and adapter widening match the host decoder" {
+    try built_architectures.skipUnless(.gpt);
     const std = @import("std");
     const nf4 = @import("finetune/qlora_nf4.zig");
     const Tensor = @import("backends/tensor.zig").Tensor;
@@ -124,6 +128,7 @@ test "Decider CUDA offloaded NF4 expansion and adapter widening match the host d
 }
 
 test "Decider CUDA NF4 uses host conversion with a CUDA 12 driver" {
+    try built_architectures.skipUnless(.gpt);
     const std = @import("std");
     const a = std.testing.allocator;
     var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
@@ -154,14 +159,17 @@ test "Decider CUDA NF4 uses host conversion with a CUDA 12 driver" {
 }
 
 test "Decider CUDA v1.2 joint token and probability parity" {
+    try built_architectures.skipUnless(.gpt);
     try deciderParity(.cuda);
 }
 
 test "Decider Metal focused test closure" {
+    try built_architectures.skipUnless(.gpt);
     _ = @import("ops/metal/gated_delta_core.zig");
 }
 
 test "Decider Metal v1.2 joint token and probability parity" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     try deciderParity(.metal);
 }
@@ -274,3 +282,5 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
         }
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

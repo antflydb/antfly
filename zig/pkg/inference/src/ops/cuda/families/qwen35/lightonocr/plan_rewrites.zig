@@ -94,6 +94,9 @@ fn applyOutputResidual(match: *const Match) anyerror!?ops.CT {
 }
 
 test "vision rewrites list the MLP chain before the shorter chains it starts with" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings("layer-norm-gelu-mlp-residual", rules[0].name);
     try std.testing.expectEqual(@as(usize, 5), rules[0].pattern.len);
 }
+
+const built_architectures = @import("../../../../../architectures/built.zig");

@@ -55,6 +55,7 @@ const full_attention = [_]u32{
 };
 
 test "DiffusionGemma registered FP32 rotary buffers match the source configuration" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const cases = .{
         .{ @as(f32, 10_000), 256, 256, "cc63341a0ac42a60b986ed638fd0d45b838b72fabeffec059c463eac4ed9ea15" },
         .{ @as(f32, 1_000_000), 512, 128, "1d3c94a1b1e620518ec0f15cca2423e23410752c20f14fea36e54c71562212d9" },
@@ -74,3 +75,5 @@ test "DiffusionGemma registered FP32 rotary buffers match the source configurati
     try std.testing.expect(registeredFrequencies(1_000_000, 512, 256) == null);
     try std.testing.expect(registeredFrequencies(1_000_000, 256, 128) == null);
 }
+
+const built_architectures = @import("built.zig");

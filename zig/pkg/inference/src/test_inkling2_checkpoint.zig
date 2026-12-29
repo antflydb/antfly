@@ -20,6 +20,7 @@ const files = @import("util/c_file.zig");
 const safetensors = @import("models/safetensors.zig");
 
 test "Inkling 2 Mini validates the released decoder header and all 48 visits" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     const config_path = try std.fs.path.join(allocator, &.{ dir, "config.json" });
@@ -59,3 +60,5 @@ test "Inkling 2 Mini validates the released decoder header and all 48 visits" {
     try std.testing.expectEqual(@as(u16, 8), full);
     try std.testing.expectEqual(@as(u16, 40), sliding);
 }
+
+const built_architectures = @import("architectures/built.zig");

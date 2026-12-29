@@ -145,6 +145,7 @@ fn hasLookupProjections(compute: *const CudaCompute, config: gpt_model.Config) b
 }
 
 test "CUDA prompt lookup requires complete Q4_0 projections including shared and per-layer paths" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var compute = cuda_compute.metadataOnlyTestCompute();
     defer compute.resident_weights.deinit(a);
@@ -437,6 +438,7 @@ fn testPagesPresent(bytes: []const u8) !usize {
 }
 
 test "CUDA A4B staging releases only file-mapped chunk pages and keeps their bytes" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -484,6 +486,7 @@ test "CUDA A4B staging releases only file-mapped chunk pages and keeps their byt
 }
 
 test "CUDA A4B pipeline drains a final ready slot after workers finish" {
+    try built_architectures.skipUnless(.gpt);
     var slots = [_]CudaA4bLoadSlot{
         .{ .state = .empty },
         .{ .state = .ready, .task_index = 7 },
@@ -503,6 +506,7 @@ test "CUDA A4B pipeline drains a final ready slot after workers finish" {
 }
 
 test "CUDA mapped expert population copies each extent to its own range" {
+    try built_architectures.skipUnless(.gpt);
     const inputs = [_]CudaA4bSourceLoad{
         .{ .name = @constCast("gates"), .raw_bytes = "abcd", .mmap_offset = 9, .load_order = 9 },
         .{ .name = @constCast("down"), .raw_bytes = "ef", .mmap_offset = 3, .load_order = 3 },
@@ -610,6 +614,7 @@ const MappedA4bExperts = struct {
 };
 
 test "CUDA mapped A4B experts honor process capacity until retirement" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
     var device: MappedA4bExperts.Budget = .{};
     var process: MappedA4bExperts.Budget = .{};
@@ -762,6 +767,7 @@ pub const PleGatePrefillProfile = enum {
 };
 
 test "CUDA PLE gate mirror-first profile is typed default-safe and E2B bounded" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(PleGatePrefillProfile.off, PleGatePrefillProfile.parse("off").?);
     try std.testing.expectEqual(
         PleGatePrefillProfile.mirror_first_sm89_e2b,
@@ -915,6 +921,7 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
 }
 
 test "A4B request replay admits every request the replay capacity bounds" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 1, 16, 127, 128, 129, 512 }) |output| {
         try std.testing.expect(a4bRequestReplayShape(16, output));
         try std.testing.expect(a4bRequestReplayShape(33, output));
@@ -1689,6 +1696,7 @@ fn gemma4RequestReplayCapacity(prompt: usize, output: usize) ?usize {
 }
 
 test "Gemma4 CUDA request replay capacity covers the admitted decode tail" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(?usize, 288), gemma4RequestReplayCapacity(32, 256));
     try std.testing.expectEqual(@as(?usize, 560), gemma4RequestReplayCapacity(419, 128));
     try std.testing.expectEqual(@as(?usize, 1840), gemma4RequestReplayCapacity(1775, 64));
@@ -2102,6 +2110,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
 }
 
 test "cuda A4B packed projection layout preserves fused source offsets" {
+    try built_architectures.skipUnless(.gpt);
     var raw = @as([2 * 8 * 18]u8, @splat(0));
     const shape = [_]i64{ 2, 8, 32 };
     const base = weight_source_mod.QuantizedStorage{
@@ -2136,6 +2145,7 @@ test "cuda A4B packed projection layout preserves fused source offsets" {
 }
 
 test "CUDA A4B record down projection gives the GGUF block projection's bits" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -2223,6 +2233,7 @@ test "CUDA A4B record down projection gives the GGUF block projection's bits" {
 }
 
 test "CUDA A4B pipeline notification observes ready slots and stop" {
+    try built_architectures.skipUnless(.gpt);
     const Waiter = struct {
         fn run(state: *CudaA4bLoadPipelineState, entered: *std.Io.Event, done: *std.Io.Event) void {
             entered.set(std.testing.io);
@@ -2254,6 +2265,7 @@ test "CUDA A4B pipeline notification observes ready slots and stop" {
 }
 
 test "CUDA A4B pipeline rolls back partial worker startup and drains blocked producers" {
+    try built_architectures.skipUnless(.gpt);
     for (0..3) |capacity| {
         var io_impl = std.Io.Threaded.init(std.testing.allocator, .{
             .async_limit = .nothing,
@@ -2283,6 +2295,7 @@ test "CUDA A4B pipeline rolls back partial worker startup and drains blocked pro
 }
 
 test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated models" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
@@ -2345,6 +2358,7 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
 }
 
 test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var setting = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES");
@@ -2410,6 +2424,7 @@ test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
 }
 
 test "Gemma4 CUDA projector qualification shares GB10 weights without enabling SM89 serving routes" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var residual = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_RESIDUAL");
@@ -2437,6 +2452,7 @@ test "Gemma4 CUDA projector qualification shares GB10 weights without enabling S
 }
 
 test "Gemma4 CUDA projector cache preserves compact dtype and independent admission through borrowers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var controller = @import("../../../../runtime/tier/memory.zig").AdmissionController{};
@@ -2526,6 +2542,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
 }
 
 test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects other towers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -2604,6 +2621,7 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
 }
 
 test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request ownership" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var graph = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
@@ -2699,6 +2717,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
 }
 
 test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var graph = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
@@ -2752,6 +2771,7 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
 }
 
 test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 singleton arithmetic" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var bf16 = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16");
@@ -2835,6 +2855,7 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
 }
 
 test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned and fallback errors" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var slots = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS");
@@ -2888,3 +2909,5 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
         ));
     }
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

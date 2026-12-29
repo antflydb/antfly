@@ -209,6 +209,7 @@ pub fn build(b: *std.Build) void {
 
     const openapi_build = b.lazyImport(@This(), "openapi") orelse return;
     const inference_api_source = runtime_build.addInferenceApiOverride(b, openapi_build, b.path(b.pathJoin(&.{ shared_lib_root, "../scripts" })), null);
+    const architecture_selection = architectureSelection(b);
     const runtime_config: runtime_build.Config = .{
         .shared = .{
             .build_info_mod = build_info.module,
@@ -248,7 +249,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .skip_openapi = skip_openapi,
             .enable_native_quant_dispatch_stats = enable_native_quant_dispatch_stats,
-            .dev_architectures = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all",
+            .dev_architectures = architecture_selection.dev,
+            .test_architectures = architecture_selection.@"test",
         },
     };
     const runtime_graph = runtime_build.create(runtime_config);
@@ -2013,7 +2015,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-memory-admission", "Run memory-policy, contention and recovery contracts without server discovery").dependOn(&b.addRunArtifact(memory_admission_tests).step);
     // The main inference suite alone (no companion roots); `test-bin` installs
     // the same binary as zig-out/bin/antfly-inference-tests for another host.
-    b.step("test-inference", "Run the main inference test binary (accepts test filters)").dependOn(&suite.run_tests.step);
+    b.step("test-inference", "Run the main inference test binary (honors -Dtest-architectures and test filters)").dependOn(&suite.run_tests.step);
     const video_model_root = b.createModule(.{ .root_source_file = b.path("src/inference_internal.zig"), .target = target, .optimize = optimize });
     var video_imports = inference_internal_mod.import_table.iterator();
     while (video_imports.next()) |entry| video_model_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -2141,7 +2143,7 @@ pub fn build(b: *std.Build) void {
     const install_tests = b.addInstallArtifact(tests, .{
         .dest_sub_path = "antfly-inference-tests",
     });
-    const test_bin_step = b.step("test-bin", "Install the main inference test binary as zig-out/bin/antfly-inference-tests without running it");
+    const test_bin_step = b.step("test-bin", "Install the main inference test binary as zig-out/bin/antfly-inference-tests without running it (honors -Dtest-architectures)");
     test_bin_step.dependOn(&install_tests.step);
 
     const wasm_compute_tests = b.addTest(.{
@@ -2761,4 +2763,18 @@ fn buildArguments(b: *std.Build) ?[]const []const u8 {
         .list => |values| values.items,
         else => null,
     };
+}
+
+/// Development-only architecture narrowing. `-Ddev-architectures` prunes
+/// antfly-inference-dev; `-Dtest-architectures` prunes the test binaries
+/// (see src/architectures/built.zig). Gates and CI must build every family:
+/// with `CI` or `ANTFLY_GATE` set in the environment, either option fails
+/// the build, and a pruned test binary refuses to run under ANTFLY_GATE=1.
+fn architectureSelection(b: *std.Build) struct { dev: []const u8, @"test": []const u8 } {
+    const dev = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all";
+    const tests = b.option([]const u8, "test-architectures", "Development only: comma-separated architecture families compiled into the test binaries (default all; independent of -Ddev-architectures)") orelse "all";
+    const gate = b.graph.environ_map.get("ANTFLY_GATE") != null or b.graph.environ_map.get("CI") != null;
+    if (gate and !(std.mem.eql(u8, dev, "all") and std.mem.eql(u8, tests, "all")))
+        std.debug.panic("-Ddev-architectures / -Dtest-architectures are development-only; a gate or CI build (CI or ANTFLY_GATE set) must build every family (got dev={s} test={s})", .{ dev, tests });
+    return .{ .dev = dev, .@"test" = tests };
 }

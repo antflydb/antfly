@@ -1046,6 +1046,7 @@ pub const Request = struct {
 const serving_batch_logit_tolerance: f32 = 2.0;
 
 test "Inkling Metal resident decoder runs the released text checkpoint" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1322,6 +1323,7 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
 }
 
 test "Inkling Metal resident decoder executes the full visit schedule on a synthetic checkpoint" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
@@ -1687,10 +1689,12 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
 }
 
 test {
+    try built_architectures.skipUnless(.inkling2);
     _ = @import("inkling2_gguf.zig");
 }
 
 test "Inkling Metal catalog prefill benchmark" {
+    try built_architectures.skipUnless(.inkling2);
     const platform = @import("antfly_platform");
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const gguf_path = platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_GGUF");
@@ -1784,3 +1788,5 @@ test "Inkling Metal catalog prefill benchmark" {
         try std.testing.expectEqual([_]u32{ 82049, 200010, 200006 }, .{ next, second, third });
     }
 }
+
+const built_architectures = @import("built.zig");

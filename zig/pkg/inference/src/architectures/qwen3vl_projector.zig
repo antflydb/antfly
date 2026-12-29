@@ -840,6 +840,7 @@ pub const SharedGgufWeights = struct {
 };
 
 test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
+    try built_architectures.skipUnless(.gpt);
     const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const Native = @import("../ops/native_compute.zig");
@@ -874,6 +875,7 @@ test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves v
 }
 
 test "LightOnOCR3 GPU tower rows print a hash per page size" {
+    try built_architectures.skipUnless(.gpt);
     // `ANTFLY_TEST_LIGHTONOCR3_MMPROJ`: the checkpoint's mmproj GGUF. The
     // hashes compare two trees' towers bit for bit (greedy text can hide
     // small differences). The invoice fixture yields 418 tokens at most,
@@ -910,6 +912,7 @@ test "LightOnOCR3 GPU tower rows print a hash per page size" {
 }
 
 test "Qwen3-VL external CPU projector publishes DeepStack without reopening the artifact" {
+    try built_architectures.skipUnless(.gpt);
     const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const Native = @import("../ops/native_compute.zig");
@@ -933,6 +936,7 @@ test "Qwen3-VL external CPU projector publishes DeepStack without reopening the 
 }
 
 test "Qwen3-VL external Metal projector reuses packed weights and dense device buffers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -2140,6 +2144,7 @@ pub const PreparedImage = struct {
 };
 
 test "LightOnOCR3 CPU temporal patch releases spatial input only after exact funded projection" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var config = std.mem.zeroes(Config);
     config.vision_hidden = 1;
@@ -3623,6 +3628,7 @@ fn exactSquareRoot(value: usize) ?usize {
 }
 
 test "Qwen3-VL resident projector maps integrated safetensors weights" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = Config{
         .text_hidden = 2048,
         .vision_hidden = 1024,
@@ -3662,6 +3668,7 @@ test "Qwen3-VL resident projector maps integrated safetensors weights" {
 }
 
 test "Qwen3-VL resident projector derives the official BF16 vision contract" {
+    try built_architectures.skipUnless(.gpt);
     var model = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3696,6 +3703,7 @@ test "Qwen3-VL resident projector derives the official BF16 vision contract" {
 }
 
 test "Qwen3-VL image geometry is merge aligned and admission bounded" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{
         .text_hidden = 2048,
         .vision_hidden = 1024,
@@ -3725,6 +3733,7 @@ test "Qwen3-VL image geometry is merge aligned and admission bounded" {
 }
 
 test "Qwen3-VL admission uses exact projector geometry and reserves transient peaks" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3765,6 +3774,7 @@ test "Qwen3-VL admission uses exact projector geometry and reserves transient pe
 }
 
 test "LightOnOCR3 admission charges packed vision storage beyond FFN and score peaks" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 768, 1024 }) |vision_hidden| {
         const text_hidden: usize = if (vision_hidden == 768) 1024 else 2560;
         const config = gpt_config.Config{
@@ -3814,6 +3824,7 @@ test "LightOnOCR3 admission charges packed vision storage beyond FFN and score p
 }
 
 test "Qwen3-VL admission rejects oversized decoded images before projector execution" {
+    try built_architectures.skipUnless(.gpt);
     const config = gpt_config.Config{
         .family = .qwen3_vl,
         .hidden_size = 2048,
@@ -3834,6 +3845,7 @@ test "Qwen3-VL admission rejects oversized decoded images before projector execu
 }
 
 test "Qwen3-VL qualification digest is canonical little-endian f32" {
+    try built_architectures.skipUnless(.gpt);
     const digest = sha256F32LeHex(&.{ 0.0, 1.0, -2.5 });
     try std.testing.expectEqualStrings(
         "4356516ed57de986ba8080c557e8856871336d6a17b170fb946df125605466c9",
@@ -3842,6 +3854,7 @@ test "Qwen3-VL qualification digest is canonical little-endian f32" {
 }
 
 test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
+    try built_architectures.skipUnless(.gpt);
     const positions = try visionPositions(std.testing.allocator, .{
         .width = 64,
         .height = 32,
@@ -3856,6 +3869,7 @@ test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
 }
 
 test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-major order" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const geometry = Geometry{ .width = 8, .height = 8, .grid_x = 4, .grid_y = 4, .merged_x = 2, .merged_y = 2 };
     const mean = [3]f32{ 0.1, 0.5, 0.9 };
@@ -3890,6 +3904,7 @@ test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-maj
 }
 
 test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -3906,6 +3921,7 @@ test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
 }
 
 test "Qwen3-VL projector cancellation unwinds live vision intermediates with cached weights" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -3948,6 +3964,7 @@ test "Qwen3-VL projector cancellation unwinds live vision intermediates with cac
 }
 
 test "Qwen3-VL prompt preparation keeps M-RoPE mask and DeepStack aligned" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const tensor_mod = @import("../backends/tensor.zig");
     const weight_source = @import("../models/weight_source.zig");
@@ -4002,6 +4019,7 @@ test "Qwen3-VL prompt preparation keeps M-RoPE mask and DeepStack aligned" {
 }
 
 test "LightOnOCR3 resident vision uses learned positions without DeepStack" {
+    try built_architectures.skipUnless(.gpt);
     const model = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     const cfg = try configFromResidentModel(model);
     try std.testing.expectEqual(@as(usize, 768), cfg.vision_hidden);
@@ -4051,11 +4069,13 @@ fn checkQwen3Residency(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "media residency Qwen3 VL positions and prompt native parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkQwen3Residency);
 }
 
 test "LightOnOCR3 Metal resident grid positions match the projector reference bitwise" {
+    try built_architectures.skipUnless(.gpt);
     const Fixture = @import("../ops/media_residency_test.zig");
     const Case = struct {
         fn run(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -4108,16 +4128,19 @@ test "LightOnOCR3 Metal resident grid positions match the projector reference bi
 }
 
 test "media residency Qwen3 VL positions and prompt Metal parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkQwen3Residency);
 }
 
 test "media residency Qwen3 VL positions and prompt CUDA parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkQwen3Residency);
 }
 
 test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const model = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     const bytes = @embedFile("../models/testdata/lightonocr3/invoice.png");
@@ -4168,6 +4191,7 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
 }
 
 test "LightOnOCR3 CPU image preparation cancels in kernels and restores its caller scope" {
+    try built_architectures.skipUnless(.gpt);
     const Counter = struct {
         calls: usize = 0,
         cancel_at: usize,
@@ -4190,6 +4214,7 @@ test "LightOnOCR3 CPU image preparation cancels in kernels and restores its call
 }
 
 test "full-page HD64 packed vision charges both Metal producers at padded and maximum rows" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
     const cfg = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     try std.testing.expect(defaultResidentVisionBudget(cfg));
@@ -4248,6 +4273,7 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
 }
 
 test "LightOnOCR3 resident vision budget preserves host banks and complete grouped working bounds" {
+    try built_architectures.skipUnless(.gpt);
     for ([_]usize{ 768, 1024 }) |h| {
         var cfg = gpt_config.Config{ .family = .qwen3_5, .hidden_size = if (h == 768) 1024 else 2560, .vision_hidden_size = @intCast(h), .vision_intermediate_size = @intCast(h * 4), .vision_num_attention_heads = @intCast(h / 64), .vision_patch_size = 16, .vision_spatial_merge_size = 2 };
         const dims = image.EncodedImageInfo{ .width = 2048, .height = 2048 };
@@ -4273,6 +4299,7 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
 }
 
 test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merged tokens with a row-chunked MLP budget" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4332,12 +4359,14 @@ test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merg
 }
 
 test "LightOnOCR3 CUDA resident vision batch width preserves other backend ceilings" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) 16 else 8), maxResidentVisionBatchItems(.cuda));
     try std.testing.expectEqual(@as(usize, 4), maxResidentVisionBatchItems(.metal));
     try std.testing.expectEqual(@as(usize, 4), maxResidentVisionBatchItems(.native));
 }
 
 test "LightOnOCR3 full page vision batching fits the CUDA kernel contract and preserves Metal bounds" {
+    try built_architectures.skipUnless(.gpt);
     const cuda_geometry = @import("../ops/cuda/encoder_block_bf16.zig");
     for ([_]usize{ 1, 4096, 7600, 8192, 16_384 }) |patches| {
         const count = residentVisionBatchItemLimit(.cuda, patches);
@@ -4362,6 +4391,7 @@ test "LightOnOCR3 full page vision batching fits the CUDA kernel contract and pr
 }
 
 test "LightOnOCR3 CUDA vision block activation follows checkpoint tanh GELU independently of exact merger GELU" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const model_config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     var cfg = try configFromResidentModel(model_config);
@@ -4425,6 +4455,7 @@ test "LightOnOCR3 CUDA vision block activation follows checkpoint tanh GELU inde
 }
 
 test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order and resident transfers" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
     const tensor_mod = @import("../backends/tensor.zig");
@@ -4495,6 +4526,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
 }
 
 test "LightOnOCR3 device feature prompt assembly preserves host bytes source tensors and backend preflight" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const native_compute = @import("../ops/native_compute.zig");
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -4556,6 +4588,7 @@ test "LightOnOCR3 device feature prompt assembly preserves host bytes source ten
 }
 
 test "CUDA Qwen vision admission preserves tokens and host bytes without quadratic score scratch" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = gpt_config.Config{ .family = .qwen3_5, .hidden_size = 2560, .vision_hidden_size = 1024, .vision_intermediate_size = 4096, .vision_num_attention_heads = 16, .vision_patch_size = 16, .vision_spatial_merge_size = 2 };
     const dims = [_]image.EncodedImageInfo{.{ .width = 2048, .height = 2048 }};
     const limits = Limits{ .max_merged_tokens = 4096, .hard_max_merged_tokens = 4096 };
@@ -4568,6 +4601,7 @@ test "CUDA Qwen vision admission preserves tokens and host bytes without quadrat
 }
 
 test "batched publication rejects mismatched page funding before backend or image access" {
+    try built_architectures.skipUnless(.gpt);
     // Neither a provider callback nor the borrowed preparation is valid until
     // every page has a matching independently funded publication owner.
     const cb: ComputeBackend = undefined;
@@ -4576,6 +4610,7 @@ test "batched publication rejects mismatched page funding before backend or imag
 }
 
 test "projected singleton publication transfers its actual feature owner only after metadata admission" {
+    try built_architectures.skipUnless(.gpt);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             const native_compute = @import("../ops/native_compute.zig");
@@ -4645,3 +4680,5 @@ test "projected singleton publication transfers its actual feature owner only af
     try Runner.run(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
+
+const built_architectures = @import("built.zig");

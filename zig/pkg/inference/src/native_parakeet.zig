@@ -1964,6 +1964,7 @@ fn encode(allocator: std.mem.Allocator, kind: gguf.tensor_types.KnownTensorType,
 }
 
 test "parakeet export keeps heads at q8_0 and kernels dense for 4-bit variants" {
+    try built_architectures.skipUnless(.parakeet);
     const T = gguf.tensor_types.KnownTensorType;
     try std.testing.expectEqual(T.Q4_0, tensorType(.q4_0, "encoder.layers.0.feed_forward1.linear1.weight", &.{ 4096, 1024 }));
     try std.testing.expectEqual(T.Q4_0, tensorType(.q4_0, "encoder.layers.3.conv.pointwise_conv1.weight", &.{ 2048, 1024, 1 }));
@@ -1980,6 +1981,7 @@ test "parakeet export keeps heads at q8_0 and kernels dense for 4-bit variants" 
 }
 
 test "parakeet export preserves its source and publishes complete output" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2013,6 +2015,7 @@ test "parakeet export preserves its source and publishes complete output" {
 }
 
 test "parakeet encoder forward made during the previous decode gives the same transcript" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2117,6 +2120,7 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
 }
 
 test "parakeet callers transcribing at once get the transcripts they get alone" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.heap.smp_allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2213,6 +2217,7 @@ fn checkConcurrentCallers(a: std.mem.Allocator, model: *Model) !void {
 }
 
 test "parakeet device TDT decoder gives the host step loop's tokens" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2297,6 +2302,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
 }
 
 test "parakeet plan accelerated backends match native eager" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2362,6 +2368,7 @@ test "parakeet plan accelerated backends match native eager" {
 }
 
 test "parakeet plan encoder matches eager transcription" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2430,6 +2437,7 @@ test "parakeet plan encoder matches eager transcription" {
 }
 
 test "parakeet batched encoder forward gives each piece of any length its own forward's transcript" {
+    try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.heap.smp_allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
@@ -2483,3 +2491,5 @@ test "parakeet batched encoder forward gives each piece of any length its own fo
     }
     if (checked == 0) return error.SkipZigTest;
 }
+
+const built_architectures = @import("architectures/built.zig");

@@ -854,6 +854,7 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
 }
 
 test "gemma4 mtp stage stats summarize finite values" {
+    try built_architectures.skipUnless(.gpt);
     const values = [_]f32{ -3.0, 4.0, 0.0 };
     const stats = stageStatsForSlice(values[0..]);
     try std.testing.expectEqual(@as(usize, 3), stats.len);
@@ -867,12 +868,14 @@ test "gemma4 mtp stage stats summarize finite values" {
 }
 
 test "gemma4 mtp retries weight aliases for backend missing errors" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(isMissingWeight(error.MissingWeight));
     try std.testing.expect(isMissingWeight(error.WeightNotFound));
     try std.testing.expect(!isMissingWeight(error.OutOfMemory));
 }
 
 test "gemma4 mtp parses concat and kv donor modes" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(ConcatOrder.embedding_activation, parseConcatOrder(null));
     try std.testing.expectEqual(ConcatOrder.embedding_activation, parseConcatOrder("embedding_activation"));
     try std.testing.expectEqual(ConcatOrder.activation_embedding, parseConcatOrder("activation_embedding"));
@@ -888,6 +891,7 @@ test "gemma4 mtp parses concat and kv donor modes" {
 }
 
 test "gemma4 mtp fill concat input supports both orders" {
+    try built_architectures.skipUnless(.gpt);
     const embedding = [_]f32{ 1.0, 2.0 };
     const activation = [_]f32{ 3.0, 4.0 };
     var dest = @as([4]f32, @splat(0.0));
@@ -900,6 +904,7 @@ test "gemma4 mtp fill concat input supports both orders" {
 }
 
 test "gemma4 mtp tail-base donor mode maps assistant to target tail" {
+    try built_architectures.skipUnless(.gpt);
     const target = gpt_mod.Config{
         .family = .gemma,
         .num_hidden_layers = 35,
@@ -918,3 +923,5 @@ test "gemma4 mtp tail-base donor mode maps assistant to target tail" {
     try std.testing.expectEqual(@as(?u32, 11), try mtpKvDonorBaseLayer(target, draft, .non_shared_tail_base));
     try std.testing.expectEqual(@as(?u32, 15), try mtpKvDonorBaseLayer(target, draft, .first_shared_base));
 }
+
+const built_architectures = @import("built.zig");

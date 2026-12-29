@@ -382,6 +382,7 @@ fn subsequentLongVideoBatch(projected_batches: usize, frames: usize, planned_fra
 }
 
 test "Gemma4 long video selects wide scores only after a full projection" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(!subsequentLongVideoBatch(0, 4, 24));
     try std.testing.expect(!subsequentLongVideoBatch(1, 2, 24));
     try std.testing.expect(!subsequentLongVideoBatch(3, 4, 16));
@@ -796,6 +797,7 @@ pub const PortableVideoFrames = struct {
     }
 };
 test "gemma4 video pixel working set follows projector patch dimensions and frame count" {
+    try built_architectures.skipUnless(.gpt);
     var frames: PortableVideoFrames = undefined;
     frames.cfg = embeddingGemma2ImageConfig();
     frames.cfg.max_image_tokens = video_tokens_per_frame;
@@ -815,6 +817,7 @@ fn portableFrameGeometry(cfg: Config, frame: image.ImageU8, presentation_width: 
 }
 
 test "gemma4 video frame geometry follows presentation size for non-square pixels" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = embeddingGemma2ImageConfig();
     cfg.max_image_tokens = video_tokens_per_frame;
     const raster: image.ImageU8 = .{ .data = &.{}, .width = 640, .height = 480, .format = .rgb8 };
@@ -1837,6 +1840,7 @@ fn audioCacheConfig(cfg: AudioConfig) AudioCacheRecipe {
 }
 
 test "audio cache recipe shares exact execution key and original HF packed names" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = embeddingGemma2AudioConfig();
     cfg.source_scalar_storage = .full_f32; // Preserve the original arithmetic/key contract.
     const recipe = audioCacheConfig(cfg);
@@ -3007,16 +3011,19 @@ fn checkStandaloneAudioProjection(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "Native standalone audio projection rejects borrowed rows" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkStandaloneAudioProjection);
 }
 
 test "Metal standalone audio projection rejects borrowed rows" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkStandaloneAudioProjection);
 }
 
 test "CUDA standalone audio projection rejects borrowed rows" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkStandaloneAudioProjection);
 }
@@ -3133,14 +3140,17 @@ const UnifiedWaveformTest = struct {
 };
 
 test "Metal unified waveform projection shares host math and preserves empty clips" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(UnifiedWaveformTest.weights, UnifiedWaveformTest.check);
 }
 
 test "CUDA unified waveform projection shares host math and preserves empty clips" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(UnifiedWaveformTest.weights, UnifiedWaveformTest.check);
 }
 
 test "gemma4 direct audio frames preserve raw waveform samples" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const samples = [_]f32{ 0.0, 0.25, -0.5, 0.75, -0.25 };
     const wav_bytes = try audio.wav.encodeMono(allocator, &samples, .{
@@ -3173,6 +3183,7 @@ test "gemma4 direct audio frames preserve raw waveform samples" {
 }
 
 test "gemma4 audio source window is bounded before resampling" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, 30), try sourceSampleLimitForResample(480_000, 1, 16_000));
     try std.testing.expectEqual(@as(usize, 1_440_000), try sourceSampleLimitForResample(480_000, 48_000, 16_000));
     try std.testing.expectError(error.UnsupportedAudioFormat, sourceSampleLimitForResample(480_000, 0, 16_000));
@@ -3434,6 +3445,7 @@ fn audioPromptTokenAllowanceForConfig(allocator: std.mem.Allocator, cfg: AudioCo
 }
 
 test "unified soundtrack admission bounds decoded samples without charging the full context" {
+    try built_architectures.skipUnless(.gpt);
     inline for (.{ "codecs/hevc-aac.mp4", "vp8-opus-speech.webm" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
         const bound = (try containerAudioSampleBound(std.testing.allocator, bytes, .{})).?;
@@ -3445,6 +3457,7 @@ test "unified soundtrack admission bounds decoded samples without charging the f
 }
 
 test "unified soundtrack preparation honors cancellation" {
+    try built_architectures.skipUnless(.gpt);
     const Cancel = struct {
         fn check(_: ?*const anyopaque) !void {
             return error.Canceled;
@@ -3935,6 +3948,7 @@ fn gemma4LogMelFramesReference(
 }
 
 test "gemma4 blas log-mel matches the fft log-mel" {
+    try built_architectures.skipUnless(.gpt);
     if (!audio.blas_available) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const frame_length: usize = 320;
@@ -4519,6 +4533,7 @@ fn submitTowerTail(cb: *const ComputeBackend, tail: *Submission, pending: *Pendi
 }
 
 test "a tower's tail frame is submitted behind the layer in flight and waited for where no wait can be deferred" {
+    try built_architectures.skipUnless(.gpt);
     const Probe = struct {
         active: bool = false,
         submitted: bool = false,
@@ -4637,6 +4652,7 @@ const TowerLead = struct {
 };
 
 test "a tower lead frame is cancelled once unless the tower takes it" {
+    try built_architectures.skipUnless(.gpt);
     const Probe = struct {
         active: bool = false,
         pipelined: bool = false,
@@ -4701,6 +4717,7 @@ test "a tower lead frame is cancelled once unless the tower takes it" {
 }
 
 test "a queued vision layer is bounded by its scratch estimate" {
+    try built_architectures.skipUnless(.gpt);
     // The 768-wide, 12-head generation tower at its largest image.
     var cfg = embeddingGemma2ImageConfig();
     try std.testing.expect(try chainedLayerFits(cfg, 2520, 1));
@@ -4974,6 +4991,7 @@ fn equalPreparedVideoBatch(current: []const PreparedImage, previous: []const Pre
 }
 
 test "portable video batch equality checks ordered normalized pixels and geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const geometry = Geometry{ .width = 16, .height = 16, .grid_x = 1, .grid_y = 1, .pooled_x = 1, .pooled_y = 1 };
     var first = [_]f32{ 0, 1 };
@@ -4989,11 +5007,13 @@ test "portable video batch equality checks ordered normalized pixels and geometr
 }
 
 test "portable video Metal projection qualifies complete output rows" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     try qualifyPortableVideoProjection(.metal);
 }
 
 test "portable video CUDA projection qualifies complete output rows" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     try qualifyPortableVideoProjection(.cuda);
 }
@@ -6977,6 +6997,7 @@ fn scaleRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, input: CT,
 }
 
 test "gemma4 audio HF and converted GGUF query scales agree without double softplus" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const raw = [_]f32{ -5, -2, 0, 1 };
     var converted: [4]f32 = undefined;
@@ -6990,6 +7011,7 @@ test "gemma4 audio HF and converted GGUF query scales agree without double softp
 }
 
 test "gemma4 audio converted GGUF convolution norms preserve original HF roles" {
+    try built_architectures.skipUnless(.gpt);
     var buf: [256]u8 = undefined;
     const hf_pre = try hf_weights.resolve(&buf, "a.blk.0.norm_conv.weight");
     try std.testing.expectEqualStrings("audio_tower.layers.0.lconv1d.pre_layer_norm.weight", hf_pre);
@@ -7110,6 +7132,7 @@ fn audioSourceKeyScale() f32 {
 }
 
 test "source audio attention scales round the original double expressions once" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(u32, 0x3e0293ee), @as(u32, @bitCast(audioSourceQueryScale(128))));
     try std.testing.expectEqual(@as(u32, 0x3e38aa3b), @as(u32, @bitCast(audioSourceQueryScale(64))));
     try std.testing.expectEqual(@as(u32, 0x3ff28370), @as(u32, @bitCast(audioSourceKeyScale())));
@@ -7247,6 +7270,7 @@ const FrameFft = struct {
 };
 
 test "gemma4 frame fft matches the direct dft" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const frame_len: usize = 320;
     const fft_len: usize = 512;
@@ -7530,6 +7554,7 @@ fn contiguousValidAudioRows(mask: []const bool, count: usize) ?usize {
 }
 
 test "gemma4 audio publication bypasses gather only for contiguous valid rows" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(?usize, 0), contiguousValidAudioRows(&.{ true, true }, 2));
     try std.testing.expectEqual(@as(?usize, 1), contiguousValidAudioRows(&.{ false, true, true, false }, 2));
     try std.testing.expectEqual(@as(?usize, null), contiguousValidAudioRows(&.{ true, false, true }, 2));
@@ -7839,6 +7864,7 @@ pub fn audioLocalAttentionReference(
 }
 
 test "embeddinggemma2 audio attention excludes the left window boundary" {
+    try built_architectures.skipUnless(.gpt);
     const params = ops.Gemma4AudioLocalAttentionParams{
         .rows = 13,
         .hidden = 1,
@@ -7931,6 +7957,7 @@ fn audioProjectionInputWidth(file: *const gguf_format.File, text_hidden: usize) 
 }
 
 test "gemma4 unified projector metadata parses image and audio configs" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const metadata = [_]gguf_format.MetadataEntry{
         .{ .key = "general.architecture", .value = .{ .string = "clip" } },
@@ -7985,6 +8012,7 @@ test "gemma4 unified projector metadata parses image and audio configs" {
 }
 
 test "regular gemma4 audio config derives its projection input width from GGUF" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const metadata = [_]gguf_format.MetadataEntry{
         .{ .key = "general.architecture", .value = .{ .string = "clip" } },
@@ -8016,6 +8044,7 @@ test "regular gemma4 audio config derives its projection input width from GGUF" 
 }
 
 test "gemma4 unified projector rejects invalid effective patch geometry" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const cases = [_]struct {
         patch_size: u32,
@@ -8153,6 +8182,7 @@ fn targetGeometry(cfg: Config, width_u32: u32, height_u32: u32) Geometry {
 }
 
 test "gemma4 target geometry respects learned position capacity" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{
         .text_hidden = 4,
         .vision_hidden = 4,
@@ -8405,6 +8435,7 @@ fn fillHfPositionRowIds(x_ids: []i64, y_ids: []i64, geometry: Geometry, position
 }
 
 test "embeddinggemma2 resident position rows preserve asymmetric x y order" {
+    try built_architectures.skipUnless(.gpt);
     const geometry = Geometry{ .width = 6, .height = 4, .grid_x = 3, .grid_y = 2, .pooled_x = 3, .pooled_y = 2 };
     var x_ids: [6]i64 = undefined;
     var y_ids: [6]i64 = undefined;
@@ -8553,6 +8584,7 @@ fn positionEmbeddingValue(
 }
 
 test "gemma4 position embedding indexes GGUF-normalized layouts" {
+    try built_architectures.skipUnless(.gpt);
     const hidden: usize = 3;
     const positions: usize = 4;
     const axis_hidden_raw = [_]f32{
@@ -8572,6 +8604,7 @@ test "gemma4 position embedding indexes GGUF-normalized layouts" {
 }
 
 test "gemma4 12b real mmproj optional projector smoke" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const compat = @import("../io/compat.zig");
 
@@ -9357,16 +9390,19 @@ fn checkGemma4ResidentPositions(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "gemma4 resident position tables preserve layouts rectangular grids and cohorts on native" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkGemma4ResidentPositions);
 }
 
 test "gemma4 resident position tables preserve layouts rectangular grids and cohorts on CUDA" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkGemma4ResidentPositions);
 }
 
 test "gemma4 resident position tables preserve layouts rectangular grids and cohorts on Metal" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkGemma4ResidentPositions);
 }
@@ -10133,6 +10169,7 @@ fn fmt(buf: *[128]u8, comptime format: []const u8, args: anytype) ![]const u8 {
 }
 
 test "gemma4 audio device attention and depthwise conv match the host paths" {
+    try built_architectures.skipUnless(.gpt);
     const build_options = @import("build_options");
     if (!build_options.enable_metal) return error.SkipZigTest;
     const gpu_hosted_store = @import("../ops/gpu_hosted_store.zig");
@@ -10332,14 +10369,17 @@ fn qualifyReleasedProjectorAudio(comptime checkpoint: []const u8, width: usize) 
 }
 
 test "CUDA released GGUF conformer audio E2B captures and replays changed prompt inputs" {
+    try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E2B", 1536);
 }
 
 test "CUDA released GGUF conformer audio E4B captures and replays changed prompt inputs" {
+    try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E4B", 2560);
 }
 
 test "gemma4 real mmproj audio device ops match the host encoder" {
+    try built_architectures.skipUnless(.gpt);
     const build_options = @import("build_options");
     if (!build_options.enable_metal) return error.SkipZigTest;
     const gpu_hosted_store = @import("../ops/gpu_hosted_store.zig");
@@ -10461,6 +10501,7 @@ test "gemma4 real mmproj audio device ops match the host encoder" {
 }
 
 test "model-owned projector store serves requests with their own allocators" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var fixture = try tensor_store_mod.writeGemma4AudioProjectorFixture(allocator, "gemma4-projector-store-owned");
     defer fixture.deinit(allocator);
@@ -10516,6 +10557,7 @@ fn initAudioLayerInputsUnderAllocationFaults(
 // released exactly once whichever step fails (a local cleanup that outlived
 // its list append used to free the item twice).
 test "audio layer inputs survive allocation failures without leaks or double frees" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = AudioConfig{
         .text_hidden = 8,
         .audio_hidden = 16,
@@ -10553,6 +10595,7 @@ const FailingUploadBackend = struct {
 // A failed upload must release the host tensor it was handed; the testing
 // allocator reports the leak otherwise.
 test "device residency helper releases the host tensor when the upload fails" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -10576,6 +10619,7 @@ test "device residency helper releases the host tensor when the upload fails" {
 }
 
 test "gemma4 video device normalization rope and pooling preserve host results without readback" {
+    try built_architectures.skipUnless(.gpt);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const gpu_hosted_store = @import("../ops/gpu_hosted_store.zig");
     const metal_compute_mod = @import("../ops/metal_compute.zig");
@@ -10811,6 +10855,7 @@ fn checkGemma4VisionResidency(cb: ComputeBackend, reference: ComputeBackend) !vo
 }
 
 test "gemma4 resident vision operations match host reference" {
+    try built_architectures.skipUnless(.gpt);
     const native = @import("../ops/native_compute.zig");
     var weights = native.WeightStore{ .allocator = std.testing.allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer weights.deinitOwned();
@@ -10822,6 +10867,7 @@ test "gemma4 resident vision operations match host reference" {
 }
 
 test "gemma4 resident vision Metal parity on hardware" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const native = @import("../ops/native_compute.zig");
@@ -10851,6 +10897,7 @@ test "gemma4 resident vision Metal parity on hardware" {
 }
 
 test "gemma4 resident vision CUDA parity on hardware" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const native = @import("../ops/native_compute.zig");
     const cuda = @import("../ops/cuda/cuda_compute.zig");
@@ -10950,16 +10997,19 @@ fn checkGemma4AudioFeaturesResidency(cb: ComputeBackend, _: ComputeBackend) !voi
 }
 
 test "media residency gemma4 audio log-mel native parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkGemma4AudioFeaturesResidency);
 }
 
 test "media residency gemma4 audio log-mel Metal parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkGemma4AudioFeaturesResidency);
 }
 
 test "media residency gemma4 audio log-mel CUDA parity" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkGemma4AudioFeaturesResidency);
 }
@@ -11056,19 +11106,23 @@ fn checkGemma4ImageBatch(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "gemma4 image batching native parity and isolation" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(populateGemma4BatchWeights, checkGemma4ImageBatch);
 }
 test "gemma4 image batching Metal parity and isolation" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(populateGemma4BatchWeights, checkGemma4ImageBatch);
 }
 test "gemma4 image batching CUDA parity and isolation" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(populateGemma4BatchWeights, checkGemma4ImageBatch);
 }
 
 test "gemma4 prepared audio preserves encoded PCM geometry and drains allocation failures" {
+    try built_architectures.skipUnless(.gpt);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             var samples: [6400]f32 = undefined;
@@ -11092,6 +11146,7 @@ test "gemma4 prepared audio preserves encoded PCM geometry and drains allocation
 }
 
 test "gemma4 prepared audio rejects empty subsampled masks and preserves the first usable token" {
+    try built_architectures.skipUnless(.gpt);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             const samples: [161]f32 = @splat(0.1);
@@ -11120,6 +11175,7 @@ test "gemma4 prepared audio rejects empty subsampled masks and preserves the fir
 }
 
 test "Gemma4 CUDA mapped F32 projector linear preserves orientation and repeated loads" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
@@ -11232,6 +11288,7 @@ fn writeVideoTestProjector(a: std.mem.Allocator, path: []const u8, unified: bool
 }
 
 test "gemma4 video portable generation projects large edited AV1 and AVC transport streams" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     const compat = @import("../io/compat.zig");
@@ -11306,6 +11363,7 @@ test "gemma4 video portable generation projects large edited AV1 and AVC transpo
 }
 
 test "gemma4 video CUDA and portable preparation share the video resize policy" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -11353,6 +11411,7 @@ test "gemma4 video CUDA and portable preparation share the video resize policy" 
 }
 
 test "gemma4 video CUDA projects resident frames and matches native patch projection" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
@@ -11427,6 +11486,7 @@ test "gemma4 video CUDA projects resident frames and matches native patch projec
 }
 
 test "gemma4 video CUDA bicubic projection matches native embeddings for both projector formats" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const video = @import("../ops/cuda/video.zig");
@@ -11544,6 +11604,7 @@ const ScalarClampLookupBackend = struct {
 };
 
 test "resident scalar clamp lookup treats unmapped optional bounds as missing" {
+    try built_architectures.skipUnless(.gpt);
     const native_compute = @import("../ops/native_compute.zig");
     var table = native_compute.vtable_impl;
     table.immutableResidentScalarF32 = ScalarClampLookupBackend.lookup;
@@ -11609,11 +11670,13 @@ fn checkCudaEmbeddingVisionBatch(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "gemma4 CUDA embedding vision attention batches preserve image isolation" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkCudaEmbeddingVisionBatch);
 }
 
 test "gemma4 deferred CUDA raster preparation owns RGB rows and drains allocation failures" {
+    try built_architectures.skipUnless(.gpt);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             var source = [_]u8{ 1, 2, 3, 255, 4, 5, 6, 255, 99, 99, 99, 99, 7, 8, 9, 255, 10, 11, 12, 255, 99, 99, 99, 99 };
@@ -11718,11 +11781,13 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend, route:
 }
 
 test "embeddinggemma2 Metal video vision layers retire completed MPS views and preserve external frame ownership" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeEncoderTile);
     try @import("../ops/media_residency_test.zig").onMetal(populateVisionViewLifetimeWeights, checkVisionViewLifetimeVendorMatrix);
 }
 
 test "model aware media audio preflight matches independently prepared feature masks" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     for ([_]u32{ 8000, 16000, 44100, 48000 }) |rate| {
         for ([_]usize{ 11, 41, 97, 1000 }) |milliseconds| {
@@ -11738,6 +11803,7 @@ test "model aware media audio preflight matches independently prepared feature m
 }
 
 test "embeddinggemma2 native SIMD audio local attention matches scalar masks tails chunks and parallel rows" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     for ([_]usize{ 1, 31, 65 }) |rows| for ([_]usize{ 7, 16 }) |dim| for ([_]bool{ false, true }) |exclude| for ([_]f32{ -1e9, -3 }) |invalid_value| {
         const heads = 2;
@@ -11770,6 +11836,7 @@ test "embeddinggemma2 native SIMD audio local attention matches scalar masks tai
 }
 
 test "embeddinggemma2 fused vision normalization rotation preserves original axis layout" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = @import("../ops/native_compute.zig").WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     var compute = @import("../ops/native_compute.zig").NativeCompute.init(a, &store, null);
@@ -11842,6 +11909,7 @@ fn checkFusedVisionKernels(cb: ComputeBackend, reference: ComputeBackend) !void 
 }
 
 test "embeddinggemma2 Metal fused vision RoPE and gated GELU retain frames without downloads" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkFusedVisionKernels);
 }
@@ -11998,13 +12066,16 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "embeddinggemma2 native conformer cohort preserves clip boundaries and cancellation retry" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onNative(populateAudioCohortWeights, checkAudioCohort);
 }
 test "embeddinggemma2 Metal conformer cohort preserves clip boundaries without activation downloads" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(populateAudioCohortWeights, checkAudioCohort);
 }
 
 test "embeddinggemma2 CUDA audio preparation accepts model-valid clips beyond thirty seconds" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const generic = @import("inference_audio");
     const samples = try a.alloc(f32, 40 * 16000);
@@ -12027,6 +12098,7 @@ test "embeddinggemma2 CUDA audio preparation accepts model-valid clips beyond th
 }
 
 test "embeddinggemma2 audio QKV packing uses an overflow-safe activation budget" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(audioQkvFits(751, 1024));
     try std.testing.expect(audioQkvFits(4096, 1024));
     try std.testing.expect(!audioQkvFits(8192, 1024));
@@ -12163,10 +12235,12 @@ fn checkAudioSegmentKernels(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "embeddinggemma2 Metal segmented audio kernels match isolated clips with finite masks" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkAudioSegmentKernels);
 }
 
 test "embeddinggemma2 CUDA segmented audio kernels match isolated clips with finite masks" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkAudioSegmentKernels);
 }
 
@@ -12221,16 +12295,19 @@ fn checkSpatialPoolPreparation(cb: ComputeBackend, reference: ComputeBackend) !v
 }
 
 test "embeddinggemma2 Metal spatial projector preparation is bitwise and stays resident in frames" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkSpatialPoolPreparation);
 }
 
 test "embeddinggemma2 CUDA spatial projector preparation is bitwise and stays resident" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkSpatialPoolPreparation);
 }
 
 test "embeddinggemma2 audio frontend recipe builds once under concurrent preparation and preserves borrowed owners" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const recipe = try a.create(AudioFrontendRecipe);
     defer a.destroy(recipe);
@@ -12312,6 +12389,7 @@ fn checkBf16DepthwiseWeight(cb: ComputeBackend, _: ComputeBackend) !void {
 }
 
 test "embeddinggemma2 CUDA BF16 depthwise preparation widens before transpose and warm reuse" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
@@ -12365,6 +12443,7 @@ fn checkAudioScaleCache(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 CUDA warm audio constants avoid all twelve query scale readbacks" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(populateAudioScaleCacheWeights, checkAudioScaleCache);
 }
@@ -12460,6 +12539,7 @@ fn checkBatchedPatchPreparation(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.InvalidShape, cb.preprocessEmbeddingGemma2ImagePatchesInto(destination, 13, &pixels[0], 23, 19, 23 * 3, 32, 48));
 }
 test "embeddinggemma2 CUDA batch patches write final row spans and one projection matches singletons" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
@@ -12510,9 +12590,11 @@ fn checkAudioFrontend(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.InvalidTensorShape, cb.audioFrontend(pcm, win, .{ .mode = 0, .rows = 4, .width = 4, .hop = 2 }));
 }
 test "embeddinggemma2 Metal audio frontend windows PCM and fuses magnitudes and masks" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkAudioFrontend);
 }
 test "embeddinggemma2 CUDA audio frontend windows PCM and fuses magnitudes and masks" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkAudioFrontend);
 }
 fn checkSegmentedDepthwiseRounding(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -12534,6 +12616,7 @@ fn checkSegmentedDepthwiseRounding(cb: ComputeBackend, _: ComputeBackend) !void 
 }
 
 test "CUDA segmented audio depthwise convolution preserves source product rounding" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onCuda(fixture.noWeights, checkSegmentedDepthwiseRounding);
 }
@@ -12631,13 +12714,16 @@ fn checkSubsampleBatchGeometry(cb: ComputeBackend, _: ComputeBackend, base_frame
     }
 }
 test "embeddinggemma2 Metal audio subsample batches compatible clips and preserves mixed order" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(populateAudioCohortWeights, checkSubsampleBatch);
 }
 test "embeddinggemma2 CUDA audio subsample batches compatible clips and preserves mixed order" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(populateAudioCohortWeights, checkSubsampleBatch);
 }
 
 test "embeddinggemma2 packed audio rejects unavailable routes before reading metadata" {
+    try built_architectures.skipUnless(.gpt);
     var backend: ComputeBackend = undefined;
     var table: ComputeBackend.VTable = undefined;
     table.linearPackedNamed = null;
@@ -12683,10 +12769,12 @@ fn checkPackedAudioScalars(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectEqual(before, cb.trainingRuntimeStats().d2h_bytes);
 }
 test "embeddinggemma2 CUDA packed audio reuses all 144 clamp scalars across complete layer traversal" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(populatePackedAudioWeights, checkPackedAudioScalars);
 }
 
 test "embeddinggemma2 audio subsample batch capacity bounds retained convolution storage" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = embeddingGemma2AudioConfig();
     try std.testing.expectEqual(@as(usize, 4), subsampleBatchCapacity(cfg, 200, 4));
     try std.testing.expectEqual(@as(usize, 1), subsampleBatchCapacity(cfg, 32768, 4));
@@ -12725,9 +12813,11 @@ fn checkPlannedFft(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.InvalidTensorShape, cb.audioFft512(input, tw, frames + 1));
 }
 test "embeddinggemma2 Metal planned FFT512 preserves SIMD reference and frame tails" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPlannedFft);
 }
 test "embeddinggemma2 CUDA planned FFT512 preserves SIMD reference and frame tails" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkPlannedFft);
 }
 
@@ -12743,9 +12833,11 @@ fn checkDirectSubsample(cb: ComputeBackend, reference: ComputeBackend) !void {
     try checkSubsampleBatch(direct, reference);
 }
 test "embeddinggemma2 Metal audio subsample uses direct batched layouts without transpose" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(populateAudioCohortWeights, checkDirectSubsample);
 }
 test "embeddinggemma2 CUDA audio subsample uses direct batched layouts without transpose" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(populateAudioCohortWeights, checkDirectSubsample);
 }
 
@@ -12798,6 +12890,7 @@ fn checkTiledConvolution(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 CUDA implicit convolution and BF16 tiles match direct convolution" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkTiledConvolution);
 }
 
@@ -12859,6 +12952,7 @@ fn measureSpectrum(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 completed spectrum benchmark compares planned FFT and DFT" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, measureSpectrum);
 }
 
@@ -12931,12 +13025,15 @@ fn checkFusedLogMel(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal fused sparse logmel matches reference masks and owns one warm frame" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkFusedLogMel);
 }
 test "embeddinggemma2 CUDA fused sparse logmel matches reference masks" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkFusedLogMel);
 }
 test "embeddinggemma2 direct batch admission retains masked and legacy storage within ceiling" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = embeddingGemma2AudioConfig();
     try std.testing.expectEqual(@as(usize, 1), subsampleBatchCapacityFor(cfg, 1000, 4, false, false));
     try std.testing.expectEqual(@as(usize, 3), subsampleBatchCapacityFor(cfg, 1000, 4, true, false));
@@ -12983,6 +13080,7 @@ fn checkMetalTiledConv(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal tiled convolution preserves channels spatial tails padding and batches" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkMetalTiledConv);
 }
 fn checkAudioExecution(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -13025,6 +13123,7 @@ fn checkAudioExecution(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expect(compute.audio_graph_replays > 0 and compute.audio_arena_executes > 0);
 }
 test "embeddinggemma2 CUDA audio execution refreshes stable inputs and replays learned lifetimes" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkAudioExecution);
 }
 
@@ -13144,6 +13243,7 @@ fn benchmarkAudioKernels(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 completed fused frontend and tiled Metal convolution benchmark" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, benchmarkAudioKernels);
 }
 
@@ -13208,6 +13308,7 @@ fn checkAdmittedAudioPeak(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectEqual(@as(usize, 3), out.segments.len);
 }
 test "embeddinggemma2 Metal admitted audio cohort measures retained peak within unchanged ceiling" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(populateLargeAudioSubsample, checkAdmittedAudioPeak);
 }
 
@@ -13285,6 +13386,7 @@ fn checkClippedProjection(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal clipped projections fuse scalar bounds and SiLU across row and channel tails" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkClippedProjection);
 }
 fn checkParallelAudioAttention(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -13336,6 +13438,7 @@ fn checkParallelAudioAttention(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal parallel local attention preserves segmented invalid-key semantics and reduction order" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkParallelAudioAttention);
 }
 fn checkAudioFrontendCohort(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -13365,6 +13468,7 @@ fn checkAudioFrontendCohort(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectEqual(before + 1, cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits);
 }
 test "embeddinggemma2 Metal audio frontends share one cohort submission and preserve external frame ownership" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkAudioFrontendCohort);
 }
 fn checkRetainedAudioStorage(cb: ComputeBackend, _: ComputeBackend) !void {
@@ -13405,6 +13509,7 @@ fn checkRetainedAudioStorage(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectEqual(@as(usize, 0), runtime.antfly_metal_audio_storage_bytes(raw));
 }
 test "embeddinggemma2 Metal retained audio storage reuses completed generations and excludes cancellation" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkRetainedAudioStorage);
 }
 
@@ -13496,6 +13601,7 @@ fn benchmarkAudioConformerKernels(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 completed clipped projection and context-parallel attention benchmark" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, benchmarkAudioConformerKernels);
 }
 
@@ -13596,6 +13702,7 @@ fn checkNormClamp(cb: ComputeBackend, reference: ComputeBackend) !void {
     };
 }
 test "embeddinggemma2 Metal RMS input-clamp fusion preserves weighted normalization and bound semantics" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkNormClamp);
 }
 
@@ -13634,9 +13741,11 @@ fn checkPackedVisionHeads(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 packed vision heads preserve strided Q K V normalization rotation and batches on native" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkPackedVisionHeads);
 }
 test "embeddinggemma2 packed vision heads preserve strided Q K V normalization rotation and batches on Metal" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPackedVisionHeads);
 }
 
@@ -13706,10 +13815,12 @@ fn checkLazyVisionNormWeights(cb: ComputeBackend, _: ComputeBackend) !void {
     try std.testing.expectError(error.MissingVisionFallbackCoefficient, visionNorm(&backend, cfg, &weights, input, null, 0));
 }
 test "embeddinggemma2 prepared vision norms bypass all fallback coefficient loads and load only on decline" {
+    try built_architectures.skipUnless(.gpt);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkLazyVisionNormWeights);
 }
 
 test "embeddinggemma2 FLAC duration admission rejects forged counts on every preparation path" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     // One valid mono 16-bit constant subframe with 1024 samples, including
     // header/frame CRCs. Keep this synthetic fixture local and dependency-free.
@@ -13740,6 +13851,7 @@ test "embeddinggemma2 FLAC duration admission rejects forged counts on every pre
 // Opt-in real-weight diagnostic. Keep the raw projected audio boundary
 // independently inspectable against the pinned upstream mtmd encoder.
 test "gemma4 GGUF audio exports projected parity fixture" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const projector_path = platform.env.getenv("ANTFLY_GEMMA4_AUDIO_PARITY_PROJECTOR") orelse return error.SkipZigTest;
     const audio_path = platform.env.getenv("ANTFLY_GEMMA4_AUDIO_PARITY_INPUT") orelse return error.SkipZigTest;
@@ -13761,6 +13873,7 @@ test "gemma4 GGUF audio exports projected parity fixture" {
 }
 
 test "gemma4 bounded audio rejects duration overflow before resampling" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const samples = try a.alloc(f32, 480001);
     defer a.free(samples);
@@ -13780,6 +13893,7 @@ test "gemma4 bounded audio rejects duration overflow before resampling" {
 }
 
 test "gemma4 decoded PCM frontend matches encoded audio without codec work" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var samples: [1600]f32 = undefined;
     for (&samples, 0..) |*v, i| v.* = 0.005 * @sin(@as(f32, @floatFromInt(i)) * 0.1);
@@ -13799,6 +13913,7 @@ test "gemma4 decoded PCM frontend matches encoded audio without codec work" {
 }
 
 test "embedding video cache recipe shares actual140geometry and exact selected-frame token bound" {
+    try built_architectures.skipUnless(.gpt);
     const sequence: @import("../ops/cuda/video.zig").Sequence = .{ .width = 160, .height = 96, .coded_width = 160, .coded_height = 96, .surfaces = 4, .codec = 4, .display_left = 0, .display_top = 0, .matrix = 1, .full_range = 0 };
     const actual = embeddingGemma2VideoGeometry(160, 96);
     const full = embeddingGemma2VideoGeometryFull(160, 96);
@@ -13814,6 +13929,7 @@ test "embedding video cache recipe shares actual140geometry and exact selected-f
 }
 
 test "video cold qualification preserves original row limit and independent wide aspect full partial eligibility" {
+    try built_architectures.skipUnless(.gpt);
     const Cache = @import("../backends/embedding_gemma2_cuda.zig");
     const Vision = @import("../ops/cuda/families/embedding_gemma2/vision.zig");
     const original = embeddingGemma2VideoGeometryFull(160, 96);
@@ -13895,6 +14011,7 @@ fn checkPromptImageInputOwnership(a: std.mem.Allocator) !void {
 }
 
 test "typed prompt image input preserves actual host resident phase lifetimes and allocation failure ownership" {
+    try built_architectures.skipUnless(.gpt);
     try checkPromptImageInputOwnership(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkPromptImageInputOwnership, .{});
 }
@@ -13982,6 +14099,7 @@ fn nativeGgufLayerRetirementCase(allocator: std.mem.Allocator, projector: *Proje
 }
 
 test "native GGUF completed layer cache releases copies and preserves held outputs" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var fixture = try tensor_store_mod.writeGemma4AudioProjectorFixture(a, "native-gguf-layer-retirement");
     defer fixture.deinit(a);
@@ -13997,6 +14115,7 @@ test "native GGUF completed layer cache releases copies and preserves held outpu
 }
 
 test "native GGUF layer retirement survives every request allocation failure" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var fixture = try tensor_store_mod.writeGemma4AudioProjectorFixture(a, "native-gguf-layer-retirement-oom");
     defer fixture.deinit(a);
@@ -14025,6 +14144,7 @@ fn sourcePixelFallbackAllocationCase(a: std.mem.Allocator) !void {
 }
 
 test "CUDA source pixel host fallback preserves layout input and exact allocation unwind" {
+    try built_architectures.skipUnless(.gpt);
     try sourcePixelFallbackAllocationCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourcePixelFallbackAllocationCase, .{});
 }
@@ -14102,6 +14222,7 @@ fn sourceStoredPublicationOwnershipCase(a: std.mem.Allocator) !void {
 }
 
 test "source image publication consumes exactly one owner on copy refusal error and OOM" {
+    try built_architectures.skipUnless(.gpt);
     try sourceStoredPublicationOwnershipCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourceStoredPublicationOwnershipCase, .{});
 }
@@ -14221,6 +14342,7 @@ fn sourcePatchLinearBorrowCase(a: std.mem.Allocator) !void {
 }
 
 test "source patch GEMM borrows real operands and separates capability fallback refusal OOM" {
+    try built_architectures.skipUnless(.gpt);
     try sourcePatchLinearBorrowCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, sourcePatchLinearBorrowCase, .{});
     var receiver: ComputeBackend = undefined;
@@ -14228,6 +14350,7 @@ test "source patch GEMM borrows real operands and separates capability fallback 
 }
 
 test "source audio immutable frequency schedule retains authenticated F32 constructor bits" {
+    try built_architectures.skipUnless(.gpt);
     var bytes: [512 * 4]u8 = undefined;
     for (audio_source_inverse_timescales, 0..) |value, index| {
         std.mem.writeInt(u32, bytes[index * 4 ..][0..4], @bitCast(value), .little);
@@ -14265,6 +14388,7 @@ test "source audio immutable frequency schedule retains authenticated F32 constr
 }
 
 test "source eager publication consumes only its owned input on success decline and error" {
+    try built_architectures.skipUnless(.gpt);
     const Probe = struct {
         frees: usize = 0,
         calls: usize = 0,
@@ -14315,6 +14439,7 @@ test "source eager publication consumes only its owned input on success decline 
 }
 
 test "legacy audio local reference refuses unimplemented source policy before payload access" {
+    try built_architectures.skipUnless(.gpt);
     var params = ops.Gemma4AudioLocalAttentionParams{ .rows = 1, .hidden = 1, .heads = 1, .head_dim = 1, .chunk = 1, .context_left = 2, .context = 2, .k_scale = 1, .logit_cap = 1, .invalid_value = -1e30 };
     params.arithmetic = .independent_f32;
     try std.testing.expectError(error.SourceArithmeticUnavailable, audioLocalAttentionReference(undefined, params, undefined, undefined, undefined, undefined, undefined, undefined));
@@ -14328,6 +14453,7 @@ test "legacy audio local reference refuses unimplemented source policy before pa
 }
 
 test "official image source row extent comes from the same processor configuration" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = embeddingGemma2ImageConfig();
     for ([_][2]u32{ .{ 1200, 360 }, .{ 864, 640 }, .{ 768, 864 }, .{ 1, 1 } }) |shape| {
         const actual = try embeddingGemma2ImageSourceRows(shape[0], shape[1]);
@@ -14413,11 +14539,13 @@ fn spatialSourceProjectionOwnershipCase(a: std.mem.Allocator) !void {
 }
 
 test "source spatial projection preserves assigned ownership refusal error and every allocation failure" {
+    try built_architectures.skipUnless(.gpt);
     try spatialSourceProjectionOwnershipCase(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, spatialSourceProjectionOwnershipCase, .{});
 }
 
 test "source spatial mean publication differs from fused scale and validates batched pooling geometry" {
+    try built_architectures.skipUnless(.gpt);
     // Independent eager-boundary witness: a nonexact mean of 1.0038 narrows
     // to 1 before sqrt(3), which narrows to 1.734375. This differs from a
     // single final rounding. This checks the contract, not a vendor GEMM tree.
@@ -14443,6 +14571,7 @@ test "source spatial mean publication differs from fused scale and validates bat
 }
 
 test "source spatial pooling selection preserves F32 and non CUDA admission" {
+    try built_architectures.skipUnless(.gpt);
     var cfg = embeddingGemma2ImageConfig();
     try std.testing.expect(sourceSpatialPoolSelected(.cuda, cfg, .bf16));
     try std.testing.expect(!sourceSpatialPoolSelected(.cuda, cfg, .full_f32));
@@ -14456,6 +14585,7 @@ test "source spatial pooling selection preserves F32 and non CUDA admission" {
 }
 
 test "Gemma4 CUDA projector request caches share weights only within one store identity" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
@@ -14501,6 +14631,7 @@ test "Gemma4 CUDA projector request caches share weights only within one store i
 }
 
 test "Gemma4 CUDA fused audio frontend preserves FFT oracle and masked mel rows" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -14521,6 +14652,7 @@ test "Gemma4 CUDA fused audio frontend preserves FFT oracle and masked mel rows"
 }
 
 test "Gemma4 CUDA audio prompt admission follows loaded frontend geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const samples = @as([6400]f32, @splat(0.125));
     const bytes = try audio.wav.encodeInterleaved(a, &samples, 1, .{ .audio_format = 3, .sample_rate = 16000, .bits_per_sample = 32 });
@@ -14542,3 +14674,5 @@ test "Gemma4 CUDA audio prompt admission follows loaded frontend geometry" {
     try std.testing.expectEqual(@as(usize, 16), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &pcm));
     try std.testing.expectError(error.UnsupportedAudioFormat, audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &.{.{ .pcm = .{ .samples = &samples, .sample_rate = 0 } }}));
 }
+
+const built_architectures = @import("built.zig");

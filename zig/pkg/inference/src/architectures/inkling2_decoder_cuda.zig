@@ -71,6 +71,7 @@ pub fn trainingRowsAtPosition(position: usize, capacity: u32) u32 {
 }
 
 test "Inkling CUDA serving prefills batched prompts in wide chunks from the first token" {
+    try built_architectures.skipUnless(.inkling2);
     try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(136, true));
     try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(3_859, true));
     try std.testing.expectEqual(max_prefill_chunk_rows, preferredPrefillRows(35_224, true));
@@ -1970,3 +1971,5 @@ pub const Request = struct {
         self.history_side = 1 - self.history_side;
     }
 };
+
+const built_architectures = @import("built.zig");

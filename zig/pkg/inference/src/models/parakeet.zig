@@ -410,6 +410,7 @@ pub const Vocab = struct {
 };
 
 test "parakeet config parses TDT and CTC layouts" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const tdt = try parseConfig(a,
         \\{"model_type":"parakeet_tdt","blank_token_id":8192,"decoder_hidden_size":640,"durations":[0,1,2,3,4],
@@ -433,6 +434,7 @@ test "parakeet config parses TDT and CTC layouts" {
 }
 
 test "parakeet vocab decodes metaspace pieces, byte fallback and skips specials" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     var vocab = try Vocab.parse(a,
         \\{"model":{"type":"BPE","vocab":{"<unk>":0,"\u2581hel":1,"lo":2,"\u2581world":3,"<0x21>":4}},
@@ -450,6 +452,7 @@ test "parakeet vocab decodes metaspace pieces, byte fallback and skips specials"
 }
 
 test "parakeet vocab times each word by its tokens and gives punctuation no time" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     var vocab = try Vocab.parse(a,
         \\{"model":{"type":"BPE","vocab":{"<unk>":0,"\u2581hel":1,"lo":2,"\u2581world":3,",":4,".":5,"\u2581":6,"<0xC3>":7}},
@@ -487,6 +490,7 @@ test "parakeet vocab times each word by its tokens and gives punctuation no time
 }
 
 test "parakeet rejects invalid vocabulary and feature dimensions" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const empty_vocab =
         \\{"model_type":"parakeet_ctc","vocab_size":0,"encoder_config":{}}
@@ -498,3 +502,5 @@ test "parakeet rejects invalid vocabulary and feature dimensions" {
     try std.testing.expectError(error.InvalidParakeetConfig, parseConfig(a, config, "{\"sampling_rate\":0}"));
     try std.testing.expectError(error.InvalidParakeetConfig, parseConfig(a, config, "{\"win_length\":1}"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

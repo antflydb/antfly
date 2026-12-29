@@ -524,6 +524,7 @@ fn fmt(buf: []u8, comptime pattern: []const u8, args: anytype) ![]const u8 {
 // ── Compile-time smoke test ───────────────────────────────────────────────
 
 test "buildForwardGraph wires a tiny LayoutLMv3 encoder" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
 
     var g = Graph.init(allocator);
@@ -567,6 +568,7 @@ test "buildForwardGraph wires a tiny LayoutLMv3 encoder" {
 }
 
 test "buildForwardGraph input node shapes are as expected" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
 
     var g = Graph.init(allocator);
@@ -620,3 +622,5 @@ fn makeTestInputs(bld: *Builder, batch: u32, seq_len: u32, num_heads: u32) !Layo
         .w_ids = try bld.parameter("test_w", Shape.init(.i64, &bs)),
     };
 }
+
+const built_architectures = @import("built.zig");

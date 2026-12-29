@@ -224,6 +224,7 @@ fn validateAgainst(allocator: std.mem.Allocator, backbone: model.Backbone, expec
 }
 
 test "gliner boundary artifact profiles account for every tensor and protect all task heads" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]model.Backbone{ .base, .small, .multi }) |backbone| {
         const expected = specs(backbone);
@@ -249,6 +250,7 @@ test "gliner boundary artifact profiles account for every tensor and protect all
 }
 
 test "gliner boundary artifact rejects missing duplicate reshaped and silently quantized heads" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const expected = specs(.small);
     const descriptors = try a.alloc(access.Descriptor, expected.len);
@@ -273,6 +275,7 @@ test "gliner boundary artifact rejects missing duplicate reshaped and silently q
 }
 
 test "gliner boundary ModernBERT inventory reproduces the published heads at base width and validates exactly" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var encoder = std.mem.zeroes(model.EncoderConfig);
     encoder.family = .modern_bert;
@@ -322,3 +325,5 @@ test "gliner boundary ModernBERT inventory reproduces the published heads at bas
     try std.testing.expectError(error.UnsupportedGlinerBoundaryPrecision, validatePrecision(.modern_bert, .q8_0));
     try std.testing.expectEqual(@as(usize, 0), specs(.modern_bert).len);
 }
+
+const built_architectures = @import("../architectures/built.zig");

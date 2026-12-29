@@ -1693,6 +1693,7 @@ fn putTinyHfLayer(allocator: std.mem.Allocator, store: *native_compute.WeightSto
 }
 
 test "HuggingFace ModernBERT config selects fused bias-free checkpoint layout" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator, "{\"model_type\":\"modernbert\",\"hidden_size\":768,\"num_hidden_layers\":22,\"num_attention_heads\":12,\"intermediate_size\":1152,\"vocab_size\":50368,\"max_position_embeddings\":8192,\"local_attention\":128,\"global_attn_every_n_layers\":3}");
     try std.testing.expectEqual(CheckpointLayout.huggingface_fused_qkv_no_bias, cfg.checkpoint_layout);
     try std.testing.expect(!cfg.rope_interleaved);
@@ -1701,6 +1702,7 @@ test "HuggingFace ModernBERT config selects fused bias-free checkpoint layout" {
 }
 
 test "ModernBERT row segments drop padding and refuse inner padding" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     const rows = (try rowSegments(a, &.{ 7, 8, 9, 4, 5, 0 }, &.{ 1, 1, 1, 1, 1, 0 }, 2, 3)).?;
     defer rows.deinit(a);
@@ -1715,6 +1717,7 @@ test "ModernBERT row segments drop padding and refuse inner padding" {
 }
 
 test "native ModernBERT row segments preserve two-row padded global and local forwards" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer deinitTestWeightStore(a, &store);
@@ -1761,6 +1764,7 @@ test "native ModernBERT row segments preserve two-row padded global and local fo
 }
 
 test "Transformers 5 ModernBERT config reads per-layer-type rope and layer types" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator,
         \\{"model_type":"modernbert","num_hidden_layers":4,"norm_eps":1e-6,
         \\"layer_types":["full_attention","sliding_attention","sliding_attention","full_attention"],
@@ -1776,6 +1780,7 @@ test "Transformers 5 ModernBERT config reads per-layer-type rope and layer types
 }
 
 test "GLiNER2.5 Decide 1B ModernBERT geometry is accepted exactly" {
+    try built_architectures.skipUnless(.modern_bert);
     const cfg = try parseConfig(std.testing.allocator,
         \\{"model_type":"modernbert","vocab_size":50378,"hidden_size":1792,
         \\"intermediate_size":3840,"num_hidden_layers":28,"num_attention_heads":28,
@@ -1797,6 +1802,7 @@ test "GLiNER2.5 Decide 1B ModernBERT geometry is accepted exactly" {
 }
 
 test "ModernBERT rejects unsafe execution geometry" {
+    try built_architectures.skipUnless(.modern_bert);
     for ([_][]const u8{
         "[]",
         "{\"model_type\":\"modernbert\",\"hidden_size\":0}",
@@ -1826,6 +1832,7 @@ test "ModernBERT rejects unsafe execution geometry" {
 }
 
 test "ModernBERT rejects declared semantics its fused kernels do not implement" {
+    try built_architectures.skipUnless(.modern_bert);
     const prefix = "{\"model_type\":\"modernbert\",";
     for ([_][]const u8{
         "\"hidden_activation\":\"relu\"}",
@@ -1864,6 +1871,7 @@ test "ModernBERT rejects declared semantics its fused kernels do not implement" 
 }
 
 test "ModernBERT accepts prepared Laya legacy position metadata without changing RoPE" {
+    try built_architectures.skipUnless(.modern_bert);
     const prefix =
         \\{"model_type":"modernbert","hidden_size":64,"num_hidden_layers":2,
         \\"num_attention_heads":1,"intermediate_size":96,"max_position_embeddings":128,
@@ -1900,6 +1908,7 @@ test "ModernBERT accepts prepared Laya legacy position metadata without changing
 }
 
 test "HuggingFace ModernBERT fused checkpoint omits layer zero attention norm and all biases" {
+    try built_architectures.skipUnless(.modern_bert);
     const allocator = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(allocator, &store);
@@ -1969,6 +1978,7 @@ test "HuggingFace ModernBERT fused checkpoint omits layer zero attention norm an
 }
 
 test "HuggingFace ModernBERT GeGLU uses exact erf activation" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(a, &store);
@@ -1990,6 +2000,7 @@ test "HuggingFace ModernBERT GeGLU uses exact erf activation" {
 }
 
 test "ModernBERT packed GeGLU preserves odd rows widths and exact activation" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitTestWeightStore(a, &store);
@@ -2022,3 +2033,5 @@ test "ModernBERT packed GeGLU preserves odd rows widths and exact activation" {
         try std.testing.expect(try cb.packedGegluExact(input, rows + 1, width) == null);
     }
 }
+
+const built_architectures = @import("built.zig");

@@ -1309,6 +1309,7 @@ fn outProjectorMlp(
 }
 
 test "extractWordEmbeddings uses first sub-token embedding per word" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const hidden = [_]f32{
         1, 2,
@@ -1326,6 +1327,7 @@ test "extractWordEmbeddings uses first sub-token embedding per word" {
 }
 
 test "extractLabelEmbeddings uses entity marker positions" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const hidden = [_]f32{
         1, 10,
@@ -1343,6 +1345,7 @@ test "extractLabelEmbeddings uses entity marker positions" {
 }
 
 test "extractLabelEmbeddings accepts GLiNER classification and relation markers" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const hidden = [_]f32{
         1, 10,
@@ -1365,6 +1368,7 @@ test "extractLabelEmbeddings accepts GLiNER classification and relation markers"
 }
 
 test "collectLabelPositions gathers every contextual batch row" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const input_ids = [_]i64{
         7,  99, 5,  99,
@@ -1378,6 +1382,7 @@ test "collectLabelPositions gathers every contextual batch row" {
 }
 
 test "GLiNER contextual batch labels reject inconsistent schema markers" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const markers = LabelMarkerTokens{ .entity = 51, .classification = 52, .relation = 53 };
     try std.testing.expectError(error.InconsistentGlinerBatchLabels, collectLabelPositions(a, &.{ 51, 52, 0, 51, 0, 0 }, 2, 3, markers));
@@ -1395,6 +1400,7 @@ fn exerciseContextualLabelGather(a: std.mem.Allocator) !void {
 }
 
 test "GLiNER contextual batch label gather allocation failure releases ownership" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseContextualLabelGather, .{});
 }
 
@@ -1486,6 +1492,7 @@ const ContextualHeadFixture = struct {
 };
 
 test "GLiNER contextual batch projections match distinct ragged samples and permutation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try ContextualHeadFixture.init(a);
     defer store.deinitOwned();
@@ -1540,6 +1547,7 @@ fn exerciseHeadAllocationFailures(a: std.mem.Allocator, cb: *const ComputeBacken
 }
 
 test "GLiNER complete batched head releases host allocations on failure and retries" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try ContextualHeadFixture.init(a);
     defer store.deinitOwned();
@@ -1554,6 +1562,7 @@ test "GLiNER complete batched head releases host allocations on failure and retr
 }
 
 test "getSpanInfo derives width from span_idx layout" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     const span_idx = [_]i64{
         0, 0,
@@ -1575,6 +1584,7 @@ test "getSpanInfo derives width from span_idx layout" {
 }
 
 test "GLiNER GRU residual native CountLSTM v1 slot zero preserves direct state" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try ContextualHeadFixture.init(a);
     defer store.deinitOwned();
@@ -1597,3 +1607,5 @@ test "GLiNER GRU residual native CountLSTM v1 slot zero preserves direct state" 
     defer a.free(got);
     for (got) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.25), value, 0.000001);
 }
+
+const built_architectures = @import("built.zig");

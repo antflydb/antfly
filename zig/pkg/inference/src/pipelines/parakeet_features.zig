@@ -343,6 +343,7 @@ pub fn computeLogMelWithControl(allocator: std.mem.Allocator, config: LogMelConf
 }
 
 test "parakeet features normalize each mel bin over valid frames" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const config = parakeet.Config{ .num_mel_bins = 80 };
     const samples = try a.alloc(f32, 16000);
@@ -365,6 +366,7 @@ test "parakeet features normalize each mel bin over valid frames" {
 }
 
 test "ranged log-mel rows match one full pass" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const config = LogMelConfig{ .num_mel_bins = 32, .normalize = false };
     const samples = try a.alloc(f32, 8000);
@@ -387,6 +389,7 @@ test "ranged log-mel rows match one full pass" {
 }
 
 test "log-mel rows split across threads equal the serial rows" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const config = LogMelConfig{ .num_mel_bins = 32, .normalize = false };
     const samples = try a.alloc(f32, 160 * 701);
@@ -415,6 +418,7 @@ test "log-mel rows split across threads equal the serial rows" {
 }
 
 test "chunks split long audio into equal pieces" {
+    try built_architectures.skipUnless(.parakeet);
     const config = parakeet.Config{ .sampling_rate = 16000, .hop_length = 160 };
     try std.testing.expectEqual(@as(usize, 16000 * 20), chunkLength(config, 16000 * 20, 30));
     // 70 s with a 30 s limit is three 23.3 s chunks.
@@ -423,6 +427,7 @@ test "chunks split long audio into equal pieces" {
 }
 
 test "Parakeet feature extraction checks cancellation during frame processing" {
+    try built_architectures.skipUnless(.parakeet);
     const Check = struct {
         fn run(raw: ?*anyopaque) !void {
             const count: *usize = @ptrCast(@alignCast(raw.?));
@@ -437,3 +442,5 @@ test "Parakeet feature extraction checks cancellation during frame processing" {
         .check_fn = Check.run,
     }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

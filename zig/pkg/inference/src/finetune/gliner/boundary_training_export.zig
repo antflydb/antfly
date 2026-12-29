@@ -767,6 +767,7 @@ const TestAdapter = struct {
 };
 
 test "boundary training export full and head snapshots preserve canonical inventory and frozen encoder" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -795,6 +796,7 @@ test "boundary training export full and head snapshots preserve canonical invent
 }
 
 test "boundary training export global LoRA and DoRA files preserve provenance and no overwrite" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     for ([_]run.Mode{ .lora, .dora }) |mode| {
@@ -837,6 +839,7 @@ test "boundary training export global LoRA and DoRA files preserve provenance an
 }
 
 test "boundary training export rejects partial extra invalid nonfinite and unflushed snapshots before publication" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var test_adapter = try TestAdapter.init(a, .lora);
     defer test_adapter.deinit();
@@ -885,6 +888,7 @@ test "boundary training export rejects partial extra invalid nonfinite and unflu
 }
 
 test "boundary training export written tensors reject same-size mutation shape aliases and trailing bytes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -923,6 +927,7 @@ fn estimateAllocationFailures(a: Allocator, source: View, snapshot: Snapshot) !v
 }
 
 test "boundary training export bounds cancellation and all allocation failures reclaim private staging" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var test_adapter = try TestAdapter.init(a, .dora);
@@ -965,6 +970,7 @@ test "boundary training export bounds cancellation and all allocation failures r
 }
 
 test "boundary training export published small full and head complete FP32 snapshots" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_EXPORT_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1012,6 +1018,7 @@ test "boundary training export published small full and head complete FP32 snaps
 }
 
 test "boundary training export terminal allocation ignores prior resize denial and preserves actual IO errors" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var budget = Budget{ .backing = a, .limit = 64 };
     defer std.debug.assert(budget.live == 0);
@@ -1039,3 +1046,5 @@ test "boundary training export terminal allocation ignores prior resize denial a
     try std.testing.expectEqual(error.BoundaryTrainingExportLimitExceeded, gate.mapError(error.WriteFailed));
     try std.testing.expectEqual(error.NoSpaceLeft, gate.mapError(error.NoSpaceLeft));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

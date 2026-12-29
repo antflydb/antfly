@@ -526,6 +526,7 @@ const whisper_language_codes = [_][]const u8{
 };
 
 test "forced decoder ids preserve a dynamic language slot" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const ids = (try parseForcedDecoderIds(
         allocator,
@@ -538,6 +539,7 @@ test "forced decoder ids preserve a dynamic language slot" {
 }
 
 test "forced decoder ids parse a concrete artifact prefix" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const ids = (try parseForcedDecoderIds(
         allocator,
@@ -552,6 +554,7 @@ test "forced decoder ids parse a concrete artifact prefix" {
 }
 
 test "forced decoder ids reject unsorted or invalid positions" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.InvalidWhisperDecoderConfig, parseForcedDecoderIds(
         allocator,
@@ -564,6 +567,7 @@ test "forced decoder ids reject unsorted or invalid positions" {
 }
 
 test "language detection ignores higher non-language logits" {
+    try built_architectures.skipUnless(.whisper);
     const languages = [_]LanguageToken{
         .{ .token_id = 10, .code = "en" },
         .{ .token_id = 11, .code = "es" },
@@ -578,6 +582,7 @@ test "language detection ignores higher non-language logits" {
 }
 
 test "prompt cache resolves automatic and explicit languages without request tokenization" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const hf_tokenizer = @import("inference_hf_tokenizer");
     var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(allocator,
@@ -600,6 +605,7 @@ test "prompt cache resolves automatic and explicit languages without request tok
 }
 
 test "decode settings parse suppression and timestamp fields" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     var decode = DecodeSettings{};
     try parseDecodeSettings(allocator, "{\"suppress_tokens\":[1,2,3],\"begin_suppress_tokens\":[220,50257],\"max_initial_timestamp_index\":25,\"prev_sot_token_id\":50361,\"eos_token_id\":50257}", &decode);
@@ -612,6 +618,7 @@ test "decode settings parse suppression and timestamp fields" {
 }
 
 test "resolveWithTimestamps drops the notimestamps slot and keeps the rest" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const ids = try allocator.alloc(ForcedDecoderId, 3);
     ids[0] = .{ .position = 1, .token_id = null };
@@ -636,6 +643,7 @@ test "resolveWithTimestamps drops the notimestamps slot and keeps the rest" {
 }
 
 test "decode settings fall back to the fixed Whisper token layout" {
+    try built_architectures.skipUnless(.whisper);
     // <|notimestamps|> at 13 implies <|startofprev|> at 11 and <|0.00|> at 14.
     var decode = DecodeSettings{
         .start_of_prev_id = null,
@@ -647,6 +655,7 @@ test "decode settings fall back to the fixed Whisper token layout" {
 }
 
 test "initial declared Whisper query follows the exact contiguous forced prefix through language slots holes and previous text" {
+    try built_architectures.skipUnless(.whisper);
     var ids = [_]i64{ 99, 10, 11, 0, 0, 0, 0, 0 };
     const forced = [_]ForcedDecoderId{ .{ .position = 1, .token_id = 2 }, .{ .position = 2, .token_id = null }, .{ .position = 3, .token_id = 4 }, .{ .position = 5, .token_id = 6 } };
     var length: usize = 3; // previous text rows and the original start token
@@ -669,3 +678,5 @@ test "initial declared Whisper query follows the exact contiguous forced prefix 
     try std.testing.expectEqual(@as(usize, 8), length);
     try std.testing.expectEqualSlices(i64, &.{ 99, 10, 11, 2, 3, 4, 5, 6 }, &ids);
 }
+
+const built_architectures = @import("../architectures/built.zig");

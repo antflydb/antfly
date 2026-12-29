@@ -521,6 +521,7 @@ fn applyProcessorConfig(allocator: std.mem.Allocator, config: *Config, bytes: []
 }
 
 test "nemotron3 diarization config parses the transformers layout" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const config = try parseConfig(a,
         \\{"model_type":"nemotron3_diarization","chunk_length":340,"chunk_right_context":40,"fifo_length":40,
@@ -548,6 +549,7 @@ test "nemotron3 diarization config parses the transformers layout" {
 }
 
 test "nemotron3 diarization post-processing can ship with the checkpoint" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const config = try parseConfig(a,
         \\{"model_type":"nemotron3_diarization","audio_config":{},"head_config":{},"streaming_config":{},
@@ -564,6 +566,7 @@ test "nemotron3 diarization post-processing can ship with the checkpoint" {
 }
 
 test "nemotron3 diarization config rejects unsupported variants" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const base =
         \\{"model_type":"nemotron3_diarization","audio_config":{"num_key_value_heads":4},"head_config":{},"streaming_config":{}}
@@ -576,6 +579,7 @@ test "nemotron3 diarization config rejects unsupported variants" {
 }
 
 test "sortformer config reads GGUF metadata" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const v2 = try sortformerFromMetadataJson(a,
         \\{"general.architecture":"sortformer","sortformer.encoder.d_model":512,"sortformer.encoder.n_layers":17,
@@ -600,6 +604,7 @@ test "sortformer config reads GGUF metadata" {
 }
 
 test "diarization metadata rejects invalid sample and cache counts before conversion" {
+    try built_architectures.skipUnless(.parakeet);
     const invalid = error.InvalidNemotron3DiarizationConfig;
     try std.testing.expectError(invalid, (Config{ .silence_frames_per_speaker = std.math.maxInt(u32) }).validate());
     try std.testing.expectError(invalid, (Config{ .hop_length = std.math.maxInt(u32) }).validate());
@@ -609,3 +614,5 @@ test "diarization metadata rejects invalid sample and cache counts before conver
         \\{"general.architecture":"sortformer","sortformer.preprocessor.window_stride":-0.01}
     ));
 }
+
+const built_architectures = @import("../architectures/built.zig");

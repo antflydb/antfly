@@ -170,10 +170,12 @@ fn populateBertWeights(allocator: std.mem.Allocator, store: *WeightStore, rng: s
 // ── The test ────────────────────────────────────────────────────────────
 
 test "BERT integration: loss decreases over training steps" {
+    try built_architectures.skipUnless(.bert);
     try trainFixture(false);
 }
 
 test "QAT BERT native graph LoRA updates" {
+    try built_architectures.skipUnless(.bert);
     try trainFixture(true);
 }
 
@@ -288,3 +290,5 @@ fn trainFixture(simulate: bool) !void {
     // Verify every step actually ran the optimizer (grad_accum_steps = 1).
     // (If we got here without error, all 5 steps executed successfully.)
 }
+
+const built_architectures = @import("../../architectures/built.zig");

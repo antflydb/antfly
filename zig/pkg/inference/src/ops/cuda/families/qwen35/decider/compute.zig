@@ -527,6 +527,7 @@ pub fn deciderSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, requ
 }
 
 test "Decider CUDA square segments take the unmasked flash kernel within F16 rounding of an F64 oracle" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -610,6 +611,7 @@ test "Decider CUDA square segments take the unmasked flash kernel within F16 rou
 }
 
 test "Decider CUDA shared projection staging matches independent projections" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -687,6 +689,7 @@ test "Decider CUDA shared projection staging matches independent projections" {
 }
 
 test "Decider CUDA dense attention workspace remains bounded" {
+    try built_architectures.skipUnless(.gpt);
     const grouped = (try deciderDenseLayout(16, 4, 2048, 2048, 64 << 20, true)).?;
     try std.testing.expect(grouped.per_group);
     try std.testing.expectEqual(128, grouped.tile);
@@ -721,6 +724,7 @@ test "Decider CUDA dense attention workspace remains bounded" {
 }
 
 test "Decider CUDA compact attention preserves KV groups and query tile tails" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -733,6 +737,7 @@ test "Decider CUDA compact attention preserves KV groups and query tile tails" {
 }
 
 test "Decider CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -793,6 +798,7 @@ test "Decider CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
 }
 
 test "Decider CUDA packed dense GQA keeps segments separate under both workspace limits" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -915,6 +921,7 @@ fn checkCompactAttention(compute: *CudaCompute, comptime keys: usize) !void {
 }
 
 test "Decider CUDA grouped attention matches dense oracle and rejects invalid work before launch" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
@@ -986,3 +993,5 @@ test "Decider CUDA grouped attention matches dense oracle and rejects invalid wo
     try std.testing.expectError(error.Timeout, deciderSegmentAttentionGrouped(&compute, qc, kc, vc, &request));
     try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
 }
+
+const built_architectures = @import("../../../../../architectures/built.zig");

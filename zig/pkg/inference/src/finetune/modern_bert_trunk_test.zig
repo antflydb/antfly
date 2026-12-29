@@ -194,6 +194,7 @@ fn reportMismatch(cpu: Run, metal: Run, cpu_again: Run, metal_again: Run, absolu
 }
 
 test "modern bert trunk fused attention equals the materialized trunk on valid rows and every gradient" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer store.deinitOwned();
@@ -221,6 +222,7 @@ test "modern bert trunk fused attention equals the materialized trunk on valid r
 }
 
 test "modern bert trunk fused attention trains 4096 tokens on Metal where materialized scores exceed the cap" {
+    try built_architectures.skipUnless(.modern_bert);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -260,3 +262,5 @@ test "modern bert trunk fused attention trains 4096 tokens on Metal where materi
     };
     std.debug.print("ModernBERT trunk 4096 tokens fused on Metal: forward+backward {d:.1} ms, max gradient difference vs CPU {d}\n", .{ @as(f64, @floatFromInt(metal_ns)) / 1e6, worst });
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -546,6 +546,7 @@ pub fn resumePoint(rules: Rules, tokens: []const i32) ?ResumePoint {
 }
 
 test "resume point is the last adjacent timestamp pair unless one closing timestamp ends the window" {
+    try built_architectures.skipUnless(.whisper);
     const rules = test_rules;
     // <0.00> a b <2.00><2.00> c d <4.00><4.00>: the next phrase starts at 4.00.
     try std.testing.expectEqual(ResumePoint{ .ms = 4000, .tokens = 8 }, resumePoint(rules, &.{ 100, 10, 11, 200, 200, 12, 13, 300, 300 }).?);
@@ -605,6 +606,7 @@ fn logitsWith(values: []f32, fill: f32) void {
 }
 
 test "timestamp rules force an initial timestamp within the cap" {
+    try built_architectures.skipUnless(.whisper);
     var logits: [120]f32 = undefined;
     logitsWith(&logits, 0);
     applyRules(test_rules, &logits, &.{});
@@ -617,6 +619,7 @@ test "timestamp rules force an initial timestamp within the cap" {
 }
 
 test "timestamp rules alternate text and closing stamps and never go backwards" {
+    try built_architectures.skipUnless(.whisper);
     var logits: [120]f32 = undefined;
     // Opening stamp alone: text must follow.
     logitsWith(&logits, 0);
@@ -648,6 +651,7 @@ test "timestamp rules alternate text and closing stamps and never go backwards" 
 }
 
 test "timestamp mass overrides a weak text token" {
+    try built_architectures.skipUnless(.whisper);
     var logits: [120]f32 = undefined;
     logitsWith(&logits, -20);
     // Inside an open phrase text is allowed, but timestamps collectively dominate.
@@ -659,6 +663,7 @@ test "timestamp mass overrides a weak text token" {
 }
 
 test "parse segments preserves measured pairs and marks missing boundaries as window evidence" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     // <|0.00|> a b <|1.00|> <|1.00|> c <|EOT|>
     const tokens = [_]i32{ 100, 7, 8, 150, 150, 9, 3, 11 };
@@ -699,6 +704,7 @@ test "parse segments preserves measured pairs and marks missing boundaries as wi
 }
 
 test "split words distributes a phrase by word length" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const words = try splitWords(allocator, "  the quick fox ", 1000, 2000);
     defer allocator.free(words);
@@ -716,6 +722,7 @@ test "split words distributes a phrase by word length" {
 }
 
 test "device token choice matches applyRules and argmax" {
+    try built_architectures.skipUnless(.whisper);
     const vocab: usize = 64;
     const rules = Rules{ .timestamp_begin = 48, .eot = 47, .no_timestamps = 46, .max_initial_timestamp_index = 6 };
     const suppress_base = [_]i32{ 3, 9 };
@@ -796,6 +803,7 @@ test "device token choice matches applyRules and argmax" {
 }
 
 test "sampled choice draws from the tempered distribution the rules leave" {
+    try built_architectures.skipUnless(.whisper);
     // Four text tokens, eot, then three timestamps; token 1 is suppressed.
     const logits = [_]f32{ 1.0, 9.0, 0.0, 2.0, -1.0, -3.0, -2.5, -4.0 };
     const suppress = [_]i32{1};
@@ -847,6 +855,7 @@ test "sampled choice draws from the tempered distribution the rules leave" {
 }
 
 test "rule window with timestamps disabled allows everything" {
+    try built_architectures.skipUnless(.whisper);
     const rules = Rules{ .timestamp_begin = 1000, .eot = 47, .no_timestamps = 46 };
     const window = ruleWindow(rules, &.{ 1, 2 }, 64);
     try std.testing.expect(window.text_allowed);
@@ -855,6 +864,7 @@ test "rule window with timestamps disabled allows everything" {
 }
 
 test "device grammar state follows ruleWindow token by token" {
+    try built_architectures.skipUnless(.whisper);
     const rules = Rules{ .timestamp_begin = 48, .eot = 47, .no_timestamps = 46, .max_initial_timestamp_index = 6 };
     const vocab: usize = 64;
     const sequences = [_][]const i32{
@@ -889,6 +899,7 @@ test "device grammar state follows ruleWindow token by token" {
 }
 
 test "tile-generated logits statistics match hostLogitsStats" {
+    try built_architectures.skipUnless(.whisper);
     // The tile RowReduce in src/tile/whisper_logits.zig is the single source
     // for the generated CPU, Metal and CUDA kernels; keep it on this contract.
     const tile = @import("antfly_tile").tile;
@@ -932,3 +943,5 @@ test "tile-generated logits statistics match hostLogitsStats" {
         }
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

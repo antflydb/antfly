@@ -1184,6 +1184,7 @@ pub fn applyQualifiedGlinerSpecialtyExecutionPolicy(arch_config: *ArchConfig, pr
 }
 
 test "qualified PII specialty requires DeBERTa F32 mirrors without changing GLiGuard" {
+    try built.skipUnlessPayload(.gliner);
     var pii = ArchConfig{ .gliner = .{} };
     try applyQualifiedGlinerSpecialtyExecutionPolicy(&pii, .pii);
     try std.testing.expect(pii.gliner.metal_require_f32_weight_mirrors);

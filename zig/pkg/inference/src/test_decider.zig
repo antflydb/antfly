@@ -17,8 +17,11 @@
 //! without the model runtime (`zig build test-decider`).
 
 test {
+    try built_architectures.skipUnless(.gpt);
     _ = @import("models/decider.zig");
     _ = @import("finetune/decider_merge.zig");
     _ = @import("architectures/decider_residual.zig");
     _ = @import("pipelines/decider_prompt.zig");
 }
+
+const built_architectures = @import("architectures/built.zig");

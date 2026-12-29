@@ -101,6 +101,7 @@ pub fn bind(a: Allocator, cb: *const ops.ComputeBackend, frozen: *Bindings, fact
 }
 
 test "QAT GLiNER2.5 split LoRA binding matches deployment bytes" {
+    try built_architectures.skipUnless(.gliner);
     var base: [512]f32 = undefined;
     for (&base, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)));
     const left: [512]f32 = @splat(0.5);
@@ -115,3 +116,5 @@ test "QAT GLiNER2.5 split LoRA binding matches deployment bytes" {
     }
     try std.testing.expectError(error.InvalidQatConfig, validate(.{ .format = .q4_k }, .{ .rank = 2, .dropout = 0.1 }, true));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

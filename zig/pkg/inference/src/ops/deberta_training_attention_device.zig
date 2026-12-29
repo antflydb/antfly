@@ -206,6 +206,7 @@ fn fixture(sequence: u32) Attrs {
 }
 
 test "deberta training Metal plan counts all replay work and bounded linear scratch" {
+    try built_architectures.skipUnless(.deberta);
     const a = try plan(fixture(128), true, .{});
     const b = try plan(fixture(256), true, .{});
     const forward = try plan(fixture(256), false, .{});
@@ -221,6 +222,7 @@ test "deberta training Metal plan counts all replay work and bounded linear scra
 }
 
 test "deberta training Metal plan rejects unsupported dimensions work bytes and scratch before dispatch" {
+    try built_architectures.skipUnless(.deberta);
     var attrs = fixture(17);
     attrs.head_dim = 257;
     try std.testing.expectError(error.UnsupportedDebertaTrainingAttentionProfile, plan(attrs, false, .{}));
@@ -235,6 +237,7 @@ test "deberta training Metal plan rejects unsupported dimensions work bytes and 
 }
 
 test "deberta training Metal plan admits published long contexts with explicit training work ceiling" {
+    try built_architectures.skipUnless(.deberta);
     for ([_]u32{ 4096, 16384 }) |sequence| {
         const attrs = Attrs{ .batch = 1, .seq_len = sequence, .num_heads = 12, .head_dim = 64, .relative_rows = 512, .dropout_probability = 0.1, .dropout_stream_id = 3 };
         const admitted = try plan(attrs, true, .{ .max_work_items = 1 << 46 });
@@ -252,3 +255,5 @@ test "deberta training Metal plan admits published long contexts with explicit t
     try std.testing.expectEqual(@as(u32, 1), split.relative_query_wave);
     try std.testing.expect(split.relative_order_wave < split.bucket_count);
 }
+
+const built_architectures = @import("../architectures/built.zig");

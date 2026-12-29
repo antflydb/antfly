@@ -166,6 +166,7 @@ fn metaBool(view: gguf_metadata.View, buf: *[128]u8, arch: []const u8, suffix: [
 }
 
 test "parse gguf metadata for layoutlmv3 config" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const allocator = std.testing.allocator;
     const format = @import("../gguf/format.zig");
 
@@ -212,3 +213,5 @@ test "parse gguf metadata for layoutlmv3 config" {
     try std.testing.expect(cfg.has_relative_attention_bias);
     try std.testing.expect(cfg.has_spatial_attention_bias);
 }
+
+const built_architectures = @import("../architectures/built.zig");

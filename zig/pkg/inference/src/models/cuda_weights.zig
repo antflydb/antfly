@@ -231,6 +231,7 @@ fn cudaQwen3GenerationEligible(cfg: gpt_mod.Config, model_manifest: *const manif
 }
 
 test "Qwen3 generation CUDA admission is scoped to dense 8B SafeTensors" {
+    try built.skipUnlessPayload(.gpt);
     const cfg = gpt_mod.Config{
         .family = .qwen3,
         .hidden_size = 4096,
@@ -465,6 +466,7 @@ fn gemma4CudaTrainingUsesWeight(arch_config: ArchConfig, name: []const u8) bool 
 }
 
 test "gemma4 CUDA text training excludes unreachable unified modality weights" {
+    try built.skipUnlessPayload(.gpt);
     const unified = ArchConfig{ .gpt = .{
         .family = .gemma,
         .weight_prefix = "model.language_model",
@@ -1328,6 +1330,7 @@ pub fn prepareWithOptions(
 }
 
 test "CUDA dense seq2seq bundle profile checks actual encoder decoder geometry" {
+    try built.skipUnlessPayload(.whisper);
     const manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator };
     const Config = @import("whisper.zig").Config;
     for ([_]u32{ 384, 768 }) |width| {
@@ -1466,6 +1469,7 @@ test "CUDA reduced cold temporary half upload retries failed SDK wait before ret
 }
 
 test "CUDA causal transformer profile distinguishes generation from embedding and validates geometry" {
+    try built.skipUnlessPayload(.gpt);
     var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator, .safetensors_path = "weights.safetensors" };
     var cfg = gpt_mod.Config{ .family = .qwen3, .hidden_size = 1024, .num_hidden_layers = 28, .num_attention_heads = 16, .num_key_value_heads = 8, .attention_head_dim = 128, .intermediate_size = 3072, .vocab_size = 151936, .position_encoding = .rope, .norm_type = .rms_norm, .activation = .silu };
     try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
@@ -1637,6 +1641,7 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
 }
 
 test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
+    try built.skipUnlessPayload(.whisper);
     if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") != null or platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
         platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") != null) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;

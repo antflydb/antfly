@@ -91,6 +91,7 @@ pub fn name(a: std.mem.Allocator, source: []const u8) ![]u8 {
 }
 
 test "embeddinggemma2 HF media mapping preserves original linear and scalar names" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const linear = try name(a, "a.blk.11.ffn_up_1.weight");
     defer a.free(linear);
@@ -103,3 +104,5 @@ test "embeddinggemma2 HF media mapping preserves original linear and scalar name
     try std.testing.expectEqualStrings("vision_tower.encoder.layers.15.pre_feedforward_layernorm.weight", norm);
     try std.testing.expectError(error.InvalidEmbeddingGemma2Weight, name(a, "v.blk.16.ln1.weight"));
 }
+
+const built_architectures = @import("built.zig");
