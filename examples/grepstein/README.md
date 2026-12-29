@@ -1513,6 +1513,11 @@ grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
   --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
 ```
 
+Both coverage policies check every independent v3 record before refusing
+a migration. Invalid source or page bindings invalidate that record.
+A changed publication seal or review journal invalidates the entire scan.
+Repairs and promotion still require their own checks.
+
 Add `--coverage available` for a private list of v3 blockers against
 serving v1. This checks both frozen readings and the review journal. It
 counts advisory pages separately and uses the same page policy as

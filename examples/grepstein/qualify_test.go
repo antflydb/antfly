@@ -409,6 +409,53 @@ func TestReviewQueueCountsPagesOncePerWindow(t *testing.T) {
 	}
 }
 
+func TestV3QualificationCollectsEveryIndependentRecordBeforeRefusingCutover(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	state := t.TempDir()
+	writeAppendState(t, state, []corpusRecord{
+		{ID: "first", Document: map[string]any{"url": "unbound"}},
+		{ID: "second", Document: map[string]any{"url": "unbound"}},
+		{ID: "third", Document: map[string]any{"url": "unbound"}},
+	}, corpusConfig{Profile: "pdf"})
+	var scans atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tables/decisions/documents" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		scans.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	pipeline, err := selectPipeline("v3_preserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, coverage := range []string{"complete", "available"} {
+		// One worker guarantees that the next record was not already running.
+		q, err := inspectPublication(t.Context(), server.Client(), server.URL+"/tables/pdf_table", state, 1, pipeline, false, coverage == "available", corpusUnits)
+		if err == nil || q.Complete || q.Unverified != 3 || q.ReviewIssues != 3 || q.Records != 0 ||
+			!strings.Contains(err.Error(), "--coverage "+coverage) {
+			t.Fatalf("%s scan ended early or permitted publication: %+v %v", coverage, q, err)
+		}
+	}
+	if scans.Load() != 4 {
+		t.Fatalf("expected both journal ranges before and after the scan, got %d", scans.Load())
+	}
+	queue := filepath.Join(state, "available.jsonl")
+	err = qualifyCmd([]string{"--url", server.URL, "--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--coverage", "available", "--concurrency", "1", "--review-queue", queue})
+	if err == nil || !strings.Contains(err.Error(), "3 unresolved issues") {
+		t.Fatalf("queue: %v", err)
+	}
+	raw, err := os.ReadFile(queue)
+	if err != nil || strings.Count(string(raw), "unverified_record\"") != 3 || !strings.Contains(string(raw), "\"end\":true") || scans.Load() != 8 {
+		t.Fatalf("missing queue entries or journal recheck: %s %v", raw, err)
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
 	state := t.TempDir()
