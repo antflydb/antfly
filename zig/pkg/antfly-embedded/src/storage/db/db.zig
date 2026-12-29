@@ -28502,7 +28502,7 @@ pub const DB = struct {
                 defer scratch.deinit();
                 var plan = try self.core.index_manager.acquireWritePlanSnapshot();
                 defer plan.release();
-                _ = self.advanceArtifactProducerReadiness(scratch.allocator(), plan.plan()) catch |err| switch (err) {
+                _ = self.advanceArtifactProducerReadiness(scratch.allocator(), plan.plan(), null) catch |err| switch (err) {
                     error.ArtifactCatalogDrift, error.EnrichmentSourceChanged => return error.CypherSnapshotNotReady,
                     else => return err,
                 };
@@ -49582,10 +49582,26 @@ pub const DB = struct {
         return true;
     }
 
-    fn advanceArtifactProducerReadiness(self: *DB, scratch: Allocator, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !bool {
+    // Native verification is local evidence. Only accepted commands and
+    // validated receipts discharge work, including on a targeted unit turn.
+    fn advanceArtifactProducerDocument(self: *DB, scratch: Allocator, document: []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !bool {
+        const native = try @import("artifact_native_stream.zig").advance(scratch, self.core.store, self.root_incarnation, document, plan);
+        if (native == .closed) {
+            _ = try self.advanceArtifactUnitReceiptPage(scratch, document, plan);
+            self.enqueueArtifactCompletion(scratch, document, plan) catch |err| switch (err) {
+                // Busy admission retains the obligation. Other documents
+                // can still dispatch while this one awaits another turn.
+                error.ArtifactPublicationPending => {},
+                else => return err,
+            };
+        }
+        return native == .progress;
+    }
+
+    fn advanceArtifactProducerReadiness(self: *DB, scratch: Allocator, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, unit_turn: ?*@import("artifact_producer_scheduler.zig").Scheduler.UnitTurn) !bool {
         const revision = self.core.store.query_generation_revision.load(.acquire);
         var readiness_store: ProducerReadinessStore = .{ .db = self };
-        const progress = try @import("artifact_producer_readiness.zig").advance(scratch, &readiness_store, self.root_incarnation, plan);
+        const progress = try @import("artifact_producer_readiness.zig").advanceWithUnitTurn(scratch, &readiness_store, self.root_incarnation, plan, unit_turn);
         // This is receiver-local completion bookkeeping, not authoritative
         // producer execution. It is safe before a retained read fence, also
         // when optional producer workers are unavailable on this replica.
@@ -49672,7 +49688,9 @@ pub const DB = struct {
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan()) catch |err| {
+        var unit_turn = if (mode == .full and self.local_execution.artifact_publication_dispatcher != null) self.artifact_producer_scheduler.beginUnitTurn() else null;
+        defer if (unit_turn) |*turn| turn.deinit(scratch);
+        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan(), if (unit_turn) |*turn| turn else null) catch |err| {
             if (err == error.WriterLocked) self.artifact_producer_scheduler.interruptedReadiness(mode);
             return err;
         };
@@ -49682,7 +49700,8 @@ pub const DB = struct {
         errdefer if (readiness_progress) self.artifact_producer_scheduler.resumeReadiness();
         var durable_round: ?u64 = null;
         const obligations = @import("artifact_producer_obligations.zig");
-        var page = blk: {
+        const Selection = union(enum) { unit: []const u8, sweep: obligations.WorkPage };
+        const selection: Selection = blk: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
             const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
@@ -49703,7 +49722,25 @@ pub const DB = struct {
                 if (try obligations.retryRoundState(&read, authority)) |round| durable_round = round.number;
             }
             const cursor = self.artifact_producer_scheduler.cursorForAuthority(self.alloc, authority);
-            break :blk try obligations.scanWork(scratch, &read, authority, cursor);
+            if (unit_turn) |*turn| {
+                if (try self.artifact_producer_scheduler.selectUnit(&read, authority, state, turn.*)) |document|
+                    break :blk .{ .unit = document };
+                // A stale or undelivered row must not consume any budget
+                // while scanning the ordinary dispatch page.
+                turn.deinit(scratch);
+                unit_turn = null;
+            }
+            break :blk .{ .sweep = try obligations.scanWork(scratch, &read, authority, cursor) };
+        };
+        var page = switch (selection) {
+            .unit => |document| {
+                // Run the same receipt and completion fences outside the read.
+                // This tick never advances initial dispatch or a retry round.
+                _ = try self.advanceArtifactProducerDocument(scratch, document, plan.plan());
+                self.artifact_producer_scheduler.completePage(self.alloc, false, false, self.independentMaintenanceNowNs());
+                return true;
+            },
+            .sweep => |value| value,
         };
         defer page.deinit();
         const dispatch = @import("artifact_producer_dispatch.zig");
@@ -49739,20 +49776,8 @@ pub const DB = struct {
             // failure cannot strand an admitted request behind a stale cursor.
             const next = try self.alloc.dupe(u8, item.document);
             errdefer self.alloc.free(next);
-            // Native verification is local, resumable evidence, not discharge.
-            // It also runs for catalogs with no generated provider templates.
-            const native_progress = try @import("artifact_native_stream.zig").advance(scratch, self.core.store, self.root_incarnation, item.document, plan.plan());
-            more_dispatch = more_dispatch or native_progress == .progress;
-            if (native_progress == .closed) {
-                _ = try self.advanceArtifactUnitReceiptPage(scratch, item.document, plan.plan());
-                // A busy publication queue cannot discharge this obligation.
-                // Keep dispatching the local requests that make its producer
-                // proofs possible, including later documents on this page.
-                self.enqueueArtifactCompletion(scratch, item.document, plan.plan()) catch |err| switch (err) {
-                    error.ArtifactPublicationPending => {},
-                    else => return err,
-                };
-            }
+            const native_progress = try self.advanceArtifactProducerDocument(scratch, item.document, plan.plan());
+            more_dispatch = more_dispatch or native_progress;
             if (!item.dispatch_complete and plan.plan().generated_templates.len != 0) {
                 const requests = try dispatch.prepare(plan.plan().generated_templates, item.next_template, item.document, &refs);
                 var ctx = self.batchContext();
@@ -61727,7 +61752,7 @@ pub const DB = struct {
 
     fn artifactMemberKeysPageAt(alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, txn: *docstore_mod.DocStore.Txn, stream: ?HierarchyChunkStream) ![][]u8 {
         if (kind == .asset) return docstore_mod.DocStore.scanPrefixKeysPageTxn(alloc, txn, prefix, after, limit);
-        const Cursor = @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn);
+        const Cursor = @import("artifact_chunk_cursor.zig").KeyCursor(docstore_mod.DocStore.Txn);
         var members = if (stream) |scope| try Cursor.openStream(alloc, txn, parent, artifact, scope.unit_id) else try Cursor.openNamed(alloc, txn, parent, artifact);
         defer members.close();
         if (after) |key| if (std.mem.startsWith(u8, key, prefix)) {
@@ -61761,7 +61786,7 @@ pub const DB = struct {
     // Sealed postings contain logical keys. Resolve each selected key through
     // the same published head that governs traversal, including shadowed legacy
     // rows. The authorized producer prefix and exclusive cursor still apply.
-    fn candidateMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
+    fn candidateMemberKeysPage(primary: *docstore_mod.DocStore.Txn, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
         var page: std.ArrayList([]u8) = .empty;
         errdefer {
             for (page.items) |key| alloc.free(key);
@@ -61773,7 +61798,7 @@ pub const DB = struct {
             if (!std.mem.startsWith(u8, key, prefix)) break;
             try checkHierarchyNavigationCancelled(req);
             // Each lookup may pin a large stored payload until the read closes.
-            var txn = try self.core.store.beginReadTxn();
+            var txn = try primary.forkRead();
             defer txn.abort();
             if (internal_keys.isChunkArtifactRecordKey(key)) {
                 if ((try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, key)) == null) continue;
@@ -62011,6 +62036,16 @@ pub const DB = struct {
             if (!std.mem.eql(u8, expected, req.search_after[0].string)) return error.HierarchyCursorStale;
         }
         if (candidates) |matches| if (matches.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        // The page's keys, member bodies and producer states must describe
+        // one publication. Fork short reads from the same primary so cursors
+        // and lookup buffers are released at the end of each batch.
+        var context: SearchResultContext = .{ .db = self };
+        defer context.deinit();
+        if (cut == null and extraction) {
+            context.schema = self.core.acquireSchemaView();
+            context.txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        }
+        const primary = if (cut) |pinned| &pinned.primary else (try context.read()).txn;
         var hits = std.ArrayListUnmanaged(types.SearchHit).empty;
         errdefer {
             for (hits.items) |*hit| hit.deinit(alloc);
@@ -62029,16 +62064,14 @@ pub const DB = struct {
                         if (start == matches.len or !std.mem.startsWith(u8, matches[start], prefix)) break :page @as([][]u8, &.{});
                         break :blk matches[start..];
                     } else null;
-                    var read = if (cut == null) try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+                    var read = if (cut == null) try primary.forkRead() else null;
                     defer if (read) |*txn| txn.abort();
-                    const primary = if (cut) |pinned| &pinned.primary else &read.?;
-                    break :page try @import("artifact_extraction_generation.zig").memberKeysPage(alloc, primary, scope.parent, artifact_name, prefix, cursor, remaining, candidates_after, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
+                    const page_read = if (read) |*txn| txn else primary;
+                    break :page try @import("artifact_extraction_generation.zig").memberKeysPage(alloc, page_read, scope.parent, artifact_name, prefix, cursor, remaining, candidates_after, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
                 } else if (candidates) |matches|
-                    try self.candidateMemberKeysPage(alloc, req, matches, prefix, cursor, remaining)
-                else if (cut) |pinned|
-                    try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, &pinned.primary, stream)
+                    try candidateMemberKeysPage(primary, alloc, req, matches, prefix, cursor, remaining)
                 else
-                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, stream);
+                    try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, primary, stream);
                 defer freeOwnedKeySlice(alloc, keys);
                 if (keys.len == 0) break;
                 for (keys) |key| {
@@ -62067,35 +62100,50 @@ pub const DB = struct {
         const page = try hits.toOwnedSlice(alloc);
         // Adjacency consumes only identities and positions from the retained primary.
         if (cut != null) return .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte };
-        var full = req;
-        full.include_stored = true;
-        var result = try reshapeChunkBackedResult(self, alloc, full, .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte });
+        var result: types.SearchResult = .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte };
         errdefer result.deinit();
-        for (result.hits) |*hit| {
-            if (!req.include_stored) {
-                if (hit.stored_data) |value| alloc.free(value);
-                hit.stored_data = null;
-            } else if (hit.stored_data) |stored| {
-                var scratch = std.heap.ArenaAllocator.init(alloc);
-                defer scratch.deinit();
-                const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored, .{ .parse_numbers = !req.preserve_json_numbers }) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => std.json.Value{ .string = stored },
-                };
-                // Query hits expose projected objects. A scalar artifact is a
-                // logical root value, represented by the reserved "$" selector;
-                // it must not turn _source into a scalar rejected by typed RPCs.
-                if (value != .object) {
-                    const projected = try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{});
-                    alloc.free(stored);
-                    hit.stored_data = projected;
-                } else if (!req.include_all_fields) {
-                    const projected = try projectLookupStoredBytes(self, alloc, hit.id, stored, db_query_search.searchLookupOptions(req));
-                    alloc.free(stored);
-                    hit.stored_data = projected;
-                }
+        if (page.len == 0) return result;
+
+        // The public encoder owns deferred positional masks. Keep their
+        // containing arrays intact here, while discarding unrelated fields.
+        const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        var fields = try hierarchy_navigation.DeferredFields.init(scratch, req.fields, req.include_all_fields, req.include_stored and req.defer_stored_projection);
+        defer fields.deinit(scratch);
+        var member = req;
+        member.fields = if (fields.include_all) &.{} else fields.fields;
+        member.include_all_fields = fields.include_all;
+        member.defer_stored_projection = false;
+        var projection: ?@import("document_query.zig").SpanProjectionPlan = null;
+        defer if (projection) |*plan| plan.deinit();
+        if (member.include_stored and !fields.include_all) {
+            const opts = db_query_search.searchLookupOptions(member);
+            if (member.document_projection_plan == null or !member.document_projection_plan.?.matches(opts)) {
+                projection = try @import("document_query.zig").SpanProjectionPlan.init(scratch, opts);
+                if (projection) |*plan| member.document_projection_plan = .{ .plan = plan, .fields = member.fields, .include_all_fields = false };
             }
         }
+        var resolver = SourceResolver{
+            .db = self,
+            .read = try context.read(),
+            .special_projection = member.include_stored and db_query_projection.buildSearchFieldSelectionPlan(member).special.any(),
+        };
+        defer resolver.deinit();
+        try db_query_result_shape.hydrateDirectMemberPage(member, &result, .{
+            .ctx = &resolver,
+            .load_stored = SourceResolver.one,
+            .load_many_stored = SourceResolver.many,
+            .load_state_digests = SourceResolver.stateDigests,
+            .require_revisions = true,
+            .project = SourceResolver.projectNamed,
+        });
+        // Unmasked objects were read straight into the result allocator.
+        if (member.include_stored and fields.include_all) for (page) |*hit| {
+            const raw = hit.stored_data orelse continue;
+            if (try SourceResolver.isObject(scratch, raw)) continue;
+            hit.stored_data = try SourceResolver.wrapScalar(alloc, member, raw);
+            alloc.free(raw);
+        };
+        try checkHierarchyNavigationCancelled(req);
         return result;
     }
 
@@ -72787,6 +72835,107 @@ test "ordered artifact inventory named extraction member pagination seeks the se
     try std.testing.expectEqual(0, reads);
 }
 
+test "db source visibility named navigation retains only requested fields and applies array masks once" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("member-projection");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const key = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 0);
+    defer a.free(key);
+    const raw = "{\"tags\":[\"a\",\"b\"],\"body\":\"" ++ @as([256 * 1024]u8, @splat('x')) ++ "\"}";
+    try db.core.store.put(key, raw);
+
+    const contract = @import("../../api/query_contract.zig");
+    var parsed = try contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"parent"},"level":"member","artifact":"chunks"}},
+        \\ "fields":["tags.1"],"order_by":[{"field":"_hierarchy.position"}],"limit":1}
+    );
+    defer parsed.deinit(a);
+    try std.testing.expect(parsed.req.defer_stored_projection);
+    var reference = try db.navigateArtifactMembers(a, parsed.req, "chunks");
+    defer reference.deinit();
+    try std.testing.expectEqual(1, reference.hits.len);
+    try externalizeSearchResultArtifactIds(a, &reference);
+    const revision = reference.hits[0].artifact_ref.?.revision.?;
+    var response = try contract.encodeQueryResponses(a, "docs", parsed.req, .{}, reference);
+    defer response.deinit(a);
+    var json = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+    defer json.deinit();
+    const source = json.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0].object.get("_source").?.object;
+    try std.testing.expectEqual(1, source.count());
+    const tags = source.get("tags") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(1, tags.array.items.len);
+    try std.testing.expectEqualStrings("b", tags.array.items[0].string);
+
+    for ([_]bool{ false, true }) |include| {
+        var output = std.heap.ArenaAllocator.init(a);
+        defer output.deinit();
+        var request = parsed.req;
+        request.include_stored = include;
+        request.defer_stored_projection = false;
+        var result = try db.navigateArtifactMembers(output.allocator(), request, "chunks");
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.hits.len);
+        const hit = result.hits[0];
+        try std.testing.expectEqualStrings(revision, hit.artifact_ref.?.revision.?);
+        if (include) {
+            try std.testing.expectEqualStrings("{\"tags\":[\"b\"]}", hit.stored_data.?);
+        } else try std.testing.expect(hit.stored_data == null);
+        try std.testing.expect(output.queryCapacity() < raw.len / 2);
+    }
+}
+
+test "db source visibility named navigation pins member and producer revision together" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("member-state");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "chunks", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const key = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 0);
+    defer a.free(key);
+    const state = try internal_keys.assetStateKeyAlloc(a, "parent", "chunks");
+    defer a.free(state);
+    try db.core.store.putBatch(&.{ .{ .key = key, .value = "{\"text\":\"before\"}" }, .{ .key = state, .value = "old" } }, &.{});
+    const req: types.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .artifact_name = "chunks" },
+        .return_mode = .member,
+        .include_stored = true,
+        .include_all_fields = false,
+        .fields = &.{"text"},
+        .limit = 1,
+    };
+    var before = try db.navigateArtifactMembers(a, req, "chunks");
+    defer before.deinit();
+    try std.testing.expectEqual(1, before.hits.len);
+    const Publisher = struct {
+        threadlocal var ran = false;
+        fn publish(owner: *DB, keys: []const []const u8) !void {
+            if (ran or keys.len == 0 or !internal_keys.isChunkArtifactRecordKey(keys[0])) return;
+            ran = true;
+            const tmp_state = try internal_keys.assetStateKeyAlloc(std.testing.allocator, "parent", "chunks");
+            defer std.testing.allocator.free(tmp_state);
+            try owner.core.store.putBatch(&.{ .{ .key = keys[0], .value = "{\"text\":\"after\"}" }, .{ .key = tmp_state, .value = "new" } }, &.{});
+        }
+    };
+    Publisher.ran = false;
+    test_stored_search_batch = Publisher.publish;
+    defer test_stored_search_batch = null;
+    var during = try db.navigateArtifactMembers(a, req, "chunks");
+    defer during.deinit();
+    try std.testing.expect(Publisher.ran);
+    try std.testing.expectEqual(1, during.hits.len);
+    try std.testing.expectEqualStrings(before.hits[0].stored_data.?, during.hits[0].stored_data.?);
+    try std.testing.expectEqualStrings(before.hits[0].artifact_ref.?.revision.?, during.hits[0].artifact_ref.?.revision.?);
+    try std.testing.expectEqualStrings(before.hits[0].artifact_ref.?.derivation_revision.?, during.hits[0].artifact_ref.?.derivation_revision.?);
+    var after = try db.navigateArtifactMembers(a, req, "chunks");
+    defer after.deinit();
+    try std.testing.expectEqualStrings("{\"text\":\"after\"}", after.hits[0].stored_data.?);
+    try std.testing.expect(!std.mem.eql(u8, before.hits[0].artifact_ref.?.derivation_revision.?, after.hits[0].artifact_ref.?.derivation_revision.?));
+}
+
 test "db artifact member navigation reads selected logical chunks without whole-source completion" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("db");
@@ -72825,7 +72974,11 @@ test "db artifact member navigation reads selected logical chunks without whole-
     }
     const prefix = try internal_keys.artifactNamedPrefixAlloc(a, "parent", "chunk", "chunks");
     defer a.free(prefix);
-    const candidates = try db.candidateMemberKeysPage(a, .{}, &.{ first, second, stale }, prefix, first, 3);
+    const candidates = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try DB.candidateMemberKeysPage(&read, a, .{}, &.{ first, second, stale }, prefix, first, 3);
+    };
     defer freeOwnedKeySlice(a, candidates);
     try std.testing.expectEqual(@as(usize, 1), candidates.len);
     try std.testing.expectEqualStrings(second, candidates[0]);
@@ -74201,6 +74354,38 @@ const SourceResolver = struct {
         return rows[0];
     }
 
+    // Scalar and legacy opaque members use the reserved "$" key on the
+    // object-only query wire. Keep the original bytes for revision hashing.
+    fn wrapScalar(a: Allocator, req: types.SearchRequest, raw: []const u8) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(a));
+        defer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{ .parse_numbers = !req.preserve_json_numbers }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => std.json.Value{ .string = raw },
+        };
+        return std.json.Stringify.valueAlloc(a, .{ .@"$" = value }, .{});
+    }
+
+    fn isObject(a: Allocator, raw: []const u8) !bool {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r\n"), "{")) return false;
+        ant_json.objectFields(@import("antfly_platform").allocator.reclaimingScratch(a), raw, &.{}, &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        return true;
+    }
+
+    fn projectNamed(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, id: []const u8, raw: []const u8) ![]u8 {
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \t\r\n"), "{")) return wrapScalar(a, req, raw);
+        // The projector validates the object during its normal scan. Only
+        // check again on error to distinguish malformed text from a failure
+        // resolving a requested field on a valid object.
+        return project(ctx, a, req, id, raw) catch |err| {
+            if (err == error.OutOfMemory or try isObject(a, raw)) return err;
+            return wrapScalar(a, req, raw);
+        };
+    }
+
     fn project(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, id: []const u8, raw: []const u8) ![]u8 {
         const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
         // Plain fields use only raw. A special projection may open
@@ -74648,19 +74833,6 @@ fn isVisibleNonChunkSearchHitCallback(
 ) anyerror!bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     return !(try isExpiredDocumentKey(self, alloc, hit.id));
-}
-
-fn reshapeChunkBackedResult(self: *DB, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult) !types.SearchResult {
-    return try db_query_result_shape.reshapeChunkBackedResult(alloc, req, raw, .{
-        .ctx = self,
-        .resolve_parent_id = resolveChunkParentIdCallback,
-        .load_parent_stored = loadParentStoredForSearchCallback,
-        .load_parent_stored_many = loadParentStoredForSearchManyCallback,
-        .load_stored = loadStoredForHitCallback,
-        .load_many_stored = loadStoredSearchDocumentManyCallback,
-        .load_projected_stored = DB.loadProjectedSearchDocumentCallback,
-        .load_many_projected_stored = DB.loadProjectedSearchDocumentManyCallback,
-    });
 }
 
 const hierarchy_navigation_position_version = hierarchy_navigation.position_version;
@@ -131728,6 +131900,80 @@ test "artifact text replay deletes only keys owned by its source projection" {
     try std.testing.expectEqualStrings(body_key, keys[0]);
 }
 
+test "db source visibility keeps legacy parent filters separate from exact member IDs" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("legacy-parent-filter");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const foreign = try internal_keys.chunkArtifactKeyAlloc(temp, "other", "parts", 0);
+    const alias = (try artifact_ids.resolvePublicArtifactIdentityAlloc(temp, foreign)).id;
+    const own = try internal_keys.chunkArtifactKeyAlloc(temp, alias, "parts", 0);
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    for ([_][]const u8{ foreign, alias, own }) |id| try segment.addStoredDoc(id, "{}");
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    try db.core.textIndex("text").?.indexSegment(bytes);
+    try db.core.store.putBatch(&.{
+        .{ .key = try internal_keys.documentKeyAlloc(temp, "other"), .value = "{}" },
+        .{ .key = try internal_keys.documentKeyAlloc(temp, alias), .value = "{}" },
+        .{ .key = foreign, .value = "{}" },
+        .{ .key = own, .value = "{}" },
+    }, &.{});
+
+    // A segment without ordinals must enforce exactly the same source
+    // boundary as an ordinal-backed one, including a literal "af1:" key.
+    const parents = [_][]const u8{alias};
+    const expansion = types.canonicalGroupedMatchDescendantRequest(.{
+        .index_name = "text",
+        .return_mode = .parent_with_chunks,
+        .hierarchy_grouped_matches = true,
+        .max_chunks_per_parent = 4,
+        .hierarchy_match_include_all_fields = false,
+    }, &parents);
+    var included = try db.searchTextQuery(a, expansion, .{ .match_all = {} });
+    defer included.deinit();
+    try std.testing.expectEqual(2, included.hits.len);
+    var sources: usize = 0;
+    for (included.hits) |hit| {
+        if (hit.artifact_ref) |member| {
+            try std.testing.expectEqualStrings(alias, member.document_id);
+        } else {
+            try std.testing.expectEqualStrings(alias, hit.id);
+            sources += 1;
+        }
+    }
+    try std.testing.expectEqual(1, sources);
+
+    const direct: types.SearchRequest = .{ .index_name = "text", .return_mode = .member, .limit = 4 };
+    var negative = direct;
+    negative.exclude_doc_ids = &parents;
+    var excluded = try db.searchTextQuery(a, negative, .{ .match_all = {} });
+    defer excluded.deinit();
+    try std.testing.expectEqual(1, excluded.hits.len);
+    try std.testing.expectEqualStrings(alias, excluded.hits[0].id);
+    try std.testing.expectEqualStrings("other", (excluded.hits[0].artifact_ref orelse return error.MissingMember).document_id);
+
+    // The scoring clause still addresses both hits with this public ID.
+    var exact = try db.searchTextQuery(a, direct, .{ .doc_id = .{ .ids = &parents } });
+    defer exact.deinit();
+    try std.testing.expectEqual(2, exact.hits.len);
+    sources = 0;
+    for (exact.hits) |hit| {
+        try std.testing.expectEqualStrings(alias, hit.id);
+        if (hit.artifact_ref) |member| {
+            try std.testing.expectEqualStrings("other", member.document_id);
+        } else sources += 1;
+    }
+    try std.testing.expectEqual(1, sources);
+}
+
 test "db source visibility selects unit descendants at the member presence snapshot" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("member-unit-cut");
@@ -133781,6 +134027,22 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
     try waitForDerivedReplayTarget(&db);
     for ([_][]const u8{ shaped_key, "af1:bad" }, [_][]const u8{ "zebracorn", "easydragon" }) |id, term| {
         const match: types.TextQuery = .{ .match = .{ .field = "title", .text = term } };
+        var grouped = try db.search(alloc, .{
+            .index_name = "full_text_index_v0",
+            .full_text = match,
+            .return_mode = .parent_with_chunks,
+            .hierarchy_grouped_matches = true,
+            .max_chunks_per_parent = 2,
+            .include_stored = true,
+        });
+        defer grouped.deinit();
+        try std.testing.expectEqual(1, grouped.hits.len);
+        try std.testing.expectEqualStrings(id, grouped.hits[0].id);
+        try std.testing.expectEqual(1, grouped.hits[0].chunk_hits.len);
+        const source = grouped.hits[0].chunk_hits[0];
+        try std.testing.expectEqualStrings(id, source.id);
+        try std.testing.expect(source.artifact_ref == null);
+        try std.testing.expect(std.mem.indexOf(u8, source.stored_data orelse return error.MissingPrimaryStored, term) != null);
         const exact: types.TextQuery = .{ .doc_id = .{ .ids = &.{id} } };
         for ([_]types.SearchRequest{
             .{ .full_text = exact },

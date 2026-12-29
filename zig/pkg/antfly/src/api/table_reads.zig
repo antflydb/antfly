@@ -2340,10 +2340,15 @@ const vectorWorkerFilterConstraintCount = local_query_contract.vectorWorkerFilte
 
 fn encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(
     alloc: std.mem.Allocator,
+    output: RemoteQueryOutput,
     req: db_mod.types.SearchRequest,
 ) !?[]u8 {
-    if (req.recorded_context_audience != null) return null;
     const candidate = algebraicVectorWorkerCandidateForSearchRequest(alloc, req) orelse return null;
+    // A compact worker projects its stored fields before sending them.
+    // Keep array positions intact for the coordinator's final projection.
+    const deferred = output == .candidates and req.include_stored and req.defer_stored_projection and req.document_authority_mode == .none;
+    var fields = try hierarchy_navigation.DeferredFields.init(alloc, req.fields, req.include_all_fields, deferred);
+    defer fields.deinit(alloc);
     const constraints = query_contract.nativeDocIdConstraintEnvelopeFromSearchRequest(req);
     var tensor_program = (try algebraic_planner.planVectorSearchTensorProgramAlloc(alloc, candidate.index_name, candidate.layout, constraints.hasConstraints())) orelse return null;
     defer tensor_program.deinit(alloc);
@@ -2358,14 +2363,14 @@ fn encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(
             .count_only = req.count_only,
             .profile = req.profile,
             .include_stored = req.include_stored,
-            .fields = @constCast(req.fields),
+            .fields = @constCast(fields.fields),
             .filter_query_json = req.filter_query_json,
             .exclusion_query_json = req.exclusion_query_json,
             .filter_prefix = req.filter_prefix,
             .filter_ids = req.filter_ids,
             .exclude_ids = req.exclude_ids,
             .require_algebraic_filter_resolution = req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0,
-            .include_all_fields = req.include_all_fields,
+            .include_all_fields = fields.include_all,
             .defer_stored_projection = req.defer_stored_projection,
             .document_authority_mode = req.document_authority_mode,
             .document_authority_group = req.document_authority_group,
@@ -11394,19 +11399,37 @@ fn applyCanonicalGroupedMatchExpansion(
     }
 }
 
+/// Validate the complete object and decode only the selected marker. The
+/// returned string can borrow the response until the caller consumes it.
+fn hierarchyMarker(
+    alloc: std.mem.Allocator,
+    stored: []const u8,
+    field: []const u8,
+) !?std.json.Parsed([]const u8) {
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var fields: [1]?[]const u8 = undefined;
+    ant_json.objectFields(scratch, stored, &.{field}, &fields) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidDocumentExtractionState,
+        else => return err,
+    };
+    const raw = fields[0] orelse return null;
+    // The typed JSON decoder also accepts arrays of bytes. The storage
+    // contract accepts exactly a string, including escaped string values.
+    if (raw.len == 0 or raw[0] != '"') return error.InvalidDocumentExtractionState;
+    return try std.json.parseFromSlice([]const u8, scratch, raw, .{});
+}
+
 fn groupedUnitRevisionEnvelopeFingerprintAlloc(
     alloc: std.mem.Allocator,
     stored: []const u8,
 ) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
-    const fingerprint = parsed.value.object.get(hierarchy_navigation.grouped_unit_revision_envelope_field) orelse
-        return error.StorageReadTemporarilyUnavailable;
-    if (fingerprint != .string or fingerprint.string.len == 0) {
-        return error.StorageReadTemporarilyUnavailable;
-    }
-    return try alloc.dupe(u8, fingerprint.string);
+    const fingerprint = (hierarchyMarker(alloc, stored, hierarchy_navigation.grouped_unit_revision_envelope_field) catch |err| switch (err) {
+        error.InvalidDocumentExtractionState => return error.StorageReadTemporarilyUnavailable,
+        else => return err,
+    }) orelse return error.StorageReadTemporarilyUnavailable;
+    defer fingerprint.deinit();
+    if (fingerprint.value.len == 0) return error.StorageReadTemporarilyUnavailable;
+    return try alloc.dupe(u8, fingerprint.value);
 }
 
 fn takeGroupedUnitRevisionEnvelopeFingerprintAlloc(
@@ -11449,12 +11472,9 @@ fn hierarchyNavigationProjectedFingerprintStatus(
     artifact_name: []const u8,
     position: hierarchy_navigation.Position,
 ) !HierarchyNavigationFingerprintStatus {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    const value = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return .missing;
-    if (value != .string) return error.InvalidDocumentExtractionState;
-    return if (hierarchy_navigation.positionUnitFingerprintMatches(position, artifact_name, value.string)) .matches else .mismatch;
+    const marker = (try hierarchyMarker(alloc, stored, hierarchy_navigation_unit_fingerprint_field)) orelse return .missing;
+    defer marker.deinit();
+    return if (hierarchy_navigation.positionUnitFingerprintMatches(position, artifact_name, marker.value)) .matches else .mismatch;
 }
 
 fn groupedUnitProjectedFingerprintStatus(
@@ -11462,12 +11482,9 @@ fn groupedUnitProjectedFingerprintStatus(
     stored: []const u8,
     expected: []const u8,
 ) !HierarchyNavigationFingerprintStatus {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionState;
-    const value = parsed.value.object.get(hierarchy_navigation_unit_fingerprint_field) orelse return .missing;
-    if (value != .string) return error.InvalidDocumentExtractionState;
-    return if (std.mem.eql(u8, expected, value.string)) .matches else .mismatch;
+    const marker = (try hierarchyMarker(alloc, stored, hierarchy_navigation_unit_fingerprint_field)) orelse return .missing;
+    defer marker.deinit();
+    return if (std.mem.eql(u8, expected, marker.value)) .matches else .mismatch;
 }
 
 fn hierarchyNavigationFullPayloadMatchesFingerprint(
@@ -17803,7 +17820,7 @@ fn queryRemoteWithScratch(
     table_name: []const u8,
     req: db_mod.types.SearchRequest,
 ) !db_mod.types.SearchResult {
-    var result = queryResponseRemote(executor, scratch, base_uri, group_id, table_name, req) catch |err| {
+    var result = fetchRemoteQuery(executor, scratch, base_uri, group_id, table_name, req, .candidates) catch |err| {
         if ((req.document_authority_mode == .hydrate or req.document_authority_mode == .lookup) and err == error.UnexpectedHttpStatus) return error.StorageReadTemporarilyUnavailable;
         if (req.document_authority_mode != .candidates or err != error.UnexpectedHttpStatus) return err;
         var legacy = req;
@@ -17852,6 +17869,33 @@ fn queryResponseRemote(
     table_name: []const u8,
     input: db_mod.types.SearchRequest,
 ) !query_api.QueryResponse {
+    return fetchRemoteQuery(executor, alloc, base_uri, group_id, table_name, input, .response);
+}
+
+// A remote owner may encode the final public response, including on a
+// retained cursor replay. Only raw candidates can omit the caller's mask
+// and aggregation plan for the coordinator to apply after the merge.
+const RemoteQueryOutput = enum {
+    candidates,
+    response,
+
+    fn encode(self: @This(), alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
+        return switch (self) {
+            .candidates => encodeQueryRequest(alloc, req),
+            .response => local_query_contract.encodeQueryRequestWithOptions(alloc, req, true, true),
+        };
+    }
+};
+
+fn fetchRemoteQuery(
+    executor: http_common.RequestExecutor,
+    alloc: std.mem.Allocator,
+    base_uri: []const u8,
+    group_id: u64,
+    table_name: []const u8,
+    input: db_mod.types.SearchRequest,
+    output: RemoteQueryOutput,
+) !query_api.QueryResponse {
     var req = try bindDocumentAuthorityToGroup(input, group_id);
     if (req.native_query_cut) |cut| if (cut.create) {
         req.native_query_cut = try cut.forGroup(group_id);
@@ -17865,12 +17909,12 @@ fn queryResponseRemote(
     try checkQueryDeadline(req);
     var cancellation = queryRequestCancellation(req);
     const cancellation_ptr = if (req.cancellation != null) &cancellation else null;
-    const vector_body = if (req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
+    const vector_body = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, output, req);
     var result = if (vector_body) |body| vector: {
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     } else query: while (true) {
-        const body = try encodeQueryRequest(alloc, req);
+        const body = try output.encode(alloc, req);
         defer alloc.free(body);
         break :query client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr) catch |err| {
             if (err != error.InvalidQueryRequest) return err;
@@ -25492,6 +25536,7 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const Fixture = struct {
                 remote: bool,
+                final_response: bool = false,
                 calls: usize = 0,
 
                 fn localNode(_: *anyopaque) u64 {
@@ -25537,6 +25582,22 @@ fn consumerTests() type {
                     defer body.deinit();
                     try std.testing.expect(body.value.object.get("pruner") == null);
                     try std.testing.expect(body.value.object.get("_native_cut") != null);
+                    if (self.final_response) {
+                        const fields = body.value.object.get("fields") orelse return error.MissingProjection;
+                        try std.testing.expectEqual(2, fields.array.items.len);
+                        try std.testing.expectEqualStrings("body", fields.array.items[0].string);
+                        try std.testing.expectEqualStrings("tags.1.name", fields.array.items[1].string);
+                        if (body.value.object.contains("embeddings")) {
+                            try std.testing.expect(body.value.object.get("aggregations") == null);
+                        } else {
+                            const aggs = body.value.object.get("aggregations") orelse return error.MissingAggregation;
+                            try std.testing.expect(aggs.object.contains("age"));
+                        }
+                    } else {
+                        // Raw candidates still need the original positions for final projection.
+                        try std.testing.expect(body.value.object.get("fields") == null);
+                        try std.testing.expect(body.value.object.get("aggregations") == null);
+                    }
                     return .{
                         .status = 200,
                         .headers = try ownedRetainedCarrierAckHeaderForTest(a),
@@ -25562,15 +25623,20 @@ fn consumerTests() type {
                     .{ .group_id = 20, .namespace = .{ .table_id = 7, .shard_id = 20, .range_id = 20 }, .start_key = "m" },
                 };
                 const cursor = [_]std.json.Value{.{ .string = @constCast("before-tail") }};
-                var response = (try hosted.source().query(alloc, "docs", .{
+                var request: db_mod.types.SearchRequest = .{
                     .order_by = &.{.{ .field = "_id" }},
                     .search_after = &cursor,
                     .limit = 2,
                     .profile = true,
-                    .include_stored = false,
+                    .include_stored = true,
+                    .include_all_fields = false,
+                    .fields = &.{ "body", "tags.1.name" },
+                    .defer_stored_projection = true,
+                    .return_mode = .member,
                     .pruner = .{ .min_absolute_score = 1 },
                     .native_query_cut = .{ .id = &id, .table_id = 7, .expires_ms = std.math.maxInt(u64), .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } },
-                }, .read_index)).?;
+                };
+                var response = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
                 defer response.deinit(alloc);
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
                 var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
@@ -25580,6 +25646,28 @@ fn consumerTests() type {
                 const hits = wire.get("hits").?.object;
                 try std.testing.expectEqual(@as(usize, 0), hits.get("hits").?.array.items.len);
                 try std.testing.expectEqual(@as(i64, 100), hits.get("total").?.object.get("value").?.integer);
+
+                // Without a coordinator transform a retained remote owner
+                // encodes the final response, including its exact field mask.
+                if (remote) {
+                    fixture.final_response = true;
+                    request.pruner = null;
+                    request.aggregations_json = "{\"age\":{\"type\":\"stats\",\"field\":\"age\"}}";
+                    var projected = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
+                    defer projected.deinit(alloc);
+                    try std.testing.expectEqual(2, fixture.calls);
+
+                    // A vector read from this snapshot must carry the same
+                    // retained cut even without an explicit order or cursor.
+                    request.aggregations_json = "";
+                    request.order_by = &.{};
+                    request.search_after = &.{};
+                    request.index_name = "dense_idx";
+                    request.dense = .{ .vector = &.{ 1, 0 }, .k = 2 };
+                    var vector = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
+                    defer vector.deinit(alloc);
+                    try std.testing.expectEqual(3, fixture.calls);
+                }
             }
         }
 
@@ -25939,6 +26027,27 @@ fn consumerTests() type {
                 error.InvalidQueryRequest,
                 query_contract.parsePublicQueryRequest(alloc, null, "docs", encoded),
             );
+        }
+
+        test "hierarchy navigation validates revisions without building a tree for every coordinate" {
+            const alloc = std.testing.allocator;
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(alloc);
+            try raw.appendSlice(alloc, "{\"_artifact_unit_finger\\u0070rint\":\"unit-\\u0031\",\"boxes\":[");
+            for (0..1024) |_| try raw.appendSlice(alloc, "[2,1,2,1],");
+            try raw.appendSlice(alloc, "null]}");
+
+            const work = @import("antfly_local_sources").graph_work_budget;
+            var budget = work.WorkBudget.initWithLimits(.{ .max_retained_state_bytes = 64 * 1024 });
+            var tracked = work.RetainedAllocator{ .backing = alloc, .budget = &budget };
+            var slot = std.heap.ArenaAllocator.init(tracked.allocator());
+            defer slot.deinit();
+            try std.testing.expectEqual(.matches, try groupedUnitProjectedFingerprintStatus(slot.allocator(), raw.items, "unit-1"));
+            try std.testing.expectEqual(.mismatch, try groupedUnitProjectedFingerprintStatus(slot.allocator(), raw.items, "unit-2"));
+            try std.testing.expectEqual(@as(usize, 0), tracked.live_bytes);
+            try std.testing.expectError(error.DuplicateField, groupedUnitProjectedFingerprintStatus(alloc, "{\"_artifact_unit_fingerprint\":\"unit-1\",\"unused\":{\"x\":1,\"\\u0078\":2}}", "unit-1"));
+            try std.testing.expectError(error.InvalidDocumentExtractionState, groupedUnitProjectedFingerprintStatus(alloc, "{\"_artifact_unit_fingerprint\":[49]}", "1"));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, groupedUnitRevisionEnvelopeFingerprintAlloc(alloc, "{\"_hierarchy_unit_revision_token\":5}"));
         }
 
         test "hierarchy navigation hydration validates the planned unit fingerprint" {
@@ -27682,7 +27791,7 @@ fn consumerTests() type {
 
         test "simple vector shard request lowers to vector worker envelope" {
             const alloc = std.testing.allocator;
-            const body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .limit = 11,
                 .offset = 3,
@@ -27771,7 +27880,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.HierarchyGroupLevel.unit, worker_req.hierarchy_group_level);
             try std.testing.expect(worker_req.defer_hierarchy_child_hydration);
 
-            const sparse_body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const sparse_body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "sparse_idx",
                 .return_mode = .unit,
                 .hierarchy_group_level = .unit,
@@ -27789,7 +27898,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.HierarchyGroupLevel.unit, sparse_worker_req.hierarchy_group_level);
             try std.testing.expect(sparse_worker_req.defer_hierarchy_child_hydration);
 
-            const invalid_defer_body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const invalid_defer_body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .defer_hierarchy_child_hydration = true,
                 .query = .{ .dense_knn = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 } },
@@ -27800,7 +27909,7 @@ fn consumerTests() type {
                 query_contract.parseAlgebraicVectorWorkerRequestEnvelopeAlloc(alloc, invalid_defer_body),
             );
 
-            const supported_filter = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const supported_filter = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .limit = 7,
                 .query = .{ .dense_knn = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 } },
@@ -27810,13 +27919,54 @@ fn consumerTests() type {
             try std.testing.expect(supported_filter != null);
             if (supported_filter) |body_supported| alloc.free(body_supported);
 
-            const unsupported = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const unsupported = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .limit = 7,
                 .query = .{ .dense_knn = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 } },
                 .filter_query_json = "{\"wildcard\":{\"/tenant\":\"*ice\"}}",
             });
             try std.testing.expect(unsupported == null);
+        }
+
+        test "simple vector shard keeps snapshot, index and scoring constraints on the full route" {
+            const alloc = std.testing.allocator;
+            const base: db_mod.types.SearchRequest = .{
+                .index_name = "dense_idx",
+                .dense = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 },
+                .limit = 7,
+            };
+            var projected = base;
+            projected.fields = &.{"tags.1.name"};
+            projected.include_all_fields = false;
+            projected.defer_stored_projection = true;
+            const response_body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .response, projected)).?;
+            defer alloc.free(response_body);
+            var envelope = try query_contract.parseAlgebraicVectorWorkerRequestEnvelopeAlloc(alloc, response_body);
+            defer envelope.deinit(alloc);
+            try std.testing.expectEqualStrings("tags.1.name", envelope.options.fields[0]);
+
+            var snapshot = base;
+            snapshot.remote_snapshot = "snapshot";
+            var alias = base;
+            alias.index_alias_fences = &.{.{ .name = "dense_idx", .incarnation = 42 }};
+            var reranked = base;
+            reranked.graph_metric_rerank = .{ .index_name = "graph_idx", .metric_name = "pagerank" };
+
+            for ([_]db_mod.types.SearchRequest{ snapshot, alias, reranked }, [_][]const u8{ "remote_snapshot", "_index_alias_fences", "graph_metric_rerank" }) |req, key| {
+                var summary: db_mod.RuntimePreflightSummary = .{};
+                defer summary.deinit(alloc);
+                annotateVectorWorkerPreflight(alloc, &summary, req);
+                try std.testing.expectEqual(1, summary.vector_worker_fallback_count);
+                const vector = try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, req);
+                defer if (vector) |wire| alloc.free(wire);
+                try std.testing.expect(vector == null);
+                const body = try encodeQueryRequest(alloc, req);
+                defer alloc.free(body);
+                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+                defer parsed.deinit();
+                try std.testing.expect(parsed.value.object.contains(key));
+                try std.testing.expect(parsed.value.object.contains("embeddings"));
+            }
         }
 
         test "vector worker preflight annotation tracks eligibility and symbolic filters" {
@@ -27963,6 +28113,23 @@ fn consumerTests() type {
             ));
             try std.testing.expectEqual(@as(usize, 5), state.calls);
             try std.testing.expect(state.algebraic_base64_header_seen);
+
+            // Cancellation arriving while encoding either envelope must stop
+            // the request before the transport gets a new timeout budget.
+            const DuringEncoding = struct {
+                fn afterFirstCheck(ptr: *const anyopaque) bool {
+                    const seen: *bool = @ptrCast(@alignCast(@constCast(ptr)));
+                    defer seen.* = true;
+                    return seen.*;
+                }
+            };
+            for ([_]db_mod.types.SearchRequest{ controlled_request, vector_request }) |input| {
+                var seen = false;
+                var req = input;
+                req.cancellation = .{ .ptr = &seen, .is_cancelled_fn = DuringEncoding.afterFirstCheck };
+                try std.testing.expectError(error.Cancelled, queryResponseRemote(state.iface(), alloc, "http://remote.test", 11, "docs", req));
+                try std.testing.expectEqual(5, state.calls);
+            }
         }
 
         test "remote query returns the shard-selected identity generation" {
@@ -28031,8 +28198,10 @@ fn consumerTests() type {
                         try std.testing.expectEqual(@as(u64, 42), envelope.options.filter_ids[0]);
                         try std.testing.expectEqual(@as(usize, 1), envelope.options.exclude_ids.len);
                         try std.testing.expectEqual(@as(u64, 7), envelope.options.exclude_ids[0]);
-                        try std.testing.expectEqual(@as(usize, 1), envelope.options.fields.len);
+                        try std.testing.expectEqual(@as(usize, 2), envelope.options.fields.len);
                         try std.testing.expectEqualStrings("title", envelope.options.fields[0]);
+                        // Only the coordinator can compact a selected array.
+                        try std.testing.expectEqualStrings("tags", envelope.options.fields[1]);
                         try std.testing.expectApproxEqAbs(@as(f32, 0.5), envelope.options.search_effort.?, 0.0001);
                         try std.testing.expectApproxEqAbs(@as(f32, 0.9), envelope.options.distance_under.?, 0.0001);
                         try std.testing.expectEqual(db_mod.types.ReturnMode.parent_with_chunks, envelope.options.return_mode);
@@ -28067,7 +28236,7 @@ fn consumerTests() type {
                 .limit = 11,
                 .offset = 3,
                 .profile = true,
-                .fields = &.{"title"},
+                .fields = &.{ "title", "tags.1.name" },
                 .filter_query_json = "{\"term\":{\"path\":\"/tenant\",\"value\":\"t1\"}}",
                 .exclusion_query_json = "{\"term\":{\"path\":\"/deleted\",\"value\":true}}",
                 .filter_prefix = "tenant/a/",
@@ -28226,7 +28395,7 @@ fn consumerTests() type {
             };
 
             var state = ExecutorState{};
-            try std.testing.expect((try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            try std.testing.expect((try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .query = .{ .dense_knn = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 } },
                 .resolved_doc_filter = &filter,
@@ -28329,7 +28498,7 @@ fn consumerTests() type {
             var filter = doc_set.ResolvedDocFilter{ .include = try doc_set.fromOrdinalsAlloc(alloc, &.{ 1, 3 }) };
             defer filter.deinit(alloc);
 
-            const body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .{
+            const body = (try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, .candidates, .{
                 .index_name = "dense_idx",
                 .identity_read_generation = 42,
                 .query = .{ .dense_knn = .{ .vector = &.{ 0.25, 0.5 }, .k = 7 } },
