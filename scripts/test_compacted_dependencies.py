@@ -247,6 +247,13 @@ def test_restart_index_includes_selected_snapshot(compacted, retained, inherited
         ]
 
 
+def test_quepaxa_sibling_claim_cannot_appear_on_a_copy(compacted):
+    item, _, _, _ = compacted
+    item["quepaxa_siblings_sha256"] = "ad" * 32
+    with pytest.raises(ValueError, match="sibling evidence"):
+        load(item)
+
+
 def test_compacted_dependencies(compacted):
     item, audit, _, _ = compacted
     assert load(item) == [item]
@@ -562,6 +569,7 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
     ],
 )
 def test_voter_walk_covers_overlapping_quepaxa_epochs(compacted, tmp_path, transfer):
+    from recovery import quepaxa_siblings
     from recovery.envelope_rotation import require_voter_roots
     from verify_retained_backup_keys import (
         directory_envelope_members,
@@ -595,18 +603,67 @@ def test_voter_walk_covers_overlapping_quepaxa_epochs(compacted, tmp_path, trans
             require_voter_roots([copy], base, [root])
     require_voter_roots(copies, base, [prior, selector.parent])
 
-    def walk():
-        scans = {group: directory_envelope_members(group)}
-        require_voter_roots(copies, base, scans)
-        return reconcile_directory_envelopes(
-            scans, copies, [dict(ref="old", status="verified_other_key"), audit], base
-        )[0]
+    receipts = [dict(ref="old", status="verified_other_key"), audit]
+    roots = [prior, selector.parent]
 
-    assert walk()["status"] == "verified"
+    def walk(roots, pins=None, copies=copies, receipts=receipts):
+        scans = {path: directory_envelope_members(path) for path in roots}
+        require_voter_roots(copies, base, scans)
+        if pins is None:
+            pins = quepaxa_siblings.capture(base, copies, scans)
+        return reconcile_directory_envelopes(
+            scans, copies, receipts, base, siblings=pins
+        )
+
+    assert walk([group])[0]["status"] == "verified"
+    # The predecessor is still present and must have its own envelope receipt.
+    assert walk(roots[1:], copies=[item], receipts=[audit])[0]["status"] == "unverified"
+    pins = quepaxa_siblings.capture(base, copies, roots)
+    narrow = walk(roots, pins)
+    assert all(row["status"] == "verified" for row in narrow)
+    assert narrow[0]["quepaxa_siblings_sha256"] == narrow[1]["quepaxa_siblings_sha256"]
     incoming = group / transfer
     incoming.parent.mkdir(exist_ok=True)
     incoming.write_bytes(b"unverified transfer")
-    assert walk()["reason"] == "incomplete_quepaxa_inventory"
+    assert walk([group])[0]["reason"] == "incomplete_quepaxa_inventory"
+    assert any(row["status"] == "unverified" for row in walk(roots, pins))
+    assert any(row["status"] == "unverified" for row in walk(roots))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "node-1-learner.partial",
+        "node-1-learner-" + "ad" * 32 + ".snapshot",
+        "node-1-quepaxa-epoch-2/" + SNAPSHOT_NAME,
+        "node-1-quepaxa-epoch-2/quepaxa-wal-" + "02" * 16 + "/wal/directory.key",
+    ],
+)
+def test_mounted_voter_tracks_sibling_transfer_after_scan(tmp_path, name):
+    from recovery.snapshots import MountedGenerations
+
+    group = tmp_path.resolve() / "group-42"
+    voter = group / "node-1"
+    key = voter / "wal/directory.key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"verified")
+    # A sibling table has its own scope. Reclaimed epoch markers have no key.
+    (group / "table-db").mkdir()
+    (group / "table-db/directory.key").write_bytes(b"separate")
+    other = group / "node-1-quepaxa-epoch-2"
+    other.mkdir()
+    (other / "quepaxa-applied.v1").touch()
+    args = ({voter: "restored"}, {"restored"}, {key: digest(key.read_bytes())})
+    pins = MountedGenerations()
+    verify_mounted_files(*args, generations=pins)
+    pins.check()
+    incoming = group / name
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    incoming.write_bytes(b"unlisted")
+    with pytest.raises(ValueError, match="changed"):
+        pins.check()
+    with pytest.raises(ValueError, match="unlisted QuePaxa"):
+        verify_mounted_files(*args)
 
 
 @pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])

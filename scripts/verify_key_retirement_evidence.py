@@ -89,6 +89,7 @@ from recovery import (
     gcs_transport,
     managed,
     object_transport,
+    quepaxa_siblings,
     raft_rotation,
     raft_transfer,
     retained_return,
@@ -1155,6 +1156,11 @@ def inventory_walk_conflicts(bindings, conflicts):
         if key[0] in ("directory_mount", "managed_member"):
             path = key[1]
             family, roots = "directory_walk", path.parents
+            if voter := quepaxa_siblings.voter(path):
+                walk = ("quepaxa_walk", voter.parent)
+                if walk in bindings and path not in bindings[walk]:
+                    yield walk
+                    yield key
             if key[0] == "managed_member":
                 # Only a walk at or above the replica root owns the full
                 # generation set. A narrower journal audit cannot claim it.
@@ -1190,6 +1196,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                 conflicts.add(digest)
                 if isinstance(digest, tuple) and digest[0] in (
                     "directory_walk",
+                    "quepaxa_walk",
                     "managed_walk",
                     "repository_walk",
                 ):
@@ -1613,6 +1620,16 @@ def match_report(entry, report, start, end, now, fleet):
         report.get("retiring_archive_ciphers", [])
     ):
         raise ValueError("retirement targets differ from plan")
+    if (
+        quepaxa_siblings.FIELD in report
+        or any(quepaxa_siblings.FIELD in row for row in report.get("copies", ()))
+        or any(
+            quepaxa_siblings.FIELD in row
+            for row in report.get("directory_envelope_coverage", [])
+        )
+        and (mode != LOCAL or not {"inventory", "report_sha256"} <= entry.keys())
+    ):
+        raise ValueError("QuePaxa sibling coverage requires a pinned local voter walk")
     if raft_transfer.FIELD in report and (
         mode != LOCAL or not {"inventory", "report_sha256"} <= entry.keys()
     ):
@@ -2052,7 +2069,15 @@ def match_local_inventory(
             require_voter_roots(expected, inventory_dir, roots)
         packages_by_wal = {} if raft_packages is not None else None
         scopes = directory_scope_members(roots, inventory_dir, expected)
+        claims = quepaxa_siblings.walks(inventory_dir, expected, roots)
         for root, coverage in zip(roots, coverage_rows, strict=True):
+            if root in claims:
+                digest, paths = claims[root]
+                if coverage.get(quepaxa_siblings.FIELD) != digest:
+                    raise ValueError("QuePaxa sibling coverage differs from inventory")
+                bindings.append((("quepaxa_walk", root.parent), paths))
+            elif quepaxa_siblings.FIELD in coverage:
+                raise ValueError("unexpected QuePaxa sibling coverage")
             members_in_root = scopes[root]
             if coverage.get("restore_spools_sha256") != restore_spool_commitment(
                 inventory_dir, members_in_root, copies

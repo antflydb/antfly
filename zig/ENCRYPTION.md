@@ -20922,6 +20922,17 @@ physical WAL locations across local scopes. It requires a unique latest
 WAL for each inventoried live group and backend on that disk. A newer
 QuePaxa candidate blocks clearance of a roster that names an older epoch,
 even when every restart receipt agrees with that roster.
+
+When the WAL audit starts at individual QuePaxa voter directories, put
+all epochs on the same disk for that group into one audit. Each voter
+row in `directory_envelope_coverage` carries a `quepaxa_siblings_sha256`
+commitment to that set. The [preflight check](../docs/reference/backup-preflight.md#directory-backed-replica-storage)
+pins sibling listings through verification, including learners that have
+no WAL yet. The fleet verifier compares the pinned audit and inventory
+and rejects conflicting scopes. A group or disk walk already covers the
+sibling paths. The table and its frozen generations still need their own
+coverage if the walk only includes the voters.
+
 A native QuePaxa catalog receipt must pair the WAL and metadata
 projection under one physical root, even if a retained copy has
 identical store IDs and owners. Separate retired disks and older

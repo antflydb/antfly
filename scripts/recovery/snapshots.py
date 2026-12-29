@@ -24,7 +24,7 @@ from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
-from recovery import managed_generations, raft_transfer
+from recovery import managed_generations, quepaxa_siblings, raft_transfer
 from recovery.generations import current_generations
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
@@ -892,7 +892,7 @@ class MountedGenerations:
         self.roots = frozenset()
         self.observed = {}
         self.idle_locks = set()
-        self.raft_listings = []
+        self.directory_listings = []
 
     def check(self):
         try:
@@ -901,7 +901,7 @@ class MountedGenerations:
             for path, generation in self.observed.items():
                 if file_generation(path.lstat()) != generation:
                     raise ValueError("mounted snapshot changed during verification")
-            if not current_generations(self.raft_listings):
+            if not current_generations(self.directory_listings):
                 raise ValueError("mounted snapshot changed during verification")
             # Reacquiring an existing owner lock need not change its metadata.
             for path in self.idle_locks:
@@ -985,8 +985,16 @@ def verify_mounted_files(
     # where a new entry need not advance the directory timestamps.
     if len(inventory.raft_snapshots) > max_entries:
         raise ValueError("mounted snapshot scan limit exceeded")
+    voters = {
+        root
+        for path in envelopes
+        if (root := quepaxa_siblings.voter(path)) in scan.roots
+    }
+    for group in {root.parent for root in voters}:
+        pins, max_entries = quepaxa_siblings.observe(group, voters, max_entries)
+        scan.directory_listings.extend(pins)
     for root, paths in inventory.raft_snapshots.items():
-        scan.raft_listings.extend(raft_transfer.directory_pins(root, paths))
+        scan.directory_listings.extend(raft_transfer.directory_pins(root, paths))
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
     aggregates = []

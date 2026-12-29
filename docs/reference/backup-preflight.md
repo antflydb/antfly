@@ -1264,6 +1264,22 @@ python3 scripts/verify_retained_backup_keys.py retention.json \
   --directory-envelope-root /mnt/recovery/voter-5
 ```
 
+For QuePaxa, prefer a single walk from the disk or `group-<id>`. If the
+table and log are audited separately, repeat `--directory-envelope-root`
+for every voter and retained epoch in that physical group, including
+`node-<id>` and `node-<id>-quepaxa-epoch-<epoch>` when both exist.
+Start at the voter directory so the walk includes the selector and
+staged transfers. A learner package can appear beside these directories
+before it has a WAL. An unlisted package or sibling WAL leaves the audit
+unverified. After the transfer settles, take a new snapshot and audit it
+again.
+
+These narrower walks each report the same `quepaxa_siblings_sha256`
+for their group. Pin the inventory and audit report in the retirement
+plan. The verifier reconstructs this digest from the declared WAL
+paths and their envelope, package and selector digests. A separate disk
+needs its own inventory even when the voter identifiers match.
+
 To audit copies across repository rotations, set `recovery_profile` on each
 copy that needs its own credentials. Keep `signature_set` in the inventory and
 put `policy`, `catalog_keyring` and `shard_keyring` in the named profile in

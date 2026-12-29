@@ -3599,6 +3599,10 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
         scope["scope"]["directory_envelope_roots"] = roots
         walks = reports["local"]["directory_envelope_coverage"]
         walks[0].update(path=roots[0], envelope_count=1)
+        if backend == "quepaxa":
+            walks[0]["quepaxa_siblings_sha256"] = canonical_json_sha256(
+                {"node-1/wal/directory.key": [wal["sha256"], None, None]}
+            )
         walks.extend(
             dict(path=r, status="verified", envelope_count=1) for r in roots[1:]
         )
@@ -19681,6 +19685,71 @@ def test_retained_wal_location_requires_coverage_with_opaque_owner(voter_plan, w
     assert all(row["status"] == evidence.UNVERIFIED for row in report["fleet"]["keys"])
 
 
+@pytest.mark.parametrize("fault", ["separate", "same_disk", "cloud", "copy"])
+def test_quepaxa_sibling_walks_bind_physical_mounts(
+    voter_plan, directory_walk_plan, tmp_path, fault
+):
+    plan, reports, publish, now = directory_walk_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / local["inventory"]
+    docs = json.loads(inventory.read_bytes())
+    item = docs["copies"][0]
+    owner = f"quepaxa-wal/{'61' * 32}/7/17"
+    item.update(path="removed/group-17/node-4/wal/directory.key", owner=owner + "/1/4")
+    inventory.write_text(json.dumps(docs))
+    _bind_live_owners(voter_plan, {})
+    disk = tmp_path / ("removed" if fault == "same_disk" else "mirror")
+    other = disk / "group-17/node-4-quepaxa-epoch-2"
+    offline = _add_offline_scope(voter_plan, str(other / "wal"), owner + "/2/4")
+    archive = next(s for s in plan["scopes"] if s["id"] == "offline")
+    archive["scope"]["directory_envelope_roots"] = [str(other)]
+    offline["directory_envelope_coverage"][0].update(
+        path=str(other),
+        quepaxa_siblings_sha256=canonical_json_sha256(
+            {other.name + "/wal/directory.key": ["aa" * 32, None, None]}
+        ),
+    )
+    voter = (tmp_path / item["path"]).parents[1]
+    local["scope"]["directory_envelope_roots"].append(str(voter))
+    reports["local"]["directory_envelope_coverage"].append(
+        dict(
+            path=str(voter),
+            status="verified",
+            envelope_count=1,
+            quepaxa_siblings_sha256=canonical_json_sha256(
+                {"node-4/wal/directory.key": [item["sha256"], None, None]}
+            ),
+        )
+    )
+    if fault == "copy":
+        offline["copies"][0]["quepaxa_siblings_sha256"] = "aa" * 32
+    if fault == "cloud":
+        reports["ebs"]["directory_envelope_coverage"] = offline[
+            "directory_envelope_coverage"
+        ]
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            json.dumps(reports[entry["id"]]).encode()
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault == "separate":
+        assert result["status"] == evidence.CLEAR, result
+    else:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "dependency_manifest" not in result
+        assert (
+            set(result["fleet"]["unverified_scopes"])
+            == (
+                {
+                    "cloud": {"ebs"},
+                    "copy": {"offline"},
+                    "same_disk": {"local", "offline"},
+                }[fault]
+            )
+        )
+
+
 @pytest.mark.parametrize("backend", ["raft", "quepaxa", "catalog_wal", "catalog_apply"])
 def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, backend):
     from recovery.replica_directories import raft_catalog_stores
@@ -19717,6 +19786,35 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
             evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
         )
         roots[-1] = coverage["path"] = str(disk)
+        # A narrow walk now needs a pinned sibling claim. A full group
+        # walk still works with older receipts that cover the same evidence.
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+        coverage["quepaxa_siblings_sha256"] = canonical_json_sha256(
+            {"node-4/wal/directory.key": [item["sha256"], None, None]}
+        )
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+
+        plan["require_audit_pins"] = True
+
+        def pin():
+            for entry in plan["scopes"]:
+                entry["report_sha256"] = hashlib.sha256(
+                    json.dumps(reports[entry["id"]]).encode()
+                ).hexdigest()
+            return evidence.reconcile(publish(), lambda: now)["status"]
+
+        assert pin() == evidence.CLEAR
+        coverage["quepaxa_siblings_sha256"] = "aa" * 32
+        assert pin() == evidence.UNVERIFIED
+        roots[-1] = coverage["path"] = str(disk.parent)
+        assert pin() == evidence.UNVERIFIED
+        del coverage["quepaxa_siblings_sha256"]
+        assert pin() == evidence.CLEAR
+        return
     if backend in ("raft", "catalog_wal"):
         assert (
             evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED

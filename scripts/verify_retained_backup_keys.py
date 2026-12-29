@@ -131,7 +131,13 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
-from recovery import managed_generations, raft_transfer, retained_return, return_lineage
+from recovery import (
+    managed_generations,
+    quepaxa_siblings,
+    raft_transfer,
+    retained_return,
+    return_lineage,
+)
 from recovery.native import native_report, verification_deadline, verification_timeout
 from recovery.native_return import (
     RETURN_FIELDS,
@@ -1968,6 +1974,7 @@ def reconcile_directory_envelopes(
     scopes = directory_scope_members(
         snapshots, inventory_dir, copies, tree_formats=MOUNTED_TREES
     )
+    claims = quepaxa_siblings.walks(inventory_dir, copies, snapshots)
     for root, snapshot in snapshots.items():
         report = {"path": str(root)}
         coverage.append(report)
@@ -1978,6 +1985,15 @@ def reconcile_directory_envelopes(
             continue
         try:
             stable = directory_envelope_members(root) == snapshot
+            if root in claims:
+                pins = (siblings or {}).get(root.parent)
+                if not pins:
+                    report.update(
+                        status="unverified", reason="incomplete_quepaxa_inventory"
+                    )
+                    continue
+                stable = stable and current_generations(pins)
+                report[quepaxa_siblings.FIELD] = claims[root][0]
             if live_table_root(root):
                 if not siblings or root not in siblings:
                     raise ValueError("missing initial table sibling inventory")
@@ -2380,6 +2396,9 @@ def main(argv=None):
             for snapshot in directory_snapshots.values():
                 if snapshot is not None:
                     return_lineage.require_settled_wals(snapshot[2])
+        siblings.update(
+            quepaxa_siblings.capture(args.inventory.parent, copies, directory_snapshots)
+        )
         require_secondary_roots(copies, args.inventory.parent, directory_snapshots)
         if args.require_key_descriptors:
             require_voter_roots(copies, args.inventory.parent, directory_snapshots)

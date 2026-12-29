@@ -1,0 +1,121 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Close a narrow QuePaxa voter walk without assuming ownership of sibling tables."""
+
+import os
+from pathlib import Path
+import stat
+
+from .evidence import canonical_json_sha256, file_generation
+from .generations import DirectoryListing, MAX_ROOT_FILES
+from .quepaxa_journals import SELECTOR_NAME, transfer_member
+from .replica_directories import replica_wal_path, voter_walk_root
+
+FIELD = "quepaxa_siblings_sha256"
+
+
+def voter(path):
+    if (
+        path.name == "directory.key"
+        and path.parent.name == "wal"
+        and replica_wal_path(path.parent)
+    ):
+        return voter_walk_root(path.parent)
+    return None
+
+
+def walks(base, copies, roots):
+    """All physical epochs of one group belong to one local WAL audit."""
+    roots = set(roots)
+    groups = {}
+    for item in copies:
+        if item["format"] != "directory_key" or "disposition" in item:
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        root = voter(path)
+        if root is None:
+            continue
+        group = root.parent
+        if group in roots or not roots.isdisjoint(group.parents):
+            continue  # The existing walk sees every member of this group.
+        groups.setdefault(group, {})[path] = (
+            item["sha256"],
+            item.get("quepaxa_package_sha256"),
+            item.get("quepaxa_generation", {}).get("selector_sha256"),
+        )
+    claims = {}
+    for group, members in groups.items():
+        voters = {voter(path) for path in members}
+        if voters.isdisjoint(roots):
+            continue
+        if not voters <= roots:
+            raise ValueError("incomplete QuePaxa voter root walks")
+        digest = canonical_json_sha256(
+            {str(path.relative_to(group)): pin for path, pin in members.items()}
+        )
+        claim = (digest, frozenset(members))
+        for root in voters:
+            claims[root] = claim
+    return claims
+
+
+def observe(group, voters, limit=MAX_ROOT_FILES):
+    """Pin names outside the covered voters, including a pre-WAL incoming epoch."""
+    pending = [group]
+    pins = []
+    while pending:
+        directory = pending.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid QuePaxa sibling directory")
+        names = set()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if limit <= 0:
+                    raise ValueError("QuePaxa sibling scan limit exceeded")
+                limit -= 1
+                name = entry.name
+                names.add(name)
+                child = directory / name
+                if (
+                    transfer_member(name)
+                    or name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+                    or voter(child)
+                ):
+                    raise ValueError("unlisted QuePaxa transfer or WAL")
+                if directory == group:
+                    if child not in voters and replica_wal_path(child / "wal"):
+                        pending.append(child)
+                elif replica_wal_path(child) or replica_wal_path(child / "wal"):
+                    pending.append(child)
+        pins.extend(
+            (
+                (directory, file_generation(info)),
+                (directory, DirectoryListing(frozenset(names))),
+            )
+        )
+    return pins, limit
+
+
+def capture(base, copies, roots):
+    claims = walks(base, copies, roots)
+    pins = {}
+    for group in {root.parent for root in claims}:
+        try:
+            pins[group], _ = observe(group, claims)
+        except (OSError, ValueError, RuntimeError):
+            pins[group] = None
+    return pins

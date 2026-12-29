@@ -21,6 +21,7 @@ import re
 import stat
 from pathlib import Path
 
+from recovery import quepaxa_siblings
 from recovery.authority import open_pinned, read_bytes
 from recovery.native_return import (
     RETURN_FILES,
@@ -547,6 +548,8 @@ def inventory(
             for k in ("ref", "format", "path", "sha256")
         ):
             raise ValueError(f"invalid copy at index {i}")
+        if quepaxa_siblings.FIELD in manifest or quepaxa_siblings.FIELD in copy:
+            raise ValueError("QuePaxa sibling evidence belongs to directory coverage")
         fmt = copy["format"]
         if "native_return" in copy:
             if fmt != "raft_snapshot":
