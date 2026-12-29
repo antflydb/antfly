@@ -7743,6 +7743,14 @@ def _check_document_grant_withdrawal(c):
             ):
                 break
             time.sleep(0.15)
+        if route == "/sql" and response.status_code == 500:
+            # The encrypted workspace is unmounted before pytest reports the
+            # failure. Retain error classes only, never tenant rows or keys.
+            errors = re.findall(
+                r"(?:SQL execution internal failure err|runtime boundary unclassified error)=([A-Za-z0-9_]+)",
+                c.debug_logs(),
+            )
+            pytest.fail(f"tenant SQL returned HTTP 500 after {errors[-5:]}")
         assert response.status_code == expected, (
             route,
             response.status_code,
