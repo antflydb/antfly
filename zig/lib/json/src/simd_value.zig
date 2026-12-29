@@ -51,6 +51,18 @@ pub fn parseValueFromSliceLeaky(
     return value;
 }
 
+/// Consume a dynamic field using the enclosing typed parser's index.
+/// Keep both cursors in document coordinates, including after escaped keys.
+pub fn parseField(allocator: Allocator, input: []const u8, options: json.ParseOptions, index: simd_stage1.StructuralIndex, pos: *usize, quote_cursor: *usize) json.ParseError(json.Scanner)!json.Value {
+    var parser = Parser.init(allocator, input, options, index);
+    parser.pos = pos.*;
+    parser.quote_cursor = quote_cursor.*;
+    const value = try parser.parseValue();
+    pos.* = parser.pos;
+    quote_cursor.* = parser.quote_cursor;
+    return value;
+}
+
 const Parser = struct {
     allocator: Allocator,
     input: []const u8,
