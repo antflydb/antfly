@@ -127,6 +127,11 @@ def healthy_index():
         "load_error": None,
         "index_repair_id": None,
         "repair_degraded": False,
+        "replay_catch_up_required": False,
+        "catch_up_active": False,
+        "replay_applied_sequence": 4,
+        "replay_target_sequence": 4,
+        "text_merge": {"active_segments": 0},  # catalog-only Lite status
     }
 
 
@@ -142,6 +147,11 @@ def test_complete_index_coverage(healthy_index):
         {"load_error": "CapacityUnavailable"},
         {"index_repair_id": 1},
         {"repair_degraded": True},
+        {"replay_catch_up_required": True},
+        {"catch_up_active": True},
+        {"replay_target_sequence": 5},
+        {"replay_applied_sequence": -1, "replay_target_sequence": -1},
+        {"replay_applied_sequence": None, "replay_target_sequence": None},
         {"name": "other"},
         {"kind": "dense_vector"},
     ],
@@ -150,6 +160,39 @@ def test_partial_index_cannot_qualify(healthy_index, change):
     status = {"stats": {"indexes": [healthy_index | change]}}
     with pytest.raises(ValueError, match=DEFAULT_TEXT_INDEX):
         verified_text_count(status, 32768)
+
+
+@pytest.mark.parametrize("segments", [0, 1, None])
+def test_loaded_segments_checked_after_timed_passes(
+    healthy_index, monkeypatch, segments
+):
+    from contextlib import nullcontext
+
+    calls = []
+
+    def search(request):
+        calls.append("search")
+        return {"responses": [{"hits": {"hits": [{"_id": "0"}]}}]}
+
+    def status():
+        calls.append("status")
+        index = dict(healthy_index, doc_count=1, text_active_segments=segments)
+        return {"stats": {"indexes": [index]}}
+
+    db = SimpleNamespace(search=search, status=status)
+    sdk = SimpleNamespace(
+        Storage=SimpleNamespace(LITE=0),
+        OpenMode=SimpleNamespace(READONLY=1),
+        open=lambda *args, **kwargs: nullcontext(db),
+    )
+    monkeypatch.setitem(sys.modules, "antfly_embedded", sdk)
+    if segments:
+        result = bench.measure_index_reads("fixture", 1, 1, check_text_segments=True)
+        assert result["verified_index_segments"] == segments
+    else:
+        with pytest.raises(ValueError, match="incomplete reopened text index"):
+            bench.measure_index_reads("fixture", 1, 1, check_text_segments=True)
+    assert calls == ["search", "search", "status"]
 
 
 class SearchFixture:
@@ -386,35 +429,236 @@ def test_restored_generation_must_survive_verification(paired_kit, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "source.aflite", "key.json", "destination-key.json"]
+    "fault,reason",
+    [
+        (None, None),
+        ("next.json", "rotation source or keyring changed"),
+        ("source.aflite", "rotation source or keyring changed"),
+        ("copy.aflite", "rotated Lite file changed"),
+        ("predecessor", "key rejection"),
+        ("wrong_key", "rotation inventory"),
+        ("wrong_count", "rotation inventory"),
+        ("digest", "rotation inventory"),
+        ("snapshot", "snapshot changed"),
+        ("rewrap", "rewrap changed"),
+        ("rekey", "rekey reused"),
+        ("repeat", "rekey reused"),
+        ("memory", "missing or invalid"),
+        ("elapsed", "invalid rewrap timing"),
+    ],
+)
+def test_rotation_binds_file_id_and_refuses_wrong_keys(
+    paired_kit, monkeypatch, capsys, fault, reason
+):
+    argv, calls = paired_kit
+    argv[argv.index("--compare-file-encryption")] = "--rotation"
+    argv.append("--verify-all")
+    run = bench.subprocess.run
+
+    def rotate(command):
+        mode = command[command.index("--out") - 2]
+        calls.append(mode)
+        output = Path(command[command.index("--out") + 1])
+        output.write_text(mode)
+        if fault in ("source.aflite", "next.json"):
+            (output.parent.parent / fault).write_bytes(b"changed")
+        return {
+            "seconds": 0 if fault == "elapsed" and mode == "rewrap" else 1.0,
+            "peak_rss_bytes": 0 if fault == "memory" else 100 + len(calls),
+        }
+
+    def inspect(command, **kwargs):
+        if "inspect" not in command:
+            if "init" in command:
+                Path(command[command.index("init") + 1]).write_text("source")
+                return
+            if "lookup" in command and "--file-keyring" in command:
+                wrong_key = Path(command[command.index("--file-keyring") + 1])
+                if wrong_key.name == "source-key.json" and fault == "predecessor":
+                    return SimpleNamespace(returncode=0)
+            return run(command, **kwargs)
+        path = Path(command[command.index("--input") + 1])
+        mode = path.read_text()
+        key = "source" if mode in ("source", "snapshot") else "next"
+        ring = Path(command[command.index("--file-keyring") + 1])
+        assert json.loads(ring.read_text())["active"] == key
+        if fault == path.name:
+            path.write_text("replaced")
+        identity = "a" * 32
+        if mode == "rekey" and fault != mode:
+            identity = "b" * 32 if fault == "repeat" else f"{len(calls):032x}"
+        elif mode == fault:
+            identity = "c" * 32
+        if fault == "wrong_key" and mode == "rewrap":
+            key = "source"
+        proof = {
+            "cipher": "aes256-gcm",
+            "envelope_cipher": "aes256-gcm",
+            "file_id": identity,
+            "wrapping_key_id": key,
+            "key_dependency": {
+                "version": 1,
+                "role": "file",
+                "scope": "antfly/lite-file-key/aes256-gcm/v1",
+                "revision": 1,
+                "member": identity,
+                "key_reference": key,
+                "key_version": None,
+                "cipher": "aes256-gcm",
+                "recovery": "cold_reopen_and_read",
+            },
+        }
+        report = {
+            "source": {
+                "format": "lite",
+                "sha256": "a" * 64 if fault == "digest" else bench.archive_sha256(path),
+                "file_protection": proof,
+            },
+            "inventory": {"documents": 2 if fault == "wrong_count" else 1},
+            "completeness": {
+                "scan_complete": True,
+                "counts_complete": True,
+                "dependency_analysis_complete": True,
+            },
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(bench, "measure", rotate)
+    monkeypatch.setattr(bench.subprocess, "run", inspect)
+    if fault:
+        with pytest.raises(ValueError, match=reason):
+            bench.main()
+        assert not capsys.readouterr().out
+        return
+    bench.main()
+    report = json.loads(capsys.readouterr().out)
+    assert calls == ["snapshot", "rewrap", "rekey", "rewrap", "rekey", "snapshot"]
+    assert report["rotation_operation_costs"]["snapshot"] == {
+        "seconds": 1.0,
+        "peak_rss_bytes": 106,
+        "output_mib_per_second": len(b"snapshot") / 1024**2,
+    }
+    for sample in report["samples"]:
+        assert (sample["file_id"] == report["source_file_id"]) == (
+            sample["mode"] != "rekey"
+        )
+        assert (sample["wrapping_key_id"] == "next") == (sample["mode"] != "snapshot")
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        None,
+        "source.aflite",
+        "key.json",
+        "destination-key.json",
+        "counts",
+        "payload",
+        "ciphertext",
+        "wrapping-key",
+        "descriptor",
+        "duplicate",
+        "stream_id",
+        "payload_bytes",
+    ],
 )
 def test_archive_formats_use_one_protected_fixture(
     paired_kit, monkeypatch, capsys, drift
 ):
     argv, calls = paired_kit
     argv[argv.index("--compare-file-encryption")] = "--compare-archive-formats"
+    # The paired comparison itself must inspect both files.
     original = bench.measure
+    clear = None
+
+    def stream_identity(member):
+        return {
+            "version": 1,
+            "role": "backup_stream",
+            "scope": "antfly/backup-stream-key/v1",
+            "revision": 1,
+            "member": member,
+            "key_reference": "archive",
+            "key_version": None,
+            "cipher": "aes256-gcm",
+            "recovery": "restore_and_read",
+        }
 
     def measure(command, *, stdout=None):
+        nonlocal clear
         if "restore" in command:
             return original(command)
         if "verify" in command:
             archive = Path(command[command.index("--input") + 1])
+            stream_id = ("b" if drift == "stream_id" else "a") * 32
             stdout.write(
                 json.dumps(
                     dict(
+                        format="afe",
                         cipher="aes256-gcm",
+                        envelope_cipher="aes256-gcm",
+                        wrapping_key_id="other"
+                        if drift == "wrapping-key"
+                        else "archive",
                         size_bytes=archive.stat().st_size,
                         sha256=bench.archive_sha256(archive),
+                        payload_bytes=1
+                        if drift == "payload_bytes"
+                        else len(b"archive"),
+                        stream_id=stream_id,
+                        key_dependency=stream_identity(stream_id),
                     )
                 ).encode()
             )
+        elif "inspect" in command:
+            archive = Path(command[command.index("--input") + 1])
+            protection = None
+            if archive.suffix == ".afe":
+                protection = {
+                    "ciphertext_sha256": (
+                        clear
+                        if drift == "ciphertext"
+                        else bench.archive_sha256(archive)
+                    ),
+                    "ciphertext_size_bytes": archive.stat().st_size,
+                    "wrapping_key_id": "archive",
+                    "cipher": "aes256-gcm",
+                    "envelope_cipher": "aes256-gcm",
+                    "stream_id": "a" * 32,
+                    "key_dependency": stream_identity(
+                        ("b" if drift == "descriptor" else "a") * 32
+                    ),
+                }
+            receipt = {
+                "completeness": {
+                    "scan_complete": True,
+                    "counts_complete": drift != "counts",
+                },
+                "inventory": {"documents": 1, "shards": 1},
+                "source": {
+                    "format": "portable",
+                    "size_bytes": len(b"archive"),
+                    "sha256": "f" * 64 if drift == "payload" and protection else clear,
+                    "archive_protection": protection,
+                },
+            }
+            encoded = json.dumps(receipt)
+            if drift == "duplicate":
+                encoded = '{"source":null,' + encoded[1:]
+            stdout.write(encoded.encode())
         else:
             assert "backup" in command
             source = Path(command[command.index("backup") + 1])
             archive = Path(command[command.index("--out") + 1])
-            archive.write_bytes(b"archive")
-            if drift and not calls:
+            if archive.suffix == ".afb":
+                archive.write_bytes(b"archive")
+                clear = bench.archive_sha256(archive)
+            else:
+                archive.write_bytes(b"encrypted archive")
+            if (
+                drift in ("source.aflite", "key.json", "destination-key.json")
+                and not calls
+            ):
                 path = source.parent / drift
                 fresh = path.with_suffix(".new")
                 fresh.write_bytes(path.read_bytes())
@@ -423,7 +667,17 @@ def test_archive_formats_use_one_protected_fixture(
 
     monkeypatch.setattr(bench, "measure", measure)
     if drift:
-        with pytest.raises(ValueError, match="Lite source or keyring changed"):
+        reason = {
+            "counts": "incomplete portable archive",
+            "payload": "different AFB payloads",
+            "ciphertext": "differs from the exported AFE",
+            "wrapping-key": "verified archive differs",
+            "descriptor": "dependency",
+            "duplicate": "repeated JSON field",
+            "stream_id": "differs from inspection",
+            "payload_bytes": "differs from inspection",
+        }.get(drift, "Lite source or keyring changed")
+        with pytest.raises(ValueError, match=reason):
             bench.main()
         assert not capsys.readouterr().out
         return
@@ -433,6 +687,8 @@ def test_archive_formats_use_one_protected_fixture(
     assert report["verified_values_per_output"] == report["rows"] == 1
     assert [row["format"] for row in report["samples"]] == ["afb", "afe", "afe", "afb"]
     assert ["verify" in row for row in report["samples"]] == [False, True, True, False]
+    assert {row["payload_sha256"] for row in report["samples"]} == {clear}
+    assert len({row["archive_sha256"] for row in report["samples"]}) == 2
 
 
 @pytest.mark.parametrize("field", ["restore", "--keyring", "executable"])
@@ -545,7 +801,7 @@ def test_invalid_restore_checks_fail_before_setup(paired_kit, flags):
     assert not calls
 
 
-@pytest.mark.parametrize("incomplete", [False, True])
+@pytest.mark.parametrize("incomplete", [None, "first_pass", "verified_index_segments"])
 def test_cold_reader_runs_fingerprinted_sdk(
     paired_kit, healthy_index, monkeypatch, tmp_path, capsys, incomplete
 ):
@@ -567,13 +823,14 @@ def test_cold_reader_runs_fingerprinted_sdk(
         readers.append(env["ANTFLY_LIBRARY"])
         receipt = {
             "queries_per_batch": 1,
+            "verified_index_segments": 1,
             "first_batch_seconds": 0.01,
             "repeat_batch_seconds": 0.005,
             "first_pass": {"latency_samples": 1, "p95_ms": 9},
             "repeat_pass": {"latency_samples": 1, "p95_ms": 4},
         }
         if incomplete and len(readers) == 3:
-            del receipt["first_pass"]
+            del receipt[incomplete]
         stdout.write(json.dumps(receipt).encode())
         return {"peak_rss_bytes": 32}
 
@@ -589,7 +846,8 @@ def test_cold_reader_runs_fingerprinted_sdk(
     monkeypatch.setattr(bench, "measure", measure)
     monkeypatch.setattr(bench.subprocess, "check_output", scan)
     if incomplete:
-        with pytest.raises(ValueError, match="first"):
+        reason = "first" if incomplete == "first_pass" else "segment"
+        with pytest.raises(ValueError, match=reason):
             bench.main()
         assert len(readers) == 3 and not capsys.readouterr().out
         return

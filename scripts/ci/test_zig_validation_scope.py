@@ -946,6 +946,42 @@ class ZigValidationScopeTests(unittest.TestCase):
         lock = (ROOT / "zig/e2e/antfly/uv.lock").read_text()
         self.assertIn('source = { editable = "../../../py/packages/embedded" }', lock)
 
+    def test_retirement_evidence_and_native_proofs_share_the_locked_interpreter(self):
+        workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
+
+        def step(name):
+            return workflow.split("      - name: " + name + "\n", 1)[1].split(
+                "\n      - name: ", 1
+            )[0]
+
+        proofs = step("Verify managed Raft proofs and terminal journal retirement")
+        self.assertIn('python_bin="$(uv run --locked --project e2e/antfly ', proofs)
+        self.assertIn('ANTFLY_RETAINED_TEST_PYTHON="$python_bin"', proofs)
+        for name, expected in (
+            (
+                "Verify encryption dependency reports and recovery with the candidate CLI",
+                [
+                    "scripts/test_checkpoint_archive.py",
+                    "scripts/test_checkpoint_journal_retention.py",
+                    "scripts/test_verify_key_retirement_evidence.py",
+                    "scripts/test_verify_aws_storage_encryption.py",
+                    "scripts/test_verify_gcp_disk_retirement.py",
+                ],
+            ),
+            (
+                "Check portable backup measurements with the E2E cluster fixtures",
+                ["scripts/bench/test_cluster_portable_backup.py"],
+            ),
+        ):
+            command = shlex.split(step(name).split("run: >-\n", 1)[1])
+            self.assertIn("--locked", command)
+            self.assertEqual(command[command.index("--project") + 1], "zig/e2e/antfly")
+            for fixture in expected:
+                self.assertIn(fixture, command)
+        native = step("Verify managed rotation and retirement with the installed C ABI")
+        self.assertIn("ANTFLY_LIBRARY:", native)
+        self.assertIn("scripts/bench/test_embedded_archive_export.py", native)
+
     def test_embedded_sdk_and_driver_inputs_select_the_capi_producer(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
         command = workflow.split('if ! "$helper"')[2].split("\n          then", 1)[0]
@@ -968,6 +1004,13 @@ class ZigValidationScopeTests(unittest.TestCase):
             "examples/grepstein/main.go",
             "scripts/pgwire_drivers/rust/src/main.rs",
             "scripts/test_pgwire_drivers.py",
+            "scripts/recovery/checkpoint_archive.py",
+            "scripts/test_checkpoint_archive.py",
+            "scripts/test_checkpoint_journal_retention.py",
+            "scripts/bench/cluster_portable_backup.py",
+            "scripts/bench/test_cluster_portable_backup.py",
+            "scripts/bench/embedded_archive_export.py",
+            "scripts/bench/test_embedded_archive_export.py",
         }
         unrelated = {
             "go/pkg/sdk/client.go",

@@ -25,6 +25,131 @@ import cluster_portable_backup as bench
 from cluster_portable_backup import seed_identified_batch
 
 
+def inspection(encrypted):
+    protection = None
+    if encrypted:
+        protection = {
+            "ciphertext_sha256": "b" * 64,
+            "ciphertext_size_bytes": 8192,
+            "cipher": "aes256-gcm",
+            "envelope_cipher": "aes256-gcm",
+            "wrapping_key_id": "wrapping",
+            "stream_id": "c" * 32,
+            "key_dependency": {
+                "version": 1,
+                "role": "backup_stream",
+                "member": "c" * 32,
+                "key_reference": "wrapping",
+                "key_version": None,
+                "scope": "antfly/backup-stream-key/v1",
+                "revision": 1,
+                "cipher": "aes256-gcm",
+                "recovery": "restore_and_read",
+            },
+        }
+    return {
+        "source": {
+            "format": "portable",
+            "size_bytes": 4096,
+            "sha256": "a" * 64,
+            "archive_protection": protection,
+        },
+        "inventory": {"shards": 3, "documents": 64},
+        "completeness": {"scan_complete": True, "counts_complete": True},
+    }
+
+
+def test_paired_exports_share_a_bundle_and_only_afe_attests_encryption():
+    bundle, clear = bench.checked_inspection(
+        inspection(False), "afb", 64, 4096, "a" * 64, None
+    )
+    encrypted_bundle, wrapped = bench.checked_inspection(
+        inspection(True), "afe", 64, 8192, "b" * 64, bundle
+    )
+    assert bundle == encrypted_bundle == ("a" * 64, 4096)
+    assert clear["bundle_sha256"] == wrapped["bundle_sha256"]
+    assert clear["archive_sha256"] != wrapped["archive_sha256"]
+    assert "archive_cipher" not in clear
+    assert wrapped["archive_cipher"] == "aes256-gcm"
+    assert wrapped["stream_id"] == "c" * 32
+    with pytest.raises(ValueError, match="exported AFB"):
+        bench.checked_inspection(inspection(False), "afb", 64, 4096, "d" * 64, None)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "bad"),
+    [
+        ("source", "format", "native"),
+        ("source", "sha256", "d" * 64),
+        ("source", "size_bytes", 512),
+        ("source", "archive_protection", None),
+        ("inventory", "documents", 63),
+        ("inventory", "shards", 2),
+        ("completeness", "scan_complete", False),
+        ("completeness", "counts_complete", False),
+        ("archive_protection", "ciphertext_sha256", "a" * 64),
+        ("archive_protection", "ciphertext_size_bytes", 4096),
+        ("archive_protection", "cipher", "unknown"),
+        ("archive_protection", "envelope_cipher", "unknown"),
+        ("archive_protection", "stream_id", "d" * 32),
+        ("archive_protection", "wrapping_key_id", "other"),
+        ("archive_protection", "key_dependency", None),
+    ],
+)
+def test_refuse_unbound_or_incomplete_archive(section, field, bad):
+    report = inspection(True)
+    obj = report["source"] if section == "archive_protection" else report
+    obj[section][field] = bad
+    with pytest.raises(ValueError):
+        bench.checked_inspection(report, "afe", 64, 8192, "b" * 64, ("a" * 64, 4096))
+
+
+def test_fixture_identity_includes_canary_and_key():
+    rows = {"a": {"value": 1}, "b": {"protection_canary": "marker", "value": 2}}
+    digest = bench.fixture_sha256(rows)
+    assert digest == bench.fixture_sha256(dict(reversed(rows.items())))
+    rows["b"]["protection_canary"] = "changed"
+    assert digest != bench.fixture_sha256(rows)
+    rows["b"]["protection_canary"] = "marker"
+    rows["c"] = rows.pop("b")
+    assert digest != bench.fixture_sha256(rows)
+
+
+def test_cluster_rejects_changed_executable_before_launch(tmp_path, monkeypatch):
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"initial")
+
+    def replace(path):
+        path.write_bytes(b"replacement")
+        return "a" * 64
+
+    monkeypatch.setattr(bench, "archive_sha256", replace)
+    with pytest.raises(ValueError, match="executable changed"):
+        bench.run(SimpleNamespace(binary=binary), tmp_path, {})
+
+
+def test_server_rss_includes_terminal_sample_and_requires_all_voters(monkeypatch):
+    cluster = SimpleNamespace(
+        metadata_procs=[SimpleNamespace(pid=1)],
+        data_procs=[SimpleNamespace(pid=2)],
+        assert_processes_alive=Mock(),
+    )
+    monkeypatch.setattr(bench, "Event", lambda: Mock(wait=lambda _: True))
+    monkeypatch.setattr(
+        subprocess, "check_output", Mock(side_effect=["10\n20\n", "20\n40\n", "30\n"])
+    )
+    with bench.sample_server_rss(cluster) as rss:
+        pass
+    assert rss == {
+        "server_rss_start_bytes": 30 * 1024,
+        "server_rss_sampled_peak_bytes": 60 * 1024,
+        "server_rss_samples": 2,
+    }
+    with pytest.raises(ValueError, match="missing server RSS"):
+        with bench.sample_server_rss(cluster):
+            pass
+
+
 def response(status, body):
     result = requests.Response()
     result.status_code = status
