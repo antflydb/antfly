@@ -127,6 +127,16 @@ const Output = struct {
     /// A strict resident result (the boundary entries' tensors) is made
     /// again as one.
     strict_resident: bool = false,
+    /// A result that views part of the tensor made over the place.
+    view: ?View = null,
+};
+
+/// Where a result's storage sits in its parent's, and the parent's type.
+pub const View = struct {
+    offset: u64,
+    len: u64,
+    parent_dtype: @FieldType(CudaTensor, "dtype"),
+    parent_elem_count: usize,
 };
 
 /// A relaunchable frame's recording.
@@ -149,6 +159,14 @@ const Log = struct {
     /// The first written layer's facts, to name what changed when a
     /// relaunch is refused.
     first_layer: [16]u64 = @splat(0),
+
+    /// Whether a view result is made over `event`'s place.
+    fn parentOf(self: *const Log, event: u32) bool {
+        for (self.outputs) |output| {
+            if (output.view != null and output.event == event) return true;
+        }
+        return false;
+    }
 
     fn deinit(self: *Log, allocator: std.mem.Allocator) void {
         allocator.free(self.inputs);
@@ -177,7 +195,7 @@ const Log = struct {
             return false;
         };
         for (self.outputs, other.outputs, 0..) |a, b, i| {
-            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape)) {
+            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape) or !std.meta.eql(a.view, b.view)) {
                 diagLog("output {d} differs", .{i});
                 return false;
             }
@@ -611,6 +629,11 @@ fn plainHeader(self: *const CudaCompute, tensor: *const CudaTensor) bool {
 /// The first field that keeps `tensor`'s header from being made again, or
 /// null when it can be (`plainHeader`).
 fn headerDifference(self: *const CudaCompute, tensor: *const CudaTensor) ?[]const u8 {
+    return heldHeaderDifference(self, tensor, 1);
+}
+
+/// `headerDifference` for a header with `holders` references.
+fn heldHeaderDifference(self: *const CudaCompute, tensor: *const CudaTensor, holders: usize) ?[]const u8 {
     const strict = tensor.strict_resident_training and tensor.resident_owner == self;
     const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0, .resident_owner = if (strict) tensor.resident_owner else null, .strict_resident_training = strict };
     const info = @typeInfo(CudaTensor).@"struct";
@@ -619,8 +642,47 @@ fn headerDifference(self: *const CudaCompute, tensor: *const CudaTensor) ?[]cons
             std.mem.eql(u8, name, "elem_count") or std.mem.eql(u8, name, "resident_references");
         if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return name;
     }
-    if (tensor.resident_references.load(.monotonic) != 1) return "resident_references";
+    if (tensor.resident_references.load(.monotonic) != holders) return "resident_references";
     return null;
+}
+
+/// `headerDifference` for one of a frame's `results`. A result may view a
+/// plain tensor the frame made (a reshape or a row range of it) when that
+/// tensor's references are the results' views of it, and its own when it
+/// is a result too: they own its storage as it would, and the relaunch
+/// makes its header over its place again and the views over that
+/// (`View`).
+pub fn resultDifference(self: *const CudaCompute, tensor: *const CudaTensor, results: []const CT) ?[]const u8 {
+    const parent = tensor.resident_parent orelse return heldHeaderDifference(self, tensor, 1 + viewsOf(tensor, results));
+    if (tensor.buffer.ptr < parent.buffer.ptr or tensor.buffer.ptr + tensor.buffer.len > parent.buffer.ptr + parent.buffer.len) return "resident_parent (storage outside its parent)";
+    if (parent.resident_parent != null) return "resident_parent (a view of a view)";
+    if (parent.dtype != tensor.dtype) return "resident_parent (of another type)";
+    const own: usize = for (results) |ct| {
+        if (cuda_compute.tensorFromCt(ct) == parent) break 1;
+    } else 0;
+    if (heldHeaderDifference(self, parent, own + viewsOf(parent, results))) |field| return field;
+    var bare = tensor.*;
+    bare.resident_parent = null;
+    bare.owns_buffer = true;
+    bare.owns_tc_quant = true;
+    bare.owns_bf16_mirror = true;
+    bare.owns_training_upload_host = true;
+    return heldHeaderDifference(self, &bare, 1);
+}
+
+fn viewsOf(parent: *const CudaTensor, results: []const CT) usize {
+    var count: usize = 0;
+    for (results) |ct| {
+        if (cuda_compute.tensorFromCt(ct).resident_parent == parent) count += 1;
+    }
+    return count;
+}
+
+/// The storage a result's header is made over: its own, or for a view
+/// (`resultDifference`) its parent's.
+pub fn resultStorage(tensor: *const CudaTensor) struct { buffer: buffer_mod.DeviceBuffer, view: ?View } {
+    const parent = tensor.resident_parent orelse return .{ .buffer = tensor.buffer, .view = null };
+    return .{ .buffer = parent.buffer, .view = .{ .offset = tensor.buffer.ptr - parent.buffer.ptr, .len = tensor.buffer.len, .parent_dtype = parent.dtype, .parent_elem_count = parent.elem_count } };
 }
 
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first frames' results
@@ -634,6 +696,14 @@ fn noteResult(index: usize, why: []const u8, len: usize) void {
     std.log.info("cuda plan frame: result {d} ({d} bytes) not made in the frame: {s}", .{ index, len, why });
 }
 
+fn noteHolders(parent: *const CudaTensor, results: []const CT) void {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    var own = false;
+    for (results) |ct| own = own or cuda_compute.tensorFromCt(ct) == parent;
+    std.log.info("cuda plan frame: its parent ({d} bytes) has {d} references, {d} views among the {d} results, and is a result: {}", .{ parent.buffer.len, parent.resident_references.load(.monotonic), viewsOf(parent, results), results.len, own });
+}
+
 /// Note the frame's results; false when one cannot be made again.
 fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
     const made = try self.allocator.alloc(Output, outputs.len);
@@ -644,20 +714,22 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
     };
     for (outputs, 0..) |ct, at| {
         const tensor = cuda_compute.tensorFromCt(ct);
-        if (headerDifference(self, tensor)) |field| {
+        if (resultDifference(self, tensor, outputs)) |field| {
             noteResult(at, field, tensor.buffer.len);
+            if (result_diag_logged <= 8) if (tensor.resident_parent) |parent| noteHolders(parent, outputs);
             return false;
         }
+        const storage = resultStorage(tensor);
         const event = for (log.events.items, 0..) |event, index| {
-            if (event == .place and event.place.address == tensor.buffer.ptr and event.place.len == tensor.buffer.len) break index;
+            if (event == .place and event.place.address == storage.buffer.ptr and event.place.len == storage.buffer.len) break index;
         } else {
             const inside = for (log.events.items) |event| {
-                if (event == .place and tensor.buffer.ptr >= event.place.address and tensor.buffer.ptr < event.place.address + event.place.len) break true;
+                if (event == .place and storage.buffer.ptr >= event.place.address and storage.buffer.ptr < event.place.address + event.place.len) break true;
             } else false;
             noteResult(at, if (inside) "a view into a place of the frame" else "storage from outside the frame's places", tensor.buffer.len);
             return false;
         };
-        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training };
+        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training, .view = storage.view };
         count += 1;
     }
     log.outputs = made;
@@ -767,9 +839,70 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         return false;
     }
     var made: usize = 0;
+    // Parents made for views; those that are not results themselves are
+    // held by their views alone once all are made.
+    var parents: std.ArrayList(struct { event: u32, tensor: CT, result: bool = false }) = .empty;
+    defer {
+        for (parents.items) |held| if (!held.result) cuda_compute.freeTensor(self, held.tensor);
+        parents.deinit(self.allocator);
+    }
     errdefer for (outputs[0..made]) |tensor| cuda_compute.freeTensor(self, tensor);
     for (log.outputs, outputs) |output, *slot| {
         const place = log.events.items[output.event].place;
+        if (output.view) |view| {
+            // The views of one place share the parent made over it (a
+            // result itself, or else held by its views alone).
+            const parent = for (parents.items) |shared| {
+                if (shared.event == output.event) break shared.tensor;
+            } else made_parent: {
+                const parent_shape = try self.allocator.alloc(i64, 1);
+                parent_shape[0] = @intCast(view.parent_elem_count);
+                const parent = cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, parent_shape, view.parent_elem_count, view.parent_dtype) catch |err| {
+                    self.allocator.free(parent_shape);
+                    return err;
+                };
+                parents.append(self.allocator, .{ .event = output.event, .tensor = parent }) catch |err| {
+                    cuda_compute.freeTensor(self, parent);
+                    return err;
+                };
+                break :made_parent parent;
+            };
+            const shape = try self.allocator.dupe(i64, output.shape);
+            slot.* = cuda_compute.makeRetainedTensorView(self, cuda_compute.tensorFromCt(parent), .{ .ptr = place.address + view.offset, .len = view.len, .borrowed = true }, shape, output.elem_count) catch |err| {
+                self.allocator.free(shape);
+                return err;
+            };
+            made += 1;
+            continue;
+        }
+        // A parent of views made over the same place is this result.
+        if (log.parentOf(output.event)) {
+            const shape = try self.allocator.dupe(i64, output.shape);
+            const parent = for (parents.items) |*shared| {
+                if (shared.event == output.event) break shared;
+            } else null;
+            if (parent) |shared| {
+                // Made for an earlier view: reshape its header to this result.
+                const tensor = cuda_compute.tensorFromCt(shared.tensor);
+                self.allocator.free(tensor.shape);
+                tensor.shape = shape;
+                tensor.elem_count = output.elem_count;
+                tensor.dtype = output.dtype;
+                shared.result = true;
+                slot.* = shared.tensor;
+            } else {
+                slot.* = cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype) catch |err| {
+                    self.allocator.free(shape);
+                    return err;
+                };
+                parents.append(self.allocator, .{ .event = output.event, .tensor = slot.*, .result = true }) catch |err| {
+                    cuda_compute.freeTensor(self, slot.*);
+                    return err;
+                };
+            }
+            made += 1;
+            continue;
+        }
         const shape = try self.allocator.dupe(i64, output.shape);
         errdefer self.allocator.free(shape);
         slot.* = try cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype);

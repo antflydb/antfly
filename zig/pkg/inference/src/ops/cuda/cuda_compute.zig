@@ -17009,6 +17009,43 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try std.testing.expectEqual(@as(u64, 3), compute.plan_frame.stats.rehearsed);
 }
 
+test "a CUDA plan frame result that views a tensor of the frame, as its last reference, is made again over that tensor's place" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const source = try cb.fromFloat32Shape(&values, &.{ 1, 6 });
+    const whole = try reshape2dOp(&compute, source, 2, 3);
+    const rows = try sliceRows2DOp(&compute, source, 1, 1, 3);
+    defer cb.free(rows);
+    try std.testing.expect(tensorFromCt(whole).resident_parent != null);
+    // The source and the other view still hold it.
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(rows), &.{rows}).?);
+    cb.free(source);
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(whole), &.{whole}).?);
+    cb.free(whole);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(rows), &.{rows}));
+    // The row range sits three values into its parent's storage.
+    const storage = plan_frame_mod.resultStorage(tensorFromCt(rows));
+    const view = storage.view orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 3 * @sizeOf(f32)), view.offset);
+    try std.testing.expectEqual(@as(u64, 3 * @sizeOf(f32)), view.len);
+    try std.testing.expectEqual(@as(usize, 6), view.parent_elem_count);
+    try std.testing.expectEqual(tensorFromCt(rows).buffer.ptr - view.offset, storage.buffer.ptr);
+    // A parent held by two views among the results, and by itself as one.
+    const again = try cb.fromFloat32Shape(&values, &.{ 1, 6 });
+    const head = try sliceRows2DOp(&compute, again, 0, 1, 3);
+    const tail = try sliceRows2DOp(&compute, again, 1, 1, 3);
+    defer cb.free(head);
+    defer cb.free(tail);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(head), &.{ head, tail, again }));
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(again), &.{ head, tail, again }));
+    // Without the parent among them it has a holder outside the results.
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(head), &.{ head, tail }).?);
+    cb.free(again);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(tail), &.{ head, tail }));
+}
+
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
     defer compute.deinit();
