@@ -54,6 +54,7 @@ pub const AntflyRootImports = struct {
     inference_engine: *std.Build.Module,
     local_inference: bool = true,
     shared_inference_core: bool = false,
+    stripped_remote: ?@import("../compile_memory.zig").StrippedRemote = null,
     darwin_release_memory: bool = false,
     linux_cpu_debug_archives: bool = false,
     darwin_shared_storage_sdk27: bool = false,

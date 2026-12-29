@@ -15,6 +15,98 @@
 
 const std = @import("std");
 
+pub fn linuxBaselineCx16(target: std.Target) bool {
+    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
+/// One row per compiler in the remote-only server link. Each peak is
+/// bytes, never a sum of process peaks. A missing observation preserves
+/// the existing reservation. See COMPILATION.md for the measurement runs.
+pub const StrippedRemote = enum {
+    darwin_debug,
+    linux_debug,
+    darwin_fast,
+    linux_fast,
+
+    pub fn select(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, local_inference: bool, sanitize_thread: bool) ?StrippedRemote {
+        if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") or
+            (optimize != .debug and optimize != .fast) or !strip or local_inference or sanitize_thread or
+            host.os.tag != target.os.tag or host.cpu.arch != target.cpu.arch) return null;
+        if (host.os.tag == .macos and host.cpu.arch == .aarch64 and target.cpu.model == host.cpu.model and
+            target.cpu.features.eql(host.cpu.features)) return if (optimize == .debug) .darwin_debug else .darwin_fast;
+        if (host.abi == .gnu and linuxBaselineCx16(target)) return if (optimize == .debug) .linux_debug else .linux_fast;
+        return null;
+    }
+
+    const Measurement = struct {
+        name: []const u8,
+        darwin_debug: ?u64 = null,
+        linux_debug: ?u64 = null,
+        darwin_fast: ?u64 = null,
+        linux_fast: ?u64 = null,
+    };
+    // Zig 0.17 truncates MaxRSS to decimal G/M. Use the next whole
+    // unit when the only reading is truncated or it exceeds the RSS sampler.
+    const MB = 1_000_000;
+    const GB = 1_000_000_000;
+    const measurements = [_]Measurement{
+        .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 20_360_331_264 },
+        .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 18 * GB },
+        .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
+        .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
+        .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_351_655_936, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
+        .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
+        .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
+        .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_068_515_328, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
+        .{ .name = "antfly-storage-ordinals", .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
+        .{ .name = "antfly-pdf-font-assets", .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
+        .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },
+        .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
+        .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
+        .{ .name = "antfly-native-executable-runtime", .darwin_debug = 169 * MB, .darwin_fast = 168 * MB },
+        .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_020_788_736 },
+    };
+
+    pub fn reservation(self: StrippedRemote, name: []const u8, optimize: ?std.lang.Optimize) ?u64 {
+        // Darwin's Debug entry links a separate fast compiler runtime.
+        const mode: std.lang.Optimize = switch (self) {
+            .darwin_debug => if (std.mem.eql(u8, name, "antfly-native-executable-runtime")) .fast else .debug,
+            .linux_debug => .debug,
+            .darwin_fast, .linux_fast => .fast,
+        };
+        if (optimize != mode) return null;
+        for (measurements) |row| {
+            if (!std.mem.eql(u8, row.name, name)) continue;
+            const peak = switch (self) {
+                inline else => |profile| @field(row, @tagName(profile)),
+            } orelse return null;
+            // Reserve 20% above peak, rounded up to Zig's 256-byte units.
+            return @divCeil(peak * 6, 5 * 256) * 256;
+        }
+        return null;
+    }
+
+    /// The focused runtime-unit steps depend on these same compile nodes.
+    /// Limit the walk to the actual server link to avoid matching tests,
+    /// independently composed providers or the shared library named antfly.
+    pub fn apply(self: StrippedRemote, b: *std.Build, server: *std.Build.Step) void {
+        var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+        defer steps.deinit();
+        collectSteps(server, &steps, false);
+        var it = steps.keyIterator();
+        while (it.next()) |step| {
+            const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
+            if (artifact.root_module.strip != true) continue;
+            if (self.reservation(artifact.name, artifact.root_module.optimize)) |bytes|
+                artifact.step.max_rss = bytes;
+        }
+    }
+};
+
 /// Compiler reservations from the native GNU ARM64 Nix release build on the Spark.
 pub const Arm64GnuRelease = struct {
     const gib = 1024 * 1024 * 1024;
