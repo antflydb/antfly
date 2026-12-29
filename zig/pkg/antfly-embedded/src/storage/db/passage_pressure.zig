@@ -24,12 +24,33 @@ const Manager = @import("../resource_manager.zig").ResourceManager;
 const Cache = @import("../lsm_backend/mod.zig").Cache;
 const normalizedVector = @import("memory_cycles.zig").normalizedVector;
 const execution = @import("query/search_exec.zig");
+const hbc = @import("antfly_vectorindex").hbc_index;
 const now = platform.time.monotonicNs;
 const dims = 768;
 const k = 100;
 const active_rows = 5120;
 const groups = [_][]const u8{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet" };
 const interval = 500 * std.time.ns_per_ms;
+
+const Study = enum { none, baseline, adaptive, tight75, tight50, certified, routing };
+
+fn studyMode() !Study {
+    const name = platform.env.getenv("ANTFLY_BENCH_PASSAGE_STUDY") orelse return .none;
+    return std.meta.stringToEnum(Study, name) orelse error.InvalidStudy;
+}
+
+// Nested postings for known population sizes on the 65,536-row fixture.
+// An odd multiplier permutes the low 16 bits and scatters IDs over the file.
+const tiers = [_]struct { word: []const u8, rows: usize }{
+    .{ .word = "copper", .rows = 256 },   .{ .word = "silver", .rows = 512 },
+    .{ .word = "bronze", .rows = 1024 },  .{ .word = "iron", .rows = 2048 },
+    .{ .word = "bamboo", .rows = 4096 },  .{ .word = "cedar", .rows = 8192 },
+    .{ .word = "willow", .rows = 16384 },
+};
+
+fn tierPosition(id: usize) usize {
+    return (id *% 40503) & 65535;
+}
 
 fn emit(comptime name: []const u8, value: anytype) void {
     std.debug.print("passage_" ++ name ++ " {f}\n", .{std.json.fmt(value, .{})});
@@ -50,6 +71,7 @@ fn configure(db: anytype, a: std.mem.Allocator) !void {
 }
 
 fn ingest(db: anytype, rows: usize, controlled: bool) !u64 {
+    const routing = rows == 65536 and try studyMode() == .routing;
     var pending: [128]types.BatchWrite = undefined;
     var held = false;
     defer if (held) db.abortDenseAutoBulkIngestSession();
@@ -66,7 +88,10 @@ fn ingest(db: anytype, rows: usize, controlled: bool) !u64 {
         const batch = pending[0..@min(rows - start, pending.len)];
         for (batch, start..) |*write, id| {
             const key = try std.fmt.allocPrint(a, "row-{d}", .{id});
-            const body = try std.fmt.allocPrint(a, "synthetic passage {d} {s}", .{ id, groups[id % groups.len] });
+            var body = try std.fmt.allocPrint(a, "synthetic passage {d} {s}", .{ id, groups[id % groups.len] });
+            if (routing) for (tiers) |tier| {
+                if (tierPosition(id) < tier.rows) body = try std.fmt.allocPrint(a, "{s} {s}", .{ body, tier.word });
+            };
             const values = generated(id);
             write.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, .{
                 .body = body,
@@ -104,6 +129,14 @@ const Work = struct {
     hbc_leaf_score_ns: u64 = 0,
     hbc_approx_vectors_scored: u64 = 0,
     hbc_reranked_vectors: u64 = 0,
+    hbc_rerank_candidate_count: u64 = 0,
+    hbc_rerank_batches: u64 = 0,
+    hbc_rerank_candidates_skipped_by_bound: u64 = 0,
+    hbc_subgroup_leaves_scored: u64 = 0,
+    hbc_subgroup_vectors_skipped: u64 = 0,
+    hbc_traversal_bound_resolutions: u64 = 0,
+    hbc_traversal_bound_stops: u64 = 0,
+    hbc_traversal_bound_fallbacks: u64 = 0,
     hbc_rerank_metadata_lookup_ns: u64 = 0,
     hbc_rerank_artifact_read_ns: u64 = 0,
     hbc_rerank_artifact_decode_ns: u64 = 0,
@@ -127,11 +160,23 @@ const Work = struct {
 // Interleave the groups across the entire keyspace. Verify every returned
 // page against its own row and the filter, even on the serving DB.
 fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
+    return searchSample(db, rows, q, work, null);
+}
+
+const Sample = struct {
+    // A null tier in an explicit diagnostic request means unfiltered.
+    tier: ?usize = null,
+    mode: []const u8,
+    exact: bool = false,
+};
+
+fn searchSample(db: anytype, rows: usize, q: usize, work: ?*Work, sample: ?*Sample) !Result {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const query = generated(rows + q);
-    const filter = try std.json.Stringify.valueAlloc(a, .{ .match = .{ .field = "body", .text = groups[q % groups.len] } }, .{});
+    const term: ?[]const u8 = if (sample) |s| if (s.tier) |t| tiers[t].word else null else groups[q % groups.len];
+    const filter: []const u8 = if (term) |word| try std.json.Stringify.valueAlloc(a, .{ .match = .{ .field = "body", .text = word } }, .{}) else "";
     const req: types.SearchRequest = .{
         .index_name = "vec",
         .filter_query_json = filter,
@@ -150,13 +195,21 @@ fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
         const old_selected = execution.passage_selected;
         defer execution.passage_route = old_route;
         defer execution.passage_selected = old_selected;
-        execution.passage_route = platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE") orelse "auto";
+        execution.passage_route = if (sample) |s| s.mode else platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE") orelse "auto";
         execution.passage_selected = null;
         var measured = try db.searchWithDenseProfile(a, req);
         errdefer measured.result.deinit();
         const profile = measured.dense_profile orelse return error.MissingDenseProfile;
         const scorer = execution.passage_selected orelse return error.MissingRouteDecision;
-        if (!std.mem.eql(u8, scorer, "hbc") or profile.exact_candidate_count != 0 or profile.hbc_leaves_explored == 0) {
+        if (sample) |s| {
+            s.exact = std.mem.eql(u8, scorer, "exact_native_filter");
+            if (s.tier) |t| {
+                if (profile.native_filter_candidate_count != tiers[t].rows) return error.WrongFilterPopulation;
+                if (s.exact and profile.exact_candidate_count != tiers[t].rows) return error.IncompleteExactScan;
+            }
+            if (!std.mem.eql(u8, s.mode, "auto") and !std.mem.eql(u8, s.mode, if (s.exact) "exact" else "hbc")) return error.WrongScorer;
+        }
+        if ((sample == null or !sample.?.exact) and (!std.mem.eql(u8, scorer, "hbc") or profile.exact_candidate_count != 0 or profile.hbc_leaves_explored == 0)) {
             emit("route", .{
                 .scorer = scorer,
                 .reason = profile.route_reason,
@@ -181,7 +234,8 @@ fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
         defer projection.deinit();
         if (!std.mem.eql(u8, projection.value.page, hit.id) or !std.mem.startsWith(u8, hit.id, "row-")) return error.WrongPage;
         const id = try std.fmt.parseInt(u32, hit.id[4..], 10);
-        if (id >= rows or id % groups.len != q % groups.len or std.mem.indexOfScalar(u32, answer.ids[0..rank], id) != null) return error.InvalidPassageHit;
+        const eligible = if (sample) |s| if (s.tier) |t| tierPosition(id) < tiers[t].rows else true else id % groups.len == q % groups.len;
+        if (id >= rows or !eligible or std.mem.indexOfScalar(u32, answer.ids[0..rank], id) != null) return error.InvalidPassageHit;
         answer.ids[rank] = id;
         answer.scores[rank] = hit.score orelse return error.MissingVectorScore;
     }
@@ -367,6 +421,18 @@ fn Wave(comptime Handle: type) type {
 }
 
 fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime phase: []const u8) !void {
+    const study = try studyMode();
+    var probe = hbc.PassageRerankProbe{
+        .adaptive = study == .adaptive,
+        .four_bit_scale = switch (study) {
+            .tight75 => 0.75,
+            .tight50 => 0.5,
+            else => 1,
+        },
+    };
+    const old_probe = hbc.passage_rerank_probe;
+    defer hbc.passage_rerank_probe = old_probe;
+    if (study != .none) hbc.passage_rerank_probe = &probe;
     _ = manager.exact_meter.take();
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
     var times: [512]u64 = undefined;
@@ -400,7 +466,60 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
         }
     }
     const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
+    if (study != .none) emit("probe", .{ .phase = phase, .study = study, .counters = probe });
     emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .waves = try distribution(durations[0 .. answers.len / callers]), .work = work, .locality = manager.exact_meter.take() });
+}
+
+// These diagnostics run after the recovery checks so neither forced exact
+// scans nor unfiltered requests can warm the timed filtered workload.
+fn subgroupSample(db: anytype, rows: usize) !void {
+    var work = Work{};
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var samples: [8]u64 = undefined;
+    const start = try Snapshot.sample();
+    for (&samples, 0..) |*latency, q| {
+        var request = Sample{ .mode = "hbc" };
+        const t = now();
+        const answer = try searchSample(db, rows, q, &work, &request);
+        latency.* = (now() - t) / std.time.ns_per_us;
+        digest.update(std.mem.asBytes(&answer.ids));
+        digest.update(std.mem.asBytes(&answer.scores));
+    }
+    const digest_hex = std.fmt.bytesToHex(digest.finalResult(), .lower);
+    emit("unfiltered", .{ .work = work, .ordered = @as([]const u8, &digest_hex), .latency = try distribution(&samples), .device = try (try Snapshot.sample()).io.difference(start.io) });
+}
+
+fn routingSweep(db: anytype, rows: usize) !void {
+    const probes = 4;
+    const modes = [_][]const u8{ "auto", "hbc", "exact" };
+    var results: [modes.len][tiers.len][probes]Result = undefined;
+    // Observe auto before feeding the cost model any forced exact samples.
+    // Reverse the order of the forced scorers on alternating queries.
+    for (0..3) |round| {
+        for (0..probes) |q| {
+            const mode = if (round == 0 or q % 2 == 0) round else 3 - round;
+            for (0..tiers.len) |i| {
+                const tier = if (q % 2 == 0) i else tiers.len - 1 - i;
+                var work = Work{};
+                var request = Sample{ .tier = tier, .mode = modes[mode] };
+                const before = try Snapshot.sample();
+                const t = now();
+                results[mode][tier][q] = try searchSample(db, rows, q, &work, &request);
+                const us = (now() - t) / std.time.ns_per_us;
+                const device = try (try Snapshot.sample()).io.difference(before.io);
+                emit("route", .{ .eligible = tiers[tier].rows, .requested = modes[mode], .exact = request.exact, .us = us, .reads = device.reads, .bytes = device.bytes, .reranked = work.hbc_reranked_vectors, .estimated_exact_ns = work.route_estimated_exact_work_ns, .estimated_hbc_ns = work.route_estimated_hbc_work_ns });
+            }
+        }
+    }
+    for (tiers, 0..) |tier, i| {
+        for (modes[0..2], 0..) |mode, index| {
+            var matches: usize = 0;
+            for (results[index][i], results[2][i]) |answer, reference| {
+                for (answer.ids) |id| matches += @intFromBool(std.mem.indexOfScalar(u32, &reference.ids, id) != null);
+            }
+            emit("overlap", .{ .eligible = tier.rows, .requested = mode, .matches = matches, .total = probes * k });
+        }
+    }
 }
 
 // Compute exact cosine recall only after every timed phase. Generate each
@@ -455,6 +574,9 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
     if (!std.mem.eql(u8, route, "auto") and !std.mem.eql(u8, route, "hbc")) return error.InvalidRouteControl;
     const callers = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_CALLERS") orelse 1;
     if ((callers != 1 and callers != 8) or queries % (4 * callers) != 0) return error.InvalidWave;
+    const study = try studyMode();
+    if (study != .none and (callers != 1 or !controlled or !std.mem.eql(u8, route, "hbc"))) return error.InvalidStudy;
+    if (study == .routing and rows != 65536) return error.InvalidStudy;
     emit("config", .{ .rows = rows, .active_rows = active_rows, .schedule = schedule, .dims = dims, .k = k, .queries = queries, .route = route, .callers = callers });
     const answers = try std.heap.page_allocator.alloc(Result, queries);
     defer std.heap.page_allocator.free(answers);
@@ -516,6 +638,8 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
         try pass(db, &manager, rows, answers, "reopened");
         try pass(db, &manager, rows, answers, "repeat");
         try std.testing.expectEqual(rows, try db.primaryDocCount(a));
+        if (study == .certified or study == .baseline) try subgroupSample(db, rows);
+        if (study == .routing) try routingSweep(db, rows);
     }
     try truth(rows, answers);
 }
