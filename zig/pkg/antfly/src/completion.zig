@@ -48,13 +48,12 @@ const agents_subcommands = [_][]const u8{ "retrieval", "query-builder" };
 const connections_subcommands = [_][]const u8{ "login", "list", "models", "logout" };
 const auth_subcommands = [_][]const u8{ "me", "users", "permissions", "roles", "row-filters", "subjects", "api-keys" };
 const inference_subcommands = [_][]const u8{
-    "run",          "embed",                "classify",   "generate",
-    "chat",         "compile-artifact",     "export",     "quantize",
-    "run-artifact", "transcribe",           "read",       "extract",
-    "compare",      "finetune",             "smoke",      "list",
-    "pull",         "convert",              "cuda-info",  "rerank",
-    "decisions",    "quant-kernel-codegen", "metal-info", "bench-cuda",
-    "version",
+    "run",          "embed",            "classify",  "generate",
+    "chat",         "compile-artifact", "export",    "quantize",
+    "run-artifact", "transcribe",       "read",      "extract",
+    "compare",      "finetune",         "smoke",     "list",
+    "pull",         "convert",          "cuda-info", "rerank",
+    "decisions",    "metal-info",       "version",
 };
 const lite_subcommands = [_][]const u8{
     "init",           "status",  "info",   "batch",      "lookup",

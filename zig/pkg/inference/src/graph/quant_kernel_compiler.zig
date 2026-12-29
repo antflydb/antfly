@@ -8057,7 +8057,7 @@ fn benchmarkPromotionBlockerWithEvidence(bench: BenchmarkCase, evidence_records:
     if (builds_fatbin and !commandHasToken(bench.generated_ptx_command, "-gencode=arch=compute_89,code=sm_89")) return "missing_native_fatbin_arch";
     if (!commandHasToken(bench.generated_ptx_command, bench.generated_source_path)) return "ptx_command_missing_source";
     if (!commandHasArgValue(bench.generated_ptx_command, "-o", bench.generated_ptx_path)) return "ptx_command_missing_output";
-    if (benchmark_commands.arguments(bench.benchmark_command, .current) == null) return "missing_bench_cuda_command";
+    if (benchmark_commands.declaredArguments(bench.benchmark_command) == null) return "missing_bench_cuda_command";
     if (!commandHasArgValue(bench.benchmark_command, "--warmup-iters", "5")) return "missing_warmup_iters";
     if (!commandHasArgValue(bench.benchmark_command, "--measure-iters", "50")) return "missing_measure_iters";
     if (std.mem.eql(u8, bench.generated_ptx_arg, "--quant-compiler-generated-ptx") and
@@ -11563,7 +11563,7 @@ test "quant kernel compiler generated artifact manifest maps to route candidates
                     try std.testing.expectEqualStrings(first_lazy_benchmark.benchmark_command, artifact.runtime_evidence_command);
                     try std.testing.expectEqualStrings(first_lazy_benchmark_check_command, artifact.promotion_check_command);
                 } else if (artifact.runtime_evidence_command.len != 0) {
-                    try std.testing.expect(std.mem.containsAtLeast(u8, artifact.runtime_evidence_command, 1, "bench-cuda"));
+                    try std.testing.expect(benchmark_commands.declaredArguments(artifact.runtime_evidence_command) != null);
                     try std.testing.expect(std.mem.containsAtLeast(u8, artifact.runtime_evidence_command, 1, artifact.kernel_id));
                 } else {
                     try std.testing.expect(!artifact.production_enabled);

@@ -251,10 +251,6 @@ pub fn runFromIterator(
         return try (if (engine.enabled) engine.runCommand(.rerank, init, try collectArgs(alloc, args), "") else inference.native_rerank.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "decisions")) {
         return try (if (engine.enabled) engine.runCommand(.decisions, init, try collectArgs(alloc, args), "") else inference.native_decide.main(alloc, io, try collectArgs(alloc, args), false));
-    } else if (std.mem.eql(u8, command, "quant-kernel-codegen")) {
-        return try (if (engine.enabled) engine.runCommand(.quant_kernel_codegen, init, try collectArgs(alloc, args), "") else inference.native_quant_kernel_codegen.main(alloc, io, try collectArgs(alloc, args)));
-    } else if (std.mem.eql(u8, command, "bench-cuda")) {
-        return try (if (engine.enabled) engine.runCommand(.bench_cuda, init, try collectArgs(alloc, args), "") else inference.cuda_microbench.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "metal-info")) {
         return if (engine.enabled) engine.runCommand(.metal_info, init, &.{}, "") else inference.printMetalInfo();
     } else if (std.mem.eql(u8, command, "version")) {
@@ -1288,9 +1284,7 @@ fn printUsage() void {
         \\  embed       Run text/image/audio embedding
         \\  rerank      Run native text reranking
         \\  decisions   Run structured choice decisions from a JSON request
-        \\  quant-kernel-codegen Verify or rewrite generated quant kernel sources
         \\  metal-info  Inspect Metal build and device availability
-        \\  bench-cuda  Benchmark CUDA kernel shapes
         \\  version     Print version information
         \\  classify    Run native text classification
         \\  generate    Run text generation

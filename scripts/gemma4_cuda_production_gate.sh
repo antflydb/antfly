@@ -26,6 +26,8 @@ Environment:
   ROOT_DIR=/path/to/antfly
   ZIG=.tools/zig-x86_64-linux-0.17.0/zig
   BIN=zig/pkg/inference/zig-out/bin/antfly-inference-dev
+  DEV_BIN=$BIN, or zig/pkg/inference/zig-out/bin/antfly-inference-dev when
+    BIN is the unified antfly CLI (bench-cuda is a development command)
   OUT_DIR=/tmp/gemma4-cuda-production-gate-<timestamp>
 
   RUN_BUILD=1
@@ -71,6 +73,9 @@ BIN="${BIN:-$(resolve_antfly_inference_bin)}"
 INFERENCE_COMMAND=("$BIN")
 if [[ "$(basename "$BIN")" == "antfly" ]]; then
   INFERENCE_COMMAND+=(inference)
+  DEV_BIN="${DEV_BIN:-$ROOT_DIR/zig/pkg/inference/zig-out/bin/antfly-inference-dev}"
+else
+  DEV_BIN="${DEV_BIN:-$BIN}"
 fi
 OUT_DIR="${OUT_DIR:-/tmp/gemma4-cuda-production-gate-$(date +%Y%m%d-%H%M%S)}"
 
@@ -276,7 +281,7 @@ fi
 
 if [[ "$RUN_MICROBENCH" == "1" ]]; then
   run_logged "bench_cuda_gemma4_shapes" "$OUT_DIR/bench_cuda_gemma4_shapes.log" \
-    "${INFERENCE_COMMAND[@]}" bench-cuda \
+    "$DEV_BIN" bench-cuda \
     --warmup-iters "$MICROBENCH_WARMUP_ITERS" \
     --measure-iters "$MICROBENCH_MEASURE_ITERS" \
     --gemma4-shapes \

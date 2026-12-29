@@ -411,11 +411,11 @@ fn parseOptions(args: []const []const u8) !Options {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference quant-kernel-codegen [--check|--write|--check-metal]
-        \\       antfly inference quant-kernel-codegen --inventory <report.json>
-        \\       antfly inference quant-kernel-codegen --inspect-model <model.gguf>
-        \\       antfly inference quant-kernel-codegen --check-model <model.gguf>
-        \\       antfly inference quant-kernel-codegen --emit-wgsl-fixtures <fixtures.bin>
+        \\usage: antfly-inference-dev quant-kernel-codegen [--check|--write|--check-metal]
+        \\       antfly-inference-dev quant-kernel-codegen --inventory <report.json>
+        \\       antfly-inference-dev quant-kernel-codegen --inspect-model <model.gguf>
+        \\       antfly-inference-dev quant-kernel-codegen --check-model <model.gguf>
+        \\       antfly-inference-dev quant-kernel-codegen --emit-wgsl-fixtures <fixtures.bin>
         \\  Rewrites or verifies dev-generated quant kernel sources, manifests, and Metal artifacts.
         \\  Model inspection emits normalized decode signatures and compiler catalog coverage as JSON.
         \\
