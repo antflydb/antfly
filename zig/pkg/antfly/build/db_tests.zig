@@ -993,6 +993,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "published view survives",
             "concurrent writes between ranking",
             "text live visibility",
+            "non-visible doc set complements visibility per generation",
+            "optional numeric range disjunction",
+            "ranges on one field in a disjunction share a scan",
+            "range sets agree with checking every range",
+            "db text search filters by a list of numeric range values",
+            "visible doc set from chunks matches the primary scan",
+            "db broad text search after deletions uses visibility chunks",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
