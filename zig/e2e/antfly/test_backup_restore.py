@@ -7947,7 +7947,7 @@ def test_encrypted_vector_indexes_cold_restart(
             cluster.stop()
 
 
-def _wait_for_active_leann(cluster, group, node, name):
+def _leann_voter_storage(cluster, group, node):
     replica = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
     identity = (replica / "root_identity.checkpoint").read_bytes()
     primary, owner = _table_directory_stores(replica, group, identity, cluster.backend)[
@@ -7957,6 +7957,46 @@ def _wait_for_active_leann(cluster, group, node, name):
         node,
         Path(cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]),
     )
+    return primary, owner, ring
+
+
+def _assert_leann_voter_binding(cluster, group, node, peer):
+    """Check the recovered graph against two independently verified voters."""
+    primary, owner, ring = _leann_voter_storage(cluster, group, node)
+    other, other_owner, other_ring = _leann_voter_storage(cluster, group, peer)
+    assert node != peer and primary != other and owner != other_owner
+    replicated = cluster.backend == "quepaxa"
+    # Follow the authenticated selection, including an active repair shadow.
+    graph = verify_active_leann(
+        cluster.cli_binary, primary, owner, ring, "profiles", replicated=replicated
+    )
+    assert graph is not None and graph.is_relative_to(primary)
+    # Both stores passed their own stopped audits. Keep the same group,
+    # writer role and index, substituting the peer's entire valid key context.
+    denied = subprocess.run(
+        [
+            cluster.cli_binary,
+            "storage",
+            "verify-directory-index-artifact",
+            graph,
+            other / "directory.key",
+            other_owner,
+            other_ring,
+            "leann_graph",
+            str(int(replicated)),
+            "profiles",
+        ],
+        capture_output=True,
+        timeout=10,
+    )
+    assert denied.returncode == 1 and not denied.stdout
+    diagnostic = denied.stderr.rstrip().splitlines()
+    assert diagnostic and diagnostic[-1].startswith(b"antfly storage: ")
+    assert diagnostic[-1].endswith(b" (error.AuthenticationFailed)")
+
+
+def _wait_for_active_leann(cluster, group, node, name):
+    primary, owner, ring = _leann_voter_storage(cluster, group, node)
     probe = partial(
         verify_active_leann,
         cluster.cli_binary,
@@ -11374,6 +11414,10 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             proc.wait(timeout=10)
         for node in current:
             audit(node)
+        if leann:
+            (survivor,) = current & original
+            for node in sorted(spares):
+                _assert_leann_voter_binding(cluster, group, node, survivor)
         # Retired roots can keep older graphs, transfer payloads and partial
         # staging files even when they no longer have a serving table.
         for node in original - current:
@@ -11567,6 +11611,10 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         proc.wait(timeout=10)
     for node in successors:
         audit(node)
+    if leann:
+        _assert_leann_voter_binding(
+            cluster, group, incoming, min(successors & original)
+        )
     if disks:
         key_ids = raft_ids.copy()
         key_ids[successor] = "replacement"

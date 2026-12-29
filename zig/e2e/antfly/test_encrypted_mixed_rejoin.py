@@ -725,6 +725,10 @@ def _recover_placement_indexes(
             if ring != default_ring:
                 assert audit_rotation is not None
                 rotated.append([group, node])
+        for group in sorted(groups):
+            backups._assert_leann_voter_binding(
+                cluster, group, cluster.data_node_ids[2], cluster.data_node_ids[0]
+            )
 
     cold, restarts = _recover_and_audit(cluster, scan, audit, check)
     return dict(
@@ -828,7 +832,7 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         replica = volume / f"data-{node}-replicas"
         replica.mkdir(parents=True)
         (replica / "root_identity.checkpoint").write_bytes(
-            b"AFROOTI1" + node.to_bytes(24, "little")
+            b"AFROOTI1" + bytes(4) + node.to_bytes(16, "little") + bytes(4)
         )
         for group in groups:
             path = replica / f"group-{group}"
@@ -841,12 +845,28 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": str(default)},
         voter_primary_keyrings={6: rotated},
         data_node_ids=tuple(volumes),
+        data_volumes=list(volumes.values()),
         _data_volume=volumes.__getitem__,
         restart_cold_majority=lambda *, inspect_stopped, **kw: inspect_stopped(),
     )
     monkeypatch.setattr(backups, "verify_dense_postings", Mock(return_value=set()))
     monkeypatch.setattr(backups, "_assert_table_protection", Mock())
     monkeypatch.setattr(backups, "verify_leann_files", Mock())
+    filename = "leann.replica" if backend == "quepaxa" else "leann.store"
+
+    def select(binary, primary, owner, ring, name, *, replicated):
+        assert binary == cluster.cli_binary and ring == rotated
+        assert name == "profiles" and replicated == (backend == "quepaxa")
+        return primary / ".repair-shadow-a/indexes/profiles" / filename
+
+    monkeypatch.setattr(backups, "verify_active_leann", select)
+    denial = SimpleNamespace(
+        returncode=1,
+        stdout=b"",
+        stderr=b"antfly storage: rejected (error.AuthenticationFailed)\n",
+    )
+    rejection = Mock(return_value=denial)
+    monkeypatch.setattr(backups, "subprocess", SimpleNamespace(run=rejection))
     monkeypatch.setattr(backups, "verify_vector_inventory", Mock())
     monkeypatch.setattr(backups, "verify_leann_inventory", Mock())
     monkeypatch.setattr(
@@ -880,6 +900,33 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
     for probe in (backups.verify_vector_inventory, backups.verify_leann_inventory):
         assert probe.call_count == len(expected)
         assert {call.args[0][0] for call in probe.call_args_list} == set(expected)
+    assert rejection.call_count == len(groups)
+    for group, call in zip(sorted(groups), rejection.call_args_list, strict=True):
+        target, _, _ = backups._leann_voter_storage(cluster, group, 6)
+        peer, owner, _ = backups._leann_voter_storage(cluster, group, 4)
+        assert call.args[0] == [
+            cluster.cli_binary,
+            "storage",
+            "verify-directory-index-artifact",
+            target / ".repair-shadow-a/indexes/profiles" / filename,
+            peer / "directory.key",
+            owner,
+            default,
+            "leann_graph",
+            "1" if backend == "quepaxa" else "0",
+            "profiles",
+        ]
+    # A successful receipt or failure to open the peer key is inconclusive.
+    for code, output, error in (
+        (0, b"{}", b""),
+        (1, b"{}", denial.stderr),
+        (1, b"", b"antfly storage: rejected (error.Unavailable)"),
+    ):
+        rejection.return_value = SimpleNamespace(
+            returncode=code, stdout=output, stderr=error
+        )
+        with pytest.raises(AssertionError):
+            backups._assert_leann_voter_binding(cluster, 11, 6, 4)
     for call in backups.verify_leann_inventory.call_args_list:
         assert call.kwargs["replicated"] == (backend == "quepaxa")
         assert (
