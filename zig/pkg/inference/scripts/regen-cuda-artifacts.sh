@@ -18,9 +18,15 @@ set -euo pipefail
 
 usage() {
   printf 'usage: %s [--check|--write|--check-source-policy] [--portable|--fatbin|--sm89|--all]\n' "$0"
-  printf 'Set NVCC to CUDA 13.2.86.\n'
-  printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires CUDA 13 native / 13.2 PTX driver support.\n'
+  printf 'Native code (fatbin SASS, sm89 cubin) builds with NVCC_NATIVE, CUDA %s; every PTX builds with NVCC_PTX, CUDA %s (PTX ISA 9.0).\n' "$native_release" "$ptx_release"
+  printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires Driver API 13.0.\n'
 }
+
+# Toolkit policy (docs/design/inference/kernel-authoring.md): native images
+# take the newest installed toolkit; every shipped PTX takes CUDA 13.0 (PTX
+# ISA 9.0) so it JITs on R580 and newer drivers.
+native_release="13.5.79"
+ptx_release="13.0.88"
 
 mode="check"
 artifact_mode="all"
@@ -139,40 +145,34 @@ fi
   "$zig_bin" build tile-kernel-codegen -- --check
 )
 
-cuda_home="${CUDA_HOME:-}"
-
-if [ -n "${NVCC:-}" ]; then
-  nvcc="$NVCC"
-elif [ -n "$cuda_home" ] && [ -x "$cuda_home/bin/nvcc" ]; then
-  nvcc="$cuda_home/bin/nvcc"
-elif [ -x /usr/local/cuda-13.2/bin/nvcc ]; then
-  nvcc="/usr/local/cuda-13.2/bin/nvcc"
-else
-  nvcc="$(command -v nvcc || true)"
-fi
-
-if [ -z "$nvcc" ]; then
-  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to the CUDA 13.2.86 toolkit.\n' >&2
-  exit 1
-fi
-
-version="$("$nvcc" --version)"
-case "$version" in
-  *"release 13.2, V13.2.86"*) ;;
-  *)
-    printf 'error: expected CUDA toolkit 13.2.86 for canonical artifact regeneration.\n' >&2
-    printf '%s\n' "$version" >&2
+pinned_nvcc() {
+  local env_value="$1" default_path="$2" release="$3" role="$4" found version
+  if [ -n "$env_value" ]; then found="$env_value"; else found="$default_path"; fi
+  if [ ! -x "$found" ]; then
+    printf 'error: %s nvcc not found at %s (CUDA %s).\n' "$role" "$found" "$release" >&2
     exit 1
-    ;;
-esac
+  fi
+  version="$("$found" --version)"
+  case "$version" in
+    *"V$release"*) ;;
+    *)
+      printf 'error: expected CUDA %s for %s artifacts.\n%s\n' "$release" "$role" "$version" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s' "$found"
+}
+
+nvcc_native="$(pinned_nvcc "${NVCC_NATIVE:-}" /usr/local/cuda-13.5/bin/nvcc "$native_release" native)"
+nvcc_ptx="$(pinned_nvcc "${NVCC_PTX:-}" /usr/local/cuda-13.0/bin/nvcc "$ptx_release" PTX)"
+native_bin="$(dirname "$nvcc_native")"
+cuda_home="$(dirname "$native_bin")"
 
 cuobjdump=""
 if [ -n "${CUOBJDUMP:-}" ]; then
   cuobjdump="$CUOBJDUMP"
-elif [ -n "$cuda_home" ] && [ -x "$cuda_home/bin/cuobjdump" ]; then
-  cuobjdump="$cuda_home/bin/cuobjdump"
-elif [ -x /usr/local/cuda-13.2/bin/cuobjdump ]; then
-  cuobjdump="/usr/local/cuda-13.2/bin/cuobjdump"
+elif [ -x "$native_bin/cuobjdump" ]; then
+  cuobjdump="$native_bin/cuobjdump"
 else
   cuobjdump="$(command -v cuobjdump || true)"
 fi
@@ -620,18 +620,18 @@ write_or_check() {
       printf 'CUDA %s artifact is up to date: %s\n' "$label" "$dst"
     else
       printf 'error: CUDA %s artifact is stale: %s\n' "$label" "$dst" >&2
-      printf 'run %s --write --%s with CUDA 13.2 after reviewing the diff\n' "$0" "$label" >&2
+      printf 'run %s --write --%s after reviewing the diff\n' "$0" "$label" >&2
       exit 1
     fi
   fi
 }
 
 build_portable_ptx() {
-  "$nvcc" -ptx -arch=compute_75 "$src" -o "$tmp_ptx"
+  "$nvcc_ptx" -ptx -arch=compute_75 "$src" -o "$tmp_ptx"
   perl -0pi -e 's/[ \t]+\n/\n/g; s/\n+\z/\n/' "$tmp_ptx"
 
-  if ! grep -q '^\.version 9\.2' "$tmp_ptx"; then
-    printf 'error: generated PTX is not PTX ISA 9.2\n' >&2
+  if ! grep -q '^\.version 9\.0' "$tmp_ptx"; then
+    printf 'error: generated PTX is not PTX ISA 9.0\n' >&2
     exit 1
   fi
   if ! grep -q '^\.target sm_75' "$tmp_ptx"; then
@@ -643,17 +643,20 @@ build_portable_ptx() {
 }
 
 build_fatbin() {
-  # Compress every embedded image, favoring fast module decompression.
-  # Native instructions are unchanged; this format needs CUDA 12.4+ drivers.
-  "$nvcc" -fatbin --compress-mode=speed -Xfatbin=-compress-all "$src" -o "$tmp_fatbin" \
-    -gencode=arch=compute_75,code=sm_75 \
-    -gencode=arch=compute_80,code=sm_80 \
-    -gencode=arch=compute_89,code=sm_89 \
-    -gencode=arch=compute_90,code=sm_90 \
-    -gencode=arch=compute_100,code=sm_100 \
-    -gencode=arch=compute_110,code=sm_110 \
-    -gencode=arch=compute_120,code=sm_120 \
-    -gencode=arch=compute_75,code=compute_75
+  # Native SASS for every shipped target from the native toolkit, the
+  # compute_75 fallback PTX from the PTX toolkit, joined by the native
+  # toolkit's fatbinary. Every image is compressed for fast module loads
+  # (format floor CUDA 12.4); native instructions are unchanged by it.
+  local fatbin_tmp_dir
+  fatbin_tmp_dir="$(mktemp -d "$tmp_root/fatbin.XXXXXX")"
+  local images=()
+  for arch in 75 80 89 90 100 110 120 121; do
+    "$nvcc_native" -cubin -arch="sm_$arch" "$src" -o "$fatbin_tmp_dir/sm_$arch.cubin"
+    images+=("--image3=kind=elf,sm=$arch,file=$fatbin_tmp_dir/sm_$arch.cubin")
+  done
+  "$nvcc_ptx" -ptx -arch=compute_75 "$src" -o "$fatbin_tmp_dir/compute_75.ptx"
+  images+=("--image3=kind=ptx,sm=75,file=$fatbin_tmp_dir/compute_75.ptx")
+  "$native_bin/fatbinary" --create="$tmp_fatbin" -64 --compress-all --compress-mode=speed "${images[@]}"
 
   if [ ! -s "$tmp_fatbin" ]; then
     printf 'error: generated fatbin is empty\n' >&2
@@ -662,7 +665,7 @@ build_fatbin() {
   check_required_symbols "$tmp_fatbin"
   if [ -n "$cuobjdump" ]; then
     dump="$("$cuobjdump" --list-elf "$tmp_fatbin" 2>/dev/null || true)"
-    for arch in sm_75 sm_80 sm_89 sm_90 sm_100 sm_110 sm_120; do
+    for arch in sm_75 sm_80 sm_89 sm_90 sm_100 sm_110 sm_120 sm_121; do
       if ! grep -q "$arch" <<<"$dump"; then
         printf 'error: generated fatbin is missing %s\n' "$arch" >&2
         exit 1
@@ -677,7 +680,7 @@ build_fatbin() {
 }
 
 build_sm89() {
-  "$nvcc" -cubin -arch=sm_89 "$src" -o "$tmp_sm89"
+  "$nvcc_native" -cubin -arch=sm_89 "$src" -o "$tmp_sm89"
 
   if [ ! -s "$tmp_sm89" ]; then
     printf 'error: generated sm89 cubin is empty\n' >&2

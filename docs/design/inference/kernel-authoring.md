@@ -360,8 +360,20 @@ python3 -B zig/pkg/inference/scripts/regen_cuda_standalone.py --report RECEIPT.j
 
 The default checks every catalog image byte-for-byte. `--write` publishes images
 only after every image's export contract passes. Scratch and compiler caches
-stay in the worktree. This path requires NVCC 13.0.88 and Triton 3.7.1; canonical
-multi-architecture fatbin generation separately uses NVCC 13.2.86.
+stay in the worktree. This path requires NVCC 13.0.88 and Triton 3.7.1.
+
+### CUDA toolkit policy
+
+- Native images (the fatbin's SASS for every shipped target, sm_75 through
+  sm_121, and the SM89 cubin) are built with the newest installed toolkit,
+  CUDA 13.5.79 today (`NVCC_NATIVE`, default `/usr/local/cuda-13.5`).
+- Every PTX we ship, bundled in the fatbin, the portable profile or a
+  standalone image, is built with CUDA 13.0.88 (`NVCC_PTX`, PTX ISA 9.0), so
+  it JITs on R580 and newer drivers.
+- The runtime requires Driver API 13.0 for every load path.
+- `regen-cuda-artifacts.sh` and `regen_cuda_standalone.py` pin both versions
+  and refuse any other toolkit. The fatbin joins the native cubins and the
+  13.0 PTX with the native toolkit's `fatbinary`.
 
 ## CUDA artifact size and export ownership
 
@@ -372,10 +384,11 @@ Consolidate identical programs only after checking parameter layouts, native
 instructions and resources on every supported architecture. Preserve public
 model adapters around operation-named launch ownership when needed.
 
-`regen-cuda-artifacts.sh` preserves all seven native targets and compute75 PTX,
-and uses fast compression for every fatbin image. That format requires CUDA
-12.4-compatible or newer drivers at the format level; the canonical runtime
-enforces CUDA Driver API 13.0 for native images and 13.2 for bundled PTX JIT.
+`regen-cuda-artifacts.sh` builds the eight native targets (sm_75, sm_80, sm_89,
+sm_90, sm_100, sm_110, sm_120 and sm_121) and compute75 PTX, and uses fast
+compression for every fatbin image. That format requires CUDA 12.4-compatible
+or newer drivers at the format level; the runtime enforces CUDA Driver API 13.0
+for native images and bundled PTX alike.
 See the inference README for deployment requirements. Compression trades about
 1 ms of measured module
 loading/first-launch time for a substantially smaller packaged image. Validate

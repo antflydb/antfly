@@ -238,8 +238,8 @@ CUDA keeps projection matrices and immutable cross-attention caches in FP16,
 with normalization and output logits in FP32. Encoder attention uses optional
 cuDNN fusion or the bundled FP16 tiled kernel. Audio preprocessing remains on the
 CPU. Whisper honors the selected CUDA artifact mode. Default fatbin builds include A100 (SM80) and
-L4 (SM89) machine code; portable PTX requires a driver supporting PTX 9.2
-(CUDA 13.2 or newer). Cloud availability depends on the deployed runtime image
+L4 (SM89) machine code; portable PTX requires a driver supporting PTX 9.0
+(CUDA 13.0, R580, or newer). Cloud availability depends on the deployed runtime image
 and configured transcription pool.
 
 ### Local Speaker Labels
