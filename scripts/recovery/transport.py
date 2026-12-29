@@ -49,6 +49,11 @@ Pin required_service_probes in the plan to the complete nonempty
 list of probe IDs requiring such receipts. Without service pins only TLS
 is qualified.
 
+Within one deployment and run, use a distinct request_id for every service
+operation. Overlapping plans may give the same request different local
+probe and hop names. Its service scope and TLS connections with their
+required policies must agree, including for supporting KMS operations.
+
 This offline check cannot authenticate unsigned telemetry, discover omitted
 paths, or establish that an untested client enforces the same policy.
 """
@@ -182,9 +187,9 @@ def _hops(data, plan=False):
 
 
 def identity_bindings(verified):
-    """Reconcile TLS identities within a plan and across independent fleet scopes."""
+    """Reconcile TLS and service identities across independent fleet scopes."""
     bindings = {}
-
+    routes = defaultdict(list)
     for row in verified["verified_hops"]:
         # Overlapping inventories can describe one TLS session under
         # different hop IDs. Its endpoints and negotiated parameters are
@@ -198,6 +203,8 @@ def identity_bindings(verified):
         bindings[session] = tuple(
             row[k] for k in ("channel", "client", "server", "endpoint", "key_exchange")
         )
+        if "probe_id" in row:
+            routes[row["probe_id"]].append((row["connection_id"], row["policy"]))
         for field in (
             *_DIGESTS,
             *_INSTANCES,
@@ -240,6 +247,24 @@ def identity_bindings(verified):
             raise ValueError(
                 f"conflicting ML-DSA signatures for pinned SPKI on {row['id']}"
             )
+    # _service_requests requires one provider ID per operation in a plan.
+    # Apply the same rule across inventories, including supporting calls
+    # that have no archive report of their own. Collectors can label the
+    # same route differently and several requests can share a TLS session.
+    for request in verified.get("verified_requests", ()):
+        key = (
+            "recovery_service_request",
+            verified["deployment"],
+            verified["run_id"],
+            hashlib.sha256(request["request_id"].encode()).hexdigest(),
+        )
+        bindings[key] = (
+            request["authority"],
+            request["operation"],
+            request["principal_sha256"],
+            request["resource_sha256"],
+            tuple(sorted(routes[request["probe_id"]])),
+        )
     return bindings
 
 
@@ -638,13 +663,13 @@ def verify(plan, evidence, now=None):
         "run_id": plan["run_id"],
         "verified_hops": verified,
     }
-    identity_bindings(result)
     # Build and instance pins have now been validated on both plan and observation.
     proxies = string_set(plan.get("proxies", []))
     _check_paths(pinned.values(), proxies)
     requests = _service_requests(plan, pinned, actual, proxies, route_starts, now)
     if requests:
         result["verified_requests"] = requests
+    identity_bindings(result)
     return result
 
 
