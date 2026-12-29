@@ -476,8 +476,7 @@ print(
     f"generated_decode_1x=0 generated_flash_prefill={flash_local} "
     f"generated_flash_prefill_hd512={flash_hd512} "
     f"prefill_direct_kv={flash_local + flash_hd512 if prefill_direct else 0} "
-    f"prefill_paged_kv={0 if prefill_direct else flash_local + flash_hd512} "
-    "generated_rms_norm=0"
+    f"prefill_paged_kv={0 if prefill_direct else flash_local + flash_hd512}"
 )
 print(
     "metal_decode_gqa_split_schedule: "

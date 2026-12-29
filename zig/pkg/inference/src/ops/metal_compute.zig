@@ -40960,7 +40960,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         stats.metal_runtime_generated_attention_flash_prefill_hd512_calls = runtime_stats.generated_attention_flash_prefill_hd512_calls;
         stats.metal_runtime_attention_prefill_direct_kv_calls = runtime_stats.attention_prefill_direct_kv_calls;
         stats.metal_runtime_attention_prefill_paged_kv_calls = runtime_stats.attention_prefill_paged_kv_calls;
-        stats.metal_runtime_generated_rms_norm_calls = runtime_stats.generated_rms_norm_calls;
         stats.metal_runtime_prepared_frame_fast_path_calls = runtime_stats.prepared_frame_fast_path_calls;
         stats.metal_runtime_prepared_frame_fallback_calls = runtime_stats.prepared_frame_fallback_calls;
         stats.metal_runtime_full_vocab_nucleus_sample_calls =

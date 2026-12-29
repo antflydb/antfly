@@ -121,20 +121,15 @@ op-kinds. `renderMicrokernel` / `renderRmsNormKernel` are self-contained (no
 sourced the same way as matmul, via a comptime `renderMetalMicrokernelSource`
 constant.
 
-**First non-matmul route (landed): RMSNorm** (`op_kind = .microkernel`, kernel
-`antfly_rms_norm_generated_msl_v1`, `src/ops/metal/generated/microkernel_rms_norm.metal`).
-Pure f32, one threadgroup per row, threadgroup-tree reduction. It is opt-in
-(`ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED`); when requested, the regular rows
-encoder routes through the generated kernel and records `generated_rms_norm`.
-Pipeline creation fails closed if the requested function cannot be built. The
-hand-written `antfly_apply_rms_norm_rows` stays the default production
-baseline. Conformance runs on
-device via a sister FFI (`antfly_metal_run_generated_microkernel_check`) against
-a self-contained CPU reference (validated bit-identical vs the hand-written kernel,
-`max_abs_error ≤ ~3e-6` across `n∈{1,2,3,4} × d∈{64,128,512,2048,4096}`).
+**RMSNorm microkernel (removed).** The generated Metal RMSNorm
+(`antfly_rms_norm_generated_msl_v1`, opt-in `ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED`)
+was deleted on 2026-12-29: on an M4 Max it was no faster than the hand-written
+rows path at any Gemma 4 E2B/E4B depth and changed E4B greedy token ids.
 
-**Attention (landed as dev-only candidates).** The compiler owns generated
-decode-1x paged-attention and flash-prefill routes under `op_kind = .attention`,
+**Attention (landed as dev-only candidates).** The compiler owns the generated
+Metal flash-prefill routes under `op_kind = .attention` (the generated Metal
+decode-1x candidate `antfly_paged_attention_1x_generated_msl_v1` was deleted on
+2026-12-29: 134 against 157-160 tok/s on Gemma 4 E2B short decode, M4 Max),
 with `AttentionSchedule` and the shared Metal attention renderer providing the
 lowering. CUDA also has a typed `AttentionRenderPlan` for dense GQA decode,
 specialized to `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI.

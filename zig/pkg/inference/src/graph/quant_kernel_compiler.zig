@@ -2549,41 +2549,6 @@ pub const first_lazy_metal_source_path = "src/ops/metal/generated/quant_kernel_q
 pub const first_lazy_metal_air_path = "/tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
 pub const first_lazy_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/quant_kernel_q4_k_small_batch_bias_gelu.metal -o /tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
 
-// ---- Microkernel (non-matmul fused op) artifacts -------------------------
-// First non-matmul route brought under the compiler: RMSNorm. Uses op_kind
-// `.microkernel` and the descriptor renderer's microkernel path. Dev-only
-// candidate (opt-in kill switch) — the hand-written `antfly_apply_rms_norm_rows`
-// stays the production baseline until this clears its conformance gate.
-pub const first_rms_norm_metal_kernel_id = "antfly_rms_norm_generated_msl_v1";
-pub const first_rms_norm_metal_source_path = "src/ops/metal/generated/microkernel_rms_norm.metal";
-pub const first_rms_norm_metal_air_path = "/tmp/antfly_rms_norm_generated_msl_v1.air";
-pub const first_rms_norm_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/microkernel_rms_norm.metal -o /tmp/antfly_rms_norm_generated_msl_v1.air";
-/// Launch schedule for the RMSNorm microkernel: one threadgroup per row,
-/// `threads_per_threadgroup` threads cooperatively reduce the `d` sum-of-squares
-/// with a threadgroup tree. 256 threads covers d up to a few thousand well; the
-/// strided lane loop scales to any d.
-pub const first_rms_norm_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-
-// ---- Attention (paged decode) artifacts ----------------------------------
-// First `op_kind = .attention` route brought under the compiler: the scalar
-// decode-1x paged-attention hot path (`antfly_paged_attention_kv_1x`). Uses the
-// descriptor renderer's self-contained attention path (its own params struct +
-// paging helper) so the standalone `.metal` compiles alone AND the runtime
-// region embeds byte-identical bytes. Dev-only candidate (opt-in kill switch
-// ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED) — the hand-written
-// `antfly_paged_attention_kv_1x` stays the production baseline until the
-// generated route clears its model-token acceptance gate.
-pub const first_decode_attention_1x_metal_kernel_id = "antfly_paged_attention_1x_generated_msl_v1";
-pub const first_decode_attention_1x_metal_source_path = "src/ops/metal/generated/attention_decode_1x.metal";
-pub const first_decode_attention_1x_metal_air_path = "/tmp/antfly_paged_attention_1x_generated_msl_v1.air";
-pub const first_decode_attention_1x_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/attention_decode_1x.metal -o /tmp/antfly_paged_attention_1x_generated_msl_v1.air";
-/// Launch schedule for the decode-1x paged-attention kernel: one threadgroup per
-/// (query, head), NT threads split into NT/32 simdgroups. NT is pinned to 256 to
-/// match the hand-written dispatch (threadgroup memory + grid), so the generated
-/// route is byte-for-byte the hand-written one; the flash-prefill slice is where
-/// NT/NSG become a `--sweep` knob.
-pub const first_decode_attention_1x_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-
 // CUDA split-KV decode candidates. Each generated source is one atomic artifact
 // containing a serial short-context kernel, a KV-head-centric partial kernel,
 // and a stable merge kernel. All three launches use the same device-scalar KV
@@ -3475,17 +3440,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .cuda_kernel = .q4_0_q8_1_argmax_e2b_tile8,
     },
     .{
-        .backend = .metal,
-        .op = .{ .microkernel = .{
-            .kind = .rms_norm,
-            .schedule = first_rms_norm_metal_schedule,
-        } },
-        .kernel_id = first_rms_norm_metal_kernel_id,
-        .source_path = first_rms_norm_metal_source_path,
-        .check_command = first_rms_norm_metal_check_command,
-        .production_enabled = false,
-    },
-    .{
         .backend = .cuda,
         .op = .{ .attention = .{
             .kind = .decode_1x,
@@ -3714,17 +3668,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = false,
         .runtime_default_enabled = false,
         .cuda_flash_prefill_kernel = .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
-    },
-    .{
-        .backend = .metal,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .schedule = first_decode_attention_1x_metal_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_metal_kernel_id,
-        .source_path = first_decode_attention_1x_metal_source_path,
-        .check_command = first_decode_attention_1x_metal_check_command,
-        .production_enabled = false,
     },
     .{
         .backend = .metal,
@@ -4690,21 +4633,6 @@ fn renderMetalMicrokernelSource(
     };
 }
 
-const first_rms_norm_metal_source = renderMetalMicrokernelSource(
-    .{
-        .source_kind = "Generated Metal microkernel artifact",
-        .plan_id = "metal/microkernel/rms_norm",
-        .kernel_id = first_rms_norm_metal_kernel_id,
-        .production_baseline = "antfly_apply_rms_norm_rows",
-        .production_enabled = false,
-        .promotion_comment = "// Descriptor-driven RMSNorm microkernel (first non-matmul route)." ++ "\n" ++
-            "// Production RMSNorm stays on the hand-written antfly_apply_rms_norm_rows" ++ "\n" ++
-            "// until this candidate clears its on-device conformance gate.",
-    },
-    .rms_norm,
-    first_rms_norm_metal_schedule,
-);
-
 const MetalAttentionHeader = struct {
     source_kind: []const u8,
     plan_id: []const u8,
@@ -4748,21 +4676,6 @@ fn renderMetalAttentionSource(
             kernel;
     };
 }
-
-const first_decode_attention_1x_metal_source = renderMetalAttentionSource(
-    .{
-        .source_kind = "Generated Metal attention artifact",
-        .plan_id = "metal/attention/decode_1x",
-        .kernel_id = first_decode_attention_1x_metal_kernel_id,
-        .production_baseline = "antfly_paged_attention_kv_1x",
-        .production_enabled = false,
-        .promotion_comment = "// Descriptor-driven paged decode attention (first op_kind=.attention route)." ++ "\n" ++
-            "// Production decode attention stays on the hand-written antfly_paged_attention_kv_1x" ++ "\n" ++
-            "// until this candidate clears its bit-identical model-token acceptance gate.",
-    },
-    .decode_1x,
-    first_decode_attention_1x_metal_schedule,
-);
 
 const first_prefill_flash_metal_source = renderMetalAttentionSource(
     .{
@@ -7293,7 +7206,6 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
         }
     }
     try std.testing.expectEqual(@as(usize, 16), runtime_wired_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, first_decode_attention_1x_metal_kernel_id));
     for (cuda_renderer.attention_runtime_external_helpers) |helper| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, helper.source));
     }
@@ -8005,12 +7917,6 @@ pub fn generatedSourceForArtifact(artifact: anytype) ?[]const u8 {
         }
         const plan = cudaRenderPlanForArtifact(artifact) orelse return null;
         return cudaSourceForKind(plan.kind);
-    }
-    if (artifact.backend == .metal and artifact.opKind() == .microkernel and std.mem.eql(u8, artifact.kernel_id, first_rms_norm_metal_kernel_id)) {
-        return first_rms_norm_metal_source;
-    }
-    if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_decode_attention_1x_metal_kernel_id)) {
-        return first_decode_attention_1x_metal_source;
     }
     if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_prefill_flash_metal_kernel_id)) {
         return first_prefill_flash_metal_source;
@@ -10980,24 +10886,6 @@ test "quant kernel compiler Metal runtime renderer covers the unified registry" 
     }
 }
 
-test "quant kernel compiler microkernel artifacts carry typed render plans" {
-    try std.testing.expect(first_generated_microkernel_artifacts.len > 0);
-    for (first_generated_microkernel_artifacts) |artifact| {
-        try std.testing.expectEqual(OpKind.microkernel, artifact.opKind());
-        const op = artifact.microkernelOp() orelse return error.MissingMicrokernelArtifactOp;
-        try std.testing.expectEqual(MicrokernelKind.rms_norm, op.kind);
-        try std.testing.expect(op.schedule.threads_per_threadgroup > 0);
-        try std.testing.expectEqual(Backend.metal, artifact.backend);
-        try std.testing.expect(!artifact.production_enabled);
-        const source = generatedSourceForArtifact(artifact) orelse return error.MissingGeneratedSource;
-        // Header carries the artifact identity; body is the rendered kernel.
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, artifact.kernel_id));
-        const kernel_decl = try std.fmt.allocPrint(std.testing.allocator, "kernel void {s}(", .{artifact.kernel_id});
-        defer std.testing.allocator.free(kernel_decl);
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, kernel_decl));
-    }
-}
-
 test "quant kernel compiler resolves the default CUDA Q4_0 FFN down candidate" {
     const default_down = compileQuantKernelSource(.{
         .backend = .cuda,
@@ -11032,14 +10920,6 @@ test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
     try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, route.fallback_reason);
     try std.testing.expectEqual(IROp.write_argmax_pair, compiled.ir.ops[compiled.ir.ops.len - 1]);
     try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "value == best_value && col < best_index"));
-}
-
-test "quant kernel compiler runtime region embeds the RMSNorm microkernel body" {
-    const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
-    defer std.testing.allocator.free(region);
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_rms_norm_generated_msl_v1("));
-    // Single-sourced from the same renderer as the matmul routes.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_q4_k_small_batch"));
 }
 
 test "quant kernel compiler attention artifacts carry typed render plans" {
@@ -11356,17 +11236,6 @@ test "quant kernel compiler manifests split-KV schedule/source identities" {
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "antfly_gqa_attention_decode_split8_kv_hd256_f32_v1"));
 }
 
-test "quant kernel compiler runtime region embeds the decode-1x attention body" {
-    const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
-    defer std.testing.allocator.free(region);
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_paged_attention_1x_generated_msl_v1("));
-    // The self-contained helpers ride into the region too.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "struct antfly_paged_attention_1x_params {"));
-    // Coexists with the matmul + microkernel routes in one region.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_q4_k_small_batch"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_rms_norm_generated_msl_v1"));
-}
-
 test "quant kernel compiler runtime region embeds the flash prefill attention body" {
     const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
     defer std.testing.allocator.free(region);
@@ -11411,18 +11280,15 @@ test "quant kernel compiler pins the paged-attention params layout drift guard" 
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "device const uint *key_positions [[buffer(7)]]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 2, "p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki"));
 
-    const decode_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_DECODE_THREADS {d}u", .{first_decode_attention_1x_metal_schedule.threads_per_threadgroup});
+    const decode_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_DECODE_THREADS {d}u", .{256});
     defer std.testing.allocator.free(decode_threads);
     const flash_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_FLASH_THREADS {d}u", .{first_prefill_flash_metal_schedule.threads_per_threadgroup});
     defer std.testing.allocator.free(flash_threads);
     const flash_key_chunk = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_FLASH_KEY_CHUNK {d}u", .{first_prefill_flash_metal_schedule.key_chunk});
     defer std.testing.allocator.free(flash_key_chunk);
-    const rms_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_RMS_THREADS {d}u", .{first_rms_norm_metal_schedule.threads_per_threadgroup});
-    defer std.testing.allocator.free(rms_threads);
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, decode_threads));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, flash_threads));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, flash_key_chunk));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, rms_threads));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "antfly_metal_threadgroup_memory_16(prefill_sg_memory_bytes)"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "ANTFLY_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "? selected_flash_memory"));
@@ -11431,8 +11297,6 @@ test "quant kernel compiler pins the paged-attention params layout drift guard" 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES 13888u"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->generated_rms_norm_calls += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
 
 test "metal runtime source narrowly gates the small-row split GQA route" {

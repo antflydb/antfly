@@ -322,8 +322,7 @@ print(
     f"decode_gqa_split={split_attention} "
     f"generated_decode_1x=0 generated_flash_prefill={generated_flash_prefill} "
     f"generated_flash_prefill_hd512={generated_flash_prefill_hd512} "
-    f"prefill_direct_kv=0 prefill_paged_kv={prefill_paged_kv} "
-    "generated_rms_norm=0"
+    f"prefill_direct_kv=0 prefill_paged_kv={prefill_paged_kv}"
 )
 print(
     "metal_decode_gqa_split_policy: "

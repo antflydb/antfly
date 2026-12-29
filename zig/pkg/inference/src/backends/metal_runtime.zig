@@ -14253,7 +14253,6 @@ pub const RawRuntimeMemoryStats = extern struct {
     generated_attention_flash_prefill_hd512_calls: u64 = 0,
     attention_prefill_direct_kv_calls: u64 = 0,
     attention_prefill_paged_kv_calls: u64 = 0,
-    generated_rms_norm_calls: u64 = 0,
     prepared_frame_fast_path_calls: u64 = 0,
     prepared_frame_fallback_calls: u64 = 0,
     frame_begin_count: u64 = 0,
@@ -14427,8 +14426,6 @@ test "metal generated attention and RMS opt-ins are fail-closed and execution-co
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->generated_rms_norm_calls += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
 
 test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and counted" {
