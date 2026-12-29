@@ -9475,6 +9475,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db replay skips a missing dense artifact after its source document was deleted",
             "db dense checksum failure on reopen preserves primary reads and journal debt",
             "db replay blocks and preserves corrupt dense embedding artifacts",
+            "db dense shadow activation",
+            "db catch-up defers artifact dense target advance without durable counter",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
