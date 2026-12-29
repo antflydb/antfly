@@ -1,0 +1,390 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate a slow filtered-search control before timing any treatment."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PHASES = ("indexed", "settled", "reopened", "repeat")
+# Lower envelope of six slow 408-query, 6000-IOPS first dense passes.
+MIN_CAP_MS = 1000 * 839041 / (6000 * 408)
+MIN_MEDIAN_RATIO = 0.22746964820953283
+TABLES = (
+    "LSM_MERGE_READS",
+    "COMPACT_METADATA_READS",
+    "RETAIN_POSTING_PAGES",
+    "RETAIN_VECTOR_DIRECTORY",
+    "DEFER_SERVING_REWRITE",
+    "ORDINAL_COMPACTION",
+    "COVERAGE_BATCH_READS",
+    "RESERVE_VECTOR_DIRECTORY",
+    "RETAIN_LEVELED_PAGES",
+    "RETAIN_TABLE_PAGES",
+)
+
+# Resolve the direct volume's actual block device. Filesystems on a
+# partition report the partition ID, while io.max charges its parent.
+BOOT = r"""
+import hashlib, json, os, pathlib, shutil, sys
+Path = pathlib.Path
+c = Path('/sys/fs/cgroup')
+target = os.environ['ANTFLY_BENCH_DENSE_IO_DEVICE']
+dev = os.stat('.').st_dev
+actual = f'{os.major(dev)}:{os.minor(dev)}'
+p = Path('/sys/dev/block',actual).resolve(strict=True)
+if actual != target and (not (p/'partition').is_file() or (p.parent/'dev').read_text().strip() != target):
+    sys.exit('fixture is not on the throttled drive')
+if not any(line.split()[0] == target and 'riops='+os.environ['RATE'] in line.split()
+           for line in (c/'io.max').read_text().splitlines()):
+    sys.exit('incorrect IOPS cap')
+if int((c/'memory.max').read_text()) != int(os.environ['LIMIT_MIB'])*1024**2 or int((c/'memory.swap.max').read_text()) != 0:
+    sys.exit('incorrect memory or swap limit')
+quota, period = map(int,(c/'cpu.max').read_text().split())
+if quota != 4 * period:
+    sys.exit('incorrect CPU quota')
+if shutil.disk_usage('.').free < 8*1024**3 + 32768*int(os.environ['ANTFLY_BENCH_MEMORY_ROWS']):
+    sys.exit('insufficient free space for synthetic load')
+if sorted(k for k in os.environ if k.startswith('ANTFLY_EXPERIMENT_')) != json.loads(os.environ['FLAGS']):
+    sys.exit('unexpected experiment overrides')
+with open('bench','xb') as out:
+    shutil.copyfileobj(sys.stdin.buffer, out)
+with open('bench','rb') as exe:
+    if hashlib.file_digest(exe,'sha256').hexdigest() != os.environ['EXPECTED']:
+        sys.exit('binary mismatch')
+os.chmod('bench',0o700)
+os.execv('./bench',['./bench','--require-no-skips'])
+"""
+
+
+def integer(n, minimum=0):
+    if type(n) is not int or n < minimum:
+        raise ValueError("invalid or missing counter")
+    return n
+
+
+def summary(lines, setup):
+    events = {}
+    for line in lines:
+        match = re.search(r"passage_([a-z]+) (\{.*\})$", line)
+        if match:
+            events.setdefault(match[1], []).append(json.loads(match[2]))
+
+    def one(key):
+        (item,) = events.get(key, [])
+        return item
+
+    config = {
+        "schedule": setup["schedule"],
+        "route": setup["route"],
+        "rows": setup["rows"],
+        "queries": setup["queries"],
+        "active_rows": 5120,
+        "dims": 768,
+        "k": 100,
+    }
+    if one("config") != config:
+        raise ValueError("unexpected fixture")
+    load = one("load")
+    integer(load["completed"], 1)
+    integer(load["skipped"])
+    if integer(load["ack_us"], 1) > integer(load["searchable_us"], 1):
+        raise ValueError("impossible convergence time")
+    slots = load["completed"] + load["skipped"]
+    if not (slots - 1) * 500_000 <= load["searchable_us"] <= slots * 500_000:
+        raise ValueError("unaccounted serving arrivals")
+    phases = events.get("pass", [])
+    if tuple(p["phase"] for p in phases) != PHASES:
+        raise ValueError("missing or out-of-order search phase")
+    for p in phases:
+        integer(p["work"]["hbc_leaves_explored"], 1)
+        integer(p["work"]["hbc_approx_vectors_scored"], 1)
+    ordered = phases[0]["ordered"]
+    if not re.fullmatch("[0-9a-f]{64}", ordered) or any(
+        p["ordered"] != ordered for p in phases
+    ):
+        raise ValueError("ordered results changed on the same tree")
+    for stage in [load, *phases]:
+        lat = stage["latency"]
+        quantiles = [integer(lat[k + "_us"], 1) for k in ("p50", "p95", "p99", "max")]
+        if (
+            sorted(quantiles) != quantiles
+            or integer(lat["first_us"], 1) > quantiles[-1]
+        ):
+            raise ValueError("invalid latency distribution")
+    io = events.get("io", [])
+    keys = [
+        (phase, q)
+        for phase in ("load", "indexed", "maintenance", *PHASES[1:])
+        for q in (range(1, 5) if phase in PHASES else [0])
+    ]
+    if [(p["phase"], p["quarter"]) for p in io] != keys:
+        raise ValueError("incomplete device and memory intervals")
+    for part in io:
+        for field in ("reads", "bytes", "writes", "written"):
+            integer(part["device"][field])
+        for field in ("refaults", "major_faults", "anon", "file"):
+            integer(part[field])
+    truth = events.get("truth", [])
+    if [x["cutoff"] for x in truth] != [20, 100]:
+        raise ValueError("missing exhaustive reference")
+    for x in truth:
+        if (
+            x["total"] != config["queries"] * x["cutoff"]
+            or integer(x["matches"]) > x["total"]
+        ):
+            raise ValueError("invalid recall counts")
+    return {
+        "config": config,
+        "load": load,
+        "phases": {p["phase"]: p["latency"] for p in phases},
+        "work": {p["phase"]: p["work"] for p in phases},
+        "ordered": ordered,
+        "io": io,
+        "truth": truth,
+        "maintenance_us": integer(one("maintenance")["elapsed_us"]),
+        "reopen_us": integer(one("reopen")["elapsed_us"]),
+    }
+
+
+def pressure(data):
+    """Score only the control. A fix should be allowed to remove pressure."""
+    q = integer(data["config"]["queries"], 20)
+    rate = integer(data["setup"]["rate"], 1)
+    first = data["phases"]["indexed"]
+    quarters = [p for p in data["io"] if p["phase"] == "indexed"]
+    if [p["quarter"] for p in quarters] != [1, 2, 3, 4]:
+        raise ValueError("missing refault intervals")
+    reads = [integer(p["device"]["reads"]) for p in quarters]
+    cap_ms = 1000 * sum(reads) / (rate * q)
+    ratio = integer(first["p50_us"], 1) / integer(first["p95_us"], 1)
+    reasons = []
+    if cap_ms < MIN_CAP_MS:
+        reasons.append("insufficient_device_reads")
+    if ratio < MIN_MEDIAN_RATIO:
+        reasons.append("first_query_outliers")
+    # File refaults distinguish repeatedly displaced data from a cold start.
+    # Check disk work as well, so a handful of refaults cannot pass alone.
+    for part, count in zip(quarters[2:], reads[2:]):
+        if not integer(part["refaults"]) or 4000 * count / (rate * q) < MIN_CAP_MS / 2:
+            reasons.append(f"no_sustained_pressure_q{part['quarter']}")
+    return {
+        "reads_per_query": sum(reads) / q,
+        "cap_ms_per_query": cap_ms,
+        "median_to_tail": ratio,
+        "rejected_by": reasons,
+    }
+
+
+def validate_control(control, setup):
+    if control["setup"] != setup or control["flags"]:
+        raise ValueError("a matched, unmodified control is required")
+    if (
+        not control["work"]["indexed"]["hbc_leaves_explored"]
+        or not control["work"]["indexed"]["hbc_approx_vectors_scored"]
+        or control["config"]
+        != {
+            "schedule": setup["schedule"],
+            "route": setup["route"],
+            "rows": setup["rows"],
+            "queries": setup["queries"],
+            "active_rows": 5120,
+            "dims": 768,
+            "k": 100,
+        }
+        or pressure(control)["rejected_by"]
+    ):
+        raise ValueError("control does not reproduce sustained pressure")
+
+
+def phase_totals(data, phase):
+    periods = [part for part in data["io"] if part["phase"] == phase]
+    return {
+        "reads": sum(part["device"]["reads"] for part in periods),
+        "read_bytes": sum(part["device"]["bytes"] for part in periods),
+        "written_bytes": sum(part["device"]["written"] for part in periods),
+        "refaults": sum(part["refaults"] for part in periods),
+        "major_faults": sum(part["major_faults"] for part in periods),
+        "last_anon": periods[-1]["anon"],
+        "last_file": periods[-1]["file"],
+    }
+
+
+def compare(control, data):
+    validate_control(control, data["setup"])
+    same = control["ordered"] == data["ordered"]
+    return {
+        "ordered_equal": same,
+        "truth_equal": control["truth"] == data["truth"],
+        "indexed_reads_ratio": (
+            phase_totals(data, "indexed")["reads"]
+            / phase_totals(control, "indexed")["reads"]
+        ),
+        "indexed_p95_ratio": (
+            data["phases"]["indexed"]["p95_us"] / control["phases"]["indexed"]["p95_us"]
+        ),
+        "convergence_ratio": data["load"]["searchable_us"]
+        / control["load"]["searchable_us"],
+    }
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+def run(args):
+    if not (
+        5120 <= args.rows <= 1_000_000
+        and 20 <= args.queries <= 512
+        and args.queries % 4 == 0
+    ):
+        raise ValueError("invalid row or query count")
+    if args.rate <= 0 or args.limit_mib <= 0:
+        raise ValueError("invalid resource cap")
+    if args.guard_exact and args.route == "hbc":
+        raise ValueError("exact-scan guard requires automatic routing")
+    if args.output.exists() or args.output.suffix != ".json":
+        raise ValueError("provide a fresh .json receipt path")
+    if docker("ps", "-q"):
+        raise RuntimeError("benchmark requires an idle VM")
+    image = docker("image", "inspect", "-f", "{{.Id}}", args.image)
+    setup = {
+        "sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+        "image": image,
+        "schedule": args.schedule,
+        "route": args.route,
+        "rows": args.rows,
+        "queries": args.queries,
+        "rate": args.rate,
+        "device": args.device_id,
+        "limit_mib": args.limit_mib,
+        "guard_exact": args.guard_exact,
+    }
+    flags = sorted({"ANTFLY_EXPERIMENT_" + name for name in args.enable})
+    control = None
+    if bool(flags) != bool(args.control):
+        raise ValueError("treatment flags and a verified control are required together")
+    if args.control:
+        control = json.loads(args.control.read_text())
+        validate_control(control, setup)
+    # Keep the route experiment separate from storage treatments. It can
+    # alter recall and must match between both sides of a comparison.
+    overrides = flags.copy()
+    if args.guard_exact:
+        overrides.append("ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT")
+    limit = f"{args.limit_mib}m"
+    cmd = [
+        "docker",
+        "run",
+        "-i",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--volume",
+        "/fixture",
+        "--workdir",
+        "/fixture",
+        "--cpus",
+        "4",
+        "--memory",
+        limit,
+        "--memory-swap",
+        limit,
+        "--device-read-iops",
+        f"{args.device}:{args.rate}",
+    ]
+    settings = {
+        "ANTFLY_BENCH_PASSAGE_SCHEDULE": args.schedule,
+        "ANTFLY_BENCH_PASSAGE_ROUTE": args.route,
+        "ANTFLY_BENCH_MEMORY_ROWS": args.rows,
+        "ANTFLY_BENCH_PASSAGE_QUERIES": args.queries,
+        "ANTFLY_BENCH_DENSE_IO_DEVICE": args.device_id,
+        "LIMIT_MIB": args.limit_mib,
+        "RATE": args.rate,
+        "EXPECTED": setup["sha256"],
+        "FLAGS": json.dumps(sorted(overrides)),
+        **dict.fromkeys(overrides, 1),
+    }
+    for key, value in settings.items():
+        cmd.extend(["--env", f"{key}={value}"])
+    cmd.extend([image, "python3", "-c", BOOT])
+    log = args.output.with_suffix(".log")
+    with log.open("xb") as output, args.binary.open("rb") as binary:
+        status = subprocess.run(
+            cmd, check=False, stdin=binary, stdout=output, stderr=subprocess.STDOUT
+        )
+    if status.returncode:
+        raise RuntimeError(f"fixture exited {status.returncode}, inspect {log.name}")
+    data = summary(log.read_text().splitlines(), setup)
+    data.update(setup=setup, flags=flags)
+    data["totals"] = {
+        phase: phase_totals(data, phase) for phase in ("load", "maintenance", *PHASES)
+    }
+    if control:
+        data["comparison"] = compare(control, data)
+    else:
+        data["pressure"] = pressure(data)
+    with args.output.open("x") as receipt:
+        json.dump(data, receipt, allow_nan=False, indent=2)
+    if not control and data["pressure"]["rejected_by"]:
+        return "insufficient pressure"
+    if (
+        control
+        and args.schedule == "controlled"
+        and not (
+            data["comparison"]["ordered_equal"] and data["comparison"]["truth_equal"]
+        )
+    ):
+        return "controlled replay mismatch"
+    if data["load"]["skipped"]:
+        return "skipped serving arrivals"
+    return None
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--schedule", choices=["live", "controlled"], required=True)
+    parser.add_argument(
+        "--route",
+        choices=["auto", "hbc"],
+        default="auto",
+        help="Observe normal scoring or pin HBC for small-population storage controls",
+    )
+    # Ten groups of 22,528 exceed the 16 Mi-component exact scan limit
+    # at 768 dimensions. Tiny groups can silently exercise another scorer.
+    parser.add_argument("--rows", type=int, default=225280)
+    parser.add_argument("--queries", type=int, default=40)
+    parser.add_argument("--limit-mib", type=int, required=True)
+    parser.add_argument("--rate", type=int, default=300)
+    parser.add_argument("--device", default="/dev/vdb")
+    parser.add_argument("--device-id", default="253:16")
+    parser.add_argument("--image", default="python:3.12-alpine")
+    parser.add_argument("--control", type=Path)
+    parser.add_argument(
+        "--guard-exact",
+        action="store_true",
+        help="Use the experimental speculative exact-scan guard in both arms",
+    )
+    parser.add_argument("--enable", action="append", choices=TABLES, default=[])
+    reason = run(parser.parse_args())
+    if reason:
+        sys.exit(reason)

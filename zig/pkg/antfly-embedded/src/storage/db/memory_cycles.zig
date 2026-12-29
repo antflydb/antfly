@@ -388,8 +388,12 @@ const Counter = struct {
 
 const dims = 128;
 fn vector(id: usize, cycle: usize) [dims]f32 {
+    return normalizedVector(dims, id, cycle);
+}
+
+pub fn normalizedVector(comptime width: usize, id: usize, cycle: usize) [width]f32 {
     var prng = std.Random.DefaultPrng.init((@as(u64, cycle) << 32) | id);
-    var values: [dims]f32 = undefined;
+    var values: [width]f32 = undefined;
     var norm: f64 = 0;
     for (&values) |*v| {
         v.* = 2 * prng.random().float(f32) - 1;
@@ -1326,6 +1330,8 @@ fn configureFixtureAllocator() !void {
 
 pub fn run(comptime DB: type, temporary_path: []const u8) !void {
     try configureFixtureAllocator();
+    if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_SCHEDULE")) |schedule|
+        return @import("passage_pressure.zig").run(DB, temporary_path, schedule);
     const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CACHE_MIB") orelse 16;
     if (cache_mib == 0 or cache_mib > 2048) return error.InvalidFixture;
     const release = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RELEASE_BLOCKS");

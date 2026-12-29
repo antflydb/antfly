@@ -688,6 +688,101 @@ that boundary, major and minor faults, process read bytes, first latency,
 and p50/p95/p99. These process counters include background work. Measure
 physical read operations separately on the benchmark device.
 
+### Reproduce sustained dense search pressure
+
+Use this check before interpreting a change in post-ingestion latency.
+The smaller memory cycle benchmark below remains useful for tracing
+allocations and isolating storage effects. A few expensive probes can give
+it a high p95 even when most of the search pass fits in cache.
+
+Build `install-memory-cycle-bench` for the architecture of an idle Linux
+Docker VM with cgroup v2, four vCPUs and the Python 3.12 Alpine image already
+installed. Choose the device backing Docker volumes and its major and minor
+numbers. Each run checks the device, disables swap for that container,
+uses a fresh direct volume and removes the disposable container and volume
+on exit. Save the log and JSON receipt together.
+
+```sh
+cd zig
+zig build install-memory-cycle-bench -Dtarget=aarch64-linux-musl -Doptimize=fast -Dstrip=true
+binary=zig-out/bin/memory-cycle-bench
+probe=../scripts/bench/passage_pressure.py
+python3 "$probe" "$binary" zig-out/live.json \
+  --schedule live --limit-mib 2048 --device /dev/vdb --device-id 253:16
+python3 "$probe" "$binary" zig-out/controlled.json \
+  --schedule controlled --rows 65536 --route hbc --limit-mib 896
+```
+
+Both modes search a 5,120-row serving DB every 500 ms from the start of
+the second load through full indexing. Missed arrivals count even if a
+long search spans the end of indexing. Both DBs share the resource manager
+and a 64 MiB LSM cache. The second database accepts batches of 128 writes
+with `sync_level=write`. Live replay runs throughout ingestion. Controlled
+replay drains the first batch and holds the dense worker until all other
+writes are acknowledged. Its convergence time includes the hold.
+
+The driver requests 225,280 normalized 768-dimensional vectors by default.
+It runs 40 held-out queries over ten interleaved text filters, checking all
+100 projected pages per query for correct membership, identity and uniqueness.
+Each measured query must use HBC with four-bit cosine indexing and effort
+0.50. It repeats the same probes after explicit maintenance, after an
+embedded reopen and immediately again. Reopening leaves the operating
+system cache and process allocator intact. Synthetic exact cosine recall
+at 20 and 100 is computed last, separately from latency. OfficeQA relevance
+judgments and API-level authorization are separate qualification checks.
+
+#### When a control is informative
+
+The first pass must reach both lower bounds observed in six historical
+408-query OfficeQA runs at 6,000 read IOPS.
+
+* Device reads divided by the configured cap and query count must reach
+  approximately 343 ms per query (839,041 reads in the reference pass).
+  At 300 IOPS this requires about 103 reads per query. This measures demand
+  on the whole cgroup, including maintenance.
+* Median latency must reach 22.75% of p95. This rejects a short cold burst
+  followed by cache hits.
+
+Additionally, each of the final two quarters must show file refaults and
+at least half the device demand per query above. This last guard is a
+synthetic screening rule. A passing control establishes persistent pressure
+only. It cannot predict full-corpus latencies or the effect of a treatment.
+
+If pressure is insufficient, reduce `--limit-mib` or increase `--rows`
+with a new receipt name. An out-of-memory exit or incomplete run supplies
+no baseline. Inspect the receipt on a nonzero exit. A control with skipped
+arrivals can demonstrate the problem but fails the serving target.
+
+If the test exits with `ExpectedHbcTraversal`, adaptive routing chose
+another scorer. Small filters can be eligible for exhaustive scoring
+after a slow HBC observation. Investigate that run separately. To isolate
+storage effects, rerun the control and treatment with `--guard-exact`.
+This enables `ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT` on both sides.
+The guard can change recall. These runs describe the guarded configuration
+only. They still fail on any measured query that bypasses HBC. For a
+strict storage comparison use `--route hbc` on both sides. That test-only
+setting pins the scorer on the measured database while leaving the serving
+reader and replay schedule unchanged. The default size gives 22,528
+eligible rows per filter, exceeding the exact scan component budget for
+768 dimensions. The smaller controlled example isolates storage effects.
+Use equal sizes and memory limits to compare schedules directly.
+
+```sh
+python3 "$probe" "$binary" zig-out/controlled-metadata.json \
+  --schedule controlled --rows 65536 --route hbc --limit-mib 896 \
+  --control zig-out/controlled.json \
+  --enable COMPACT_METADATA_READS
+```
+
+Repeat `--enable` to combine treatments. The driver checks the control
+before starting a treatment and requires the same executable, image,
+device, schedule, load size, query count, memory and IOPS limits. Pressure
+may fall in a treatment. Every within-tree comparison checks identical
+ordered IDs and scores. Controlled treatments must also match the control
+digest and recall. Review order and recall separately across fresh live
+builds, since replay timing can change geometry. Require zero missed
+arrivals and repeat the comparison in both orders before promotion.
+
 ### Memory pressure through ingestion and serving
 
 Run `passage_memory_crossover.py` on an idle Linux Docker VM with cgroup v2,

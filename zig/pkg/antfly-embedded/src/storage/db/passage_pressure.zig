@@ -1,0 +1,440 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Generated passage load in its own Linux cgroup. Keep the serving DB
+//! live while the second DB ingests, catches up, and receives its first
+//! queries. Only the replay control intentionally holds dense indexing.
+const std = @import("std");
+const platform = @import("antfly_platform");
+const types = @import("types.zig");
+const Device = @import("../benchmark_device_io.zig").Device;
+const Manager = @import("../resource_manager.zig").ResourceManager;
+const Cache = @import("../lsm_backend/mod.zig").Cache;
+const normalizedVector = @import("memory_cycles.zig").normalizedVector;
+const execution = @import("query/search_exec.zig");
+const now = platform.time.monotonicNs;
+const dims = 768;
+const k = 100;
+const active_rows = 5120;
+const groups = [_][]const u8{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet" };
+const interval = 500 * std.time.ns_per_ms;
+
+fn emit(comptime name: []const u8, value: anytype) void {
+    std.debug.print("passage_" ++ name ++ " {f}\n", .{std.json.fmt(value, .{})});
+}
+
+fn generated(id: usize) [dims]f32 {
+    return normalizedVector(dims, id, 0);
+}
+
+fn configure(db: anytype, a: std.mem.Allocator) !void {
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":768,"metric":"cosine","external":true,"quantization_bits":4}
+    });
+}
+
+fn ingest(db: anytype, rows: usize, controlled: bool) !u64 {
+    var pending: [128]types.BatchWrite = undefined;
+    var held = false;
+    defer if (held) db.abortDenseAutoBulkIngestSession();
+    var start: usize = 0;
+    while (start < rows) : (start += pending.len) {
+        if (controlled and start == pending.len) {
+            try db.waitForCurrentSyncLevel(.full_index);
+            try db.beginDenseAutoBulkIngestSession();
+            held = true;
+        }
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const batch = pending[0..@min(rows - start, pending.len)];
+        for (batch, start..) |*write, id| {
+            const key = try std.fmt.allocPrint(a, "row-{d}", .{id});
+            const body = try std.fmt.allocPrint(a, "synthetic passage {d} {s}", .{ id, groups[id % groups.len] });
+            const values = generated(id);
+            write.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, .{
+                .body = body,
+                .page = key,
+                ._embeddings = .{ .vec = &values },
+            }, .{}) };
+        }
+        try db.batch(.{ .writes = batch, .sync_level = .write });
+    }
+    const ack = now();
+    if (held) {
+        held = false;
+        try db.finishDenseAutoBulkIngestSessionWithOptions(.{ .compact = false });
+    }
+    try db.waitForCurrentSyncLevel(.full_index);
+    return ack;
+}
+
+const Result = struct {
+    ids: [k]u32,
+    scores: [k]f32,
+};
+
+// Time and count logical work separately from whole-cgroup device I/O.
+// An exact scan of a small filter cannot provide evidence about posting
+// I/O on the large HBC index. Check the actual thread-local route below.
+const Work = struct {
+    ordinal_lookups: u64 = 0,
+    ordinal_cache_hits: u64 = 0,
+    constraint_ns: u64 = 0,
+    hbc_search_ns: u64 = 0,
+    hbc_admission_wait_ns: u64 = 0,
+    hbc_leaves_explored: u64 = 0,
+    hbc_leaf_scan_bytes: u64 = 0,
+    hbc_leaf_score_ns: u64 = 0,
+    hbc_approx_vectors_scored: u64 = 0,
+    hbc_reranked_vectors: u64 = 0,
+    hbc_rerank_metadata_lookup_ns: u64 = 0,
+    hbc_rerank_artifact_read_ns: u64 = 0,
+    doc_key_resolve_ns: u64 = 0,
+    load_projected_document_ns: u64 = 0,
+};
+
+// Interleave the groups across the entire keyspace. Verify every returned
+// page against its own row and the filter, even on the serving DB.
+fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const query = generated(rows + q);
+    const filter = try std.json.Stringify.valueAlloc(a, .{ .match = .{ .field = "body", .text = groups[q % groups.len] } }, .{});
+    const req: types.SearchRequest = .{
+        .index_name = "vec",
+        .filter_query_json = filter,
+        .primary_text_index_name = "text",
+        .limit = k,
+        .dense = .{ .vector = &query, .k = k },
+        .search_effort = 0.50,
+        .fields = &.{"page"},
+        .include_all_fields = false,
+    };
+    var result = if (work) |total| blk: {
+        // A detached read labels the outer profile hbc_snapshot even
+        // when the planner chose exact scoring. Observe the choice at
+        // dispatch, preserving normal routing unless explicitly pinned.
+        const old_route = execution.passage_route;
+        const old_selected = execution.passage_selected;
+        defer execution.passage_route = old_route;
+        defer execution.passage_selected = old_selected;
+        execution.passage_route = platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE") orelse "auto";
+        execution.passage_selected = null;
+        var measured = try db.searchWithDenseProfile(a, req);
+        errdefer measured.result.deinit();
+        const profile = measured.dense_profile orelse return error.MissingDenseProfile;
+        const scorer = execution.passage_selected orelse return error.MissingRouteDecision;
+        if (!std.mem.eql(u8, scorer, "hbc") or profile.exact_candidate_count != 0 or profile.hbc_leaves_explored == 0) {
+            emit("route", .{
+                .scorer = scorer,
+                .reason = profile.route_reason,
+                .candidates = profile.native_filter_candidate_count,
+                .leaves = profile.hbc_leaves_explored,
+                .exact = profile.exact_candidate_count,
+                .request_ns = profile.db_request_ns,
+            });
+            return error.ExpectedHbcTraversal;
+        }
+        inline for (@typeInfo(Work).@"struct".field_names) |name|
+            @field(total, name) += @field(profile, name);
+        break :blk measured.result;
+    } else try db.search(a, req);
+    defer result.deinit();
+    if (result.hits.len != k) return error.IncompletePassageResults;
+    var answer: Result = undefined;
+    for (result.hits, 0..) |hit, rank| {
+        const projection = try std.json.parseFromSlice(struct { page: []const u8 }, a, hit.stored_data orelse return error.MissingPage, .{ .ignore_unknown_fields = true });
+        defer projection.deinit();
+        if (!std.mem.eql(u8, projection.value.page, hit.id) or !std.mem.startsWith(u8, hit.id, "row-")) return error.WrongPage;
+        const id = try std.fmt.parseInt(u32, hit.id[4..], 10);
+        if (id >= rows or id % groups.len != q % groups.len or std.mem.indexOfScalar(u32, answer.ids[0..rank], id) != null) return error.InvalidPassageHit;
+        answer.ids[rank] = id;
+        answer.scores[rank] = hit.score orelse return error.MissingVectorScore;
+    }
+    return answer;
+}
+
+fn distribution(samples: []u64) !struct { first_us: u64, p50_us: u64, p95_us: u64, p99_us: u64, max_us: u64 } {
+    if (samples.len == 0) return error.NoConcurrentProbes;
+    const first = samples[0];
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    return .{
+        .first_us = first,
+        .p50_us = samples[(samples.len - 1) / 2],
+        .p95_us = samples[(95 * samples.len - 1) / 100],
+        .p99_us = samples[(99 * samples.len - 1) / 100],
+        .max_us = samples[samples.len - 1],
+    };
+}
+
+fn Serving(comptime DB: type) type {
+    return struct {
+        db: *DB,
+        start: u64,
+        stop: std.atomic.Value(u64) = .init(0),
+        failure: ?anyerror = null,
+        times: [16384]u64 = undefined,
+        completed: usize = 0,
+        slots: usize = 0,
+        first_end: u64 = 0,
+
+        fn runReader(self: *@This()) void {
+            while (true) {
+                const due = self.start + self.slots * interval;
+                const t = now();
+                if (self.stop.load(.acquire) != 0) break;
+                if (due > t) {
+                    platform.time.sleepNs(@min(due - t, 5 * std.time.ns_per_ms));
+                    continue;
+                }
+                if (t >= due + interval) {
+                    self.slots += (t - due) / interval;
+                    continue;
+                }
+                if (self.completed == self.times.len) {
+                    self.failure = error.ServingSampleLimit;
+                    return;
+                }
+                _ = search(self.db, active_rows, self.slots % 40, null) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                const end = now();
+                if (self.completed == 0) self.first_end = end;
+                self.times[self.completed] = (end - t) / std.time.ns_per_us;
+                self.completed += 1;
+                self.slots += 1;
+            }
+        }
+    };
+}
+
+const Snapshot = struct {
+    io: Device,
+    anon: u64,
+    file: u64,
+    workingset_refault_file: u64,
+    pgmajfault: u64,
+
+    fn sample() !Snapshot {
+        const file = try std.Io.Dir.cwd().openFile(std.testing.io, "/sys/fs/cgroup/memory.stat", .{});
+        defer file.close(std.testing.io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.readerStreaming(std.testing.io, &buffer);
+        const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
+        defer std.heap.page_allocator.free(raw);
+        var result: Snapshot = undefined;
+        result.io = try Device.sample() orelse return error.MissingBenchmarkDevice;
+        inline for (.{ "anon", "file", "workingset_refault_file", "pgmajfault" }) |key| {
+            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                var fields = std.mem.tokenizeScalar(u8, line, ' ');
+                if (!std.mem.eql(u8, fields.next() orelse continue, key)) continue;
+                @field(result, key) = try std.fmt.parseInt(u64, fields.next() orelse return error.InvalidMemoryStat, 10);
+                break;
+            } else return error.MissingMemoryStat;
+        }
+        return result;
+    }
+
+    fn report(self: Snapshot, before: Snapshot, phase: []const u8, quarter: usize) !void {
+        if (self.workingset_refault_file < before.workingset_refault_file or self.pgmajfault < before.pgmajfault) return error.MemoryCountersReset;
+        emit("io", .{
+            .phase = phase,
+            .quarter = quarter,
+            .device = try self.io.difference(before.io),
+            .refaults = self.workingset_refault_file - before.workingset_refault_file,
+            .major_faults = self.pgmajfault - before.pgmajfault,
+            .anon = self.anon,
+            .file = self.file,
+        });
+    }
+};
+
+fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool) !void {
+    const before = try Snapshot.sample();
+    var reader: Serving(DB) = .{ .db = active, .start = now() };
+    const thread = try std.Thread.spawn(.{}, Serving(DB).runReader, .{&reader});
+    var joined = false;
+    defer if (!joined) {
+        reader.stop.store(now(), .release);
+        thread.join();
+    };
+    const ack = try ingest(db, rows, controlled);
+    const searchable = now();
+    reader.stop.store(searchable, .release);
+    thread.join();
+    joined = true;
+    if (reader.failure) |err| return err;
+    const scheduled = (searchable - reader.start + interval - 1) / interval;
+    if (reader.first_end >= ack or reader.completed > scheduled) return error.NoConcurrentIngestion;
+    try (try Snapshot.sample()).report(before, "load", 0);
+    emit("load", .{
+        .ack_us = (ack - reader.start) / std.time.ns_per_us,
+        .searchable_us = (searchable - reader.start) / std.time.ns_per_us,
+        .completed = reader.completed,
+        .skipped = scheduled - reader.completed,
+        .latency = try distribution(reader.times[0..reader.completed]),
+    });
+}
+
+fn pass(db: anytype, rows: usize, answers: []Result, comptime phase: []const u8) !void {
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var times: [512]u64 = undefined;
+    var work: Work = .{};
+    var before = try Snapshot.sample();
+    const stride = answers.len / 4;
+    for (answers, 0..) |*expected, q| {
+        const t = now();
+        const result = try search(db, rows, q, &work);
+        times[q] = (now() - t) / std.time.ns_per_us;
+        if (comptime std.mem.eql(u8, phase, "indexed")) {
+            expected.* = result;
+        } else {
+            if (!std.meta.eql(expected.ids, result.ids) or !std.meta.eql(expected.scores, result.scores))
+                return error.OrderedResultsChanged;
+        }
+        digest.update(std.mem.asBytes(&result.ids));
+        digest.update(std.mem.asBytes(&result.scores));
+        if ((q + 1) % stride == 0) {
+            const after = try Snapshot.sample();
+            try after.report(before, phase, (q + 1) / stride);
+            before = after;
+        }
+    }
+    const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
+    emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .work = work });
+}
+
+// Compute exact cosine recall only after every timed phase. Generate each
+// row once and compare only with held-out queries in its filter group.
+fn truth(rows: usize, answers: []const Result) !void {
+    const Probe = struct {
+        query: [dims]f32,
+        scores: [k]f64 = @splat(-std.math.inf(f64)),
+        ids: [k]u32 = @splat(0),
+    };
+    const probes = try std.heap.page_allocator.alloc(Probe, answers.len);
+    defer std.heap.page_allocator.free(probes);
+    for (probes, 0..) |*probe, q| probe.* = .{ .query = generated(rows + q) };
+    for (0..rows) |id| {
+        const row = generated(id);
+        var squared: f64 = 0;
+        for (row) |x| squared += @as(f64, x) * x;
+        var q = id % groups.len;
+        while (q < probes.len) : (q += groups.len) {
+            const probe = &probes[q];
+            var dot: f64 = 0;
+            for (row, probe.query) |x, y| dot += @as(f64, x) * y;
+            const score = dot / @sqrt(squared);
+            var pos: usize = k - 1;
+            if (score <= probe.scores[pos]) continue;
+            while (pos > 0 and score > probe.scores[pos - 1]) : (pos -= 1) {
+                probe.scores[pos] = probe.scores[pos - 1];
+                probe.ids[pos] = probe.ids[pos - 1];
+            }
+            probe.ids[pos] = @intCast(id);
+            probe.scores[pos] = score;
+        }
+    }
+    inline for (.{ 20, k }) |cutoff| {
+        var matches: usize = 0;
+        for (answers, probes) |*result, *probe| {
+            for (result.ids[0..cutoff]) |id| {
+                if (std.mem.indexOfScalar(u32, probe.ids[0..cutoff], id) != null) matches += 1;
+            }
+        }
+        emit("truth", .{ .cutoff = cutoff, .matches = matches, .total = cutoff * answers.len });
+    }
+}
+
+pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
+    const controlled = std.mem.eql(u8, schedule, "controlled");
+    if (!controlled and !std.mem.eql(u8, schedule, "live")) return error.InvalidSchedule;
+    const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 65536;
+    const queries = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_QUERIES") orelse 80;
+    if (rows < active_rows or rows > 1_000_000 or queries < 20 or queries > 512 or queries % 4 != 0) return error.InvalidFixture;
+    const route = platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE") orelse "auto";
+    if (!std.mem.eql(u8, route, "auto") and !std.mem.eql(u8, route, "hbc")) return error.InvalidRouteControl;
+    emit("config", .{ .rows = rows, .active_rows = active_rows, .schedule = schedule, .dims = dims, .k = k, .queries = queries, .route = route });
+    const answers = try std.heap.page_allocator.alloc(Result, queries);
+    defer std.heap.page_allocator.free(answers);
+    const a = platform.allocator.processAllocator(std.heap.page_allocator);
+    const active_path = try std.fmt.allocPrint(a, "{s}-active", .{path});
+    defer a.free(active_path);
+    {
+        var manager = Manager.init(.{});
+        defer manager.deinit(a);
+        var cache = Cache.init(a, 64 * 1024 * 1024);
+        cache.attachResourceManager(&manager);
+        defer cache.deinit();
+        const active = try DB.openOwned(a, active_path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer active.closeOwned();
+        try configure(active, a);
+        _ = try ingest(active, active_rows, true);
+        _ = try search(active, active_rows, 0, null);
+
+        const db = try DB.openOwned(a, path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer db.closeOwned();
+        try configure(db, a);
+        try load(DB, active, db, rows, controlled);
+        try pass(db, rows, answers, "indexed");
+        const before = try Snapshot.sample();
+        const t = now();
+        try db.forceCompactTextIndexes();
+        try db.runUntilIdle();
+        try db.sync(false);
+        emit("maintenance", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
+        try (try Snapshot.sample()).report(before, "maintenance", 0);
+        try pass(db, rows, answers, "settled");
+    }
+    {
+        var manager = Manager.init(.{});
+        defer manager.deinit(a);
+        var cache = Cache.init(a, 64 * 1024 * 1024);
+        cache.attachResourceManager(&manager);
+        defer cache.deinit();
+        const t = now();
+        const db = try DB.openOwned(a, path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer db.closeOwned();
+        try db.waitForCurrentSyncLevel(.full_index);
+        emit("reopen", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
+        try pass(db, rows, answers, "reopened");
+        try pass(db, rows, answers, "repeat");
+        try std.testing.expectEqual(rows, try db.primaryDocCount(a));
+    }
+    try truth(rows, answers);
+}
