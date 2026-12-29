@@ -7238,8 +7238,11 @@ pub const NativeGenerationPipeline = struct {
     fn plainKvStepWith(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
-        // takes those.
-        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead())) {
+        // takes those there. On CUDA a step relaunches one graph, and the next
+        // one is launched behind it rather than after its token is read.
+        if (greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
+            PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead() or self.plannedStepDeviceToken()))
+        {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
                 if (plain.recurrent) |*state| state.committed = ids.len;
                 return .{ .token = token };
