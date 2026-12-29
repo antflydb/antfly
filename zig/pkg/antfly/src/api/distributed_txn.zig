@@ -1272,7 +1272,7 @@ pub const ParticipantWorker = struct {
     }
 
     pub fn acknowledgeGroup(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeRequest) !void {
-        const acknowledge = self.vtable.acknowledge_group orelse return;
+        const acknowledge = self.vtable.acknowledge_group orelse return error.UnsupportedOperation;
         try acknowledge(self.ptr, alloc, group_id, table_name, req);
     }
     fn acknowledgeWindow(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest, committed: ?RequestContext) !void {
@@ -1286,19 +1286,9 @@ pub const ParticipantWorker = struct {
 
     pub fn acknowledgeManyGroup(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest) !void {
         if (req.participants.len == 0 or req.participants.len > 64) return error.InvalidTxnRequest;
-        if (self.vtable.acknowledge_many_group) |callback| {
-            const delivered = delivered: {
-                callback(self.ptr, alloc, group_id, table_name, req) catch |err| switch (err) {
-                    // Acknowledgements are idempotent. Mixed-version hosts retain
-                    // the original per-participant path; uncertain errors retain
-                    // recovery debt rather than asserting delivery.
-                    error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :delivered false,
-                    else => return err,
-                };
-                break :delivered true;
-            };
-            if (delivered) return;
-        }
+        // Select the local adapter before dispatch. A failed remote delivery
+        // always leaves recovery debt and never starts a second protocol.
+        if (self.vtable.acknowledge_many_group) |callback| return callback(self.ptr, alloc, group_id, table_name, req);
         for (req.participants) |participant| try self.acknowledgeGroup(alloc, group_id, table_name, .{ .admission_deadline_ns = req.admission_deadline_ns, .txn_id = req.txn_id, .participant = participant, .restore_staging_scope = req.restore_staging_scope, .restore_staging_plan_id = req.restore_staging_plan_id, .route_fence = req.route_fence, .external_decision_owner = req.external_decision_owner });
     }
 };
@@ -1312,16 +1302,13 @@ fn CommittedAcknowledgement(comptime Worker: type) type {
             const original: *const Worker = @ptrCast(@alignCast(ptr));
             var scoped = original.*;
             if (context.deadline_ns) |end| scoped.recovery_deadline_ns = @min(end, scoped.recovery_deadline_ns orelse end);
-            // Keep the recovery owner and the caller active through a bulk
-            // request and every permitted single-participant fallback.
+            // Delivery remains cancellable by both the recovery owner and the caller.
             const control = DecisionRecoveryCancellation{
                 .deadline_ns = scoped.recovery_deadline_ns,
                 .recovery = original.recovery_cancellation,
                 .parent = context.cancellation,
             };
             scoped.recovery_cancellation = control.token();
-            // Both the bulk operation and any definite legacy fallback use
-            // the same clock. Never mutate a shared recovery transport.
             try scoped.worker().acknowledgeManyGroup(alloc, group, table, req);
         }
     };
@@ -3777,30 +3764,13 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
                     defer if (record.identity.history_completion == null) a.free(id);
                     if (try releaseJournaledDagReceipts(a, dag_resolver, record, participant, owner, &.{id})) continue;
-                    const acknowledged = single: {
-                        const callback = worker.vtable.acknowledge_group orelse break :single false;
-                        callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
-                            .txn_id = record.identity.txn_id,
-                            .participant = id,
-                            .admission_deadline_ns = terminalDeadline(options),
-                            .route_fence = if (native) participant.route else null,
-                            .external_decision_owner = if (native) owner else null,
-                        }) catch |err| switch (err) {
-                            error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :single false,
-                            else => return err,
-                        };
-                        break :single true;
-                    };
-                    if (!acknowledged) {
-                        const callback = worker.vtable.acknowledge_many_group orelse return error.UnsupportedOperation;
-                        try callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
-                            .txn_id = record.identity.txn_id,
-                            .participants = &.{id},
-                            .admission_deadline_ns = terminalDeadline(options),
-                            .route_fence = if (native) participant.route else null,
-                            .external_decision_owner = if (native) owner else null,
-                        });
-                    }
+                    try worker.acknowledgeManyGroup(a, participant.route.route.group_id, participant.table_name, .{
+                        .txn_id = record.identity.txn_id,
+                        .participants = &.{id},
+                        .admission_deadline_ns = terminalDeadline(options),
+                        .route_fence = if (native) participant.route else null,
+                        .external_decision_owner = if (native) owner else null,
+                    });
                 }
                 if (record.participants.len != 0 and (record.nativeRetirementMask() | record.catalog_retired) & 1 == 0) {
                     const ids = try a.alloc([]const u8, record.participants.len);
@@ -3818,18 +3788,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     // Include the coordinator only after every primary ACK.
                     if (!try releaseJournaledDagReceipts(a, dag_resolver, record, coordinator, owner, ids)) {
                         const batch: TxnAcknowledgeManyRequest = .{ .admission_deadline_ns = terminalDeadline(options), .txn_id = record.identity.txn_id, .participants = ids, .route_fence = if (coordinator.route.route.execution == .native_local) coordinator.route else null, .external_decision_owner = if (coordinator.route.route.execution == .native_local) owner else null };
-                        const batched = batched: {
-                            const callback = worker.vtable.acknowledge_many_group orelse break :batched false;
-                            callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, batch) catch |err| switch (err) {
-                                error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :batched false,
-                                else => return err,
-                            };
-                            break :batched true;
-                        };
-                        if (!batched) {
-                            const callback = worker.vtable.acknowledge_group orelse return error.UnsupportedOperation;
-                            for (ids) |id| try callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, .{ .txn_id = record.identity.txn_id, .participant = id, .admission_deadline_ns = batch.admission_deadline_ns, .route_fence = batch.route_fence, .external_decision_owner = batch.external_decision_owner });
-                        }
+                        try worker.acknowledgeManyGroup(a, coordinator.route.route.group_id, coordinator.table_name, batch);
                     }
                 }
                 record = try authority.advance(authority.ptr, a, record, .handoff);
@@ -10340,8 +10299,8 @@ fn implementationTests() type {
             try std.testing.expect(slots[2].acknowledgement_err == null);
             try std.testing.expectEqual(@as(usize, 0), recorder.singles);
             recorder.failure = error.UnsupportedOperation;
-            try recorder.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", .{ .txn_id = txn, .participants = &.{ "one", "two" } });
-            try std.testing.expectEqual(@as(usize, 2), recorder.singles);
+            try std.testing.expectError(error.UnsupportedOperation, recorder.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", .{ .txn_id = txn, .participants = &.{ "one", "two" } }));
+            try std.testing.expectEqual(0, recorder.singles);
         }
         test "distributed txn prepare preserves exact content observations" {
             const alloc = std.testing.allocator;
@@ -10651,15 +10610,15 @@ fn consumerTests() type {
             try std.testing.expect(slots[2].acknowledgement_err == null);
             try std.testing.expectEqual(@as(usize, 0), recorder.singles);
             recorder.failure = error.UnsupportedOperation;
-            try recorder.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", .{ .txn_id = txn, .participants = &.{ "one", "two" } });
-            try std.testing.expectEqual(@as(usize, 2), recorder.singles);
+            try std.testing.expectError(error.UnsupportedOperation, recorder.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", .{ .txn_id = txn, .participants = &.{ "one", "two" } }));
+            try std.testing.expectEqual(0, recorder.singles);
             const batches = recorder.batches;
             recorder.failure = null;
             acknowledgeFollowerWindow(recorder.worker(), txn, &participants, &ids, &slots, 4, 5, true, .{ .deadline_ns = 0 });
             try std.testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), slots[4].acknowledgement_err);
             try std.testing.expect(slots[4].propagation_pending);
             try std.testing.expectEqual(batches, recorder.batches);
-            try std.testing.expectEqual(@as(usize, 2), recorder.singles);
+            try std.testing.expectEqual(0, recorder.singles);
         }
 
         test "hosted participant bulk acknowledgements carry cancellation into local submission" {
@@ -10694,7 +10653,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), receiver.submissions);
         }
 
-        test "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback" {
+        test "hosted participant bulk acknowledgements preserve delivery errors without renegotiation" {
             const FakeRouter = struct {
                 fn iface() table_router.HostedGroupRouter {
                     return .{
@@ -10755,13 +10714,9 @@ fn consumerTests() type {
                     const cancellation = req.cancellation orelse return error.MissingCancellation;
                     try std.testing.expect(!cancellation.isCancelled());
                     if (self.cancel_during_rpc) |signal| {
-                        // First let a definite route miss reach the single-ACK
-                        // fallback. Otherwise interrupt the original batch.
-                        if (!bulk or self.status == 200) {
-                            signal.store(true, .release);
-                            try std.testing.expect(cancellation.isCancelled());
-                            return error.Canceled;
-                        }
+                        signal.store(true, .release);
+                        try std.testing.expect(cancellation.isCancelled());
+                        return error.Canceled;
                     }
                     if (self.remaining_ms) |limit| {
                         const remaining = timeout;
@@ -10788,13 +10743,13 @@ fn consumerTests() type {
             };
             const req: TxnAcknowledgeManyRequest = .{ .admission_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .txn_id = @splat(1), .participants = &.{ "table2:00000004:docs:8", "table2:00000004:docs:9" } };
             {
-                var bounded: Executor = .{ .status = 404, .remaining_ms = 2000 };
+                var bounded: Executor = .{ .remaining_ms = 2000 };
                 var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, bounded.iface());
                 const original = platform_time.monotonicNs() +| 60 * std.time.ns_per_s;
                 hosted.recovery_deadline_ns = original;
                 try hosted.worker().acknowledgeWindow(std.testing.allocator, 7, "docs", req, .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s });
                 try std.testing.expectEqual(@as(usize, 1), bounded.many);
-                try std.testing.expectEqual(@as(usize, 2), bounded.singles);
+                try std.testing.expectEqual(0, bounded.singles);
                 try std.testing.expectEqual(original, hosted.recovery_deadline_ns.?);
                 hosted.recovery_deadline_ns = 0;
                 try std.testing.expectError(error.DeadlineExceeded, hosted.worker().acknowledgeWindow(std.testing.allocator, 7, "docs", req, .{ .deadline_ns = original }));
@@ -10804,18 +10759,22 @@ fn consumerTests() type {
                 var executor: Executor = .{ .status = status };
                 var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, executor.iface());
                 const result = hosted.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req);
-                if (status == 400) try std.testing.expectError(error.UnexpectedHttpStatus, result) else try result;
+                switch (status) {
+                    400 => try std.testing.expectError(error.UnexpectedHttpStatus, result),
+                    404, 405 => try std.testing.expectError(error.UnsupportedOperation, result),
+                    else => try result,
+                }
                 try std.testing.expectEqual(@as(usize, 1), executor.many);
-                try std.testing.expectEqual(@as(usize, if (status == 404 or status == 405) 2 else 0), executor.singles);
+                try std.testing.expectEqual(0, executor.singles);
             }
-            for ([_]u16{ 200, 404 }) |status| {
+            {
                 var stop = std.atomic.Value(bool).init(false);
-                var probe: Executor = .{ .status = status, .cancel_during_rpc = &stop };
+                var probe: Executor = .{ .cancel_during_rpc = &stop };
                 var owner = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, probe.iface());
                 owner.recovery_cancellation = .fromAtomic(&stop);
                 try std.testing.expectError(error.Canceled, owner.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req));
                 try std.testing.expect(stop.load(.acquire));
-                try std.testing.expectEqual(@as(usize, if (status == 404) 1 else 0), probe.many);
+                try std.testing.expectEqual(0, probe.many);
                 try std.testing.expectEqual(0, probe.singles);
             }
             for ([_]u16{ 404, 405, 409 }) |status| {

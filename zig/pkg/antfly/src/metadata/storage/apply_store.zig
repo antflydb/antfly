@@ -19344,6 +19344,53 @@ test "metadata raft apply store statement frontier refuses to enroll unmarked ta
     try checkStatementColdOpen(false);
 }
 
+test "metadata raft apply store statement frontier holds placement CAS from freeze to publication" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/placement", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    const group = group_ids.main_metadata_group_id;
+    try store.applyTransitionCommandRawTxn(&txn, group, .{ .upsert_node = .{ .node_id = 2, .role = "data" } });
+    _ = try store.writeStoreComponentsTxn(&txn, group, 3, .{ .node_id = 2, .store_id = 3, .reporter_incarnation = 4, .live = true, .role = "data" }, false, null, null);
+    var buf: [192]u8 = undefined;
+    const row = try encodeRangeRecord(a, .{ .table_id = 9, .group_id = 301, .start_key = "" });
+    defer a.free(row);
+    try txn.put(try rangeKeyForGroup(&buf, group, 301), row);
+    var owner = raft_reconciler.PlacementIntent{ .record = .{ .group_id = 301, .local_node_id = 2, .replica_id = 5, .metadata_version = 2 }, .store_id = 3, .peer_node_ids = &.{2}, .relocation_doc_count_watermark = 2 };
+    const stored = try encodePlacementIntent(a, owner);
+    defer a.free(stored);
+    try txn.put(try placementKeyForGroup(&buf, group, 301, 2), stored);
+    try store.writePlacementVersionFenceTxn(&txn, group, 301, 2, 2);
+    owner.relocation_doc_count_watermark = 4;
+    const update = TransitionCommand{ .upsert_replica_intent = .{ .expected_metadata_version = 2, .expected_version_fence = 2, .expected_target_drain_requested = false, .replacement = owner } };
+    // A stale proposal may arrive after either fence. Neither may disturb
+    // a sealed participant or an installed receiver awaiting its receipt.
+    inline for (.{ statementSplitFreezeKey, statementSplitDecisionKey }) |keyFor| {
+        const guard = try keyFor(&buf, group, 9);
+        try txn.put(guard, "reserved");
+        try store.applyTransitionCommandRawTxn(&txn, group, .{ .remove_store = .{ .store_id = 3 } });
+        const header = try store.loadStoreHeaderTxn(&txn, group, 3) orelse return error.MissingStore;
+        defer metadata_table_manager.freeStore(a, header);
+        try std.testing.expect(try store.storeRootUpdateAllowedTxn(&txn, group, header));
+        var moved = header;
+        moved.node_id += 1;
+        try std.testing.expect(!try store.storeRootUpdateAllowedTxn(&txn, group, moved));
+        try std.testing.expect(!try store.storeInSuccessorTxn(&txn, group, 4));
+        try store.applyTransitionCommandRawTxn(&txn, group, update);
+        try store.applyTransitionCommandRawTxn(&txn, group, .{ .remove_replica_intent = .{ .group_id = 301, .local_node_id = 2, .expected_metadata_version = 2 } });
+        try std.testing.expectEqual(2, try store.loadPlacementVersionFenceTxn(&txn, group, 301, 2));
+        try txn.delete(guard);
+    }
+    try store.applyTransitionCommandRawTxn(&txn, group, update);
+    try std.testing.expectEqual(3, try store.loadPlacementVersionFenceTxn(&txn, group, 301, 2));
+    try std.testing.expect(!try store.storeInSuccessorTxn(&txn, group, 3));
+}
+
 test "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" {
     try checkStatementColdOpen(true);
 }
@@ -19858,6 +19905,23 @@ fn checkStatementColdOpen(marked: bool) !void {
             const temp = scratch.allocator();
             const encoded_freeze = try mixed_decision.freezeRequest().encode(temp);
             const encoded_decision = try mixed_decision.encode(temp);
+            // The placement guard must cover a daughter before it has a
+            // public routing row, without blocking other new groups.
+            {
+                var private = try reopened.store.beginWriteTxn();
+                defer private.abort();
+                var dest_key: [192]u8 = undefined;
+                const daughter = split_mixed.destination.group;
+                try std.testing.expect(try ApplyStore.stagingGet(&private, try rangeKeyForGroup(&dest_key, group, daughter)) == null);
+                inline for (.{ statementSplitFreezeKey, statementSplitDecisionKey }, .{ encoded_freeze, encoded_decision }) |keyFor, proposal| {
+                    const guard = try keyFor(&dest_key, group, prior_mixed.table);
+                    try private.put(guard, proposal);
+                    try std.testing.expect(try ApplyStore.placementInSuccessorTxn(&private, group, daughter));
+                    try std.testing.expect(!try ApplyStore.placementInSuccessorTxn(&private, group, 999999));
+                    try private.delete(guard);
+                }
+                try std.testing.expect(!try ApplyStore.placementInSuccessorTxn(&private, group, daughter));
+            }
             try std.testing.expectEqualStrings("SSF2", encoded_freeze[0..4]);
             try std.testing.expectEqualStrings("SSD2", encoded_decision[0..4]);
             try std.testing.expectEqualDeep(mixed_decision.freezeRequest(), try migration.Split.Freeze.read(temp, encoded_freeze));
@@ -36657,7 +36721,8 @@ pub const ApplyStore = struct {
                 const boot = (try sql_relation_boots.read(self.alloc, txn, group_id, identity.node_id)) orelse return error.StoreRootEnrollmentChanged;
                 if (!boot.identity.sameStore(identity) or boot.identity.root_incarnation != previous or authority.generation != 0 or
                     current.replica_root_incarnation != previous or !std.mem.eql(u8, &current.replica_root_public_key, &boot.identity.public_key) or
-                    try initialFkStoreHasLivePlacementTxn(txn, group_id, identity.store_id)) return error.StoreRootEnrollmentChanged;
+                    try initialFkStoreHasLivePlacementTxn(txn, group_id, identity.store_id) or
+                    try self.storeInSuccessorTxn(txn, group_id, identity.store_id)) return error.StoreRootEnrollmentChanged;
                 try self.requireStoreRootEnrollmentTxn(txn, group_id, boot.identity);
                 if (try self.storeRootHasRaftPlacementTxn(txn, group_id, identity))
                     return error.StoreRootHasRaftPlacements;
@@ -46943,9 +47008,40 @@ pub const ApplyStore = struct {
     fn statementPreparing(txn: *docstore.DocStore.Txn, group: u64, table: u64) !bool {
         var buf: [192]u8 = undefined;
         const bytes = try stagingGet(txn, try statementActivationKey(&buf, group, table)) orelse return false;
-        return try StatementActivationReceipt.read(bytes) == null or
-            try stagingGet(txn, try statementSplitFreezeKey(&buf, group, table)) != null or
+        return try StatementActivationReceipt.read(bytes) == null or try successorPending(txn, group, table);
+    }
+
+    fn successorPending(txn: *docstore.DocStore.Txn, group: u64, table: u64) !bool {
+        var buf: [192]u8 = undefined;
+        return try stagingGet(txn, try statementSplitFreezeKey(&buf, group, table)) != null or
             try stagingGet(txn, try statementSplitDecisionKey(&buf, group, table)) != null;
+    }
+
+    // Every owner in the cover signs its placement version. Even an ordinary
+    // relocation watermark refresh rotates that identity. Defer reconciliation
+    // from freeze through publication or rollback, including proposals planned
+    // before the freeze. Leader changes use the other already admitted voters.
+    fn placementInSuccessorTxn(txn: *docstore.DocStore.Txn, group: u64, shard: u64) !bool {
+        var buf: [192]u8 = undefined;
+        const raw = try stagingGet(txn, try rangeKeyForGroup(&buf, group, shard)) orelse {
+            // A split destination has no public range. Consult only pending
+            // successor records, never a node's rebuildable routing cache.
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            inline for (.{ statementSplitFreezePrefix, statementSplitDecisionPrefix }, 0..) |prefixFor, i| {
+                const prefix = try prefixFor(&buf, group);
+                var entry = try cursor.seekAtOrAfter(prefix);
+                while (entry) |kv| : (entry = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+                    if (try statement_activation.Split.Freeze.pendingDestination(kv.value, i == 1) == shard) return true;
+                }
+            }
+            return false;
+        };
+        var pos: usize = 0;
+        const identity = try readRangeIdentity(raw, &pos);
+        if (identity.group != shard) return error.InvalidCatalogRecord;
+        return successorPending(txn, group, identity.table);
     }
 
     fn statementRouteAtFenceTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table_id: u64, items: anytype, ranges: []statement_activation.Base.Range, budget: StatementBudget, prepared: bool) !?statement_activation.Base {
@@ -55979,7 +56075,8 @@ pub const ApplyStore = struct {
                 try self.retryPendingNodeShutdownFinalizeTxn(txn, group_id, record.node_id);
             },
             .remove_store => |record| {
-                if (try initialFkStoreHasLivePlacementTxn(txn, group_id, record.store_id)) return;
+                if (try initialFkStoreHasLivePlacementTxn(txn, group_id, record.store_id) or
+                    try self.storeInSuccessorTxn(txn, group_id, record.store_id)) return;
                 var key_buf: [160]u8 = undefined;
                 const key = try storeKeyForGroup(&key_buf, group_id, record.store_id);
                 const existing = try self.loadStoreHeaderTxn(txn, group_id, record.store_id);
@@ -56003,6 +56100,7 @@ pub const ApplyStore = struct {
             .record_quepaxa_successor_readiness => |bytes| try self.recordQuePaxaSuccessorReadinessTxn(txn, group_id, bytes),
             .activate_quepaxa_successor => |bytes| try self.activateQuePaxaSuccessorTxn(txn, group_id, bytes),
             .upsert_replica_intent => |replacement| {
+                if (try placementInSuccessorTxn(txn, group_id, replacement.replacement.record.group_id)) return;
                 try self.applyPlacementCompareAndUpsertTxn(
                     txn,
                     group_id,
@@ -56027,6 +56125,7 @@ pub const ApplyStore = struct {
                 );
             },
             .remove_replica_intent => |record| {
+                if (try placementInSuccessorTxn(txn, group_id, record.group_id)) return;
                 try self.applyPlacementRemoveIfVersionTxn(
                     txn,
                     group_id,
@@ -72277,6 +72376,8 @@ pub const ApplyStore = struct {
             // truncated/corrupt header must not bypass an indexed live child.
             return !try initialFkStoreHasLivePlacementTxn(txn, metadata_group_id, incoming.store_id);
         defer metadata_table_manager.freeStore(self.alloc, prior);
+        if ((prior.node_id != incoming.node_id or prior.replica_root_incarnation != incoming.replica_root_incarnation) and
+            try self.storeInSuccessorTxn(txn, metadata_group_id, incoming.store_id)) return false;
         if (prior.replica_root_incarnation == incoming.replica_root_incarnation) {
             // Registration credentials cannot substitute an admitted root's
             // verifier. Rotation requires a new physical-root UUID.
@@ -72298,6 +72399,26 @@ pub const ApplyStore = struct {
             }
         }
         return !try initialFkStoreHasLivePlacementTxn(txn, metadata_group_id, incoming.store_id);
+    }
+
+    // Removing or changing a store identity also invalidates its mounted
+    // signer, even when placement rows and version fences are unchanged.
+    // Same-identity registration and liveness reports never enter this scan.
+    fn storeInSuccessorTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, store_id: u64) !bool {
+        var buf: [192]u8 = undefined;
+        if (!try txn.hasPrefix(try statementSplitFreezePrefix(&buf, group)) and
+            !try txn.hasPrefix(try statementSplitDecisionPrefix(&buf, group))) return false;
+        const prefix = try placementPrefixForGroup(&buf, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(prefix);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            const intent = try decodePlacementIntent(self.alloc, entry.value);
+            defer freePlacementIntent(self.alloc, intent);
+            if (intent.store_id == store_id and try placementInSuccessorTxn(txn, group, intent.record.group_id)) return true;
+        }
+        return false;
     }
 
     /// A replacement physical disk must not reopen an existing Raft voter
@@ -79612,9 +79733,14 @@ fn readRangeRestorePrefixString(alloc: std.mem.Allocator, encoded: []const u8, p
     return if (routing_only) "" else try alloc.dupe(u8, text);
 }
 
+fn readRangeIdentity(encoded: []const u8, pos: *usize) !struct { group: u64, table: u64 } {
+    return .{ .group = try readInt(encoded, pos, u64), .table = try readInt(encoded, pos, u64) };
+}
+
 fn readRangeRecordProjected(alloc: std.mem.Allocator, encoded: []const u8, pos: *usize, comptime routing_only: bool) !metadata.RangeRecord {
-    const group_id = try readInt(encoded, pos, u64);
-    const table_id = try readInt(encoded, pos, u64);
+    const identity = try readRangeIdentity(encoded, pos);
+    const group_id = identity.group;
+    const table_id = identity.table;
     const start_len = try readInt(encoded, pos, u32);
     if (pos.* + start_len > encoded.len) return error.InvalidMetadataTransitionEncoding;
     const start_key = try alloc.dupe(u8, encoded[pos.* .. pos.* + start_len]);
@@ -99812,7 +99938,7 @@ test "metadata raft apply store query definition validates the physical record a
     try std.testing.expectError(error.SyntaxError, store.queryTableDefinitionTxn(a, &txn, group, "events"));
 }
 
-test "system catalog SQL ownership preserves the physical schema's visibility protocol" {
+test "system catalog SQL ownership preserves physical schema visibility" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

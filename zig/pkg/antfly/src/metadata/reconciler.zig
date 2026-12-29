@@ -656,6 +656,7 @@ pub const Reconciler = struct {
         try restores.indexProgress(current.restore_progresses);
         for (desired_placements) |desired| {
             {
+                if (active_transition_contracts.pinsPlacement(desired.record.group_id, current_ranges.get(desired.record.group_id))) continue;
                 if (!native_restore_capabilities.placementTargetCapable(desired)) continue;
                 if (membership_index.deferDesiredPlacement(desired.record.group_id, desired.record.local_node_id)) continue;
                 const contracting = membership_index.contracting(desired.record.group_id);
@@ -879,6 +880,7 @@ pub const Reconciler = struct {
                     if (!native_restore_capabilities.rangeTargetsCapable(desired_range)) continue;
                 }
                 const current_range = current_ranges.get(group_id);
+                if (active_transition_contracts.pinsPlacement(group_id, current_range)) continue;
                 const transition_group =
                     active_transition_contracts.tableIdForGroup(
                         intent.record.group_id,
@@ -4016,6 +4018,7 @@ const ActiveTransitionContractIndex = struct {
         schema_json: []const u8,
         read_schema_json: []const u8,
         indexes_json: []const u8,
+        placements_pinned: bool = false,
 
         fn fromContract(
             contract: transition_state.TransitionTableContract,
@@ -4087,14 +4090,14 @@ const ActiveTransitionContractIndex = struct {
         for (current.split_transitions) |record| {
             if (transitionPhaseTerminal(record.phase)) continue;
             try record.table_contract.validateForSplit();
-            try self.addContract(record.table_contract);
+            try self.addContract(record.table_contract, record.phase == .cutover_pending);
         }
         for (current.merge_transitions) |record| {
             if (transitionPhaseTerminal(record.phase)) continue;
             try record.table_contract.validateForMerge(
                 record.allow_doc_identity_reassignment,
             );
-            try self.addContract(record.table_contract);
+            try self.addContract(record.table_contract, record.phase == .cutover_pending or record.phase == .rolling_back);
         }
         var contract_it = self.by_table.iterator();
         while (contract_it.next()) |entry| {
@@ -4104,6 +4107,7 @@ const ActiveTransitionContractIndex = struct {
             ) orelse return error.TransitionTableContractViolated;
             if (!entry.value_ptr.matches(current_table))
                 return error.TransitionTableContractViolated;
+            if (!usesStatementMerge(current_table)) entry.value_ptr.placements_pinned = false;
         }
 
         const group_capacity = try std.math.mul(
@@ -4139,6 +4143,7 @@ const ActiveTransitionContractIndex = struct {
     fn addContract(
         self: *ActiveTransitionContractIndex,
         contract: transition_state.TransitionTableContract,
+        pin_placements: bool,
     ) !void {
         try contract.validate();
         const configuration = TableConfiguration.fromContract(contract);
@@ -4146,9 +4151,8 @@ const ActiveTransitionContractIndex = struct {
         if (entry.found_existing) {
             if (!entry.value_ptr.eql(configuration))
                 return error.ConflictingTableTransitionContract;
-            return;
-        }
-        entry.value_ptr.* = configuration;
+        } else entry.value_ptr.* = configuration;
+        if (pin_placements) entry.value_ptr.placements_pinned = true;
     }
 
     fn addGroup(
@@ -4241,6 +4245,12 @@ const ActiveTransitionContractIndex = struct {
         table_id: u64,
     ) ?TableConfiguration {
         return self.by_table.get(table_id);
+    }
+
+    fn pinsPlacement(self: *const ActiveTransitionContractIndex, group_id: u64, range: ?table_manager.RangeRecord) bool {
+        // Split destinations have a transition contract before a public range.
+        const table_id = if (range) |r| r.table_id else self.tableIdForGroup(group_id) orelse return false;
+        return (self.get(table_id) orelse return false).placements_pinned;
     }
 
     fn tableIdForGroup(
@@ -9166,6 +9176,11 @@ test "metadata reconciler nominates a statement merge once and leaves every phas
         if (!desired) try std.testing.expect(manager.removeMergeIntent(41401));
         for ([_]transition_state.TransitionPhase{ .prepare, .cutover_pending, .rolling_back, .rolled_back, .finalized }) |phase| {
             admission.merge_upserts[0].phase = phase;
+            var contracts = try ActiveTransitionContractIndex.init(a, state);
+            defer contracts.deinit();
+            try std.testing.expectEqual(phase == .cutover_pending or phase == .rolling_back, contracts.pinsPlacement(4141, ranges[0]));
+            try std.testing.expectEqual(phase == .cutover_pending or phase == .rolling_back, contracts.pinsPlacement(4142, null));
+            try std.testing.expect(!contracts.pinsPlacement(4143, null));
             var replay = try reconciler.computePlan(&manager, &.{}, &.{}, state);
             defer replay.deinit(a);
             try std.testing.expectEqual(0, replay.merge_upserts.len);

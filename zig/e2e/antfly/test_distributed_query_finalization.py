@@ -299,6 +299,9 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         assert [hit["_id"] for hit in hidden] == ["doc-beta", "doc-alpha"]
         assert [hit["_score"] for hit in hidden] == pytest.approx([0.95, 0.6])
         assert all(not hit.get("_source") for hit in hidden)
+        masked = _hits(endpoint, table, {**replay, "fields": ["nonexistent"]})
+        assert [hit["_score"] for hit in masked] == pytest.approx([0.95, 0.6])
+        assert all(not hit.get("_source") for hit in masked)
     assert (
         rows(
             _hits(distributed_api_url, table, {**replay, "search_after": ["doc-alpha"]})

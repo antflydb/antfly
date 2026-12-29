@@ -7,6 +7,25 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m34
+
+On `e6d4c34638`, both sorted first-page cases and all four cold
+donor-side merge cases passed with the stripped server. Keep recovery
+open. The Raft split-child receiver and rollback cases still saw
+`InvalidTimelineOwner`. The captured synthetic metadata changed
+placement version from 2 to 3 for a watermark change after the signed
+handoff. The fix under test defers placement changes across both
+source and pending destination ranges until the transition completes.
+Two Raft quorum-loss cases also timed out. A removed group discarded
+a pending ReadIndex request while its caller kept polling.
+
+The retained rerank checks returned the expected scores and order but
+included source fields on an empty projection. Public lifecycle, split
+handoff and delayed failover in the deterministic simulator remain open.
+The source-leader restart simulation was interrupted after repeated
+failed prepares. Count this as unresolved. The binding test invocation
+also needs a rerun after correcting an apostrophe in a test filter.
+
 ## Main run 2127m32
 
 Tested `0a2af9583e` on Stinkbug with serial stripped Debug builds,

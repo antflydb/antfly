@@ -2116,8 +2116,8 @@ const LocalQueryExecution = struct {
     }
 };
 
-// Ask the storage owner for a complete statement before taking the
-// legacy cross-request lease. Only unsupported implicit shapes may fall back.
+// Prefer storage-owned aggregation. Otherwise collect the full input
+// and its subqueries under one query read lease.
 fn tryStatementAggregations(db: *db_mod.DB, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?LocalQueryExecution {
     if (req.aggregations_json.len == 0) return null;
     const captured = (try db.tryStatementAggregation(alloc, req)) orelse return null;
@@ -3112,7 +3112,8 @@ pub const BoundTableReadSource = struct {
 
     fn executeAdmitted(self: *BoundTableReadSource, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !LocalQueryExecution {
         if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
-        return executeAdmittedQuery(alloc, .{ .borrowed = self.db }, req, self.table_name, .{
+        const physical = try singleOwnerQueryRequest(req, self.reads.group_id);
+        return executeAdmittedQuery(alloc, .{ .borrowed = self.db }, physical, self.table_name, .{
             .decision_registry = self.decision_registry,
             .provider_runtime = self.provider_runtime,
             .backend_runtime = self.db.backend_runtime,
@@ -3211,7 +3212,7 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try self.reads.reads.prepareSearchWithConsistency(self.reads.group_id, req, consistency);
-        return try preflightPhysicalOwner(alloc, self.db, req, max_work);
+        return try preflightPhysicalOwner(alloc, self.db, try singleOwnerQueryRequest(req, self.reads.group_id), max_work);
     }
 
     fn preflightQueryGroupLocal(
@@ -3989,8 +3990,8 @@ pub const ProvisionedTableReadSource = struct {
         var retry_sleep_ns: u64 = 0;
         var busy_captures: usize = 0;
         var turn = CaptureQueue.Turn{ .table = table };
-        // Only a legacy physical cut needs a table-wide quiescent gap.
-        // A timeline read pins and releases the range fences independently.
+        // Only physical snapshots without a shared clock need an overlapping
+        // fence. A timeline read admits each range independently.
         if (prepared.statement_timeline == null and self.distributed_router == null and prepared.group_ids.len > 1)
             turn.queue = self.capture_queue;
         prepared.capture_turn = &turn;
@@ -4108,7 +4109,8 @@ pub const ProvisionedTableReadSource = struct {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 // An idle close can displace a frozen proof. Graph replay
                 // can contend with pinning before any owner begins evaluation.
-                const displaced = turn.canRediscoverOwner(err) or (err == error.ReadUnavailable and
+                const bounds_changed = err == error.StatementBoundsDisplaced;
+                const displaced = bounds_changed or turn.canRediscoverOwner(err) or (err == error.ReadUnavailable and
                     (prepared.statement_timeline != null or switch (turn.phase) {
                         .fence, .pin, .validate => true,
                         else => false,
@@ -4126,7 +4128,7 @@ pub const ProvisionedTableReadSource = struct {
                 const remaining = deadline -| platform_time.monotonicNs();
                 // Backpressure describes one unsuccessful try-lock. Only
                 // the elapsed admission timeout is a terminal result.
-                const exhausted = if (displaced or err == error.IndexRebuilding) err else error.Timeout;
+                const exhausted = if (bounds_changed) error.StorageReadTemporarilyUnavailable else if (displaced or err == error.IndexRebuilding) err else error.Timeout;
                 admission_error = exhausted;
                 if (err == error.Backpressured) {
                     turn.conflict();
@@ -4141,8 +4143,8 @@ pub const ProvisionedTableReadSource = struct {
                 // and at most once per quarter second during a long election.
                 // Never reopen a published reader or a retained cut.
                 if (displaced and prepared.statement_timeline != null and req.native_query_cut == null and
-                    prepared.routes.len != 0 and attempt_start >= next_route_check and
-                    (turn.phase == .route or delay >= 4 * std.time.ns_per_ms))
+                    prepared.routes.len != 0 and (bounds_changed or
+                    (attempt_start >= next_route_check and (turn.phase == .route or delay >= 4 * std.time.ns_per_ms))))
                 {
                     const fence = prepared.fenceAt(0, budget.deadline_ns, req.cancellation);
                     confirmDisplacedStatementRoute(a, self.catalog, table, fence, budget) catch |refresh_err| switch (refresh_err) {
@@ -4152,6 +4154,10 @@ pub const ProvisionedTableReadSource = struct {
                     };
                     next_route_check = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
                 }
+                // The physical owner has changed bounds but the authority
+                // still publishes the old cover. No retry on the same route
+                // can make that cut safe. Surface a retryable handoff.
+                if (bounds_changed) return exhausted;
                 // A failed nonblocking fence and a pending index have
                 // different wakeup conditions. Do not phase-lock concurrent
                 // captures to the replay polling interval. There may be
@@ -4199,9 +4205,8 @@ pub const ProvisionedTableReadSource = struct {
         // Never retain operation admission across owner RPCs or scoring.
         prepared.releaseActivity();
         const plan = planFanout(.query, self.io_impl, count);
-        // A rolling activation still has physical readers. The cohort
-        // chooses parallel capture only when every owner can validate
-        // an immutable interval after the final pin.
+        // Physical readers without a shared timeline may pin in parallel
+        // only if every owner can validate its completed interval.
         const can_validate_intervals = admission_deadline != null and consistency != .stale and
             self.local_read_source != null and self.local_read_source.?.remote_statement_fences_safe and
             self.read_safety_barrier.vtable.certify_completed_prefix != null;
@@ -6983,11 +6988,7 @@ pub const ProvisionedTableReadSource = struct {
             return failure;
         };
         defer merged.deinit();
-        // A receipt for the private candidate is not a receipt for the public
-        // field mask. Never stream the unprojected bytes to the response.
-        if (req.defer_stored_projection) for (merged.hits) |*hit| {
-            hit.finalized_source = null;
-        };
+        restoreFinalizationProjection(req, &merged);
         if (relation == null) applyQueryPostProcessing(alloc, req, &merged, &meta, runtime) catch |failure| {
             telemetry.failure = failure;
             return failure;
@@ -7147,7 +7148,8 @@ pub const ProvisionedTableReadSource = struct {
                 // results below through the same routed physical provider.
             } else {
                 const local_collection_req = localAggregationCollection(req);
-                const local_search_req = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(local_collection_req orelse req)), group_ids.len, table_name, routed.io_impl);
+                const scoped = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(local_collection_req orelse req)), group_ids.len, table_name, routed.io_impl);
+                const local_search_req = try singleOwnerQueryRequest(scoped, group_ids[0]);
                 var execution = queryHostedLocalDetailed(routed.resident_db, routed.cache, routed.replica_root_dir, routed.catalog, routed.read_safety_barrier, alloc, group_ids[0], routed.visibleRootGeneration(group_ids[0]), routed.managedReadRuntimeConfig(), table_name, local_search_req, .stale, prepared.activity != null) catch |err| switch (err) {
                     error.ResidentDbRetryRequired => {
                         prepared.releaseActivity();
@@ -11663,6 +11665,7 @@ fn queryRetainedCarrierResult(
         };
     } else (try self.groupLocalSource().searchResultGroupLocal(alloc, group_ids[0], table_name, worker_req, consistency)) orelse return error.TableNotFound;
     defer result.deinit();
+    restoreFinalizationProjection(req, &result);
     return try takeSingleCarrierQueryWindow(&result, distributedCoordinatorPaging(req));
 }
 
@@ -12722,6 +12725,14 @@ fn statementRetrievalInput(req: db_mod.types.SearchRequest) db_mod.types.SearchR
         prepareRetrievalWindow(&input, req);
     requireFinalizationSource(&input, req);
     return input;
+}
+
+// A worker may certify the full source it returned for scoring. Only
+// receipts for the public field mask may reach the response encoder.
+fn restoreFinalizationProjection(req: db_mod.types.SearchRequest, result: *db_mod.types.SearchResult) void {
+    if (statementNeedsSource(req)) for (result.hits) |*hit| {
+        hit.finalized_source = null;
+    };
 }
 
 fn requireFinalizationSource(input: *db_mod.types.SearchRequest, req: db_mod.types.SearchRequest) void {
@@ -18002,6 +18013,18 @@ fn queryDbDetailed(
     return executeAdmittedQuery(alloc, db_owner, req, table_name, runtime_cfg);
 }
 
+// Direct reads can bypass TableReadSource.queryGroupLocal. Capture and
+// replay must still use the physical ID claimed for this original range.
+// Multi-range covers require the fanout or retained carrier path.
+fn singleOwnerQueryRequest(input: db_mod.types.SearchRequest, group_id: u64) !db_mod.types.SearchRequest {
+    const cut = input.native_query_cut orelse return input;
+    if (cut.cover.len == 0) return input;
+    if (cut.cover.len != 1) return error.CatalogGenerationChanged;
+    var req = input;
+    req.native_query_cut = try cut.forGroup(if (cut.create) group_id else cut.cover[0].group_id);
+    return req;
+}
+
 // Both directly bound and hosted owners enter with one prepared read.
 // Keep live authority separate from the optional immutable data owner.
 fn executeAdmittedQuery(alloc: std.mem.Allocator, db_owner: LocalQueryDbOwner, req: db_mod.types.SearchRequest, table_name: []const u8, runtime_cfg: ManagedReadRuntimeConfig) !LocalQueryExecution {
@@ -18228,6 +18251,8 @@ fn queryHostedLocal(
     // The coordinator needs the generation the shard actually read, including
     // when the caller did not supply one, to fence follow-up distributed phases.
     result.identity_read_generation = detailed.request.identity_read_generation;
+    errdefer result.deinit();
+    try LocalQueryExecution.validateDelivery(&detailed);
     return result;
 }
 
@@ -20568,6 +20593,9 @@ fn collectHostedAlgebraicDistributedPartials(
     for (group_ids, 0..) |group_id, group_index| {
         try checkQueryDeadline(req);
         var group_req = req;
+        if (group_req.native_query_cut) |cut| if (cut.create) {
+            group_req.native_query_cut = try cut.forGroup(group_id);
+        };
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[group_index].?;
         const body = try withNativeCutEnvelope(alloc, group_req, try encodeAlgebraicPartialsRequestWithProgramAtGeneration(alloc, group_req.index_name orelse selected_index_name, group_req.identity_read_generation, access_paths, &.{}, tensor_program));
         defer alloc.free(body);

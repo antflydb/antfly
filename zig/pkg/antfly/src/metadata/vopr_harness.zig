@@ -7288,6 +7288,7 @@ pub const MetadataAdminVoprSource = struct {
                 .drop_table_exact_with_context = dropTableExact,
                 .mutate_schema = mutateSchema,
                 .update_schema = updateSchema,
+                .replace_table_definition = replaceTableDefinition,
                 .create_index = createIndex,
                 .drop_index = dropIndex,
                 .upsert_node = upsertNode,
@@ -7843,6 +7844,11 @@ pub const MetadataAdminVoprSource = struct {
     ) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try applyUpdateSchemaMutation(self.node, alloc, table_name, schema_json);
+    }
+
+    fn replaceTableDefinition(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return applyReplaceTableDefinitionMutation(self.node, expected, replacement);
     }
 
     pub fn createIndex(

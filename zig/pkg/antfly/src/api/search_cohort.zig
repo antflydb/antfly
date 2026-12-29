@@ -524,7 +524,7 @@ fn captureFailurePriority(turn: *const CaptureQueue.Turn, err: anyerror) u8 {
     if (turn.canRediscoverOwner(err)) return 1;
     return switch (err) {
         error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => 4,
-        error.TopologyChanged => 2,
+        error.TopologyChanged, error.StatementBoundsDisplaced => 2,
         error.ReadUnavailable, error.Backpressured, error.IndexRebuilding, error.CatalogGenerationChanged => 1,
         else => 3,
     };
@@ -1785,7 +1785,7 @@ fn captureAttempt(comptime Pin: type, alloc: std.mem.Allocator, part: Participan
             // A stale range must not mask a malformed close proof.
             // Only a complete cohort may use the selected instant.
             _ = try commonInstant(&[_]Reader(Pin){reader}, opts);
-            return error.ReadUnavailable;
+            return error.StatementBoundsDisplaced;
         }
     }
     return reader;
@@ -1828,6 +1828,7 @@ test "retained read client search cohort counts work against retry cadence" {
 // Transient owner pressure can be local to one range. A changed route,
 // denial, or ambiguous remote operation still unwinds the entire cohort.
 const WindowRetry = struct {
+    changed_bounds: bool = false,
     retries: u4 = 0,
     readmit: bool = false,
     resume_ns: u64 = 0,
@@ -1839,7 +1840,7 @@ const WindowRetry = struct {
     // in construction or a reference to the previous lane's turn here.
     fn step(self: *@This(), comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, initial_admission: bool) !?Reader(Pin) {
         const budget = opts.replay_budget orelse return captureAttempt(Pin, alloc, part, opts, defer_proof, initial_admission) catch |err|
-            return if (err == error.PublishedOwnerDisplaced) error.ReadUnavailable else err;
+            return if (err == error.PublishedOwnerDisplaced or err == error.StatementBoundsDisplaced) error.ReadUnavailable else err;
         const turn = opts.capture_turn.?;
         try opts.check();
         try budget.checkpoint();
@@ -1864,7 +1865,13 @@ const WindowRetry = struct {
         const admit = if (self.retries == 0) initial_admission else self.readmit;
         if (part.position_hint) |hint| hint.insufficient_prefix = 0;
         const cursor = if (turn.phase_start != null) CaptureConflict.cursor() else null;
-        return captureAttempt(Pin, alloc, part, opts, defer_proof, admit) catch |err| {
+        return captureAttempt(Pin, alloc, part, opts, defer_proof, admit) catch |failure| {
+            // Let one remount finish. If a second validated reader still
+            // covers a different range, reconsider the entire routing cut.
+            const err = if (failure == error.StatementBoundsDisplaced and !self.changed_bounds) blk: {
+                self.changed_bounds = true;
+                break :blk error.ReadUnavailable;
+            } else failure;
             self.conflict = if (cursor) |prior| CaptureConflict.observedSince(prior) else null;
             turn.capture_failures[@backingInt(turn.phase)] +|= 1;
             // Keep the same split as the overlapping fence path. Empty or
@@ -3185,9 +3192,10 @@ test "retained read client search cohort isolates installing bounds and rediscov
     const ids = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     const split = 12;
     for ([_]?*ParallelCapture{ null, pool }) |parallel| {
-        for (0..6) |trial| {
+        for (0..8) |trial| {
             const displaced = trial == 2 or trial == 3;
-            const malformed = trial >= 4;
+            const malformed = trial == 4 or trial == 5;
+            const stale = trial >= 6;
             var states: [ids.len]Fixture = undefined;
             var owners: [ids.len]Fixture.Owner = undefined;
             var parts: [ids.len]Participant(Fixture.Pin) = undefined;
@@ -3199,6 +3207,7 @@ test "retained read client search cohort isolates installing bounds and rediscov
                 parts[i].opening_range_digest = @splat(@intCast(id));
             }
             states[split].remount = displaced;
+            if (stale) parts[split].opening_range_digest = @splat(98);
             if (malformed) states[split].windows.?[0].close_position = 8;
             parts[split].capture = Test.capture;
             parts[split].pin = Test.pin;
@@ -3213,6 +3222,9 @@ test "retained read client search cohort isolates installing bounds and rediscov
             if (malformed) {
                 try std.testing.expectError(error.CatalogGenerationChanged, result);
                 try std.testing.expectEqual(1, states[split].total_pins);
+            } else if (stale) {
+                try std.testing.expectError(error.StatementBoundsDisplaced, result);
+                try std.testing.expectEqual(2, states[split].total_pins);
             } else if (displaced) {
                 try std.testing.expectError(error.ReadUnavailable, result);
                 try std.testing.expectEqual(1, states[split].total_pins);

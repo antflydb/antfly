@@ -20182,8 +20182,8 @@ pub const ApiHttpServer = struct {
                 }
             }
         }
-        // Keep read_index for legacy owners and fallback execution. Only a
-        // timeline-backed cohort can relax this default for ordinary queries.
+        // Physical reads use read_index. Timeline statements admit
+        // ordinary reads against the durable published frontier.
         query_req.req.prefer_published_statement = query_req.req.read_mode == null;
         const result = (queryWithTransientReadRetryAndDelivery(
             alloc,

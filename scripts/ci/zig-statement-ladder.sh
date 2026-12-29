@@ -346,6 +346,7 @@ for required in \
     "metadata raft apply store statement frontier ignores old restore identities and progress" \
     "metadata raft apply store statement frontier identifies reserving creates across wire formats" \
     "metadata raft apply store statement frontier fences retained and applied creates before PREPARE" \
+    "metadata raft apply store statement frontier holds placement CAS from freeze to publication" \
     "metadata raft apply store statement frontier refuses to enroll unmarked tables after cold open" \
     "metadata raft apply store statement frontier collects both enrolled QuePaxa quorums at the exact installed cuts" \
     "metadata raft apply store statement frontier budgets cutover probes within one deadline" \
@@ -554,6 +555,9 @@ for required in \
     "retained read client search cohort samples committed row clocks only on the bound maintenance route" \
     "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
     "api query contract published consistency identifies the physical vector index locally and per shard" \
+    "retained page contributions survive owner transport without enabling public profiling" \
+    "external lake native split cover binds distinct physical generations for a shared document namespace" \
+    "api query contract empty fields suppress private scoring sources and their receipts" \
     "external lake streamed column delivery validates limits before headers and closes failed writes" \
     "retained read client search cohort forwards published pins only from a capable storage owner" \
     "retained read client search cohort cold sort only defers ordinary published warmup" \
@@ -626,7 +630,7 @@ for required in \
     "retained read client search cohort preserves idle close wakes across control rounds" \
     "retained read client search cohort preserves idle close slices across lookup timeouts" \
     "retained read client search cohort checks idle close leadership and active ownership" \
-    "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback" \
+    "hosted participant bulk acknowledgements preserve delivery errors without renegotiation" \
     "time series projected batches share the hourly range instant only with its histogram field" \
     "statement repair rejects invalid live cursors and closes on ordered lookup failure" \
     "statement repair recognizes only complete canonical primary rows for projected scans" \

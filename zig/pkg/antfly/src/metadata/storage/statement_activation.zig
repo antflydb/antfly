@@ -965,8 +965,9 @@ pub const Split = struct {
             return buf.toOwnedSlice();
         }
 
-        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool, merge: bool) !struct { request: Freeze, ranges: []Range } {
+        fn parseOwner(r: *std.Io.Reader, comptime signed: bool, merge: bool) !Freeze {
             var prior: Intent = undefined;
+            prior.ranges = &.{};
             prior.incarnation = (try r.take(32))[0..32].*;
             prior.definition = (try r.take(32))[0..32].*;
             prior.metadata_group = try r.takeInt(u64, .big);
@@ -984,9 +985,9 @@ pub const Split = struct {
                 .attempt = try r.takeInt(u64, .big),
                 .source = try r.takeInt(u64, .big),
                 .destination = undefined,
-                .start = undefined,
-                .boundary = undefined,
-                .end = undefined,
+                .start = "",
+                .boundary = "",
+                .end = "",
             };
             const sequence = try r.takeInt(u64, .big);
             if (merge) {
@@ -999,6 +1000,24 @@ pub const Split = struct {
                 cut.donor_range = try r.takeInt(u64, .big);
             }
             cut.destination = try Decision.readRange(r);
+            return .{ .prior = prior, .split = cut, .sequence = sequence };
+        }
+
+        /// The destination can be absent from the range index until split
+        /// publication. Read only the fixed owner prefix of a committed row.
+        pub fn pendingDestination(bytes: []const u8, comptime signed: bool) !u64 {
+            const valid = if (signed) Decision.hasHeader(bytes) else hasHeader(bytes);
+            if (!valid or bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
+            var r: std.Io.Reader = .fixed(bytes[4..]);
+            const header = parseOwner(&r, signed, bytes[1] == 'M') catch return error.InvalidTableTransitionFence;
+            return header.split.destination.group;
+        }
+
+        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool, merge: bool) !struct { request: Freeze, ranges: []Range } {
+            const header = try parseOwner(r, signed, merge);
+            var prior = header.prior;
+            var cut = header.split;
+            const sequence = header.sequence;
             inline for (.{ "start", "boundary", "end" }) |field| {
                 const len = try r.takeInt(u32, .big);
                 if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;

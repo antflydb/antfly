@@ -2891,7 +2891,9 @@ fn applySearchRequestFields(
     req.include_all_fields = include_all_fields;
 
     req.include_stored = include_all_fields or fields.len > 0 or req.reranker != null or req.hasHitEvaluation() or req.field_projection_json.len != 0;
-    req.defer_stored_projection = req.field_projection_json.len != 0 or req.hasHitEvaluation() or canDeferStoredProjection(fields) or
+    // Scoring still needs the document when the public field list is
+    // explicitly empty. Project only after the score has been computed.
+    req.defer_stored_projection = req.field_projection_json.len != 0 or req.hasHitEvaluation() or req.reranker != null or canDeferStoredProjection(fields) or
         !req.hierarchy_match_include_all_fields or
         !req.hierarchy_source_include_all_fields or
         !req.hierarchy_unit_include_all_fields;
@@ -4818,6 +4820,8 @@ fn hasColumnSources(hits: []const db_mod.types.SearchHit) bool {
 // with the same strict selector engine instead of materializing another DOM.
 fn canStreamFinalizedSource(req: db_mod.types.SearchRequest, hit: db_mod.types.SearchHit, _: ?*const field_projection.Plan) bool {
     if (!req.include_stored or req.document_authority_mode != .none) return false;
+    // A private scoring receipt can only identify the bytes it covers.
+    if (!req.include_all_fields and req.fields.len == 0) return false;
     return hasFinalizedPublicSource(hit);
 }
 fn hasFinalizedPublicSource(hit: db_mod.types.SearchHit) bool {
@@ -5733,6 +5737,8 @@ fn toOpenApiHitPreparedSource(alloc: std.mem.Allocator, req: db_mod.types.Search
                 // coordinator revision envelope. Projecting it by public unit
                 // fields would turn it into `{}` and defeat revision binding.
                 try parseInternalGroupedUnitRevisionEnvelopeValue(alloc, stored_data)
+            else if (!req.include_all_fields and req.fields.len == 0)
+                std.json.Value{ .object = .empty }
             else if (req.defer_stored_projection and !projected_source)
                 try projectPublicStoredSourceValue(alloc, stored_data, .{
                     .fields = req.fields,
@@ -21876,6 +21882,22 @@ test "logical query public canonical threshold survives lowering and worker tran
     try std.testing.expect(!filtered_query.req.full_text.?.bool_query.pure_should_optional);
     const invalid = "{\"query\":{\"bool\":{\"should\":[{\"contains\":\"needle\",\"field\":\"content\"}],\"minimum_should_match\":2}}}";
     try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", invalid));
+}
+
+test "api query contract empty fields suppress private scoring sources and their receipts" {
+    const a = std.testing.allocator;
+    const bytes = @constCast("{\"private\":\"private-scoring-value\"}");
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("a"), .stored_data = bytes }};
+    var req: db_mod.types.SearchRequest = .{ .include_all_fields = false, .include_stored = true, .defer_stored_projection = true };
+    for ([_]bool{ false, true }) |certified| {
+        hits[0].finalized_source = if (certified) .{ .bytes = bytes } else null;
+        for ([_]bool{ false, true }) |deferred| {
+            req.defer_stored_projection = deferred;
+            var response = try encodeQueryResponses(a, "docs", req, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1 });
+            defer response.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, response.json, "private-scoring-value") == null);
+        }
+    }
 }
 
 test "api query contract select worker roundtrip preserves masks params and receipts" {

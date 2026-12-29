@@ -28852,7 +28852,14 @@ pub const DataServer = struct {
                 zig017_return_error = failure;
                 return failure;
             };
-            if (apply_sm.read_barriers.takeCompleted(registration.token)) {
+            // Retirement removes this registration, even if the group is
+            // mounted again before our next poll. A new owner needs a new
+            // admission. Only a live waiter can still complete this proof.
+            const completed = apply_sm.read_barriers.takeActiveCompletedIndex(registration.token) catch {
+                zig017_return_error = error.UnknownGroup;
+                return error.UnknownGroup;
+            };
+            if (completed != null) {
                 waiter_live = false;
                 return;
             }
@@ -64656,7 +64663,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
                 @as(usize, 0),
                 self.servers[2].data_raft_apply.?.read_barriers.pendingCount(),
             );
-            try std.testing.expectError(error.ReadIndexTimeout, retired.await(self.io));
+            try std.testing.expectError(error.UnknownGroup, retired.await(self.io));
         }
 
         pub fn exerciseDerivedStateReadBarrier(self: *@This()) !void {

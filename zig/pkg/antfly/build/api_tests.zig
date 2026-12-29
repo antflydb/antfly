@@ -1256,7 +1256,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
-            "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
+            "hosted participant bulk acknowledgements preserve delivery errors without renegotiation",
             "api http client transports txn resolve cancellation and visibility reason",
             "distributed txn metadata recovery uses the same decision and deadline on surviving voters",
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
@@ -2071,7 +2071,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     hourly_run.has_side_effects = true;
     b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
 
-    const ranked_cohort_filters = &.{ "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery" };
+    const ranked_cohort_filters = &.{ "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "external lake native split cover" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
         .root_module = write_implementation_module,
