@@ -305,14 +305,26 @@ fn BoundedReader(comptime T: type) type {
     return struct {
         txn: T,
         document_prefix: []const u8,
+        read_failure: ?anyerror = null,
+
+        // The source-reference and receipt decoders can report the same
+        // error as the backend. Only classify failures in their own bytes.
+        fn evidenceError(self: *const @This(), err: anyerror) anyerror {
+            if (self.read_failure) |failure| return failure;
+            return if (err == error.ArtifactCatalogCorrupt) error.InvalidMergePage else err;
+        }
+
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
-            // readCurrentForArtifact rechecks causal rows before returning
+            // readCurrentForMerge rechecks causal rows before returning
             // the decoded shape. Reject any dependency on another document
             // or a derived artifact before its body can be materialized.
             if (key.len != 0 and key[0] == keys.user_namespace and
                 (key.len != self.document_prefix.len + 1 or !std.mem.startsWith(u8, key, self.document_prefix)))
                 return error.InvalidMergePage;
-            const value = try self.txn.get(key);
+            const value = self.txn.get(key) catch |err| {
+                if (err != error.NotFound) self.read_failure = err;
+                return err;
+            };
             if (std.mem.startsWith(u8, key, provenance.prefix) and value.len > max_proof_bytes) return error.InvalidMergePage;
             return value;
         }
@@ -342,13 +354,13 @@ pub fn inspect(a: Allocator, reader: anytype, catalog: Catalog, cut: ?Cut, key: 
     // This lookup runs entirely inside the signed copy's read transaction.
     // A mismatched artifact stamp or dependency cannot become current in
     // this image. A newer parent prefix must still invalidate the refusal.
-    var owned = (provenance.readCurrentForArtifact(a, &txn, key, value) catch |err| switch (err) {
-        error.EnrichmentSourceChanged => return error.UnsupportedTimelineEffect,
-        else => return err,
+    var owned = (provenance.readCurrentForMerge(a, &txn, key, value) catch |err| {
+        if (txn.read_failure) |failure| return failure;
+        return if (err == error.EnrichmentSourceChanged) error.UnsupportedTimelineEffect else err;
     }) orelse return error.UnsupportedTimelineEffect;
     defer owned.deinit();
     const proof = owned.proof;
-    try requireProof(a, proof, key, value, document, source, version);
+    requireProof(a, proof, key, value, document, source, version) catch |err| return invalid(err);
     const binding = catalog.binding.?;
     if (proof.producer_generation != target.generation or !std.meta.eql(proof.namespace, catalog.namespace) or
         proof.authority_epoch != binding.epoch or !std.meta.eql(proof.catalog_digest, binding.digest))
@@ -356,10 +368,12 @@ pub fn inspect(a: Allocator, reader: anytype, catalog: Catalog, cut: ?Cut, key: 
     try requireBaseGeneration(a, reader, document, proof.producer_name);
     // The receipt, artifact and document indexes must all select this one
     // proof. A surviving output alone cannot authorize a cut.
-    const selected = (try provenance.selectedSourceBitmapAlloc(a, &txn, proof.inputCommand().planAuthority(), .{ .start = "", .end = "" }, proof)) orelse return error.InvalidMergePage;
+    const selected = (provenance.selectedSourceBitmapAlloc(a, &txn, proof.inputCommand().planAuthority(), .{ .start = "", .end = "" }, proof) catch |err|
+        return txn.evidenceError(err)) orelse return error.InvalidMergePage;
     defer a.free(selected);
     if (!std.mem.eql(u8, selected, &.{1})) return error.InvalidMergePage;
-    const receipt = (try publication.readReceipt(&txn, proof.inputCommand(), proof.sources[0])) orelse return error.InvalidMergePage;
+    const receipt = (publication.readReceipt(&txn, proof.inputCommand(), proof.sources[0]) catch |err|
+        return txn.evidenceError(err)) orelse return error.InvalidMergePage;
     if (!std.meta.eql(receipt.publication_digest, proof.publication_digest)) return error.InvalidMergePage;
     var checksum: Digest = undefined;
     var encoded: []const u8 = &.{};
@@ -539,8 +553,11 @@ fn exerciseGeneratedReissue(sparse_model: bool) !void {
     const Store = struct {
         a: Allocator,
         values: std.StringHashMapUnmanaged([]const u8) = .empty,
+        fault_key: ?[]const u8 = null,
+        fault: anyerror = error.StorageReadTemporarilyUnavailable,
 
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            if (self.fault_key) |blocked| if (std.mem.eql(u8, blocked, key)) return self.fault;
             return self.values.get(key) orelse error.NotFound;
         }
 
@@ -705,6 +722,32 @@ fn exerciseGeneratedReissue(sparse_model: bool) !void {
     try testing.expectEqualDeep(witness.checksum, adopted.proof.origin.?.proof_checksum);
     const verified = (try inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7)).?;
     try testing.expectEqualDeep(witness, verified.witness);
+    // Bind rejection to evidence inside the pinned image, even when a valid
+    // postimage and authority survive. Mutate one record at a time.
+    {
+        const apf = provenance.key(receiver, adopted.proof.publication_digest);
+        const receipt = publication.receiptKey(adopted.proof.inputCommand(), adopted.proof.sources[0]);
+        var refs = try provenance.prepareAdoptedDocumentReferences(a, adopted.proof);
+        defer refs.deinit();
+        for ([_][]const u8{ &apf, refs.entries[0].key, &receipt }) |evidence| {
+            const saved = try store.get(evidence);
+            try store.delete(evidence);
+            try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, null, key, value, document, digest(json), 7));
+            try store.put(evidence, "truncated");
+            try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7));
+            try store.put(evidence, saved);
+            store.fault_key = evidence;
+            store.fault = error.StorageReadTemporarilyUnavailable;
+            try testing.expectError(store.fault, inspect(a, &store, prepared.catalog, null, key, value, document, digest(json), 7));
+            store.fault = error.ArtifactCatalogCorrupt;
+            try testing.expectError(store.fault, inspect(a, &store, prepared.catalog, null, key, value, document, digest(json), 7));
+            store.fault_key = null;
+        }
+        const authority = try store.get(publication.authority_key);
+        try store.put(publication.authority_key, "truncated");
+        try testing.expectError(error.ArtifactCatalogCorrupt, inspect(a, &store, prepared.catalog, null, key, value, document, digest(json), 7));
+        try store.put(publication.authority_key, authority);
+    }
     var stale = prepared.catalog;
     stale.binding.?.epoch += 1;
     try testing.expectError(error.InvalidMergePage, inspect(a, &store, stale, prepared.cut, key, value, document, digest(json), 7));

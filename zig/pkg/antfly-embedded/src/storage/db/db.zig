@@ -88602,11 +88602,11 @@ const TimelineVectorRead = struct {
         // require the actual local receipt for this exact input and output.
         const acceptance = @import("artifact_authored_acceptance.zig");
         const accepted = (if (txn.probe != null)
-            try acceptance.readCurrent(txn, root, document, sidecar.key)
+            try acceptance.readCurrentForMerge(txn, root, document, sidecar.key)
         else blk: {
             var scope = try txn.openReadScope(a);
             defer scope.close();
-            break :blk try acceptance.readCurrent(&scope, root, document, sidecar.key);
+            break :blk try acceptance.readCurrentForMerge(&scope, root, document, sidecar.key);
         }) orelse return error.UnsupportedTimelineEffect;
         if (version == 0 or accepted.source.timestamp != version or
             !std.meta.eql(accepted.source.content_digest, source_digest) or

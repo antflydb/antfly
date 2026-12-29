@@ -888,7 +888,13 @@ fn artifactReferenceKey(authority: publication.Authority, artifact: []const u8) 
 /// matching cached value is insufficient: validate the accepted output's
 /// position and ALL original primary/derived inputs, including absences.
 pub fn readCurrentForArtifact(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8) !?Owned {
-    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true);
+    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true, null);
+}
+
+/// A pinned merge can refuse a dangling artifact reference or invalid APF.
+/// Preserve errors from the underlying reader, owner and revision checks.
+pub fn readCurrentForMerge(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: []const u8) !?Owned {
+    return readCurrentArtifactProof(alloc, txn, artifact, expected_value, true, error.InvalidMergePage);
 }
 
 /// Metadata-only census read. The caller independently enumerates the physical
@@ -896,7 +902,7 @@ pub fn readCurrentForArtifact(alloc: std.mem.Allocator, txn: anytype, artifact: 
 /// witnesses and all causal inputs are validated; no vector/blob body is read.
 /// This is not a cross-owner adoption certificate.
 pub fn readCurrentArtifactMetadata(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8) !?Owned {
-    return readCurrentArtifactProof(alloc, txn, artifact, null, false);
+    return readCurrentArtifactProof(alloc, txn, artifact, null, false, null);
 }
 
 /// Receiver-local preparation evidence, never a portable producer receipt.
@@ -960,26 +966,34 @@ fn graphOutputFence(proof: Proof, effect: Effect, position: publication.Position
     return publication.GraphOutputFence.init(proof.inputCommand(), proof.sources[effect.source_index], position);
 }
 
-fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, comptime verify_value: bool) !?Owned {
+fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, comptime verify_value: bool, comptime evidence_error: ?anyerror) !?Owned {
+    const malformed = evidence_error orelse error.ArtifactCatalogCorrupt;
     const authority = (try publication.authority(txn)) orelse return null;
     const reference = artifactReferenceKey(authority, artifact);
     const raw = txn.get(&reference) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    if (raw.len != 32 + publication.Position.encoded_len) return error.ArtifactCatalogCorrupt;
+    if (raw.len != 32 + publication.Position.encoded_len) return malformed;
     const digest: publication.Digest = raw[0..32].*;
-    const position = publication.Position.decode(raw[32..]) catch return error.ArtifactCatalogCorrupt;
+    const position = publication.Position.decode(raw[32..]) catch return malformed;
     if (!std.meta.eql(try publication.artifactRevision(txn, authority.namespace, artifact), @as(?publication.Position, position))) return error.EnrichmentSourceChanged;
-    var owned = try decodeAlloc(alloc, try txn.get(&key(authority.namespace, digest)));
+    const bytes = txn.get(&key(authority.namespace, digest)) catch |err| switch (err) {
+        error.NotFound => return evidence_error orelse err,
+        else => return err,
+    };
+    var owned = decodeAlloc(alloc, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return evidence_error orelse err;
+    };
     errdefer owned.deinit();
     const proof = owned.proof;
     if (proof.authority_epoch != authority.epoch or !std.mem.eql(u8, &proof.namespace, &authority.namespace) or
-        !std.mem.eql(u8, &proof.catalog_digest, &authority.catalog_digest) or !std.mem.eql(u8, &proof.publication_digest, &digest)) return error.ArtifactCatalogCorrupt;
+        !std.mem.eql(u8, &proof.catalog_digest, &authority.catalog_digest) or !std.mem.eql(u8, &proof.publication_digest, &digest)) return malformed;
     try proof.validateInputs(alloc, txn);
     const effect = for (proof.effects) |candidate| {
         if (std.mem.eql(u8, candidate.key, artifact)) break candidate;
-    } else return error.ArtifactCatalogCorrupt;
+    } else return malformed;
     if (try graphOutputFence(proof, effect, position)) |fence| try fence.requireCurrent(txn);
     if (verify_value) if (effect.value_digest) |expected| {
         const value = expected_value orelse return error.EnrichmentSourceChanged;

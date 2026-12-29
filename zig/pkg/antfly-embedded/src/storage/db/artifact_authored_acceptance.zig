@@ -278,13 +278,23 @@ pub const Lookup = struct {
 };
 
 pub fn lookup(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !Lookup {
+    return lookupRecord(txn, root, document, artifact, null);
+}
+
+/// Only a malformed local certificate is evidence of an incompatible row.
+/// An authority or storage failure cannot justify aborting a transfer.
+pub fn readCurrentForMerge(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !?Accepted {
+    return (try lookupRecord(txn, root, document, artifact, error.InvalidMergePage)).accepted;
+}
+
+fn lookupRecord(txn: anytype, root: u128, document: []const u8, artifact: []const u8, comptime evidence_error: ?anyerror) !Lookup {
     if (root == 0) return .{ .status = .unbound };
     const authority = (try publication.authority(txn)) orelse return .{ .status = .unbound };
     const selected = key(try acceptanceAuthority(txn, authority), root, artifact);
     const raw = txn.get(&selected) catch |err| if (err == error.NotFound) return .{ .status = .missing } else return err;
-    try validateRecord(&selected, raw);
+    validateRecord(&selected, raw) catch |err| return evidence_error orelse err;
     const revision_key = publication.artifactRevisionKey(authority.namespace, artifact);
-    if (!std.mem.eql(u8, raw[173..205], revision_key[revision_key.len - 32 ..])) return error.ArtifactCatalogCorrupt;
+    if (!std.mem.eql(u8, raw[173..205], revision_key[revision_key.len - 32 ..])) return evidence_error orelse error.ArtifactCatalogCorrupt;
     if (!std.mem.eql(u8, raw[4..36], &authority.catalog_digest) or !std.mem.eql(u8, raw[36..68], &digest(document))) return .{ .status = .catalog };
     const position = try publication.Position.decode(raw[108..141]);
     const input = (try publication.inputRevision(txn, authority.namespace, document)) orelse return .{ .status = .input };
@@ -813,6 +823,9 @@ test "ordered artifact inventory authored acceptance requires exact physical wri
             var read = try store.beginReadTxn();
             defer read.abort();
             try std.testing.expectError(error.ArtifactCatalogCorrupt, readCurrent(&read, 42, "doc", artifact));
+            try std.testing.expectError(error.InvalidMergePage, readCurrentForMerge(&read, 42, "doc", artifact));
+            const accepted = (try readCurrentForMerge(&read, 41, "doc", artifact)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u8, &digest(value), &accepted.output_digest);
         }
         // A protocol-only activation advances authority without changing the
         // meaning of explicit vectors. Preserve the bounded certificate domain
