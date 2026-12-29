@@ -32,6 +32,7 @@ const native_control = local.storage_db_relational_index_owner_control;
 const raft_control = local.storage_db_relational_index_raft_contract;
 const readers = local.common_schema_readers;
 const root_enrollment = @import("../store_root_enrollment.zig");
+const CommandFence = @import("../../system_catalog/command_fence.zig").Fence;
 
 fn readerRequirements(before: records.TableRecord, after: records.TableRecord) !?readers.ReaderRequirements {
     var joined: readers.ReaderFloor = .{};
@@ -2530,6 +2531,15 @@ pub const BeginRequest = struct {
     begin: Begin,
 
     pub fn observation(self: @This(), prepared: *const Prepared) !AdmissionRequest {
+        // An observation is computed from a prepared frame. Never pair that
+        // frame with a different command, even if the plan ID was reused.
+        const plan = self.begin.plan;
+        try plan.validateCommandFence();
+        if (!std.meta.eql(plan.index_command_fence, prepared.index_command_fence)) return error.InvalidGenerationPublication;
+        if (plan.index_command_fence) |fence| {
+            const expected = std.fmt.bytesToHex(fence.backend.incarnation, .lower);
+            if (!std.mem.eql(u8, &expected, &self.metadata_incarnation)) return error.InvalidGenerationPublication;
+        }
         const request: AdmissionRequest = .{ .metadata_incarnation = self.metadata_incarnation, .table_id = self.begin.plan.before.table_id, .id = self.begin.plan.id, .plan_digest = prepared.head.plan_digest };
         try request.validate();
         if (prepared.head.table_id != request.table_id or !std.mem.eql(u8, &prepared.head.plan_id, &request.id))
@@ -2609,6 +2619,7 @@ pub const PrepareCut = struct {
 /// invalidate a borrowed store value.
 pub const Projection = struct {
     format_version: u16 = 1,
+    index_command_fence: ?CommandFence = null,
     id: Id,
     namespace_id: u64,
     before: Table,
@@ -2620,7 +2631,8 @@ pub const Projection = struct {
         var parsed = try std.json.parseFromSlice(Projection, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         errdefer parsed.deinit();
         const p = parsed.value;
-        if (p.format_version != 1 or std.mem.allEqual(u8, &p.id, 0) or p.namespace_id == 0 or table_id == 0 or
+        validatePlanFormat(p.format_version, p.index_command_fence) catch return error.InvalidCatalogRecord;
+        if (std.mem.allEqual(u8, &p.id, 0) or p.namespace_id == 0 or table_id == 0 or
             p.before.table_id != table_id or p.after.table_id != table_id or
             !std.mem.eql(u8, p.before.name, p.after.name) or p.before.schema_json.len == 0 or p.after.schema_json.len == 0)
             return error.InvalidCatalogRecord;
@@ -2630,6 +2642,7 @@ pub const Projection = struct {
     pub fn sourceDigest(self: Projection, a: Allocator) !Digest {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly.relation-index-source.v1");
+        if (self.index_command_fence) |fence| fence.hashInto(&hash);
         hash.update(&self.id);
         var number: [8]u8 = undefined;
         for ([_]u64{ self.namespace_id, self.before.table_id }) |n| {
@@ -2937,7 +2950,9 @@ pub fn ownerFenceDigest(owner: Owner) !Digest {
 /// Shared validation for original admission and its independently fetched
 /// worker input. Candidate allocations cannot retain this temporary arena.
 fn prepareInputCandidate(alloc: Allocator, input: anytype) !candidate_mod.Candidate {
-    if (input.format_version != 1 or input.index_name.len == 0 or input.index_name.len > names.max_name_bytes)
+    // The caller validates either the admission plan or the independent
+    // worker projection. Only the former may carry a live command fence.
+    if (input.index_name.len == 0 or input.index_name.len > names.max_name_bytes)
         return error.InvalidIndexPublicationCandidate;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
@@ -2961,8 +2976,21 @@ fn prepareInputCandidate(alloc: Allocator, input: anytype) !candidate_mod.Candid
     return candidate;
 }
 
+fn validatePlanFormat(version: u16, scope: ?CommandFence) !void {
+    if (scope) |fence| {
+        if (version != Plan.scoped_format_version) return error.InvalidIndexPublicationCandidate;
+        fence.validate() catch return error.InvalidIndexPublicationCandidate;
+    } else if (version != 1) return error.InvalidIndexPublicationCandidate;
+}
+
 pub const Plan = struct {
+    // Version one readers must reject a scoped plan even if a reader
+    // projects fields with ignore_unknown_fields. Keep unscoped v1 frames
+    // byte-for-byte identical so their existing head digests still verify.
+    pub const scoped_format_version: u16 = 2;
+
     format_version: u16 = 1,
+    index_command_fence: ?CommandFence = null,
     id: Id,
     namespace_id: u64,
     index_name: []const u8,
@@ -2974,8 +3002,31 @@ pub const Plan = struct {
     /// placement and physical identity fields, not only routing boundaries.
     owners: []const Owner,
 
+    pub fn nativeJsonSkipField(self: Plan, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "index_command_fence")) and self.index_command_fence == null;
+    }
+
+    pub fn jsonStringify(self: Plan, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Plan).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    pub fn validateCommandFence(self: Plan) !void {
+        try validatePlanFormat(self.format_version, self.index_command_fence);
+        if (self.index_command_fence) |fence| {
+            if (!std.mem.eql(u8, &fence.backend.incarnation, &self.table_guard.incarnation)) return error.InvalidIndexPublicationCandidate;
+        }
+    }
+
     pub fn prepare(self: Plan, alloc: Allocator) !Prepared {
-        if (self.format_version != 1 or std.mem.allEqual(u8, &self.id, 0) or
+        try self.validateCommandFence();
+        if (std.mem.allEqual(u8, &self.id, 0) or
             self.namespace_id == 0 or self.index_name.len == 0 or self.index_name.len > names.max_name_bytes or
             self.owners.len == 0 or self.owners.len > progress.max_owners)
             return error.InvalidIndexPublicationCandidate;
@@ -3004,6 +3055,9 @@ pub const Plan = struct {
             if ((try groups.getOrPut(s, owner.range.group_id)).found_existing) return error.InvalidIndexPublicationCandidate;
         }
         manager.validateCompleteKeyspaceRanges(ranges) catch return error.InvalidIndexPublicationCandidate;
+        // Each owner and worker receives the commitment to the command,
+        // never its live authorization. Recovery can finish an admitted
+        // publication after the originating statement has completed.
         const plan_digest = digest(frame);
         const owners = try a.alloc(progress.OwnerState, self.owners.len);
         for (self.owners, owners, 0..) |owner, *state, ordinal| {
@@ -3072,6 +3126,7 @@ pub const Plan = struct {
         return .{
             .arena = arena,
             .frame = frame,
+            .index_command_fence = self.index_command_fence,
             .inputs = inputs,
             .dispatch = dispatch,
             .candidate = candidate,
@@ -3088,6 +3143,7 @@ pub const Plan = struct {
 pub const Prepared = struct {
     arena: std.heap.ArenaAllocator,
     frame: []const u8,
+    index_command_fence: ?CommandFence,
     inputs: []const u8,
     dispatch: []const []const u8,
     candidate: candidate_mod.Candidate,
@@ -3104,6 +3160,9 @@ pub const Prepared = struct {
     /// Shared read-only CAS/exclusion checks. Preflight is not a lease: stage
     /// repeats these checks in the transaction that reserves the namespace.
     pub fn requireBegin(self: *const Prepared, txn: anytype, group: u64, expected_head: ?[progress.Head.encoded_len]u8) !Predecessor {
+        if (self.index_command_fence) |fence| {
+            if (fence.group != group) return error.CatalogGenerationChanged;
+        }
         var buf: [160]u8 = undefined;
         const prior_bytes = txn.get(try headKey(&buf, group, self.head.table_id)) catch |err| switch (err) {
             error.NotFound => null,
@@ -3245,6 +3304,9 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
         else => return error.InvalidCatalogRecord,
     };
     errdefer parsed.deinit();
+    if (parsed.value.index_command_fence) |fence| {
+        if (fence.group != group) return error.InvalidCatalogRecord;
+    }
     var prepared = parsed.value.prepare(a) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCatalogRecord,
@@ -3429,6 +3491,16 @@ fn testPlan(a: Allocator) !Plan {
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const plan = testPlan;
+
+    pub fn commandFence() CommandFence {
+        return .{
+            .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 },
+            .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) },
+            .principal = @splat(5),
+            .database = 1,
+            .standalone = false,
+        };
+    }
 
     /// Historical signature fixture only; live ownership admission is tested
     /// through the real metadata transaction/enrollment adapters separately.
@@ -4463,6 +4535,97 @@ test "relational index publication prepares owned immutable head owner and reser
     defer replay.deinit();
     try std.testing.expectEqualSlices(u8, prepared.frame, replay.frame);
     try std.testing.expectEqualSlices(u8, &prepared.head.plan_digest, &replay.head.plan_digest);
+}
+
+test "relational index publication SQL command fence preserves unscoped bytes and exact scoped replay" {
+    const wire = @import("../schema_reader_wire.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var plan = try testPlan(arena.allocator());
+    var unscoped = try plan.prepare(a);
+    defer unscoped.deinit();
+    // Match the old field order and bytes, including the absence of a
+    // nullable field. Even a null extension would change the retained digest.
+    const original = try std.json.Stringify.valueAlloc(a, .{
+        .format_version = @as(u16, 1),
+        .id = plan.id,
+        .namespace_id = plan.namespace_id,
+        .index_name = plan.index_name,
+        .table_guard = plan.table_guard,
+        .before = plan.before,
+        .after = plan.after,
+        .catalog_before_b64 = plan.catalog_before_b64,
+        .owners = plan.owners,
+    }, .{});
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, original, unscoped.frame);
+    try std.testing.expect(!wire.requiresIndexCommandFence(unscoped.frame));
+
+    plan.format_version = Plan.scoped_format_version;
+    plan.index_command_fence = testing.commandFence();
+    var scoped = try plan.prepare(a);
+    defer scoped.deinit();
+    try std.testing.expect(wire.requiresIndexCommandFence(scoped.frame));
+    try std.testing.expect(!std.meta.eql(unscoped.head.plan_digest, scoped.head.plan_digest));
+    try std.testing.expectEqual(unscoped.head.candidate_digest, scoped.head.candidate_digest);
+    try std.testing.expectEqual(scoped.head.plan_digest, scoped.owners[0].owner.plan_digest);
+    try std.testing.expect(!wire.requiresIndexCommandFence(scoped.inputs));
+    try std.testing.expect(!wire.requiresIndexCommandFence(scoped.dispatch[0]));
+    var projection = try Projection.decode(a, scoped.frame, plan.before.table_id);
+    defer projection.deinit();
+    try std.testing.expectEqualDeep(plan.index_command_fence, projection.value.index_command_fence);
+
+    const request: BeginRequest = .{ .metadata_incarnation = std.fmt.bytesToHex(plan.table_guard.incarnation, .lower), .begin = .{ .plan = plan } };
+    const observation = try request.observation(&scoped);
+    const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(bytes);
+    try std.testing.expect(wire.requiresIndexCommandFence(bytes));
+    var decoded = try std.json.parseFromSlice(BeginRequest, a, bytes, .{});
+    defer decoded.deinit();
+    var replay = try decoded.value.begin.plan.prepare(a);
+    defer replay.deinit();
+    try std.testing.expectEqualSlices(u8, scoped.frame, replay.frame);
+    try std.testing.expectEqualSlices(u8, scoped.inputs, replay.inputs);
+    try std.testing.expectEqualSlices(u8, scoped.dispatch[0], replay.dispatch[0]);
+    try std.testing.expectEqualDeep(observation, try decoded.value.observation(&replay));
+    const status: AdmissionStatus = .{ .metadata_incarnation = request.metadata_incarnation, .head = scoped.head };
+    try std.testing.expect(try status.isAdmitted(observation));
+
+    // A different command cannot observe the earlier admission as its own,
+    // even when the candidate, table and random plan ID all match.
+    decoded.value.begin.plan.index_command_fence.?.command.sequence += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, decoded.value.observation(&scoped));
+    var changed = try decoded.value.begin.plan.prepare(a);
+    defer changed.deinit();
+    try std.testing.expectError(error.GenerationPublicationChanged, status.isAdmitted(try decoded.value.observation(&changed)));
+    var foreign = request;
+    foreign.metadata_incarnation = std.fmt.bytesToHex(@as([16]u8, @splat(7)), .lower);
+    try std.testing.expectError(error.InvalidGenerationPublication, foreign.observation(&scoped));
+}
+
+test "relational index publication SQL command fence rejects incomplete and downgraded plans" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var plan = try testPlan(arena.allocator());
+    plan.index_command_fence = testing.commandFence();
+    // A reader projecting just the namespace must reject the same malformed
+    // version and fence pairs as the full candidate decoder.
+    for ([_]u16{ 1, Plan.scoped_format_version + 1, Plan.scoped_format_version }) |version| {
+        plan.format_version = version;
+        if (version == Plan.scoped_format_version) plan.index_command_fence = null;
+        try std.testing.expectError(error.InvalidIndexPublicationCandidate, plan.prepare(a));
+        const frame = try std.json.Stringify.valueAlloc(a, plan, .{});
+        defer a.free(frame);
+        try std.testing.expectError(error.InvalidCatalogRecord, Projection.decode(a, frame, plan.before.table_id));
+    }
+    plan.index_command_fence = testing.commandFence();
+    plan.index_command_fence.?.command.sequence = 0;
+    try std.testing.expectError(error.InvalidIndexPublicationCandidate, plan.prepare(a));
+    plan.index_command_fence = testing.commandFence();
+    plan.index_command_fence.?.backend.incarnation = @splat(9);
+    try std.testing.expectError(error.InvalidIndexPublicationCandidate, plan.prepare(a));
 }
 
 test "relational index publication worker projections use three point reads own borrowed bytes and clean every allocation failure" {

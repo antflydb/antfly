@@ -13074,6 +13074,23 @@ pub const DataServer = struct {
                 try self.recoverHiddenNativeRelation(a, identity.metadata_group_id, boot, candidate, hidden, context);
                 continue;
             }
+            if (entry.initialized) |before| {
+                if (boot.phase == .recovering and (entry.descriptor.kind == .temporary or boot.unclean_restart) and
+                    !std.mem.eql(u8, &before.binding.native_instance, &instance))
+                {
+                    const selection = try self.status_source.systemCatalog(a, .{ .setting_admin = true, .deadline_ns = context.deadline_ns, .deadline_io = context.deadline_io, .cancellation = context.cancellation }, .{ .sql_relation_boot_read = .{ .lost_native_work = .{ .entry = entry, .boot = boot } } });
+                    defer a.free(selection);
+                    var target = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").LostNativeWork, a, selection, .{});
+                    defer target.deinit();
+                    if (target.value.settlement) |loss| {
+                        try loss.requireSubject(identity.metadata_group_id, boot, entry);
+                        _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = identity.metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = instance, .command = .{ .settle_lost_native = loss } }, root, context);
+                        // Never advance the recovery cursor on a lost-work
+                        // archive. Namespace retirement or reset still owns it.
+                        return true;
+                    }
+                }
+            }
             if (entry.descriptor.kind == .temporary) {
                 // Root's existing scoped namespace producer must irreversibly
                 // fence the old birth before this worker may advance.
@@ -18193,7 +18210,7 @@ pub const DataServer = struct {
         api_server_cfg.relational_index_claims = self.relationalIndexClaimPort();
         api_server_cfg.relational_index_control = self.relationalIndexControlPort();
         api_server_cfg.schema_validation_preparation = self.schemaValidationPreparationPort();
-        api_server_cfg.native_relation_maintenance = .{ .ptr = self, .execute_fn = nativeRelationMaintenanceControl };
+        api_server_cfg.native_relation_maintenance = .{ .ptr = self, .execute_fn = nativeRelationMaintenanceControl, .retire_fn = nativeRetirementPageControl };
         api_server_cfg.row_policy_install = .{ .ptr = self, .execute_fn = installRowPolicyControl };
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
@@ -25572,6 +25589,15 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const source = try self.ensureKernelOwnerSource();
         return source.advanceNativeTemporaryMaintenance(alloc, table_name, request, context);
+    }
+
+    fn nativeRetirementPageControl(ptr: *anyopaque, alloc: std.mem.Allocator, request: *const antfly.public_api.native_relation_maintenance.Retirement, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.native_relation_maintenance.Replacement {
+        try antfly.public_api.native_relation_maintenance.requireAuthority(context);
+        try request.validate();
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const source = try self.ensureKernelOwnerSource();
+        return source.advanceNativeRetirementPage(alloc, request, context);
     }
 
     fn tableRetirementPreparationControl(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, request: antfly.public_api.table_retirement_preparation.Request, context: antfly.public_api.operation.RequestContext) ![]u8 {

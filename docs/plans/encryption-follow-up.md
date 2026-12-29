@@ -652,6 +652,37 @@ grants it returned the expected values on each side of the split and
 no rows for an absent key. With a missing grant the absent key still
 required authorization.
 
+### Native SQL index ownership and cold recovery
+
+The local macOS arm64 checks after merging #2295 use Zig 0.17.0 and
+`-Doptimize=Debug -Dlocal-inference=false -Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+The tests use the worktree build cache and one build at a time.
+
+Metadata protocol 393 binds a scoped index publication to the SQL
+backend and command. TEMP admission checks the durable namespace owner,
+live source binding and command, including when two connections share
+an API process. Retrying the original command can recover a recorded
+outcome after disconnect. The new index reservation still requires
+a live owner. A scoped retirement admits the initial reservation through
+the catalog journal. Later progress belongs to the maintenance worker.
+
+Protocol 394 lets a successor boot settle a lost native image against
+the signed binding, previous boot, table and exact pending operation.
+The archive survives cold verification. An UNLOGGED table reset starts
+again with the replacement owner’s fence and still requires topology
+deletion before completion. A delayed command cannot reclaim the old
+reservation during recovery. A raw private-child hint without the
+matching verified plan is rejected during adoption.
+
+The metadata scope-retirement target passed 87 checks, including stale
+admission, journaled refusal, cold publication verification and replay.
+The targeted native session run passed seven checks covering TEMP and
+UNLOGGED retirement, whole-table deletion, delayed close and reopen.
+These runs exercised the engine and owner contracts. The separate
+[PGWire test](../../zig/e2e/antfly/test_pgwire_transactions.py) uses
+two connections, a same-name permanent table and a surviving UNLOGGED
+index to exercise the server path.
+
 ### Three-shard volume recovery and migration receipts
 
 The [volume drill](../../scripts/kind_encrypted_volumes.py) ran on a

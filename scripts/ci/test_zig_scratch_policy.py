@@ -1206,6 +1206,9 @@ class HybridProofPolicy(unittest.TestCase):
                 ("replaceNativeEmptyImageAtRoot", "SignedBinding", 2, 1),
                 # Synthetic initialization and adoption for a failed-close test.
                 ("qualifyVolatileFailedClose", "SignedBinding", 2, 2),
+                # The shared retirement fixture signs one valid binding
+                # and two substituted physical images using a test root.
+                ("exerciseNativeRetirement", "SignedBinding", 2, 3),
                 ("attestNativeSchemaOwnerAtRoot", "SignedNativeObservation", 3, 1),
                 ("attestMode", "SignedRaftObservation", 3, 1),
                 ("attestNativeFkReceiptOnLease", "template", 2, 1),
@@ -1396,6 +1399,12 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signHybrid", "native_reporter", 2, 1),
             ],
             meta + "storage/apply_store.zig": [
+                # Signed loss, origin binding, enrollment, and a changed cut.
+                ("exerciseNativeSettlement", "SignedBinding", 2, 1),
+                ("exerciseNativeSettlement", "Request", 2, 1),
+                ("exerciseNativeSettlement", "init", 1, 1),
+                ("exerciseNativeSettlement", ")", 1, 1),
+                ("exerciseNativeSettlement", "changed", 1, 1),
                 ("exerciseManagedCheckpointArchive", "]", 1, 1),
                 ("exerciseManagedCheckpointArchive", "]", 2, 1),
                 # Archive fixture covers planning, installation and retired
@@ -1610,7 +1619,7 @@ class HybridProofPolicy(unittest.TestCase):
                     "antfly/src/api/relational_index/owner_execution.zig": 2,
                     "antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig": 1,
                     "antfly/src/api/sql/testing/lifecycle/sql_security_label_lifecycle_integration_test.zig": 1,
-                    "antfly/src/metadata/storage/apply_store.zig": 10,
+                    "antfly/src/metadata/storage/apply_store.zig": 11,
                     "antfly/src/metadata/schema_validation/attestation.zig": 1,
                     "antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig": 2,
                     "antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig": 1,
@@ -1658,6 +1667,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ),
                 ("metadata/storage/apply_store.zig", "runOwnerAcks"),
                 ("metadata/storage/apply_store.zig", "testInitialFkHiddenPlacement"),
+                ("metadata/storage/apply_store.zig", "exerciseNativeSettlement"),
             ],
         )
 
@@ -3370,10 +3380,12 @@ class HybridProofPolicy(unittest.TestCase):
                 )
             ]
             skip = -1
-            function = None
+            functions = []
             for i, token in enumerate(ts):
                 if i <= skip:
                     continue
+                while functions and functions[-1][0] < i:
+                    functions.pop()
                 if (
                     token.value == "pub"
                     and path.name
@@ -3382,16 +3394,23 @@ class HybridProofPolicy(unittest.TestCase):
                 ):
                     skip = pairs[i + len(test_block) - 1]
                     continue
-                if token.value == "fn":
-                    function = ts[i + 1].value
-                if token.value == "test" or (
-                    token.value == "fn" and function in fixtures
-                ):
-                    start = pairs[i + 2] + 1 if token.value == "fn" else i + 1
-                    body = next(j for j in range(start, len(ts)) if ts[j].value == "{")
-                    skip = pairs[body]
+                # Local adapters can declare nested functions. Restore the
+                # enclosing owner after their bodies, and ignore fn types.
+                named = token.value == "fn" and ts[i + 1].value != "("
+                if named or token.value == "test":
+                    start = pairs[i + 2] + 1 if named else i + 1
+                    body = next(
+                        j for j in range(start, len(ts)) if ts[j].value in {"{", ";"}
+                    )
+                    if ts[body].value == ";":
+                        continue
+                    if not named or ts[i + 1].value in fixtures:
+                        skip = pairs[body]
+                    else:
+                        functions.append((pairs[body], ts[i + 1].value))
                 if token.value == "pqKey" and i and ts[i - 1].value == ".":
-                    direct.append((path.relative_to(root).as_posix(), function))
+                    owner = functions[-1][1] if functions else None
+                    direct.append((path.relative_to(root).as_posix(), owner))
         self.assertCountEqual(
             direct,
             [
@@ -3400,8 +3419,20 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "persistRootEnrollmentTxn"),
                 ("storage/apply_store.zig", "validateSnapshotRootEnrollment"),
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
+                ("storage/apply_store.zig", "exerciseNativeSettlement"),
             ],
         )
+
+    def test_native_loss_and_retirement_signers_are_test_only(self):
+        for path, helper in (
+            ("metadata/storage/apply_store.zig", "exerciseNativeSettlement"),
+            ("api/kernel_owner_source.zig", "exerciseNativeRetirement"),
+        ):
+            with self.subTest(helper=helper):
+                source = (ROOT / "antfly/src" / path).read_text()
+                body = function_flow(source, helper)
+                guard = body.index('if(!@import("builtin").is_test)@compileError(')
+                self.assertLess(guard, body.index(".sign("))
 
     def test_public_verifier_recovery_shares_the_read_only_merge(self):
         source = (ROOT / "antfly/src/metadata/verifier_archive.zig").read_text()
@@ -6585,6 +6616,67 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(
             delivery.index("self.validate_fn("), delivery.index("returnbytes")
         )
+
+    def test_index_plan_binds_the_command_before_preparing_the_recovery_token(self):
+        src = ROOT / "antfly/src"
+        prepare = function_flow(
+            (src / "api/relational_index/plan_builder.zig").read_text(), "build"
+        )
+        command = prepare.index("context.sql_command_fence")
+        digest = prepare.index("begin.begin.plan.prepare(")
+        self.assertIn(".index_command_fence=command_fence", prepare[command:digest])
+        self.assertIn("Token.encode(observation)", prepare[digest:])
+        store = (src / "metadata/storage/apply_store.zig").read_text()
+        for method in (
+            "validateRelationalIndexBegin",
+            "beginRelationalIndexPublicationTxn",
+        ):
+            self.assertIn(
+                "validateRelationalIndexBeginTxn(", function_flow(store, method)
+            )
+        admit = function_flow(store, "validateRelationalIndexBeginTxn")
+        self.assertIn("indexPublicationBeginVersion(", admit)
+        self.assertIn("command_fence.zig", admit)
+        self.assertIn("head.plan_digest,&prepared.head.plan_digest", admit)
+
+    def test_scoped_retirement_uses_the_journal_and_exact_owner(self):
+        src = ROOT / "antfly/src"
+        sql = function_flow(
+            (src / "api/sql/catalog/catalog.zig").read_text(), "submitSchema"
+        )
+        scoped = sql[sql.index("if(context.sql_command_fence!=null)") :]
+        self.assertIn("worker.beginSql(", sql)
+        self.assertLess(
+            scoped.index(".sql_index_retirement="), scoped.index(".relation_replace=")
+        )
+        self.assertIn("reply.takeReceipt()", scoped.split(".relation_replace=")[0])
+        store = (src / "metadata/storage/apply_store.zig").read_text()
+        apply = function_flow(store, "applyJournaledSqlRelationTxn")
+        admit = apply.split(".sql_index_retirement=>", 1)[1].split(".definition=>")[0]
+        write = admit.index("tryApplyKnownTableCompareAndReplaceTxn(")
+        for check in (
+            "topology_protocol.index_command_fence_version",
+            "value.reserve(",
+            "validateKnownRelationReplacementTxn(",
+        ):
+            self.assertIn(check, admit[:write])
+        worker = (src / "api/relational_retirement_worker.zig").read_text()
+        self.assertIn("selectedGenerations(", function_flow(worker, "beginInternal"))
+        pages = function_flow(worker, "runPageAttempt")
+        self.assertLess(
+            pages.index("requireSelectedGenerations("), pages.index("trycommit(")
+        )
+        owner = (src / "api/kernel_owner_source.zig").read_text()
+        page = function_flow(owner, "advanceNativeRetirementPage")
+        for check in (
+            "native_maintenance.requireAuthority(input)",
+            "request.requireCurrent(",
+            "RetirementPage.requireBoot(",
+            "pin.fromBinding(proof.initialized)",
+        ):
+            self.assertIn(check, page)
+        self.assertLess(page.rindex("page.recheck("), page.index("returnresult;"))
+        self.assertNotIn("sql_relation_owner_minter", page)
 
     def test_dependency_reports_confirm_row_visibility_after_polling(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()

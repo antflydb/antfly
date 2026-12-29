@@ -6073,8 +6073,7 @@ pub const ApiHttpServer = struct {
     };
 
     fn advanceRelationalActivationOnce(self: *ApiHttpServer) !void {
-        const reader = self.table_reads orelse return;
-        const writer = self.table_writes orelse return;
+        if ((self.table_reads == null or self.table_writes == null) and self.cfg.native_relation_maintenance == null) return;
         // Validation must make progress on a cold owner without depending
         // on an unrelated diagnostic request to populate a cache.
         var snapshot = (try self.controlAdminSnapshot()) orelse return;
@@ -6106,6 +6105,32 @@ pub const ApiHttpServer = struct {
             .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s },
             &authority,
         )) return;
+        if (table.sql_persistence != null and table.relational_retirement_json.len != 0) {
+            // A native retirement is one closed owner operation. The owner
+            // rejoins this exact job before work and before returning a CAS.
+            // A missing or stale native receiver cannot fall back to SQL I/O.
+            const port = self.cfg.native_relation_maintenance orelse return error.ConstraintActivationUnavailable;
+            const request: @import("native_relation_maintenance.zig").Retirement = .{ .table = table, .owner = owner };
+            const context: api_operation.RequestContext = .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+                .setting_admin = true,
+                .schema_validation_authority = true,
+                .fk_generation_publication_authority = true,
+            };
+            const advanced = port.retire(self.alloc, &request, context) catch |err| switch (err) {
+                error.SqlRelationRecoveryIncomplete, error.SqlRelationOwnerUnavailable, error.StorageReadTemporarilyUnavailable, error.ConstraintRetirementChanged => return error.ConstraintActivationPending,
+                else => return err,
+            };
+            if (advanced) |result| {
+                var replacement = result;
+                defer replacement.deinit();
+                try context.ensureActive();
+                try self.source.replaceTableDefinition(table, replacement.table);
+            }
+            return;
+        }
+        const reader = self.table_reads orelse return;
+        const writer = self.table_writes orelse return;
         if (table.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
             // Initial empty native schemas are atomically enforced. Later
             // validation/rewrite work owns its closed job; a daemon cannot
@@ -75834,6 +75859,7 @@ test "SQL relation lifetime TEMP maintenance keeps closed pending work from star
     const descriptor: P.Descriptor = .{ .kind = .temporary, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(5), .data_generation = 1, .owner = owner };
     const Fixture = struct {
         calls: [2]usize = @splat(0),
+        retired: [2]usize = @splat(0),
         invalid: bool = false,
         tables: [2]metadata_table_manager.TableRecord = .{ .{ .table_id = 7, .name = "first", .schema_json = "{}", .sql_persistence = descriptor }, .{ .table_id = 8, .name = "second", .schema_json = "{}", .sql_persistence = descriptor } },
         ranges: [2]metadata_table_manager.RangeRecord = .{ .{ .table_id = 7, .group_id = 71, .start_key = "" }, .{ .table_id = 8, .group_id = 81, .start_key = "" } },
@@ -75851,8 +75877,27 @@ test "SQL relation lifetime TEMP maintenance keeps closed pending work from star
         fn raft(_: *anyopaque, _: u64) bool {
             return false;
         }
-        fn native(_: *anyopaque, _: std.mem.Allocator, selected: ownership.NativeSelection, _: api_operation.RequestContext) !bool {
+        fn native(raw: *anyopaque, _: std.mem.Allocator, selected: ownership.NativeSelection, _: api_operation.RequestContext) !bool {
+            const table = cast(raw).tables[if (selected.table_id == 7) @as(usize, 0) else 1];
+            if (table.relational_retirement_json.len != 0) return selected.descriptor.eql(table.sql_persistence.?) and selected.purpose == .retirement;
             return selected.descriptor.eql(descriptor) and selected.purpose == .serving;
+        }
+        fn retire(raw: *anyopaque, alloc: std.mem.Allocator, request: *const fixed.Retirement, context: api_operation.RequestContext) !?fixed.Replacement {
+            try fixed.requireAuthority(context);
+            const self = cast(raw);
+            const index: usize = if (request.table.table_id == 7) 0 else 1;
+            if (!metadata_table_manager.tableDefinitionsEqual(request.table, self.tables[index]) or
+                !metadata_table_manager.rangeRecordsEqual(request.owner, self.ranges[index])) return error.TestUnexpectedResult;
+            var advanced = request.table;
+            advanced.relational_retirement_json = "progress";
+            return .{ .table = advanced, .arena = .init(alloc) };
+        }
+        fn publish(raw: *anyopaque, before: metadata_table_manager.TableRecord, after: metadata_table_manager.TableRecord) !void {
+            const self = cast(raw);
+            const index: usize = if (before.table_id == 7) 0 else 1;
+            try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(before, self.tables[index]));
+            try std.testing.expectEqualStrings("progress", after.relational_retirement_json);
+            self.retired[index] += 1;
         }
         fn run(raw: *anyopaque, _: std.mem.Allocator, table: []const u8, request: fixed.Request, context: api_operation.RequestContext) !fixed.Result {
             const self = cast(raw);
@@ -75868,7 +75913,7 @@ test "SQL relation lifetime TEMP maintenance keeps closed pending work from star
         }
     };
     var fixture: Fixture = .{};
-    var server = ApiHttpServer.init(a, .{ .native_relation_maintenance = .{ .ptr = &fixture, .execute_fn = Fixture.run }, .relational_maintenance_leadership = .{ .ptr = &fixture, .vtable = &.{ .is_local_leader = Fixture.raft, .native_local = Fixture.native } } }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .control_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.row, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .vtable = &.{ .batch = undefined } });
+    var server = ApiHttpServer.init(a, .{ .native_relation_maintenance = .{ .ptr = &fixture, .execute_fn = Fixture.run }, .relational_maintenance_leadership = .{ .ptr = &fixture, .vtable = &.{ .is_local_leader = Fixture.raft, .native_local = Fixture.native } } }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .control_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free, .replace_table_definition = Fixture.publish } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.row, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .vtable = &.{ .batch = undefined } });
     defer server.deinit();
     try std.testing.expectError(error.ConstraintActivationPending, server.advanceRelationalActivationOnce());
     try server.advanceRelationalActivationOnce();
@@ -75876,6 +75921,22 @@ test "SQL relation lifetime TEMP maintenance keeps closed pending work from star
     fixture.invalid = true;
     try std.testing.expectError(error.ConstraintActivationNotReady, server.advanceRelationalActivationOnce());
     try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual([2]usize{ 2, 2 }, fixture.calls);
+    // A daemon that only implements the status probe cannot progress a job.
+    // Neither TEMP nor UNLOGGED may use the ordinary row reader as fallback.
+    for (&fixture.tables, &fixture.ranges) |*record, *range| {
+        record.relational_retirement_json = "scheduled";
+        range.range_id = range.group_id;
+    }
+    fixture.tables[1].sql_persistence.?.kind = .unlogged;
+    fixture.tables[1].sql_persistence.?.owner = null;
+    try std.testing.expectError(error.ConstraintActivationUnavailable, server.advanceRelationalActivationOnce());
+    server.cfg.native_relation_maintenance.?.retire_fn = Fixture.retire;
+    server.table_reads = null;
+    server.table_writes = null;
+    try server.advanceRelationalActivationOnce();
+    try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual([2]usize{ 1, 1 }, fixture.retired);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fixture.calls);
 }
 

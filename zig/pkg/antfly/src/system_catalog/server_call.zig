@@ -491,6 +491,16 @@ pub const Call = union(enum) {
                 if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
                 return result;
             },
+            .relational_index_begin => |*request| {
+                // The publication token already commits to the full plan.
+                // Neither forwarding nor local dispatch may rebind it.
+                const plan = &request.begin.plan;
+                if (plan.format_version != @import("../metadata/relational_index/publication.zig").Plan.scoped_format_version)
+                    return error.InvalidCatalogMutation;
+                const old = plan.index_command_fence orelse return error.InvalidCatalogMutation;
+                if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                return result;
+            },
             .schema_validation_submit => |bytes| {
                 if (!std.meta.eql(try schemaValidationFence(bytes), value)) return error.InvalidCatalogMutation;
                 return result;

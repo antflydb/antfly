@@ -7355,7 +7355,9 @@ test "SQL scope retirement HTTP submission preserves definite conflicts and neve
             self.calls += 1;
             try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_scope_retirement));
             try std.testing.expectEqualStrings("application/octet-stream", request.content_type orelse "");
-            try std.testing.expectEqualStrings("5000", request.header(routes.Routes.raft_mutation_remaining_ms_header).?);
+            // Keep the return path inside the five-second transport budget.
+            // An assertion inside the executor otherwise looks like lost delivery.
+            try std.testing.expectEqualStrings("4750", request.header(routes.Routes.raft_mutation_remaining_ms_header).?);
             try std.testing.expectEqual(@as(?u32, 5000), request.timeout_ms);
             const body = try alloc.dupe(u8, self.response_body);
             errdefer alloc.free(body);

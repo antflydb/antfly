@@ -328,7 +328,7 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     if (outcome) |known| {
         // A retained native refusal proves that this schema owner was never
         // changed, even though its rejection record crossed consensus.
-        if (known == .rejected and relation != null and (relation.? == .schema or relation.? == .trigger)) if (context.sql_completion_submission) |submitted| {
+        if (known == .rejected and relation != null and relation.?.action() == .alter) if (context.sql_completion_submission) |submitted| {
             submitted.* = false;
         };
         if (known == .pending and known.pending.work == .policy_pair) {

@@ -639,7 +639,13 @@ fn alterSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
         return .{ .mutation_outcome = if (publication.state == .admission_unknown) null else .committed_pending, .receipt = receipt };
     }
     if (ddl.schema_change) |change| switch (change) {
-        .create_index => |index| if (index.unique) return beginIndex(server, context, allocators, target, guard, index.name, updated),
+        .create_index => |index| if (index.unique) {
+            // The private catalog and owner reads must use the same session
+            // authority as a write to this exact temporary relation.
+            var index_context = context;
+            index_context.sql_relation_owner_minter = try @import("relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence);
+            return beginIndex(server, index_context, allocators, target, guard, index.name, updated);
+        },
         .add_column => |column| if (!column.nullable or column.default_expression != null or column.generated_expression != null)
             return rewriteSchema(server, identity, context, alloc, target, table.name, table.table_id, native.version, updated, if (column.default_expression != null) &.{column.name} else &.{}, null),
         .set_nullability => |nullability| if (row_validation_required)
@@ -1016,12 +1022,29 @@ fn submitSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
         try @import("../../relational_constraint_recovery.zig").retry(alloc, reader, writer, snapshot.tables, snapshot.ranges, .{ .table_name = physical, .relational_schema_version = expected_version }, context);
         return .{ .version = expected_version };
     }
-    if (context.sql_completion_submission) |observed| observed.* = true;
-    var replacement = try @import("../../relational_retirement_worker.zig").beginControlled(alloc, reader, snapshot.tables, snapshot.ranges, physical, body, false, context);
+    var admitted = context;
+    admitted.sql_relation_owner_minter = try @import("relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence);
+    const worker = @import("../../relational_retirement_worker.zig");
+    var replacement = if (table.sql_persistence != null or server.cfg.deployment_mode == .distributed or context.sql_command_fence != null)
+        try worker.beginSql(alloc, .{ .source = reader, .distributed = server.cfg.deployment_mode == .distributed }, &snapshot, physical, expected_version, body, admitted)
+    else
+        try worker.beginControlled(alloc, reader, snapshot.tables, snapshot.ranges, physical, body, false, context);
     defer replacement.deinit();
     try context.ensureActive();
     var private = context;
     private.setting_admin = true;
+    if (context.sql_command_fence != null) {
+        // The mutation receipt witnesses reservation only. The old schema
+        // continues to serve until all owners checkpoint the retirement.
+        var reply = try @import("ordinary_catalog.zig").submitRelation(server, identity, private, allocators, .{ .sql_index_retirement = .{
+            .guard = guard,
+            .expected = try @import("../../../system_catalog/relations.zig").tableDigest(table.*),
+            .job_json = replacement.table.relational_retirement_json,
+        } });
+        defer reply.deinit(alloc);
+        return .{ .version = next_version, .catalog_receipt = reply.takeReceipt(), .unknown = reply.unknown };
+    }
+    if (context.sql_completion_submission) |observed| observed.* = true;
     const bytes = try server.source.systemCatalog(alloc, private, .{ .relation_replace = .{ .guard = guard, .expected = table.*, .replacement = replacement.table } });
     defer alloc.free(bytes);
     var result = std.json.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
@@ -1113,18 +1136,20 @@ fn resolveIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     const creating = ddl.action == .create;
     if (!creating and ddl.action != .drop) return error.UnsupportedSqlShape;
     const name = if (creating) ddl.index_table orelse return error.InvalidSqlSyntax else ddl.name;
-    const target: domain.Target = .{ .database = name.database orelse database, .namespace = name.namespace orelse namespace, .table = name.table };
+    const qualified = name.namespace != null or name.database != null;
+    const lookup_path = try RelationLookupPath.init(a, context, if (qualified) null else path);
+    const target: domain.Target = .{ .database = name.database orelse database, .namespace = lookup_path.resolveAlias(name.namespace orelse namespace), .table = name.table };
     try target.validate();
-    const use_path = name.namespace == null and name.database == null and path != null;
+    const use_path = !qualified and (path != null or lookup_path.prepend_temporary);
     if (creating and !use_path) try authorizeTable(identity, a, target);
-    // Resolve the complete bounded search path in one immutable catalog cut.
-    // Independent lookups could otherwise select a shadowed owner after churn.
-    var candidates: [SearchPath.max_namespaces * 2]domain.RelationTarget = undefined;
+    // Resolve both names in the same order and catalog cut as the table.
+    // A session-private table may shadow a permanent table even when the
+    // connection never set search_path explicitly.
+    var candidates: [(SearchPath.max_namespaces + 1) * 2]domain.RelationTarget = undefined;
     const stride: usize = if (creating) 2 else 1;
-    const namespaces: usize = if (use_path) path.?.len else 1;
-    if (namespaces > SearchPath.max_namespaces) return error.InvalidParameter;
+    const namespaces: usize = if (use_path) lookup_path.count() else 1;
     for (0..namespaces) |i| {
-        const scope = if (use_path) path.?.entries[i].slice() else target.namespace;
+        const scope = if (use_path) lookup_path.at(i, target.namespace) else target.namespace;
         candidates[i * stride] = .{ .database = target.database, .namespace = scope, .name = name.table };
         if (creating) candidates[i * stride + 1] = .{ .database = target.database, .namespace = scope, .name = ddl.name.table };
     }
@@ -2195,6 +2220,83 @@ fn relationTestReply(a: std.mem.Allocator, command: @import("../../../metadata/s
     defer version.deinit();
     if (version.value.schema_version != command.sql_relation.?.guard().owner.schema_version + 1) return a.dupe(u8, "null");
     return std.json.Stringify.valueAlloc(a, @import("../../../system_catalog/catalog_mutations.zig").Outcome{ .success = .{ .revision = command.expected_revision + 1, .identity = null, .removed = 0 } }, .{});
+}
+
+test "SQL catalog recovery resolves private table and index names in the same cut" {
+    const Source = struct {
+        temporary: []const u8,
+        calls: usize = 0,
+
+        fn status(_: *anyopaque) !@import("../../../metadata/api.zig").MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+        fn run(raw: *anyopaque, a: std.mem.Allocator, _: operation.RequestContext, call: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(call == .resolve_many);
+            const request = call.resolve_many;
+            self.calls += 1;
+            const dropping = request.relations.len == 1;
+            const stride: usize = if (dropping) 1 else 2;
+            try std.testing.expect(request.relations.len == 4 or dropping);
+            var answers: [4]?domain.ResolvedRelation = @splat(null);
+            for (request.relations, 0..) |target, i| {
+                const index = dropping or i % stride == 1;
+                try std.testing.expectEqualStrings(if (index) "items_id" else "items", target.name);
+                if (i % stride != 0) try std.testing.expectEqualStrings(request.relations[i - 1].namespace, target.namespace);
+                const private = std.mem.eql(u8, target.namespace, self.temporary);
+                if (!private) try std.testing.expectEqualStrings("public", target.namespace);
+                // Only the permanent table already owns the index on CREATE.
+                if (private and index and !dropping) continue;
+                const id: u64 = if (private) 42 else 17;
+                answers[i] = .{
+                    .table = .{ .table_id = id, .name = if (private) "table:private" else "table:permanent" },
+                    .logical_table = "items",
+                    .owner = .{ .kind = if (index) .index else .table, .table_id = id, .schema_version = 7, .schema_digest = @splat(1) },
+                };
+            }
+            return std.json.Stringify.valueAlloc(a, domain.ResolvedMany{
+                .revision = 9,
+                .tables = &.{},
+                .relation_epoch = .{ .revision = 9, .incarnation = @splat(1) },
+                .relations = answers[0..request.relations.len],
+            }, .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const context: operation.RequestContext = .{ .sql_relation_owner = .{
+        .issuer_node_id = 3,
+        .connection_id = @splat(1),
+        .wire_epoch = @splat(2),
+        .execution_instance = @splat(3),
+        .connection_generation = 1,
+        .principal_digest = @splat(4),
+    } };
+    var buffer: [72]u8 = undefined;
+    var source: Source = .{ .temporary = try context.sql_relation_owner.?.namespace(&buffer) };
+    var server = server_mod.ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = std.testing.io } }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.run, .supports_query_definitions = true } }, null, null);
+    defer server.deinit();
+    const compiler = @import("antfly_local_sources").sql_compiler;
+    var create = try compiler.compile(a, "CREATE UNIQUE INDEX items_id ON items (id)", .{});
+    defer create.deinit();
+    const implicit = try resolveIndex(&server, null, context, "default", "public", a, create.statement.catalog_ddl, null, false);
+    try std.testing.expectEqual(@as(u64, 42), implicit.admission.?.guard.owner.table_id);
+    try std.testing.expect(!implicit.name_taken);
+
+    const Namespace = @import("../../../pgwire/search_path.zig").Namespace;
+    var path: SearchPath = .{};
+    try path.append(try Namespace.init("public"));
+    try path.append(try Namespace.init("pg_temp"));
+    const explicit = try resolveIndex(&server, null, context, "default", "public", a, create.statement.catalog_ddl, &path, false);
+    try std.testing.expectEqual(@as(u64, 17), explicit.admission.?.guard.owner.table_id);
+    try std.testing.expect(explicit.name_taken);
+    var drop = try compiler.compile(a, "DROP INDEX pg_temp.items_id", .{});
+    defer drop.deinit();
+    const qualified = try resolveIndex(&server, null, context, "default", "public", a, drop.statement.catalog_ddl, &path, false);
+    try std.testing.expectEqual(@as(u64, 42), qualified.admission.?.guard.owner.table_id);
+    try std.testing.expectEqualStrings(source.temporary, qualified.admission.?.guard.target.namespace);
+    try std.testing.expectEqual(@as(usize, 3), source.calls);
 }
 
 test "SQL index DDL drops the exact qualified owner without a catalog snapshot" {

@@ -749,8 +749,8 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     if (normalized_names) |bytes| replacement.sql_native_indexes_json = bytes;
     if (comptime validate_projection) {
         const wire = @import("schema_reader_wire.zig");
-        if (wire.requiresRetirementRetry(expected.relational_retirement_json) or wire.requiresRetirementRetry(replacement.relational_retirement_json))
-            try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.relational_retirement_retry_version);
+        const retirement_decoder = @max(wire.retirementDecoderVersion(expected), wire.retirementDecoderVersion(replacement));
+        if (retirement_decoder != 0) try ensureDurableDecoderActivation(service, context, retirement_decoder);
         if (retained_names.len != 0 or expected.sql_native_indexes_json.len != 0) try ensureSqlNativeIndexNamespaceCapabilityWithContext(service, context);
     }
     try context.ensureActive();
@@ -3768,7 +3768,13 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
-    const envelope_version = @max(index_proof_version, audience_version, proof_decoder.envelopeVersion(command));
+    const native_drop = switch (command) {
+        .apply_restore_staging => |bytes| wire.requiresNativeDropSettlement(bytes),
+        .create_restore_job_with_staging => |job| wire.requiresNativeDropSettlement(job.plan_json),
+        else => false,
+    };
+    const drop_version: u16 = if (native_drop) metadata_topology_protocol.lost_native_settlement_version else 0;
+    const envelope_version = @max(index_proof_version, audience_version, drop_version, proof_decoder.envelopeVersion(command));
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -3777,6 +3783,11 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     }
     var required = @max(envelope_version, schema_validation_floor, try transitionBaseDecoderVersion(a, command));
     switch (command) {
+        .begin_relational_index_publication => |bytes| {
+            // Plan fields and table-reader requirements compose. A lower
+            // table feature must never hide a scoped admission on raw replay.
+            required = @max(required, metadata_topology_protocol.indexPublicationBeginVersion(wire.requiresIndexCommandFence(bytes)));
+        },
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
                 kind: @import("antfly_local_sources").system_catalog_domain.Kind,
@@ -3797,6 +3808,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (@import("schema_reader_wire.zig").requiresIndexRetirement(bytes))
+                required = @max(required, metadata_topology_protocol.index_command_fence_version);
             // A second catalog capability cannot lower the SELinux floor.
             if (parsed.value.sql_security_label) |label| {
                 if (label.selinux_approval != null) required = @max(required, metadata_topology_protocol.sql_selinux_approval_version);
@@ -3911,6 +3924,45 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     return required;
 }
 
+test "scoped index admission checks signed native settlement independently of boot signatures" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    try std.testing.expect(protocol.lost_native_settlement_version > protocol.index_command_fence_version);
+    for ([_][]const u8{
+        "{\"command\":{\"settle_lost_native\":{}},\"boot_mldsa87\":{}}",
+        "{\"command\":{\"settle_lost_nativ\\u0065\":null}}",
+        "{",
+    }) |bytes| {
+        try std.testing.expectEqual(protocol.lost_native_settlement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_relation_boot = bytes }));
+    }
+    try std.testing.expectEqual(protocol.sql_binding_pq_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_sql_relation_boot = "{\"command\":{\"name\":\"settle_lost_native\"},\"boot_mldsa87\":{}}" }));
+}
+
+test "scoped index admission requires its decoder independently of table features" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    try std.testing.expect(protocol.index_command_fence_version > protocol.guarded_vector_merge_version);
+    try std.testing.expect(protocol.current_version >= protocol.index_command_fence_version);
+    const reservation: metadata_storage.TransitionCommand = .{ .apply_system_catalog =
+        \\{"sql_relation":{"change":{"sql_index_retirement":{}}},"sql_catalog_admission":{"request":{"command_fence":{}}}}
+    };
+    try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, reservation));
+    const annotation: metadata_storage.TransitionCommand = .{ .apply_system_catalog =
+        \\{"sql_relation":{"change":{"description":{"value":"sql_index_retirement"}}},"sql_catalog_admission":{}}
+    };
+    try std.testing.expectEqual(protocol.sql_catalog_journal_version, try transitionRequiredCoordinatedDecoderVersion(a, annotation));
+    for ([_][]const u8{
+        "{\"plan\":{\"format_version\":1}}",
+        "{\"plan\":{\"schema_json\":\"index_command_fence\"}}",
+        "{\"plan\":{\"schema_json\":\"{\\\"index_command_fence\\\":{}}\"}}",
+    }) |bytes| try std.testing.expectEqual(protocol.index_publication_head_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
+    for ([_][]const u8{
+        "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}",
+        "{\"plan\":{\"index_command_\\u0066ence\":{},\"before\":{\"sql_persistence\":{}}}}",
+        "{\"plan\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":34,\"encoding_version\":34}},\"index_command_fence\":{}}}",
+    }) |bytes| try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
+}
+
 test "SELinux approvals and authority updates require the ML-DSA-87 decoder" {
     const a = std.testing.allocator;
     const version = metadata_topology_protocol.sql_selinux_approval_version;
@@ -3955,6 +4007,7 @@ test "system catalog schema validation inspects framed manifests for decoder cap
 // durable record; unrelated schema/placement payloads remain unmaterialized.
 // Both native table commands and catalog envelopes use tableDecoderVersion.
 const TableDecoderFeatures = struct {
+    sql_persistence: @FieldType(metadata_table_manager.TableRecord, "sql_persistence") = null,
     relational_retirement_json: []const u8 = "",
     indexes_json: @FieldType(metadata_table_manager.TableRecord, "indexes_json") = "{}",
     storage: @FieldType(metadata_table_manager.TableRecord, "storage") = .{},
@@ -3969,9 +4022,7 @@ const CatalogTopologyFeatures = struct {
 // higher decoder requirement, including the prior definition in a CAS.
 fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
     try table.storage.requireServerPrimaryAvailable();
-    var required: u16 = 0;
-    if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json))
-        required = metadata_topology_protocol.relational_retirement_retry_version;
+    var required = @import("schema_reader_wire.zig").retirementDecoderVersion(table);
     required = @max(required, try metadata_topology_protocol.indexAliasDecoderVersion(a, table.indexes_json, false));
     if (table.storage.engine == .object) required = @max(required, metadata_topology_protocol.object_table_engine_version);
     if (table.lake_index_catalog_json.len != 0) required = @max(required, metadata_topology_protocol.lake_index_catalog_version);
@@ -4200,7 +4251,7 @@ test "SQL relation persistence decoder leaves incarnation bootstrap unguarded an
         "{\"boot_mldsa87\":null}",
         "{\"boot_mldsa87\":\"proof\"}",
         "{\"sql_binding_mldsa\\u00387\":{}}",
-        "{",
+        "{\"boot_mldsa87\":{},\"name\":\"settle_lost_native\"}",
     }) |bytes| {
         try std.testing.expectEqual(metadata_topology_protocol.sql_binding_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = bytes }));
     }
@@ -5132,6 +5183,33 @@ test "system catalog schema reader publication durable activation guards ordinar
     const head_admitted = try prepareCoordinatedDecoderAdmission(&service, &.{ ordinary, ordinary });
     try std.testing.expectEqual(metadata_topology_protocol.index_publication_head_version, head_admitted.readiness.?.required_version);
     try validateRelationSourceDecoderFloor(&service, head_admitted);
+
+    // A released plan with reader requirements still fits its original
+    // cohort. A batch containing even one scoped admission needs every voter.
+    const scoped_version = metadata_topology_protocol.index_command_fence_version;
+    const unscoped: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":1,"before":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":31}}}}
+    };
+    const scoped: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":31}}}}
+    };
+    const invalid: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":0}}}}
+    };
+    const old_plan = try prepareCoordinatedDecoderAdmission(&service, &.{unscoped});
+    try std.testing.expectEqual(head_version, old_plan.readiness.?.required_version);
+    service.members = &.{ scoped_version, scoped_version - 1, scoped_version };
+    try std.testing.expectError(error.InvalidSchemaReaderRequirements, prepareCoordinatedDecoderAdmission(&service, &.{invalid}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&service, scoped, .{}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareCoordinatedDecoderAdmission(&service, &.{ unscoped, scoped }));
+    service.members = &.{ scoped_version, scoped_version, scoped_version };
+    const batch = try prepareCoordinatedDecoderAdmission(&service, &.{ scoped, unscoped });
+    try std.testing.expectEqual(scoped_version, batch.readiness.?.required_version);
+    service.source.activation.?.version = scoped_version;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, validateRelationSourceDecoderFloor(&service, old_plan));
+    try validateRelationSourceDecoderFloor(&service, batch);
+    service.members = &.{ scoped_version, scoped_version, scoped_version - 1 };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareCoordinatedDecoderAdmission(&service, &.{ordinary}));
     service.source.incarnation = null;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, schemaReaderDecoderFloor(&service));
     service.source.incarnation = "1123456789abcdef0123456789abcdef".*;
@@ -5438,7 +5516,8 @@ fn restoreReservationDecoderVersion(a: std.mem.Allocator, command: metadata_stor
 pub fn ensureRestoreStagingDecoderWithContext(service: anytype, action: @import("restore_staging.zig").Command.Action, command_json: []const u8, context: api_operation.RequestContext) !void {
     const guards_replacement = restoreActionRequiresSourceGuard(action);
     const command: metadata_storage.TransitionCommand = .{ .apply_restore_staging = command_json };
-    if (@import("schema_reader_wire.zig").requiresRestoreReservationOutcome(command_json)) {
+    const wire = @import("schema_reader_wire.zig");
+    if (wire.requiresRestoreReservationOutcome(command_json) or wire.requiresNativeDropSettlement(command_json)) {
         try context.ensureActive();
         try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
         const required = try restoreReservationDecoderVersion(service.alloc, command, guards_replacement);

@@ -78,6 +78,9 @@ pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
 
 pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    // A signed settlement still needs its own higher apply and replay
+    // floor. A malformed or oversized envelope never selects a lower one.
+    if (requiresMarker(bytes, "settle_lost_native")) return protocol.lost_native_settlement_version;
     return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
 }
 
@@ -97,6 +100,10 @@ pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
 
 pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
     return requiresMarker(bytes, "native_restore_mldsa87");
+}
+
+pub fn requiresNativeDropSettlement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_drop_settlement");
 }
 
 test "restore staging metadata selector finds singleton audience bindings" {
@@ -375,6 +382,16 @@ pub fn requiresSqlSubscriptionApplyDdl(bytes: []const u8) bool {
 
 pub fn requiresSchemaCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_command_fence");
+}
+
+/// Both the Begin envelope and its retained plan are JSON. A user schema
+/// stored as an opaque string must not change the decoder requirement.
+pub fn requiresIndexCommandFence(bytes: []const u8) bool {
+    return requiresMarker(bytes, "index_command_fence");
+}
+
+pub fn requiresIndexRetirement(bytes: []const u8) bool {
+    return requiresMarker(bytes, "sql_index_retirement");
 }
 
 pub fn requiresSchemaValidationMldsa87(bytes: []const u8) bool {
@@ -699,6 +716,13 @@ pub fn requiresRetirementRetry(bytes: []const u8) bool {
     return bytes.len != 0 and requiresMarker(bytes, "retry_generation");
 }
 
+pub fn retirementDecoderVersion(table: anytype) u16 {
+    const protocol = @import("topology_protocol.zig");
+    if (table.relational_retirement_json.len == 0) return 0;
+    if (table.sql_persistence != null) return protocol.index_command_fence_version;
+    return if (requiresRetirementRetry(table.relational_retirement_json)) protocol.relational_retirement_retry_version else 0;
+}
+
 fn requiresMarker(bytes: []const u8, comptime marker: []const u8) bool {
     return requiresMarkerProjection(bytes, marker, .marker);
 }
@@ -805,7 +829,20 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (!std.mem.eql(u8, name, marker_name)) return .none;
-                        return if (comptime std.mem.eql(u8, marker_name, "sql_binding_mldsa87") or std.mem.eql(u8, marker_name, "boot_mldsa87") or std.mem.eql(u8, marker_name, "logical_collection_mldsa87") or std.mem.eql(u8, marker_name, "logical_capture_mldsa87") or std.mem.eql(u8, marker_name, "schema_validation_mldsa87")) .present else .non_null;
+                        // Earlier messages omit these fields. Even an explicit
+                        // null requires a reader that recognizes the new key.
+                        inline for (.{
+                            "sql_binding_mldsa87",
+                            "boot_mldsa87",
+                            "logical_collection_mldsa87",
+                            "logical_capture_mldsa87",
+                            "schema_validation_mldsa87",
+                            "index_command_fence",
+                            "sql_index_retirement",
+                            "settle_lost_native",
+                            "native_drop_settlement",
+                        }) |field| if (comptime std.mem.eql(u8, marker_name, field)) return .present;
+                        return .non_null;
                     }
                 };
                 const marker = switch (key) {

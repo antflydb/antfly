@@ -919,7 +919,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, relation_namespace_tests).step);
     const index_publication_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{ "relational index publication", "snapshot key registry", "native restore manifest requirement survives snapshot recovery", "CDC initialization metadata", "initial child ML-DSA policy survives Raft snapshots", "initial child root receipt requires enrollment" },
+        .filters = &.{ "relational index publication", "snapshot key registry", "system catalog schema reader table snapshot protects marked definitions", "native restore manifest requirement survives snapshot recovery", "CDC initialization metadata", "initial child ML-DSA policy survives Raft snapshots", "initial child root receipt requires enrollment" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const index_publication_run = addFilteredTestRunArtifact(b, index_publication_tests);
@@ -973,6 +973,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "QuePaxa native relation decoder activation",
             "QuePaxa proof decoder advertisement",
             "QuePaxa split vector registration",
+            "QuePaxa scoped index admission",
+            "scoped index admission checks signed native settlement",
+            "scoped index admission requires its decoder",
+            "system catalog schema reader publication durable activation guards ordinary appends",
             "SELinux approvals and authority updates require the ML-DSA-87 decoder",
             "SELinux snapshot installation preserves the authority epoch after withdrawal",
         },
@@ -994,6 +998,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const index_proof_tests = b.addTest(.{
         .root_module = index_proof_mod,
         .filters = &.{
+            "relational index publication SQL command fence",
+            "relational index publication admission fences stale SQL commands",
+            "relational index publication reader pair joins",
+            "metadata raft apply store topology activation survives snapshots and fences membership",
             "relational index publication signs and retains a QuePaxa prefix",
             "relational index publication signatures bind owner authority",
             "relational index publication authenticated owner ACKs",

@@ -10768,6 +10768,220 @@ pub const ProvisionedKernelOwnerSource = struct {
         return state;
     }
 
+    const native_maintenance = @import("native_relation_maintenance.zig");
+    const RetirementPage = struct {
+        const local = @import("antfly_local_sources");
+        const txn = local.api_distributed_txn_contract;
+        const retirement = @import("../metadata/relational_retirement.zig");
+        const native = local.storage_db_relational_integrity_retirement_contract;
+        const persistence = local.common_topology_records.RelationPersistence;
+        const status_query = "{\"kind\":\"retirement\",\"mode\":\"status\"}";
+        const proof_query = "{\"kind\":\"retirement\",\"mode\":\"status\",\"include_catalog\":false}";
+
+        source: *ProvisionedKernelOwnerSource,
+        request: *const native_maintenance.Retirement,
+        job: retirement.Job,
+        context: request_operation.RequestContext,
+        descriptor: descriptor_contract.Descriptor,
+        proof: NativeGroupProof,
+        lease: *Lease,
+        binding: persistence.NativeBinding,
+
+        fn requireBoot(proof: NativeGroupProof, snapshot: metadata_api.CatalogRoutingSnapshot) !void {
+            if (proof.boot.phase != .ready or proof.metadata_group_id != snapshot.metadata_group_id or
+                !std.mem.eql(u8, &proof.boot.identity.metadata_incarnation, &(snapshot.metadata_incarnation orelse return error.SqlRelationOwnerChanged))) return error.SqlRelationOwnerChanged;
+        }
+
+        /// The committed job outlives the initiating SQL session. Keep the
+        /// same kernel lease and rejoin its signed initialization, live Boot,
+        /// physical root and exact job, including phase and retry generation.
+        fn recheck(self: *RetirementPage, a: std.mem.Allocator) !void {
+            try self.context.ensureActive();
+            const current = try self.source.nativeProofForDescriptor(self.descriptor, .{ .execution_deadline_ns = self.context.deadline_ns, .cancellation = self.context.cancellation });
+            if (current.metadata_group_id != self.proof.metadata_group_id or !std.meta.eql(current.boot, self.proof.boot) or
+                !std.meta.eql(current.initialized, self.proof.initialized)) return error.SqlRelationOwnerChanged;
+            const name = self.request.table.name;
+            const physical = try self.lease.owner().nativeRelationBinding(a, name);
+            if (!physical.descriptor.eql(self.binding.descriptor) or !std.mem.eql(u8, &physical.native_instance, &self.binding.native_instance) or
+                !(try persistence.PhysicalPin.fromBinding(physical)).eql(try persistence.PhysicalPin.fromBinding(self.binding))) return error.SqlRelationOwnerChanged;
+            if (physical.schema_version != self.binding.schema_version or physical.catalog_generation != self.binding.catalog_generation or
+                !std.mem.eql(u8, &physical.schema_digest, &self.binding.schema_digest) or
+                !std.mem.eql(u8, &physical.catalog_fingerprint, &self.binding.catalog_fingerprint)) return error.PreparedGenerationChanged;
+            var snapshot = try table_catalog.captureOwnerTable(self.source.catalog, name, self.source.catalog.requestBudget(self.context));
+            defer snapshot.deinit();
+            try requireBoot(self.proof, snapshot.value);
+            try self.request.requireCurrent(snapshot.value);
+            try self.context.ensureActive();
+        }
+
+        // The shared planner gets a synchronous private adapter. Reconstruct
+        // each permitted control from scratch. Never forward lookup options,
+        // arbitrary keys, projections or a session's SQL owner capability.
+        fn lookup(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
+            const self: *RetirementPage = @ptrCast(@alignCast(raw));
+            if (consistency != .read_index or key.len != 0 or !std.mem.eql(u8, name, self.request.table.name)) return error.Forbidden;
+            try self.context.ensureActive();
+            if (opts.cancellation) |cancellation| try cancellation.check();
+            var selected: db_types.LookupOptions = .{ .execution_deadline_ns = self.context.deadline_ns, .cancellation = self.context.cancellation };
+            const jobs = opts.relational_integrity_jobs_json;
+            var buffer: [64]u8 = undefined;
+            if (opts.relational_integrity_catalog and jobs.len == 0) {
+                selected.relational_integrity_catalog = true;
+            } else if (std.mem.eql(u8, jobs, status_query) or std.mem.eql(u8, jobs, proof_query)) {
+                selected.relational_integrity_jobs_json = jobs;
+            } else {
+                if (self.job.phase != .foreign_keys and self.job.phase != .unique) return error.Forbidden;
+                const prefix = "{\"kind\":\"retirement\",\"mode\":\"page\",\"max_rows\":";
+                if (jobs.len <= prefix.len + 1 or jobs.len > prefix.len + 4 or !std.mem.startsWith(u8, jobs, prefix)) return error.Forbidden;
+                const limit = std.fmt.parseUnsigned(u8, jobs[prefix.len .. jobs.len - 1], 10) catch return error.Forbidden;
+                if (limit == 0 or limit > 128) return error.Forbidden;
+                selected.relational_integrity_jobs_json = try std.fmt.bufPrint(&buffer, "{s}{d}}}", .{ prefix, limit });
+                if (!std.mem.eql(u8, selected.relational_integrity_jobs_json, jobs)) return error.Forbidden;
+            }
+            const encoded = try table_reads.encodeStorageKernelLookupRequest(a, "", selected);
+            defer a.free(encoded);
+            var response = self.lease.owner().lookupJson(name, encoded) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            defer response.deinit();
+            return .{ .json = try a.dupe(u8, response.bytes()), .version = response.version() };
+        }
+
+        fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_types.ScanOptions, _: read_gate.ReadConsistency) !?table_read_source.ScanResponse {
+            return error.Forbidden;
+        }
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.SearchRequest, _: read_gate.ReadConsistency) !?query_response.QueryResponse {
+            return error.Forbidden;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.BatchRequest) !?void {
+            return error.Forbidden;
+        }
+
+        fn requireProgress(self: *const RetirementPage, progress: native.Progress) !void {
+            if (!std.mem.eql(u8, &progress.job_id, &self.job.id) or !std.mem.eql(u8, &progress.generation_set, &self.job.generation_set) or
+                !std.mem.eql(u8, &progress.target_schema_digest, &self.job.target_schema_digest) or progress.schema_version != self.binding.schema_version or
+                !std.mem.eql(u8, std.mem.sliceAsBytes(progress.generations), std.mem.sliceAsBytes(self.job.generations))) return error.ConstraintRetirementChanged;
+        }
+
+        fn requireReady(self: *RetirementPage, a: std.mem.Allocator) !void {
+            var response = (try lookup(self, a, self.request.table.name, "", .{ .relational_integrity_jobs_json = proof_query }, .read_index)) orelse return error.ConstraintRetirementChanged;
+            defer response.deinit(a);
+            var parsed = try std.json.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const progress = try native.Progress.decode(parsed.value.progress orelse return error.ConstraintRetirementChanged);
+            try self.requireProgress(progress);
+            if (progress.phase != .ready or parsed.value.range_start.len != 0 or parsed.value.range_end.len != 0 or
+                !std.mem.eql(u8, &progress.owner, &parsed.value.owner)) return error.ConstraintRetirementChanged;
+        }
+
+        fn commit(raw: *anyopaque, a: std.mem.Allocator, requests: []const txn.TableCommitRequest, sync: db_types.SyncLevel, cancellation: db_types.CancellationToken) !?txn.CommitOutcome {
+            const self: *RetirementPage = @ptrCast(@alignCast(raw));
+            try cancellation.check();
+            if (requests.len != 1 or sync != .write) return error.Forbidden;
+            const source = requests[0];
+            if (source.writes.len != 0 or source.deletes.len != 0 or source.transforms.len != 0 or source.graph_writes.len != 0 or
+                source.graph_deletes.len != 0 or source.integrity.len != 0 or source.relational_activation != null or
+                source.relational_index_maintenance != null or source.relational_repair) return error.Forbidden;
+            if (!std.mem.eql(u8, source.table_name, self.request.table.name) or source.relational_schema_version != self.binding.schema_version or
+                !std.mem.eql(u8, &(source.relational_integrity_generation_set orelse return error.ConstraintRetirementChanged), &self.job.generation_set)) return error.ConstraintRetirementChanged;
+            const command = source.relational_retirement orelse return error.Forbidden;
+            if (command.routing_key.len != 0) return error.TopologyChanged;
+            const next = try native.Progress.decode(command.next);
+            try self.requireProgress(next);
+            const phase = retirement.phaseForOwner(self.job.phase);
+            if (command.expected) |bytes| {
+                const prior = try native.Progress.decode(bytes);
+                try self.requireProgress(prior);
+                const allowed = switch (phase) {
+                    .fenced, .ready => false,
+                    .foreign_keys => (prior.phase == .fenced and next.phase == .foreign_keys) or
+                        (prior.phase == .foreign_keys and (next.phase == .foreign_keys or next.phase == .unique)),
+                    .unique => prior.phase == .unique and (next.phase == .unique or next.phase == .ready),
+                };
+                if (!allowed) return error.ConstraintRetirementChanged;
+            } else if (phase != .fenced or next.phase != .fenced) return error.ConstraintRetirementChanged;
+            for (source.integrity_commands) |item| {
+                if (!next.includes(item.address.generation) or phase != .unique) return error.Forbidden;
+                switch (item.operation) {
+                    .repair_release => |claim| if (!std.mem.eql(u8, claim.parent_table, source.table_name)) return error.Forbidden,
+                    .release_interval => |interval| if (!interval.repair or !std.mem.eql(u8, interval.claim.parent_table, source.table_name)) return error.Forbidden,
+                    else => return error.Forbidden,
+                }
+            }
+            // The native atomic endpoint validates the planner's exact row
+            // predicates and commits release intents with their cursor. Only
+            // these fields are copied, never writes or transaction authority.
+            const intent: db_types.TransactionIntentRequest = .{
+                .timestamp_ns = platform_time.realtimeNs(),
+                .relational_schema_version = self.binding.schema_version,
+                .relational_integrity_generation_set = self.job.generation_set,
+                .relational_retirement = command,
+                .predicates = source.predicates,
+                .integrity_commands = source.integrity_commands,
+            };
+            const encoded = try table_writes.encodeStorageKernelBatchRequest(a, try intent.asAtomicBatch());
+            defer a.free(encoded);
+            try self.recheck(a);
+            try cancellation.check();
+            var result = try self.lease.owner().batchJson(source.table_name, encoded);
+            defer result.deinit();
+            try self.recheck(a);
+            return .{ .committed = .{ .participant_count = 1 } };
+        }
+
+        fn advance(self: *RetirementPage, a: std.mem.Allocator) !?native_maintenance.Replacement {
+            const worker = @import("relational_retirement_worker.zig");
+            const table = self.request.table;
+            if (self.job.phase == .ready) try self.requireReady(a);
+            if (self.job.phase == .ready or self.job.phase == .published) return try worker.finalize(a, table);
+            const reader: table_read_source.TableReadSource = .{ .ptr = self, .vtable = &.{ .lookup = lookup, .scan = scan, .query = query } };
+            const writer: table_write_source.TableWriteSource = .{ .ptr = self, .vtable = &.{ .batch = batch, .commit_batch_with_cancellation = commit } };
+            return worker.runPage(a, reader, writer, &.{table}, table, self.request.owner.start_key);
+        }
+    };
+
+    /// Single-owner constraint retirement, distinct from table retirement and
+    /// TEMP activation. The incoming snapshot only selects the committed job.
+    pub fn advanceNativeRetirementPage(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, request: *const native_maintenance.Retirement, input: request_operation.RequestContext) !?native_maintenance.Replacement {
+        try native_maintenance.requireAuthority(input);
+        var parsed = try request.parseJob(a);
+        defer parsed.deinit();
+        if (parsed.value.failure.len != 0 or (parsed.value.phase == .published and request.table.read_schema_json.len != 0)) return null;
+        // The last owner proof committed the drop barrier. Only an explicit
+        // table deletion may consume it. Never publish the stripped schema or
+        // reopen a potentially draining owner on subsequent maintenance ticks.
+        if (parsed.value.drop and parsed.value.phase == .ready) return null;
+        const table = request.table.name;
+        const group = request.owner.group_id;
+        var context = try platformDeadlineContext(input);
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        context.deadline_io = null;
+        var snapshot = try table_catalog.captureOwnerTable(self.catalog, table, self.catalog.requestBudget(context));
+        defer snapshot.deinit();
+        try request.requireCurrent(snapshot.value);
+        var descriptor = try self.loadDescriptorFromRoutingSnapshot(a, group, table, snapshot.value);
+        defer descriptor.deinit(a);
+        const view = descriptor.view();
+        const selected = request.table.sql_persistence.?;
+        if (view.sql_persistence == null or !selected.eql(view.sql_persistence.?)) return error.SqlRelationOwnerChanged;
+        const proof = try self.nativeProofForDescriptor(view, .{ .execution_deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
+        try RetirementPage.requireBoot(proof, snapshot.value);
+        var lease = try self.acquireDescriptorWithMode(group, table, descriptor.path, view, false, .resident, .{ .native_initialized = proof.initialized, .native_boot_observed = true, .execution_deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
+        defer lease.deinit();
+        const binding = try lease.owner().nativeRelationBinding(a, table);
+        const pin = RetirementPage.persistence.PhysicalPin;
+        if (!binding.descriptor.eql(selected) or !(try pin.fromBinding(binding)).eql(try pin.fromBinding(proof.initialized)) or
+            !std.mem.eql(u8, &binding.native_instance, &proof.boot.instance) or
+            !std.mem.eql(u8, &binding.schema_digest, &try @import("../metadata/restore_staging.zig").runtimeSchemaDigestForTable(a, view.schema_json))) return error.SqlRelationOwnerChanged;
+        var page = RetirementPage{ .source = self, .request = request, .job = parsed.value, .descriptor = view, .context = context, .proof = proof, .lease = &lease, .binding = binding };
+        try page.recheck(a);
+        var result = try page.advance(a);
+        errdefer if (result) |*replacement| replacement.deinit();
+        if (result != null) try page.recheck(a);
+        return result;
+    }
+
     /// Only fixed metadata-control observations are exposed, never arbitrary
     /// row keys/projections. The caller separately holds the job permission.
     pub fn lookupNativeFkControl(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, kind: NativeFkRead, context: request_operation.RequestContext) !?table_read_source.LookupResponse {
@@ -16802,9 +17016,9 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     mutable_descriptor.initial_child_bootstrap_json = "not a bootstrap";
     mutable_descriptor.table_storage = .{ .dense_embeddings = .primary_lsm };
     mutable_descriptor.initial_range = .{ .start = "left", .end = "right" };
-    // Only the verified child plan supplies an identity proof during adoption.
-    // Reject malformed proof bytes, then check that the same bytes in the
-    // mutable descriptor alone do not affect ordinary root recovery.
+    // A private child needs an independently verified plan. Reject a
+    // malformed plan and a raw child hint without the matching proof.
+    // Other mutable discovery hints must stay out of ordinary root recovery.
     const adoption: ProvisionedKernelOwnerSource.ReadControls = .{
         .native_adoption = .{ .host = host, .boot = recovery_boot },
         .allow_deferred_catalog = true,
@@ -16812,6 +17026,8 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     var malformed = adoption;
     malformed.native_adoption.?.verified_child_bootstrap = mutable_descriptor.initial_child_bootstrap_json;
     try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, malformed));
+    try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption));
+    mutable_descriptor.initial_child_bootstrap_json = "";
     var recovery = try next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption);
     const adopted_binding = try recovery.owner().nativeRelationBinding(a, "rows");
     try std.testing.expect(adopted_binding.descriptor.eql(descriptor.sql_persistence.?));
@@ -21502,6 +21718,23 @@ test "native initial FK provisions an empty physical owner before signing its bi
 }
 
 test "SQL relation lifetime native retirement preparation captures only exact initialized image and catalog across cold owner reopen" {
+    try exerciseNativeRetirement(.table);
+}
+
+test "SQL relation lifetime TEMP unique retirement survives disconnect and cold reopen only on the committed owner" {
+    try exerciseNativeRetirement(.temporary);
+}
+
+test "SQL relation lifetime UNLOGGED unique retirement fences the committed owner before work and publication" {
+    try exerciseNativeRetirement(.unlogged);
+}
+
+test "SQL relation lifetime UNLOGGED whole-table UNIQUE retirement retries after cold reopen and stops at ready" {
+    try exerciseNativeRetirement(.unlogged_drop);
+}
+
+fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, unlogged_drop }) !void {
+    if (!@import("builtin").is_test) @compileError("native retirement fixture is test-only");
     const local = @import("antfly_local_sources");
     const P = local.common_topology_records.RelationPersistence;
     const boots = @import("../metadata/sql/relation_lifecycle/boots.zig");
@@ -21521,7 +21754,8 @@ test "SQL relation lifetime native retirement preparation captures only exact in
     try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &context.handle));
     defer context.deinit();
     const instance = (try context.metrics()).execution_instance;
-    const native: P.Descriptor = .{ .kind = .temporary, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = instance, .data_generation = 1, .owner = .{ .issuer_node_id = 9, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = instance, .connection_generation = 1, .principal_digest = @splat(3) } };
+    const unlogged = mode == .unlogged or mode == .unlogged_drop;
+    const native: P.Descriptor = .{ .kind = if (unlogged) .unlogged else .temporary, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = instance, .data_generation = 1, .owner = if (unlogged) null else .{ .issuer_node_id = 9, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = instance, .connection_generation = 1, .principal_digest = @splat(3) } };
     const Fixture = struct {
         tables: [1]@import("../metadata/table_manager.zig").TableRecord,
         ranges: [1]@import("../metadata/table_manager.zig").RangeRecord = .{.{ .table_id = 7, .group_id = 72, .range_id = 272, .doc_identity_shard_id = 172, .doc_identity_range_id = 272, .start_key = "", .end_key = null }},
@@ -21532,6 +21766,8 @@ test "SQL relation lifetime native retirement preparation captures only exact in
         maintenance_foreign: bool = false,
         maintenance_expires_ms: u64 = std.math.maxInt(u64),
         change_boot_on_read: ?usize = null,
+        points: usize = 0,
+        remove_job_on_point: ?usize = null,
         fn admin(raw: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return .{ .status = .{ .metadata_group_id = 1, .metrics = .{} }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
@@ -21558,13 +21794,25 @@ test "SQL relation lifetime native retirement preparation captures only exact in
             if (self.fail_point) return error.CatalogRoutingSnapshotTimeout;
             if (deadline_ns) |at| if (platform_time.monotonicNs() >= at) return error.CatalogRoutingSnapshotTimeout;
             if (!std.mem.eql(u8, table, self.tables[0].name)) return error.TableNotFound;
-            // A bounded descriptor capture uses the same honest complete
-            // table/range cut, rather than the unbounded diagnostic fallback.
-            return .{ .metadata_group_id = 1, .catalog_revision = 1, .tables = &self.tables, .ranges = &self.ranges };
+            self.points += 1;
+            if (self.points == self.remove_job_on_point) self.tables[0].relational_retirement_json = "";
+            return .{ .metadata_group_id = 1, .metadata_incarnation = @as([32]u8, @splat('b')), .catalog_revision = 1, .tables = &self.tables, .ranges = &self.ranges };
         }
         fn freePoint(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn catalog(self: *@This()) table_catalog.CatalogSource {
-            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free, .sql_relation_boot = boot, .table_routing_snapshot = point, .free_routing_snapshot = freePoint } };
+            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free, .sql_relation_boot = boot, .table_routing_snapshot = point, .linearizable_table_routing_snapshot = if (mode == .table) null else point, .free_routing_snapshot = freePoint } };
+        }
+        fn admissionStatus(raw: *anyopaque, alloc: std.mem.Allocator, name: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
+            if (!std.mem.eql(u8, name, "rows") or key.len != 0 or consistency != .read_index or
+                !std.mem.eql(u8, opts.relational_integrity_jobs_json, ProvisionedKernelOwnerSource.RetirementPage.status_query)) return error.UnexpectedRowAccess;
+            const src: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(raw));
+            var lease = try src.acquireControlWithControls(72, name, .{ .allow_deferred_catalog = true });
+            defer lease.deinit();
+            const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
+            defer alloc.free(encoded);
+            var result = try lease.owner().lookupJson(name, encoded);
+            defer result.deinit();
+            return .{ .json = try alloc.dupe(u8, result.bytes()), .version = result.version() };
         }
         fn attach(self: *@This(), source: *ProvisionedKernelOwnerSource, handle: *anyopaque, process: [16]u8) !void {
             _ = self;
@@ -21593,6 +21841,194 @@ test "SQL relation lifetime native retirement preparation captures only exact in
     try std.testing.expectError(error.Forbidden, source.captureNativeRetirementPreparation(a, 72, "rows", selected, expected, .{}));
     try std.testing.expectError(error.SqlRelationRecoveryIncomplete, source.captureNativeRetirementPreparation(a, 72, "rows", selected, expected, request_context));
     fixture.observation.initialized = try attestation.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = identity, .reporter_incarnation = 1, .binding = binding }, root);
+    if (comptime mode != .table) {
+        const maintenance = @import("native_relation_maintenance.zig");
+        const worker = @import("relational_retirement_worker.zig");
+        const Page = ProvisionedKernelOwnerSource.RetirementPage;
+        {
+            // Seed a real row and its claim on the freshly initialized image.
+            // The retirement must drain a nonempty unique page after reopen.
+            var seed = try local.api_relational_integrity_commit.preparePrivateSessionStatement(a, &fixture.tables, &.{}, &.{.{
+                .table_name = "rows",
+                .writes = &.{.{ .key = "one", .value = "{\"id\":\"value\"}" }},
+            }}, .{}, &.{});
+            defer seed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), seed.tables.len);
+            const row = seed.tables[0];
+            try std.testing.expect(row.integrity_commands.len != 0);
+            const initial: db_types.TransactionIntentRequest = .{
+                .timestamp_ns = platform_time.realtimeNs(),
+                .relational_schema_version = row.relational_schema_version,
+                .relational_integrity_generation_set = row.relational_integrity_generation_set,
+                .writes = row.writes,
+                .predicates = row.predicates,
+                .integrity_commands = row.integrity_commands,
+            };
+            const payload = try table_writes.encodeStorageKernelBatchRequest(a, try initial.asAtomicBatch());
+            defer a.free(payload);
+            var seeded = try source.acquireControlWithControls(72, "rows", .{ .allow_deferred_catalog = true });
+            defer seeded.deinit();
+            var applied = try seeded.owner().batchJson("rows", payload);
+            defer applied.deinit();
+        }
+        const target = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"enforce_types\":true,\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"keyword\"}},\"additionalProperties\":false}}}}";
+        const reader: table_read_source.TableReadSource = .{ .ptr = &source, .vtable = &.{ .lookup = Fixture.admissionStatus, .scan = Page.scan, .query = Page.query } };
+        var admitted = try worker.begin(a, reader, &fixture.tables, &fixture.ranges, "rows", target, mode == .unlogged_drop);
+        defer admitted.deinit();
+        const scheduled = maintenance.Retirement{ .table = admitted.table, .owner = fixture.ranges[0] };
+        try std.testing.expectError(error.Forbidden, source.advanceNativeRetirementPage(a, &scheduled, .{}));
+        try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        fixture.tables[0] = admitted.table;
+        fixture.maintenance_live = false;
+        if (mode == .temporary) {
+            var disguised = request_context;
+            disguised.sql_relation_owner = native.owner;
+            try std.testing.expectError(error.Forbidden, source.advanceNativeRetirementPage(a, &scheduled, disguised));
+            const activation = try maintenance.requestFor(scheduled.table, scheduled.owner);
+            try std.testing.expectError(error.SqlTemporaryRelationNotOwned, source.advanceNativeTemporaryMaintenance(a, "rows", activation, request_context));
+            var drop = try scheduled.parseJob(a);
+            defer drop.deinit();
+            drop.value.drop = true;
+            var rejected = scheduled;
+            rejected.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, drop.value, .{});
+            defer a.free(rejected.table.relational_retirement_json);
+            try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &rejected, request_context));
+        }
+        var wrong = scheduled;
+        wrong.owner.range_id += 1;
+        try std.testing.expectError(error.TopologyChanged, source.advanceNativeRetirementPage(a, &wrong, request_context));
+        {
+            // A matching job ID and intact generation-set digest do not
+            // entitle the worker to retire a different selected generation.
+            var stale = try scheduled.parseJob(a);
+            defer stale.deinit();
+            var generation = stale.value.generations[0];
+            generation[0] ^= 1;
+            stale.value.generations = &.{generation};
+            const bytes = try std.json.Stringify.valueAlloc(a, stale.value, .{});
+            defer a.free(bytes);
+            fixture.tables[0].relational_retirement_json = bytes;
+            defer fixture.tables[0] = admitted.table;
+            const stale_request = maintenance.Retirement{ .table = fixture.tables[0], .owner = scheduled.owner };
+            try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &stale_request, request_context));
+        }
+        fixture.change_boot_on_read = fixture.boot_reads + 2;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        fixture.change_boot_on_read = null;
+        fixture.observation.record.?.generation = 1;
+        // Withdrawal after the initial status read must prevent even the
+        // first native fence. A fresh page can retry from the empty cursor.
+        fixture.remove_job_on_point = fixture.points + 3;
+        try std.testing.expect(try source.advanceNativeRetirementPage(a, &scheduled, request_context) == null);
+        try std.testing.expectEqualStrings("", fixture.tables[0].relational_retirement_json);
+        fixture.remove_job_on_point = null;
+        fixture.tables[0] = admitted.table;
+        {
+            var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
+            defer status.deinit(a);
+            var current = try std.json.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+            defer current.deinit();
+            try std.testing.expect(current.value.progress == null);
+            if (mode == .unlogged_drop) {
+                // A matching physical generation alone cannot confer FK
+                // authority on this single-owner path. Replicated retirement
+                // still permits the same selection with its full participant set.
+                var catalog = try local.storage_db_relational_integrity_catalog.decode(a, current.value.catalog);
+                defer catalog.deinit();
+                var job = try scheduled.parseJob(a);
+                defer job.deinit();
+                try maintenance.requireSelectedGenerations(a, catalog, job.value);
+                var foreign = catalog.find(.unique, "pk") orelse return error.TestUnexpectedResult;
+                foreign.definition.kind = .foreign_key;
+                catalog.bindings = &.{foreign};
+                try std.testing.expectError(error.InvalidConstraintRetirement, maintenance.requireSelectedGenerations(a, catalog, job.value));
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const ordinary = try worker.selectedGenerations(scratch.allocator(), catalog, &.{}, false);
+                try std.testing.expectEqualSlices([16]u8, job.value.generations, ordinary);
+            }
+        }
+        try std.testing.expect(try source.advanceNativeRetirementPage(a, &scheduled, request_context) == null);
+        source.deinit();
+        live = false;
+        source = ProvisionedKernelOwnerSource.init(a, root_path, fixture.catalog(), read_gate.alreadyReadSafeBarrier());
+        live = true;
+        try fixture.attach(&source, context.handle.?, instance);
+        var updates: std.ArrayList(maintenance.Replacement) = .empty;
+        defer {
+            for (updates.items) |*update| update.deinit();
+            updates.deinit(a);
+        }
+        if (mode == .unlogged_drop) {
+            // An administrative retry keeps the same physical fence, but the
+            // failed attempt and every captured pre-retry cut are stale.
+            const retirement = @import("../metadata/relational_retirement.zig");
+            var failure = try scheduled.parseJob(a);
+            defer failure.deinit();
+            failure.value.failure = "TransactionTooLarge";
+            var failed = scheduled;
+            failed.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, failure.value, .{});
+            defer a.free(failed.table.relational_retirement_json);
+            try std.testing.expect(try retirement.transitionAllowed(a, scheduled.table, failed.table));
+            fixture.tables[0] = failed.table;
+            try std.testing.expect(try source.advanceNativeRetirementPage(a, &failed, request_context) == null);
+            try std.testing.expect(!try retirement.permitsDrop(a, failed.table));
+            try updates.append(a, try worker.retry(a, failed.table));
+            fixture.tables[0] = updates.items[0].table;
+            try std.testing.expect(try retirement.transitionAllowed(a, failed.table, fixture.tables[0]));
+            try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        }
+        for (0..16) |_| {
+            const request = maintenance.Retirement{ .table = fixture.tables[0], .owner = fixture.ranges[0] };
+            var job = try request.parseJob(a);
+            defer job.deinit();
+            try std.testing.expectEqual(@as(usize, 0), job.value.failure.len);
+            if (job.value.phase == .ready) {
+                var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
+                defer status.deinit(a);
+                var current = try std.json.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+                defer current.deinit();
+                const progress = try Page.native.Progress.decode(current.value.progress);
+                try std.testing.expectEqual(Page.native.Phase.ready, progress.phase);
+                try std.testing.expect(progress.rows_scanned > 0);
+                if (mode == .unlogged_drop) {
+                    const retirement = @import("../metadata/relational_retirement.zig");
+                    try std.testing.expect(try retirement.permitsDrop(a, request.table));
+                    try std.testing.expectEqual(@as(u64, 1), job.value.retry_generation);
+                    try std.testing.expectEqualStrings(schema_json, request.table.schema_json);
+                    try std.testing.expectError(error.ConstraintRetirementInProgress, worker.finalize(a, request.table));
+                    // A repeat tick cannot reopen the owner or turn the drop
+                    // into a schema publication while deletion is pending.
+                    fixture.fail_point = true;
+                    for (0..2) |_| try std.testing.expect(try source.advanceNativeRetirementPage(a, &request, request_context) == null);
+                    var invalid = request;
+                    job.value.phase = .published;
+                    invalid.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, job.value, .{});
+                    defer a.free(invalid.table.relational_retirement_json);
+                    try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &invalid, request_context));
+                    return;
+                }
+                // Change the committed job after the native ready proof,
+                // immediately before returning the publication candidate.
+                fixture.remove_job_on_point = fixture.points + 3;
+                try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &request, request_context));
+                fixture.tables[0] = request.table;
+                fixture.remove_job_on_point = null;
+                var published = (try source.advanceNativeRetirementPage(a, &request, request_context)) orelse return error.TestUnexpectedResult;
+                defer published.deinit();
+                var final = try @import("../metadata/relational_retirement.zig").parse(a, published.table.relational_retirement_json);
+                defer final.deinit();
+                try std.testing.expectEqual(@import("../metadata/relational_retirement.zig").Phase.published, final.value.phase);
+                try std.testing.expectEqualStrings(job.value.target_schema_json, published.table.schema_json);
+                return;
+            }
+            if (try source.advanceNativeRetirementPage(a, &request, request_context)) |replacement| {
+                try updates.append(a, replacement);
+                fixture.tables[0] = replacement.table;
+            }
+        }
+        return error.TestUnexpectedResult;
+    }
     // Current Boot recovery and the local host-ready gate are availability;
     // current registration/process and exact TEMP ownership remain mandatory.
     const route: metadata_api.CatalogRouteFence = .{ .metadata_group_id = 1, .metadata_incarnation = identity.metadata_incarnation, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 72, .range_id = 272, .identity_namespace = .{ .table_id = expected.namespace.table_id, .shard_id = expected.namespace.shard_id, .range_id = expected.namespace.range_id }, .execution = .{ .native_local = native } }, .native_participant = try P.PhysicalPin.fromBinding(binding), .admission_sql_relation_owner = native.owner };
