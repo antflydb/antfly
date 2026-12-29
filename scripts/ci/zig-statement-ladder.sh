@@ -93,6 +93,7 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence"
         "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
         "db ordered timeline merge seed replay waits for a voter plan behind ordered authority"
+        "db ordered timeline merge rejects a different producer after a mixed page and recovers the retry proof cold"
         "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery"
         "ordered merge pages bind bounds, ordering, versions and binary values"
         "ordered merge refusal must still belong to the observed parent prefix"
@@ -651,6 +652,7 @@ for required in \
     "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline recovery distinguishes context inbox records from orphaned intents" \
     "docstore statement timeline bounds resolution scans to one transaction" \
+    "docstore statement timeline captures enriched resolution before the first visibility write" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
     "published Raft prefix survives driver contention but not leader or mount loss" \
     "data raft read safety barrier releases canceled decision readback" \

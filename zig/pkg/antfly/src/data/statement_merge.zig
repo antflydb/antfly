@@ -346,12 +346,13 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
     if (page.rows.len != 0) {
         const staged = try entries.MergeCopy.encodeDocuments(a, target, point, route.bounds, batch, page.rows);
         errdefer a.free(staged);
-        var has_vectors = false;
-        for (page.rows) |row| for (row.vectors) |sidecar| {
-            if (publication_mode == .atomic_only and try sidecar.progressive()) return error.UnsupportedTimelineEffect;
-            has_vectors = true;
-        };
-        if (has_vectors) try verifier.checkMergeVectors(a, page.rows);
+        if (publication_mode == .atomic_only) {
+            for (page.rows) |row| for (row.vectors) |sidecar| {
+                if (try sidecar.progressive()) return error.UnsupportedTimelineEffect;
+            };
+        }
+        // An omitted artifact is just as significant as a mismatched one.
+        try verifier.checkMergeVectors(a, page.rows);
         return .{ .stage = staged };
     }
     // Detect an incomplete or corrupt image before submitting the final

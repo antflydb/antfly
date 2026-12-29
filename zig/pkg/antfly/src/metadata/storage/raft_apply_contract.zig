@@ -61,6 +61,24 @@ pub const TableTransitionFence = struct {
     }
 };
 
+/// The control loop must never fold a terminal marker into an older
+/// partition. Keep this projection private to reconciliation so ordinary
+/// provisioning consumers never see transition payloads.
+pub const ReconciliationCatalog = struct {
+    provisioning: @import("../restore_staging.zig").ProvisioningProjection,
+    splits: []metadata.SplitTransitionRecord,
+    merges: []metadata.MergeTransitionRecord,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.provisioning.deinit(alloc);
+        for (self.splits) |record| metadata_table_manager.freeSplitTransitionRecord(alloc, record);
+        alloc.free(self.splits);
+        for (self.merges) |record| metadata_table_manager.freeMergeTransitionRecord(alloc, record);
+        alloc.free(self.merges);
+        self.* = undefined;
+    }
+};
+
 pub const TableRestoreAdmission = struct {
     expected_transition_generation: u64,
     incarnation_generation: u64,

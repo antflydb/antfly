@@ -385,6 +385,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendUniqueOwnedKeyIndexed = materialization.appendUniqueOwnedKeyIndexed;
         pub const appendUniqueReplayRecordHint = materialization.appendUniqueReplayRecordHint;
         pub const appendUniqueReplayRecordKeyWithSet = materialization.appendUniqueReplayRecordKeyWithSet;
+        pub const checkMergeAuthoredVectors = commit.checkMergeAuthoredVectors;
         pub const appliedSequenceUpdatesWithConfigHashes = commit.appliedSequenceUpdatesWithConfigHashes;
         pub const applyArtifactRepairability = materialization.applyArtifactRepairability;
         pub const applyCommittedBatchToShadow = commit.applyCommittedBatchToShadow;

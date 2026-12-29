@@ -6781,6 +6781,59 @@ pub const TxnManager = struct {
             .maximum = capture.sink.max_bytes,
         } else {};
         const batch = if (recording) &recorder else &raw_batch;
+        // Visibility, outbox and custody writes are part of the same native
+        // attempt as the postimage. Attach before *any* of them can touch
+        // the writer. Only the final stage needs the directory policy,
+        // which we still read after transaction bookkeeping below.
+        const CommitGuard = struct {
+            original: @import("commit_participant.zig").Participant,
+            protected: bool,
+            fn reset(ptr: *anyopaque) void {
+                const observer: *@This() = @ptrCast(@alignCast(ptr));
+                observer.original.reset(observer.original.ptr);
+            }
+            fn charge(ptr: *anyopaque, key: []const u8, value: ?[]const u8) !void {
+                const observer: *@This() = @ptrCast(@alignCast(ptr));
+                try observer.original.charge.?(observer.original.ptr, key, value);
+            }
+            fn observe(ptr: *anyopaque, key: []const u8, value: ?[]const u8) void {
+                const observer: *@This() = @ptrCast(@alignCast(ptr));
+                observer.original.observe(observer.original.ptr, key, value);
+            }
+            const GuardedView = struct {
+                original: @import("commit_participant.zig").View,
+                fn get(raw: *anyopaque, key: []const u8) ![]const u8 {
+                    const guard: *@This() = @ptrCast(@alignCast(raw));
+                    return guard.original.get(key);
+                }
+                fn put(raw: *anyopaque, key: []const u8, value: []const u8) !void {
+                    const guard: *@This() = @ptrCast(@alignCast(raw));
+                    // Final callbacks cannot change transaction evidence
+                    // after its directory update or mint a ready marker.
+                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix) or
+                        isDagAuthorityKey(key)) return error.InvalidCommitMetadata;
+                    try guard.original.put(key, value);
+                }
+            };
+            fn stage(ptr: *anyopaque, view: @import("commit_participant.zig").View, position: []const u8) anyerror!void {
+                const observer: *@This() = @ptrCast(@alignCast(ptr));
+                if (!observer.protected) return observer.original.stage(observer.original.ptr, view, position);
+                var guarded: GuardedView = .{ .original = view };
+                try observer.original.stage(observer.original.ptr, .{ .ptr = &guarded, .get_fn = GuardedView.get, .put_fn = GuardedView.put }, position);
+            }
+        };
+        var commit_guard: CommitGuard = undefined;
+        if (participant) |observer| {
+            commit_guard = .{ .original = observer, .protected = true };
+            try batch.setCommitParticipant(.{
+                .ptr = &commit_guard,
+                .stage_control_on_empty = observer.stage_control_on_empty,
+                .reset = CommitGuard.reset,
+                .charge = if (observer.charge != null) CommitGuard.charge else null,
+                .observe = CommitGuard.observe,
+                .stage = CommitGuard.stage,
+            });
+        }
         if (reservation) |change| if (change.timeline == null) {
             if (change.timeline_id) |id| try range_visibility.requireUnreserved(&raw_batch, id);
         };
@@ -6819,44 +6872,7 @@ pub const TxnManager = struct {
         };
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);
         var directory = try topology_debt.load(batch);
-        const CommitGuard = struct {
-            original: @import("commit_participant.zig").Participant,
-            protected: bool,
-            fn reset(ptr: *anyopaque) void {
-                const observer: *@This() = @ptrCast(@alignCast(ptr));
-                observer.original.reset(observer.original.ptr);
-            }
-            fn observe(ptr: *anyopaque, key: []const u8, value: ?[]const u8) void {
-                const observer: *@This() = @ptrCast(@alignCast(ptr));
-                observer.original.observe(observer.original.ptr, key, value);
-            }
-            const GuardedView = struct {
-                original: @import("commit_participant.zig").View,
-                fn get(raw: *anyopaque, key: []const u8) ![]const u8 {
-                    const guard: *@This() = @ptrCast(@alignCast(raw));
-                    return guard.original.get(key);
-                }
-                fn put(raw: *anyopaque, key: []const u8, value: []const u8) !void {
-                    const guard: *@This() = @ptrCast(@alignCast(raw));
-                    // Final callbacks cannot change transaction evidence
-                    // after its directory update or mint a ready marker.
-                    if (std.mem.startsWith(u8, key, "\x00\x00__txn_") or std.mem.startsWith(u8, key, topology_debt.family_prefix) or
-                        isDagAuthorityKey(key)) return error.InvalidCommitMetadata;
-                    try guard.original.put(key, value);
-                }
-            };
-            fn stage(ptr: *anyopaque, view: @import("commit_participant.zig").View, position: []const u8) anyerror!void {
-                const observer: *@This() = @ptrCast(@alignCast(ptr));
-                if (!observer.protected) return observer.original.stage(observer.original.ptr, view, position);
-                var guarded: GuardedView = .{ .original = view };
-                try observer.original.stage(observer.original.ptr, .{ .ptr = &guarded, .get_fn = GuardedView.get, .put_fn = GuardedView.put }, position);
-            }
-        };
-        var commit_guard: CommitGuard = undefined;
-        if (participant) |observer| {
-            commit_guard = .{ .original = observer, .protected = directory != null and directory.?.phase != .retired };
-            try batch.setCommitParticipant(.{ .ptr = &commit_guard, .stage_control_on_empty = observer.stage_control_on_empty, .reset = CommitGuard.reset, .observe = CommitGuard.observe, .stage = CommitGuard.stage });
-        }
+        if (participant != null) commit_guard.protected = directory != null and directory.?.phase != .retired;
         var capture_scratch = if (recording) {} else std.heap.ArenaAllocator.init(self.alloc);
         defer if (!recording) capture_scratch.deinit();
         if (reservation) |change| {
@@ -10957,6 +10973,103 @@ test "docstore statement timeline bounds resolution scans to one transaction" {
     const last = try resolvedParticipantsInRead(alloc, &read, @splat(0xff));
     defer freeParticipantList(alloc, last);
     try std.testing.expectEqual(0, last.len);
+}
+
+test "docstore statement timeline captures enriched resolution before the first visibility write" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "ordered-enriched-resolution");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    const T = @import("statement_timeline.zig").Time;
+    const id: TxnId = @splat(7);
+    const Observer = struct {
+        const Mode = enum { refuse_charge, refuse_stage, accept };
+        mode: Mode = .refuse_charge,
+        attempts: usize = 0,
+        captured: bool = false,
+        charged: bool = false,
+        staged: usize = 0,
+
+        fn entry(index: u64) range_visibility.Entry {
+            return .{
+                .owner = .{ .lineage = @splat(21), .incarnation = @splat(22) },
+                .term = 5,
+                .index = index,
+                .predecessor = index - 1,
+            };
+        }
+
+        fn reset(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            self.captured = false;
+            self.charged = false;
+        }
+        fn charge(ptr: *anyopaque, key: []const u8, _: ?[]const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!range_visibility.reserved(key)) return;
+            if (self.mode == .refuse_charge) return error.TestRejectedCharge;
+            self.charged = true;
+        }
+        fn observe(ptr: *anyopaque, key: []const u8, _: ?[]const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (range_visibility.reserved(key)) self.captured = true;
+        }
+        fn stage(ptr: *anyopaque, view: @import("commit_participant.zig").View, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(self.captured and self.charged);
+            self.staged += 1;
+            try view.put("\x00\x00__test_projection_receipt", "accepted");
+            if (self.mode == .refuse_stage) return error.TestRejectedPostimage;
+        }
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try visibility_receipts.stageVisibility(&txn, Observer.entry(1), .{ .baseline = T.tick(1) });
+        try txn.commit();
+    }
+    var mgr = try TxnManager.init(a, &store);
+    defer mgr.deinit();
+    try mgr.initTransaction(id, 100);
+    const key = "timeline:enrichment";
+    const physical = try internal_keys.documentKeyAlloc(a, key);
+    defer a.free(physical);
+    try mgr.writeIntentsExtraBatch(id, &.{.{ .key = key, .value = "installed" }}, &.{}, .{ .timeline_vote = .{
+        .entry = Observer.entry(2),
+        .assignment = .{ .physical = 1, .dependency = T.tick(1), .proposed = T.tick(3) },
+    } });
+    var observer = Observer{};
+    const resolution = ResolutionExtraBatch{
+        .timeline_decision = .{ .entry = Observer.entry(3), .commit = T.tick(5) },
+        .commit_participant = .{ .ptr = &observer, .reset = Observer.reset, .observe = Observer.observe, .stage = Observer.stage, .charge = Observer.charge },
+    };
+    for ([_]Observer.Mode{ .refuse_charge, .refuse_stage }) |mode| {
+        observer.mode = mode;
+        try std.testing.expectError(if (mode == .refuse_charge) @as(anyerror, error.TestRejectedCharge) else error.TestRejectedPostimage, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, resolution));
+        try std.testing.expect(try mgr.hasIntents(id));
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.NotFound, read.get(physical));
+        try std.testing.expectError(error.NotFound, read.get("\x00\x00__test_projection_receipt"));
+        try std.testing.expectEqual(@as(u64, 2), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
+    }
+    observer.mode = .accept;
+    const result = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, resolution);
+    try std.testing.expect(result.applied);
+    try std.testing.expectEqual(@as(usize, 3), observer.attempts);
+    try std.testing.expectEqual(@as(usize, 2), observer.staged);
+    try std.testing.expect(!try mgr.hasIntents(id));
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const visible = try getVisibleDoc(&store, a, key);
+    defer a.free(visible);
+    try std.testing.expectEqualStrings("installed", visible);
+    try std.testing.expectEqualStrings("accepted", try read.get("\x00\x00__test_projection_receipt"));
+    try std.testing.expectEqual(@as(u64, 3), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
 }
 
 test "docstore statement timeline reserves and resolves with real transaction intents" {

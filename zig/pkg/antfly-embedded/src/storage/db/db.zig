@@ -32596,7 +32596,6 @@ pub const DB = struct {
             if (count > TimelineDocument.max_vectors or bytes > TimelineDocument.max_row_bytes or
                 (rows.len > 1 and bytes > TimelineDocument.max_bytes)) return error.InvalidMergePage;
         }
-        if (count == 0) return error.InvalidMergePage;
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         var txn = try self.core.store.beginReadTxn();
@@ -32605,6 +32604,10 @@ pub const DB = struct {
         defer copy.deinit(alloc);
         if (copy.state.bootstrap_complete) return error.MergeCopyFenced;
         const donor = try copy.donorRange(self.core.byteRange());
+        var plan = try self.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -32615,19 +32618,35 @@ pub const DB = struct {
             .cut = TimelineProducer.Cut.init(copy),
         };
         const catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(a, self.core.index_manager);
+        const require_receipts = catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(&txn) != null;
         if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, rows[0].key)) return error.InvalidTimelinePosition;
         var previous: ?[]const u8 = null;
         for (rows) |row| {
             if (!TimelineDocument.validKey(row.key) or !donor.contains(row.key)) return error.InvalidMergePage;
             if (previous) |last| if (!std.mem.lessThan(u8, last, row.key)) return error.InvalidMergePage;
             previous = row.key;
-            try row.validateVectors(a);
+            _ = scratch.reset(.retain_capacity);
+            try row.validateVectors(scratch.allocator());
+            // A row without sidecars can still carry a mapped field.
+            // Catalog and store acquisition errors remain retryable. Only
+            // deterministic projection failures veto the incoming page.
+            local_mutation.checkMergeAuthoredVectors(
+                scratch.allocator(),
+                self.core.index_manager,
+                plan.plan(),
+                catalog,
+                require_receipts,
+                row,
+            ) catch |err| switch (err) {
+                error.OutOfMemory, error.UnsupportedTimelineEffect => return err,
+                else => return error.InvalidMergePage,
+            };
             for (row.vectors) |sidecar| {
                 if (TimelineProducer.Frame.tagged(sidecar.value)) {
                     _ = try prepared.add(a, row, sidecar);
                     const record = prepared.records.getLast();
                     try TimelineProducer.requireBaseGeneration(a, &txn, row.key, record.donor.producer_name);
-                } else _ = try catalog.authored(a, sidecar);
+                }
             }
         }
     }
@@ -185980,6 +185999,10 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     var target = try TestDirectory.init("seed-replica");
     defer target.cleanup();
     var origin_options = options;
+    // Capture needs the leader's provider generation, but neither replica
+    // should run a worker or generate a vector during seed replay.
+    origin_options.start_optional_runtimes = true;
+    origin_options.start_optional_runtime_workers = false;
     origin_options.enrichment = .{ .owner_id = "seed-worker", .dense_embedder = counting.interface() };
     var leader = try DB.open(a, origin.path(), origin_options);
     defer leader.close();
@@ -186039,6 +186062,7 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     try expectSeededDenseVector(a, &leader, "doc", "shared", &.{ 1, 2, 3 });
     try expectSeededDenseVector(a, &voter, "doc", "shared", &.{ 1, 2, 3 });
     try std.testing.expect(try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true) == null);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
 }
 
 test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
@@ -186356,6 +186380,7 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
                 try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
                 try db.addIndex(.{ .name = "direct", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":3}" });
                 try db.addIndex(.{ .name = "sparse", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"external\":true}" });
+                try db.addIndex(.{ .name = "sv", .kind = .sparse_vector, .config_json = "{\"field\":\"terms\"}" });
             }
             // An embedding-only write does not create a primary. This stale
             // incarnation must exercise cleanup of a complete row and its
@@ -186386,6 +186411,29 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
                 var bad = page;
                 bad.timeline_merge_vectors = &.{&.{ vectors[0], vectors[0] }};
                 try db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{page.timelineDocument(0)});
+                // The portable artifact is mandatory even when the primary
+                // still carries its field. Reject the page before proposal,
+                // with exactly the same outcome during ordered replay.
+                var retained = page;
+                retained.writes = &.{.{ .key = f.doc, .value = "{\"v\":[0,1,0]}" }};
+                try db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)});
+                retained.writes = &.{.{ .key = f.doc, .value = "{\"v\":[1,0,0]}" }};
+                try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)}));
+                try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 4, retained));
+                retained.timeline_merge_vectors = &.{};
+                try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)}));
+                try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 4, retained));
+                retained.writes = &.{.{ .key = f.doc, .value = "{\"terms\":{\"indices\":[7],\"values\":[3]}}" }};
+                try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)}));
+                try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 4, retained));
+                const sparse_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(va, f.doc, "sv");
+                retained.timeline_merge_vectors = &.{&.{.{ .key = sparse_key, .value = vectors[2].value }}};
+                try db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)});
+                retained.writes = &.{.{ .key = f.doc, .value = "{\"terms\":{\"indices\":[7],\"values\":[4]}}" }};
+                try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{retained.timelineDocument(0)}));
+                try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 4, retained));
+                try std.testing.expectEqual(@as(u64, 3), (try db.orderedApplyReceipt()).?.index);
+                try std.testing.expect((try db.timelineMergeProgress(arena.allocator(), f.context.receiver_group_id)).?.last_key == null);
                 try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, f.context.receiver_group_id, &.{bad.timelineDocument(0)}));
                 try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 4, bad));
                 bad.timeline_merge_vectors = &.{&.{.{ .key = before.rows[0].vectors[0].key, .value = vectors[0].value }}};
@@ -187061,6 +187109,210 @@ test "db ordered timeline merge admission retains unresolved vote debt" {
     try std.testing.expectEqual(vote.proposed, try F.visibility.reservation(&read, id));
     try std.testing.expectEqual(@as(u64, 2), (try F.visibility.Progress.load(&read, initial.owner)).position.index);
     try std.testing.expect(try TimelineCopy.load(a, &read) == null);
+}
+
+test "db ordered timeline merge rejects a different producer after a mixed page and recovers the retry proof cold" {
+    const F = TimelineMergeTest;
+    const contract = @import("merge_contract.zig");
+    const inventory = @import("artifact_inventory.zig");
+    const publication = @import("artifact_publication.zig");
+    const provenance = @import("artifact_producer_provenance.zig");
+    const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
+    const Case = struct {
+        // Use the receiver's real ordered definition and a separate donor
+        // namespace. Only the second row of the first cut names a different
+        // generator. Its source, effect and APF3 checksum remain valid.
+        fn row(alloc: Allocator, donor: doc_identity.Namespace, catalog: TimelineProducer.Catalog, doc: []const u8, body: []const u8, version: u64, incompatible: bool) !TimelineDocument {
+            const target = catalog.targets.get("vectors") orelse return error.TestExpectedVectorProducer;
+            const binding = catalog.binding.?;
+            const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc, "vectors");
+            const value = try enrichment_artifact_codec.encodeProducedDenseEmbeddingAlloc(alloc, version, true, &.{ 1, @floatFromInt(version) });
+            var command = publication.Command{
+                .namespace = namespaceBytes(donor),
+                .authority_epoch = binding.epoch,
+                .catalog_digest = binding.digest,
+                .producer_name = "vectors",
+                .producer_generation = target.generation,
+                .producer_artifact_name = "vectors",
+                .execution_identity = @as(publication.Digest, @splat(8)),
+                .sources = &.{.{
+                    .document_key = doc,
+                    .content_digest = TimelineVectorRead.digest(body),
+                    .timestamp = version,
+                    .input_position = .{ .raft = .{ .term = 9, .index = version } },
+                }},
+                .mutation_preconditions = &.{.{ .key = key, .source_index = 0, .input_position = null, .content_digest = null }},
+                .mutations = &.{.{ .family = .base_vector, .key = key, .value = value, .source_index = 0 }},
+                .publication_digest = @splat(0),
+            };
+            command.publication_digest = command.digest();
+            var proof = try provenance.fromPreparedCommand(alloc, command);
+            defer proof.deinit();
+            const encoded = try provenance.encodeAlloc(alloc, proof.proof);
+            var frame = TimelineProducer.Frame{
+                .witness = .{
+                    .progressive = target.progressive,
+                    .protocol = binding.effect_protocol,
+                    .semantic = binding.semantic_digest,
+                    .definition = target.definition,
+                    .checksum = encoded[encoded.len - 32 ..][0..32].*,
+                },
+                .proof = encoded,
+                .value = value,
+            };
+            if (incompatible) frame.witness.definition[0] ^= 1;
+            const vectors = try alloc.alloc(TimelineVector, 2);
+            vectors[0] = .{
+                .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc, "direct"),
+                .value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(alloc, &.{ @floatFromInt(version), 0 }),
+            };
+            vectors[1] = .{ .key = key, .value = try frame.encode(alloc) };
+            const result = TimelineDocument{ .key = doc, .value = body, .timestamp = contract.TimelineTimestamp.init(version, version), .vectors = vectors };
+            try result.validateVectors(alloc);
+            return result;
+        }
+
+        fn apply(owner: *DB, attempt: F, index: u64, doc: TimelineDocument) !void {
+            try F.apply(owner, index, .{
+                .sync_level = .write,
+                .timestamp_ns = 1,
+                .document_version_scheme = .revision_v1,
+                .merge_replication = attempt.context,
+                .writes = &.{.{ .key = doc.key, .value = doc.value }},
+                .timeline_merge_timestamps = &.{doc.timestamp},
+                .timeline_merge_vectors = &.{doc.vectors},
+            });
+        }
+
+        fn verify(owner: *DB, attempt: F, doc: TimelineDocument, index: u64) !publication.Digest {
+            var read = try owner.core.store.beginReadTxn();
+            defer read.abort();
+            const direct = doc.vectors[0];
+            const accepted = (try @import("artifact_authored_acceptance.zig").readCurrent(&read, owner.root_incarnation, doc.key, direct.key)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualDeep(TimelineVectorRead.digest(direct.value), accepted.output_digest);
+            const frame = try TimelineProducer.Frame.parse(doc.vectors[1].value);
+            var donor = try provenance.decodeBorrowed(std.testing.allocator, frame.proof);
+            defer donor.deinit();
+            var selected = (try provenance.readCurrentForArtifact(std.testing.allocator, &read, doc.vectors[1].key, frame.value)) orelse return error.TestUnexpectedResult;
+            defer selected.deinit();
+            const proof = selected.proof;
+            const origin = proof.origin orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualDeep(namespaceBytes(F.namespace), proof.namespace);
+            try std.testing.expectEqualDeep(namespaceBytes(attempt.source), origin.namespace);
+            try std.testing.expectEqualDeep(attempt.proof, origin.source_pin);
+            try std.testing.expectEqualDeep(frame.witness.checksum, origin.proof_checksum);
+            try std.testing.expectEqualDeep(donor.proof.publication_digest, origin.publication_digest);
+            try std.testing.expectEqualDeep(donor.proof.execution_identity, proof.execution_identity);
+            const position = proof.sources[0].input_position orelse return error.TestUnexpectedResult;
+            try std.testing.expect(position == .raft);
+            try std.testing.expectEqual(index, position.raft.index);
+            const receipt = (try publication.readReceipt(&read, proof.inputCommand(), proof.sources[0])) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(index, receipt.sequence);
+            try std.testing.expectEqualDeep(proof.publication_digest, receipt.publication_digest);
+            return proof.publication_digest;
+        }
+    };
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var dir = try TestDirectory.init("timeline-merge-cold-producer");
+    defer dir.cleanup();
+    var f = F.init(false);
+    const group = f.context.receiver_group_id;
+    var first: TimelineDocument = undefined;
+    var refused: TimelineDocument = undefined;
+    var replacement: TimelineDocument = undefined;
+    var corrected: TimelineDocument = undefined;
+    var abandoned: publication.Digest = undefined;
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        try db.addIndex(.{ .name = "direct", .kind = .dense_vector, .config_json =
+            \\{"field":"direct","dims":2,"external":true}
+        });
+        try db.addIndex(.{ .name = "vectors", .kind = .dense_vector, .config_json =
+            \\{"field":"embedding","dims":2,"embedding_name":"vectors","generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"vectors"}}
+        });
+        _ = try f.start(&db);
+        var ordered = try db.artifactInventoryCommand(a);
+        defer ordered.catalogs.deinit(a);
+        ordered.binding.effect_protocol = inventory.model_rotation_protocol;
+        try db.applyOrderedTimelineMutation(.{ .artifact_catalog = ordered }, .{ .term = 1, .index = 2 }, .{ .lineage = F.clock.lineage, .physical = 20 }, false);
+        const catalog = blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            break :blk try TimelineProducer.Catalog.capture(scratch, db.core.index_manager, &read, ordered.namespace, null);
+        };
+        first = try Case.row(scratch, f.source, catalog, f.doc, "{\"body\":\"old\"}", 7, false);
+        refused = try Case.row(scratch, f.source, catalog, "c", "{\"body\":\"second\"}", 8, true);
+        replacement = try Case.row(scratch, f.source, catalog, f.doc, "{\"body\":\"new\"}", 9, false);
+        corrected = try Case.row(scratch, f.source, catalog, "c", refused.value, 8, false);
+        var hash = contract.CopyHasher.init();
+        hash.update(first);
+        hash.update(refused);
+        f.proof = hash.final(f.version_floor);
+        try F.apply(&db, 3, f.control(.begin_copy));
+        var unversioned = first;
+        unversioned.vectors = first.vectors[0..1];
+        unversioned.timestamp = null;
+        try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
+        unversioned.timestamp = contract.TimelineTimestamp.init(0, 0);
+        try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
+        try db.checkTimelineMergeVectors(a, group, &.{first});
+        try Case.apply(&db, f, 4, first);
+        abandoned = try Case.verify(&db, f, first, 4);
+    }
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try std.testing.expectEqualDeep(abandoned, try Case.verify(&db, f, first, 4));
+        try db.checkTimelineMergeVectors(a, group, &.{corrected});
+        try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{refused}));
+        try std.testing.expectError(error.InvalidMergePage, Case.apply(&db, f, 5, refused));
+        try std.testing.expectEqual(@as(u64, 4), (try db.orderedApplyReceipt()).?.index);
+        const held = (try db.timelineMergeProgress(scratch, group)).?;
+        try std.testing.expectEqualStrings(first.key, held.last_key.?);
+        try std.testing.expectEqualDeep(f.proof, held.donor_copy);
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, try internal_keys.documentKeyAlloc(scratch, refused.key)));
+        for (refused.vectors) |sidecar| try std.testing.expectError(error.NotFound, db.core.store.get(a, sidecar.key));
+        try std.testing.expectEqualDeep(abandoned, try Case.verify(&db, f, first, 4));
+        try F.apply(&db, 5, f.control(.rollback));
+        try std.testing.expect((try db.timelineMergeProgress(scratch, group)) == null);
+        try std.testing.expect(byteRangesEqual(f.base, db.getRange()));
+        try std.testing.expectError(error.MergeCopyFenced, db.timelineMergeDocumentsPage(scratch, group, f.donor, null));
+    }
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        f.context.copy_attempt.sequence += 1;
+        var hash = contract.CopyHasher.init();
+        hash.update(replacement);
+        hash.update(corrected);
+        f.proof = hash.final(f.version_floor);
+        try F.apply(&db, 6, f.control(.begin_copy));
+        const stale = try db.timelineMergeDocumentsPage(scratch, group, f.donor, null);
+        try std.testing.expectEqual(@as(usize, 1), stale.rows.len);
+        try std.testing.expectEqualStrings(first.key, stale.rows[0].key);
+        try F.apply(&db, 7, .{ .sync_level = .write, .timestamp_ns = 1, .merge_replication = f.context, .deletes = &.{stale.rows[0].key} });
+        for (first.vectors) |sidecar| try std.testing.expectError(error.NotFound, db.core.store.get(a, sidecar.key));
+        try Case.apply(&db, f, 8, replacement);
+        try Case.apply(&db, f, 9, corrected);
+        try F.apply(&db, 10, f.control(.bootstrap_complete));
+    }
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const held = (try db.timelineMergeProgress(scratch, group)).?;
+        try std.testing.expect(held.state.bootstrap_complete);
+        try std.testing.expectEqualStrings(corrected.key, held.last_key.?);
+        try std.testing.expectEqualDeep(f.proof, try db.timelineMergeDigest(a, group, f.donor, f.version_floor, .progressive, std.math.maxInt(u64)));
+        const installed = try Case.verify(&db, f, replacement, 8);
+        try std.testing.expect(!std.meta.eql(abandoned, installed));
+        _ = try Case.verify(&db, f, corrected, 9);
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, &provenance.key(namespaceBytes(F.namespace), abandoned)));
+    }
 }
 
 test "db replicated merge checkpoints persist phase range and watermark across reopen" {

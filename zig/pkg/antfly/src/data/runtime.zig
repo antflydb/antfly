@@ -14377,14 +14377,41 @@ pub const DataServer = struct {
                 .purge => .{ .cleanup = .{ .txn_id = job.id, .cutoff_timestamp = job.retry_cut, .retained_cutoff_timestamp = job.retry_cut } },
             };
             try self.check();
-            if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
+            const placement = if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
                 .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, destination_name, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
-                .unavailable => return error.ReadUnavailable,
-                .raft => {},
-            };
+                .unavailable => true,
+                .raft => job.server.data_raft == null,
+            } else false;
             // Only this synchronous call borrows the transport adapter. Its
             // underlying token belongs to the server, never to the writer.
             const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(self.peers.cancellation);
+            if (placement) {
+                // A store remembers a retired mount. It cannot speak
+                // for the coordinator, but a follower may now live
+                // entirely on other voters. A missing reply leaves
+                // the decision for the next durable recovery scan.
+                if (group == result.groups[0]) return error.ReadUnavailable;
+                const remaining = self.peers.deadline -| platform_time.monotonicNs();
+                if (remaining == 0) return error.Timeout;
+                const forwarded = try job.server.forwardQuePaxaPlacementRequest(
+                    alloc,
+                    group,
+                    destination_name,
+                    request,
+                    self.peers.cancellation,
+                    job.server.dataRaftMonotonicNs() +| remaining,
+                    .{
+                        .discovery = .catalog,
+                        .write_route_fence = dest,
+                        .campaign_allowed = false,
+                        .forwards_remaining = 1,
+                        .cancellation = &signal,
+                    },
+                    null,
+                );
+                if (!forwarded) return error.ReadUnavailable;
+                return;
+            }
             try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, destination_name, request, .{
                 .discovery = .catalog,
                 .write_route_fence = dest,
@@ -14618,19 +14645,29 @@ pub const DataServer = struct {
 
         fn observe(self: *const @This(), group: u64, id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence) !@import("statement_entry.zig").ParticipantProbe {
             const server = self.server;
-            if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
+            // A missing local mount is never permission to answer from a
+            // stale owner. Use only current serving placement hints for
+            // remote QuePaxa participants, preserving the original fence.
+            const placement = if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
                 .mounted => return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation),
-                .unavailable => return error.ReadUnavailable,
-                .raft => {},
+                .unavailable => true,
+                .raft => server.data_raft == null,
+            } else false;
+            var leader: ?u64 = null;
+            const local_node = if (placement) blk: {
+                if (group == self.fence.route.group_id) return error.ReadUnavailable;
+                break :blk (server.store_registration orelse return error.ReadUnavailable).node_id;
+            } else blk: {
+                const raft = server.data_raft orelse return error.UnsupportedOperation;
+                const host = raft.host.http_host.host;
+                {
+                    if (!try statementLock(&server.data_raft_mutex, .{ .deadline_ns = self.deadline, .cancellation = self.cancellation })) return error.ReadUnavailable;
+                    defer server.data_raft_mutex.unlock();
+                    if (host.raftStatus(group)) |status| leader = status.soft.leader_id;
+                    if (!host.isLocalLeader(group)) break :blk host.cfg.local_node_id;
+                }
+                return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation);
             };
-            const raft = server.data_raft orelse return error.UnsupportedOperation;
-            const host = raft.host.http_host.host;
-            const observation = blk: {
-                if (!try statementLock(&server.data_raft_mutex, .{ .deadline_ns = self.deadline, .cancellation = self.cancellation })) return error.ReadUnavailable;
-                defer server.data_raft_mutex.unlock();
-                break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
-            };
-            if (observation.here) return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation);
             const endpoint_source = server.remote_metadata orelse return error.LeaderUnavailable;
             const budget = antfly.public_api.table_router.RouteBudget{
                 .clock = .{ .deadline_ns = self.deadline },
@@ -14638,10 +14675,11 @@ pub const DataServer = struct {
             };
             var peers = try endpoint_source.acquireControlReadGeneration(budget);
             defer peers.release();
-            var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
+            const executor = if (placement) try server.distributedReadExecutor() else server.data_raft.?.host.http_host.request_executor;
+            var client = antfly.public_api.ApiHttpClient.init(self.alloc, executor);
             _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
             const rpc = ParticipantRpc{ .client = &client };
-            return self.readVoters(peers, observation.node, observation.leader, peer, id, rpc) catch |err| {
+            return self.readVoters(peers, local_node, if (placement) .quepaxa else .{ .raft = leader }, peer, id, rpc) catch |err| {
                 if (err != error.LeaderUnavailable) return err;
                 // Endpoint hints are not authority. After a placement miss,
                 // try a newer roster once, retaining the exact same fence.
@@ -14650,7 +14688,7 @@ pub const DataServer = struct {
                 peers.release();
                 peers = updated;
                 if (!changed) return err;
-                return self.readVoters(peers, observation.node, observation.leader, peer, id, rpc);
+                return self.readVoters(peers, local_node, if (placement) .quepaxa else .{ .raft = leader }, peer, id, rpc);
             };
         }
 
@@ -14665,10 +14703,14 @@ pub const DataServer = struct {
         // Voters can return busy while applying the very decision awaiting
         // confirmation. Check each candidate once before retrying admission.
         // Only a validated read of this participant can satisfy the caller.
-        fn readVoters(self: *const @This(), peers: *const ControlReadGeneration, local_node: u64, leader: ?u64, peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8, rpc: anytype) !@import("statement_entry.zig").ParticipantProbe {
+        fn readVoters(self: *const @This(), peers: *const ControlReadGeneration, local_node: u64, route: union(enum) { raft: ?u64, quepaxa }, peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8, rpc: anytype) !@import("statement_entry.zig").ParticipantProbe {
             const group = peers.groups.get(peer.route.group_id) orelse return error.LeaderUnavailable;
-            const candidates = group.forward_candidates.items;
-            const preferred = leader orelse group.forward_leader;
+            const quepaxa = peers.hasQuePaxaReadRoster(peer.route.group_id);
+            if (group.backend == .mixed or ((route == .quepaxa or group.backend == .quepaxa) and !quepaxa)) return error.LeaderUnavailable;
+            const serving = if (quepaxa) try peers.readingNodes(self.alloc, peer.route.group_id) else null;
+            defer if (serving) |nodes| self.alloc.free(nodes);
+            const candidates = serving orelse group.forward_candidates.items;
+            const preferred = if (quepaxa) null else route.raft orelse group.forward_leader;
             var busy = false;
             for (0..candidates.len + 1) |i| {
                 try self.cancellation.check();
@@ -14679,7 +14721,7 @@ pub const DataServer = struct {
                     break :blk hint;
                 } else candidates[i - 1];
                 if (node == local_node or (i != 0 and preferred == node)) continue;
-                const url = peers.forwarding_nodes.get(node) orelse continue;
+                const url = (if (quepaxa) peers.nodes.get(node) else peers.forwarding_nodes.get(node)) orelse continue;
                 if (url.len == 0) continue;
                 const value = rpc.fetch(url, try self.nameFor(peer), peer, id, self.deadline, self.cancellation) catch |err| {
                     try self.cancellation.check();
@@ -34834,6 +34876,8 @@ pub const DataServer = struct {
         var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining };
         const recovery_api = @import("statement_recovery.zig");
         const participant = try @import("statement_entry.zig").transactionId(req);
+        const begins = req.transaction != null and req.transaction.? == .begin;
+        const no_mount = recovery_api.mountedAdmissionFailure(begins, error.StorageReadTemporarilyUnavailable);
         var owner_budget = owner.catalog.budget(until);
         owner_budget.cancellation = cancellation;
         var refresh_projection = false;
@@ -34857,7 +34901,7 @@ pub const DataServer = struct {
                     .cancellation = owner_budget.cancellation,
                 })) catch |err| {
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
-                try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
+                self.waitForStatementObservation(&budget, error.MountedOwnerPending) catch |failure| return recovery_api.mountedAdmissionFailure(begins, failure);
                 continue;
             };
             const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
@@ -34872,7 +34916,7 @@ pub const DataServer = struct {
             }, deadline, null, &peer_routes) catch |err| {
                 desc.deinit(alloc);
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
-                try self.waitForStatementObservation(&budget, error.MountedOwnerPending);
+                self.waitForStatementObservation(&budget, error.MountedOwnerPending) catch |failure| return recovery_api.mountedAdmissionFailure(begins, failure);
                 continue;
             };
             defer desc.deinit(alloc);
@@ -34880,7 +34924,7 @@ pub const DataServer = struct {
                 .proposal => |*write| write,
                 .replayed => |target| break target,
             };
-            const prefix = input.before.quepaxa orelse return error.StorageReadTemporarilyUnavailable;
+            const prefix = input.before.quepaxa orelse return no_mount;
             if (recovery) |operation| {
                 // Decision fanout can overlap a remount. Validate the original
                 // coordinator cursor after sampling on every proposal attempt.
@@ -34892,10 +34936,10 @@ pub const DataServer = struct {
                 }
                 try driver.checkOnce();
             }
-            const shards = self.quepaxa_shards orelse return error.StorageReadTemporarilyUnavailable;
+            const shards = self.quepaxa_shards orelse return no_mount;
             switch (shards.route(group)) {
-                .mounted => |current| if (current != mounted) return error.StorageReadTemporarilyUnavailable,
-                else => return error.StorageReadTemporarilyUnavailable,
+                .mounted => |current| if (current != mounted) return no_mount,
+                else => return no_mount,
             }
             const proposal_time = self.dataRaftRealtimeNs();
             _ = mounted.submitStatement(.{
@@ -34925,9 +34969,13 @@ pub const DataServer = struct {
                     continue;
                 },
                 error.MountedOwnerPending, error.PrefixChanged => {
-                    try self.waitForStatementObservation(&budget, err);
+                    self.waitForStatementObservation(&budget, err) catch |failure| {
+                        std.log.debug("mounted statement admission exhausted group_id={} cause={s} begin={}", .{ group, @errorName(err), begins });
+                        return recovery_api.mountedAdmissionFailure(begins, failure);
+                    };
                     continue;
                 },
+                error.PreDispatchDecisionAdmissionUnavailable => return recovery_api.mountedAdmissionFailure(begins, err),
                 else => return err,
             };
             if (req.transaction == null) {
@@ -38641,7 +38689,7 @@ pub const DataServer = struct {
                 }
                 return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);
             },
-            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .unavailable => return @import("statement_recovery.zig").mountedAdmissionFailure(incoming_req.transaction != null and incoming_req.transaction.? == .begin, error.PreDispatchDecisionAdmissionUnavailable),
             .raft => {},
         };
         const max_seed_preparations = 2;
@@ -81425,28 +81473,47 @@ fn consumerTests() type {
             const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
             var peers = DataServer.StatementPeers{ .server = undefined, .alloc = a, .table = "docs", .fence = fence, .deadline = deadline };
             var reader = Reader{ .expected = fence, .until = deadline };
-            const result = try peers.readVoters(&roster, 4, null, fence, @splat(7), &reader);
+            const result = try peers.readVoters(&roster, 4, .{ .raft = null }, fence, @splat(7), &reader);
             try std.testing.expect(result.phase == .prepared);
             try std.testing.expectEqualStrings("bac", &reader.visited);
             reader.calls = 0;
             reader.mode = .busy;
-            try std.testing.expectError(error.ReadUnavailable, peers.readVoters(&roster, 1, 3, fence, @splat(7), &reader));
+            try std.testing.expectError(error.ReadUnavailable, peers.readVoters(&roster, 1, .{ .raft = 3 }, fence, @splat(7), &reader));
             try std.testing.expectEqualStrings("cb", reader.visited[0..reader.calls]);
             reader.calls = 0;
             reader.mode = .lost;
-            try std.testing.expectError(error.LeaderUnavailable, peers.readVoters(&roster, 4, 2, fence, @splat(7), &reader));
+            try std.testing.expectError(error.LeaderUnavailable, peers.readVoters(&roster, 4, .{ .raft = 2 }, fence, @splat(7), &reader));
             try std.testing.expectEqual(3, reader.calls);
             reader.calls = 0;
             reader.mode = .conflict;
-            try std.testing.expectError(error.TopologyChanged, peers.readVoters(&roster, 4, 1, fence, @splat(7), &reader));
+            try std.testing.expectError(error.TopologyChanged, peers.readVoters(&roster, 4, .{ .raft = 1 }, fence, @splat(7), &reader));
             try std.testing.expectEqual(1, reader.calls);
+            reader.calls = 0;
+            // A retired local mount has no useful Raft candidate hints.
+            // Only the complete serving roster can supply a remote vote.
+            var moved: std.ArrayListUnmanaged(u64) = .empty;
+            defer moved.deinit(a);
+            try moved.appendSlice(a, &.{ 4, 9 });
+            defer roster.nodes.deinit(a);
+            try roster.nodes.put(a, 9, names[2..]);
+            const placement = roster.groups.getPtr(6).?;
+            placement.backend = .quepaxa;
+            placement.nodes = moved;
+            placement.quepaxa_readable_count = 1;
+            reader.mode = .success;
+            try std.testing.expectError(error.LeaderUnavailable, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
+            try std.testing.expectEqual(0, reader.calls);
+            placement.quepaxa_readable_count = 2;
+            _ = try peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader);
+            try std.testing.expectEqual(1, reader.calls);
+            try std.testing.expectEqual(@as(u8, 'c'), reader.visited[0]);
             reader.calls = 0;
             var stop = std.atomic.Value(bool).init(true);
             peers.cancellation = .fromAtomic(&stop);
-            try std.testing.expectError(error.Canceled, peers.readVoters(&roster, 4, null, fence, @splat(7), &reader));
+            try std.testing.expectError(error.Canceled, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
             stop.store(false, .release);
             peers.deadline = 0;
-            try std.testing.expectError(error.Timeout, peers.readVoters(&roster, 4, null, fence, @splat(7), &reader));
+            try std.testing.expectError(error.Timeout, peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader));
             try std.testing.expectEqual(0, reader.calls);
         }
 

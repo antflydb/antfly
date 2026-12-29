@@ -6126,8 +6126,9 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     {
         const id: [16]u8 = @splat(7);
         for ([_]bool{ false, true }) |committed| {
-            const plan = try ordered.DecisionPlan.collect(id, committed, 100, SingleOwner.prepared(16), SingleOwner{});
-            const decision = try plan.encode(alloc, target);
+            const resolution_16 = SingleOwner.prepared(16);
+            const plan = try ordered.DecisionPlan.collect(id, committed, 100, resolution_16, SingleOwner{});
+            const decision = try plan.encode(alloc, target, &resolution_16);
             defer alloc.free(decision);
             var batch = entries;
             batch[0].data = decision;
@@ -6320,8 +6321,9 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             .deletes = &.{"a"},
         } } });
         defer alloc.free(prepare);
-        const plan = try ordered.DecisionPlan.collect(id, true, 100, SingleOwner.prepared(instant), SingleOwner{});
-        const decision = try plan.encode(alloc, target);
+        const resolution_instant = SingleOwner.prepared(instant);
+        const plan = try ordered.DecisionPlan.collect(id, true, 100, resolution_instant, SingleOwner{});
+        const decision = try plan.encode(alloc, target, &resolution_instant);
         defer alloc.free(decision);
         const suffix = try replication_apply.encodeCommittedEntries(alloc, &.{
             .{ .term = 2, .index = 33, .entry_type = .normal, .data = prepare },
@@ -6505,8 +6507,9 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             .deletes = &.{"doc:z"},
         } } });
         defer alloc.free(reserve);
-        const aborted = try ordered.DecisionPlan.collect(other_id, false, 101, SingleOwner.prepared(abort_vote), SingleOwner{});
-        const abort_bytes = try aborted.encode(alloc, target);
+        const resolution_abort_vote = SingleOwner.prepared(abort_vote);
+        const aborted = try ordered.DecisionPlan.collect(other_id, false, 101, resolution_abort_vote, SingleOwner{});
+        const abort_bytes = try aborted.encode(alloc, target, &resolution_abort_vote);
         defer alloc.free(abort_bytes);
         const projected = try replication_apply.encodeCommittedEntries(alloc, &.{
             .{ .term = 3, .index = 36, .entry_type = .normal, .data = source_close },

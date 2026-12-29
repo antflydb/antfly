@@ -10160,6 +10160,11 @@ pub const MetadataService = struct {
         return try store.listTables(alloc, self.metadata_group_id);
     }
 
+    pub fn captureReconciliationCatalog(self: *MetadataService, alloc: std.mem.Allocator) !@import("storage/raft_apply_contract.zig").ReconciliationCatalog {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        return store.captureReconciliationCatalog(alloc, self.metadata_group_id);
+    }
+
     pub fn captureProvisioningCatalog(self: *MetadataService, alloc: std.mem.Allocator) !@import("restore_staging.zig").ProvisioningProjection {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         return store.captureProvisioningCatalog(alloc, self.metadata_group_id);
@@ -16912,6 +16917,11 @@ pub const MetadataHttpService = struct {
         defer self.catalog_projection_reader.unlock();
         const snapshot = try self.catalogValidationSnapshotLocked();
         return try cloneProjectedTablesOwned(alloc, snapshot.tables);
+    }
+
+    pub fn captureReconciliationCatalog(self: *MetadataHttpService, alloc: std.mem.Allocator) !@import("storage/raft_apply_contract.zig").ReconciliationCatalog {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        return store.captureReconciliationCatalog(alloc, self.metadata_group_id);
     }
 
     pub fn captureProvisioningCatalog(self: *MetadataHttpService, alloc: std.mem.Allocator) !@import("restore_staging.zig").ProvisioningProjection {

@@ -2257,7 +2257,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try @import("merge_contract.zig").TimelineVectorCatalog.capture(group_alloc, S.ownerField(self, "core").*.index_manager)
             else
                 @import("merge_contract.zig").TimelineVectorCatalog{};
-            var expected_vectors: std.StringHashMapUnmanaged([]const u8) = .empty;
+            var authored_row = AuthoredMergeRow{};
             if (timeline_merge and (use_preprepared_rows or effective_req.writes.len != incoming_req.writes.len)) return error.InvalidBatchRequest;
             for (effective_req.writes, 0..) |write, i| {
                 if (isMetadataKey(write.key)) {
@@ -2371,25 +2371,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = exact });
                             continue;
                         }
-                        if (!try timeline_catalog.authored(group_alloc, sidecar)) {
+                        if (!try authored_row.attach(
+                            group_alloc,
+                            S.ownerField(self, "alloc").*,
+                            S.ownerField(self, "core").*.index_manager,
+                            timeline_catalog,
+                            write.key,
+                            &extracted[i],
+                            sidecar,
+                        )) {
                             // Historical bytes have no current consumer. The
                             // raw postimage participates in the same transaction,
                             // but must never acquire an authored acceptance.
                             try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = sidecar.value });
                             continue;
                         }
-                        try expected_vectors.put(group_alloc, sidecar.key, sidecar.value);
-                        types.SplitReplicationContext.embeddings.attachAuthoredVector(
-                            S.ownerField(self, "alloc").*,
-                            S.ownerField(self, "core").*.index_manager,
-                            write.key,
-                            &extracted[i],
-                            sidecar,
-                            .timeline,
-                        ) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            else => return error.InvalidMergePage,
-                        };
                     }
                 }
                 const embedding_artifacts_start_ns = monotonicTimeNs();
@@ -2403,41 +2399,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         try S.ownerField(self, "core").*.index_manager.validateExternalVectorSpacesParsed(extracted[i].dense_embeddings, prepared.parsedValue())
                     else
                         try S.ownerField(self, "core").*.index_manager.validateExternalVectorSpaces(S.ownerField(self, "alloc").*, extracted[i].dense_embeddings, write.value);
-                    for (extracted[i].dense_embeddings) |*embedding| {
-                        if (embedding.artifact_key != null) continue;
-                        embedding.artifact_key = try appendEmbeddingArtifactWrite(
-                            S.ownerField(self, "alloc").*,
-                            &write_buffers.explicit_embedding_artifact_writes,
-                            write.key,
-                            write.key,
-                            embedding.index_name,
-                            "_embeddings",
-                            null,
-                            .authored,
-                            embedding.vector,
-                        );
-                    }
-                    for (extracted[i].sparse_embeddings) |*embedding| {
-                        if (embedding.artifact_key != null) continue;
-                        embedding.artifact_key = try appendSparseEmbeddingArtifactWrite(
-                            S.ownerField(self, "alloc").*,
-                            &write_buffers.explicit_embedding_artifact_writes,
-                            write.key,
-                            embedding.index_name,
-                            .authored,
-                            embedding.indices,
-                            embedding.values,
-                        );
-                    }
+                    try encodeAuthoredVectors(S.ownerField(self, "alloc").*, write.key, &extracted[i], &write_buffers.explicit_embedding_artifact_writes);
                 }
                 if (timeline_merge) {
-                    // The mapper may see a retained direct field and the
-                    // same explicit vector. Require a byte-exact bijection.
-                    for (write_buffers.explicit_embedding_artifact_writes.items[first_timeline_vector..]) |artifact| {
-                        const expected = expected_vectors.fetchRemove(artifact.key) orelse return error.InvalidMergePage;
-                        if (!std.mem.eql(u8, artifact.value, expected.value)) return error.InvalidMergePage;
-                    }
-                    if (expected_vectors.count() != 0) return error.InvalidMergePage;
+                    try authored_row.match(write_buffers.explicit_embedding_artifact_writes.items[first_timeline_vector..]);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_embedding_artifacts_ns, embedding_artifacts_start_ns);
                 const graph_artifacts_start_ns = monotonicTimeNs();
@@ -5985,6 +5950,108 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.GraphMaintenanceInProgress;
                 }
             }
+        }
+
+        const merge_contract = @import("merge_contract.zig");
+
+        // Both projection before proposal and ordered apply must prove the same
+        // bijection. A field can still be in the primary JSON or have been
+        // stripped, with only its canonical authored artifact retained.
+        const AuthoredMergeRow = struct {
+            expected: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+            fn attach(
+                self: *@This(),
+                scratch: std.mem.Allocator,
+                a: std.mem.Allocator,
+                manager: anytype,
+                catalog: merge_contract.TimelineVectorCatalog,
+                key: []const u8,
+                extracted: *mapper.ExtractedWrite,
+                sidecar: merge_contract.TimelineVector,
+            ) !bool {
+                if (!try catalog.authored(scratch, sidecar)) return false;
+                try self.expected.put(scratch, sidecar.key, sidecar.value);
+                types.SplitReplicationContext.embeddings.attachAuthoredVector(
+                    a,
+                    manager,
+                    key,
+                    extracted,
+                    sidecar,
+                    .timeline,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMergePage,
+                };
+                return true;
+            }
+
+            fn match(self: *@This(), artifacts: []const types.BatchWrite) !void {
+                // The mapper may see a retained direct field and the
+                // same explicit vector. Require a byte-exact bijection.
+                for (artifacts) |artifact| {
+                    const expected = self.expected.fetchRemove(artifact.key) orelse return error.InvalidMergePage;
+                    if (!std.mem.eql(u8, artifact.value, expected.value)) return error.InvalidMergePage;
+                }
+                if (self.expected.count() != 0) return error.InvalidMergePage;
+            }
+        };
+
+        fn encodeAuthoredVectors(a: std.mem.Allocator, key: []const u8, extracted: *mapper.ExtractedWrite, artifacts: *std.ArrayListUnmanaged(types.BatchWrite)) !void {
+            for (extracted.dense_embeddings) |*embedding| {
+                if (embedding.artifact_key != null) continue;
+                embedding.artifact_key = try appendEmbeddingArtifactWrite(
+                    a,
+                    artifacts,
+                    key,
+                    key,
+                    embedding.index_name,
+                    "_embeddings",
+                    null,
+                    .authored,
+                    embedding.vector,
+                );
+            }
+            for (extracted.sparse_embeddings) |*embedding| {
+                if (embedding.artifact_key != null) continue;
+                embedding.artifact_key = try appendSparseEmbeddingArtifactWrite(
+                    a,
+                    artifacts,
+                    key,
+                    embedding.index_name,
+                    .authored,
+                    embedding.indices,
+                    embedding.values,
+                );
+            }
+        }
+
+        /// An explicit vector may be absent altogether, even on a page
+        /// carrying other generated outputs. Re-project every row against
+        /// the receiver's catalog before it enters the replicated log.
+        pub fn checkMergeAuthoredVectors(
+            a: std.mem.Allocator,
+            manager: *const index_manager_mod.IndexManager,
+            plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
+            catalog: merge_contract.TimelineVectorCatalog,
+            require_receipts: bool,
+            row: merge_contract.TimelineDocument,
+        ) !void {
+            const root = try std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{ .parse_numbers = false });
+            var extracted = try mapper.extractWriteFromParsed(a, row.key, row.value, root);
+            try plan.*.appendIndexFieldEmbeddingsFromParsedToExtractedWrite(a, row.key, root, &extracted);
+            var check = AuthoredMergeRow{};
+            for (row.vectors) |vector| {
+                if (@import("timeline_vector_proof.zig").Frame.tagged(vector.value)) continue;
+                if (!try check.attach(a, a, manager, catalog, row.key, &extracted, vector)) continue;
+                // Only active authored outputs mint a local receipt.
+                if (require_receipts and (row.timestamp == null or row.timestamp.?.version == 0))
+                    return error.InvalidMergePage;
+            }
+            try index_manager_mod.IndexManager.validateExternalVectorSpacesInPlan(a, plan, extracted.dense_embeddings, root);
+            var artifacts: std.ArrayListUnmanaged(types.BatchWrite) = .empty;
+            try encodeAuthoredVectors(a, row.key, &extracted, &artifacts);
+            try check.match(artifacts.items);
         }
 
         pub fn enforceReplicationWriteGate(self: anytype) !void {

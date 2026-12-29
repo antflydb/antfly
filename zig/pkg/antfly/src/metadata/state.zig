@@ -178,10 +178,12 @@ pub const MetadataState = struct {
             .pointer => |ptr| ptr.child,
             else => @TypeOf(service),
         };
-        // Hidden restore generations participate in placement, never public
-        // routing. Both namespaces come from one authoritative read revision.
-        var provisioning: ?@import("restore_staging.zig").ProvisioningProjection = if (comptime @hasDecl(Service, "captureProvisioningCatalog")) try service.captureProvisioningCatalog(self.alloc) else null;
-        defer if (provisioning) |*projection| projection.deinit(self.alloc);
+        // Hidden restore owners remain placement-only. Capture the ranges
+        // and their transition markers together, bypassing component caches
+        // that can refresh on opposite sides of an atomic cutover.
+        var catalog: ?@import("storage/raft_apply_contract.zig").ReconciliationCatalog = if (comptime @hasDecl(Service, "captureReconciliationCatalog")) try service.captureReconciliationCatalog(self.alloc) else null;
+        defer if (catalog) |*projection| projection.deinit(self.alloc);
+        const provisioning = if (catalog) |projection| projection.provisioning else null;
         const projected_tables = if (provisioning) |projection| projection.tables else try service.listProjectedTables(self.alloc);
         defer if (provisioning == null) service.freeProjectedTables(self.alloc, projected_tables);
         const projected_ranges = if (provisioning) |projection| projection.ranges else try service.listProjectedRanges(self.alloc);
@@ -201,10 +203,10 @@ pub const MetadataState = struct {
         defer freeProjectedNodes(self, service, projected_nodes);
         const projected_stores = try listProjectedStores(self, service);
         defer freeProjectedStores(self, service, projected_stores);
-        const split_records = try service.listProjectedSplitTransitions(self.alloc);
-        defer service.freeProjectedSplitTransitions(self.alloc, split_records);
-        const merge_records = try service.listProjectedMergeTransitions(self.alloc);
-        defer service.freeProjectedMergeTransitions(self.alloc, merge_records);
+        const split_records = if (catalog) |projection| projection.splits else try service.listProjectedSplitTransitions(self.alloc);
+        defer if (catalog == null) service.freeProjectedSplitTransitions(self.alloc, split_records);
+        const merge_records = if (catalog) |projection| projection.merges else try service.listProjectedMergeTransitions(self.alloc);
+        defer if (catalog == null) service.freeProjectedMergeTransitions(self.alloc, merge_records);
 
         // Reserve before taking ownership of cloned records. No append can
         // fail between cloning and handing the record to the state.

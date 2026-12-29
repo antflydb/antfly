@@ -872,8 +872,9 @@ test "retained read client search cohort intersects native primary pins after co
         }
     };
     const replies = [_]ordered.ParticipantProbe{ try live.read(ids[0], id), try live.read(ids[1], id) };
-    // StatementWrite embeds the plan. Budget for one roster, one vote set
-    // and scalar fields without reserving space for inactive recovery proofs.
+    // Keep the original StatementWrite stack budget. Normal resolution
+    // reuses the append observation. A missed BEGIN retains one complete
+    // group and lineage roster in place of the inactive prepare votes.
     try std.testing.expect(@sizeOf(ordered.DecisionPlan) <= @sizeOf([64]u64) + @sizeOf([64][16]u8) + 128);
     const commit_plan = try ordered.DecisionPlan.collect(id, true, 200, replies[0], live);
     for (votes, 0..) |vote, i| try std.testing.expectEqual(@backingInt(vote.at), std.mem.readInt(u128, &commit_plan.resolve.evidence.votes[i], .big));
@@ -935,8 +936,12 @@ test "retained read client search cohort intersects native primary pins after co
         peer.sample = replies[0];
         try std.testing.expectError(error.InvalidTimelineDecision, ordered.DecisionPlan.collect(id, true, 200, replies[1], peer));
         const follower_plan = try ordered.DecisionPlan.collect(id, true, 200, replies[1], live);
-        try std.testing.expectError(error.InvalidTimelineOwner, follower_plan.encode(a, target));
-        const delivery = try follower_plan.encode(a, idle_target);
+        try std.testing.expectError(error.InvalidTimelineOwner, follower_plan.encode(a, target, &replies[1]));
+        var redirected = replies[1];
+        redirected.lineages[0] = @splat(1);
+        redirected.lineages[1] = @splat(2);
+        try std.testing.expectError(error.InvalidTimelineDecision, follower_plan.encode(a, idle_target, &redirected));
+        const delivery = try follower_plan.encode(a, idle_target, &replies[1]);
         defer a.free(delivery);
         var decoded = try ordered.decode(a, idle_target, delivery);
         defer decoded.deinit(a);
@@ -1031,8 +1036,9 @@ test "retained read client search cohort intersects native primary pins after co
         defer a.free(start);
         try ordered.apply(a, database, destination, .{ .term = 7, .index = if (i == 0) 15 else 118 }, start, false);
     }
-    const abort_plan = try ordered.DecisionPlan.collect(aborted_id, false, 220, try live.read(ids[0], aborted_id), live);
-    const aborted = try abort_plan.encode(a, target);
+    const abort_local = try live.read(ids[0], aborted_id);
+    const abort_plan = try ordered.DecisionPlan.collect(aborted_id, false, 220, abort_local, live);
+    const aborted = try abort_plan.encode(a, target, &abort_local);
     defer a.free(aborted);
     for (0..2) |_| try ordered.apply(a, &left, target, .{ .term = 7, .index = 16 }, aborted, false);
     var durable = try left.core.store.beginReadTxn();
@@ -1046,8 +1052,9 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectError(error.InvalidTimelineOwner, ordered.DecisionPlan.collectCompletion(aborted_id, ids[0], abort_sample, wrong_owner));
     const abort_receipt = try outcome.delivery(outcome.owner, participant_key, .{ .owner = right_owner, .term = 8, .index = 119, .predecessor = 118 });
     try std.testing.expectError(error.MissingTimelineDecision, tx.verifyDecisionReplay(right.core.store, aborted_id, outcome.resolutionTimestamp(), abort_receipt));
-    const notice_plan = try ordered.DecisionPlan.collect(aborted_id, false, outcome.resolutionTimestamp(), try live.read(ids[1], aborted_id), live);
-    const notice = try notice_plan.encode(a, idle_target);
+    const notice_local = try live.read(ids[1], aborted_id);
+    const notice_plan = try ordered.DecisionPlan.collect(aborted_id, false, outcome.resolutionTimestamp(), notice_local, live);
+    const notice = try notice_plan.encode(a, idle_target, &notice_local);
     defer a.free(notice);
     var decoded_abort = try ordered.decode(a, idle_target, notice);
     defer decoded_abort.deinit(a);
@@ -1205,8 +1212,9 @@ test "retained read client search cohort intersects native primary pins after co
     const started = try ordered.encodeParticipant(a, target, start_missed);
     defer a.free(started);
     try ordered.apply(a, &left, target, .{ .term = 9, .index = 21 }, started, false);
-    const cancel_plan = try ordered.DecisionPlan.collect(missed, false, 240, try live.read(ids[0], missed), live);
-    const cancel = try cancel_plan.encode(a, target);
+    const cancel_local = try live.read(ids[0], missed);
+    const cancel_plan = try ordered.DecisionPlan.collect(missed, false, 240, cancel_local, live);
+    const cancel = try cancel_plan.encode(a, target, &cancel_local);
     defer a.free(cancel);
     try ordered.apply(a, &left, target, .{ .term = 9, .index = 22 }, cancel, false);
     var restarted = try left.core.store.beginReadTxn();
@@ -1225,7 +1233,7 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectError(error.InvalidTimelineOwner, recover_abort(missed, cancel_version, 999, ids[0], .{}, coordinator));
     try std.testing.expectError(error.InvalidTimelineDecision, recover_abort(missed, cancel_version + 1, ids[1], ids[0], .{}, coordinator));
     const from_hint = try recover_abort(missed, cancel_version, ids[1], ids[0], absent, live);
-    const delivered_abort = try from_hint.encode(a, idle_target);
+    const delivered_abort = try from_hint.encode(a, idle_target, &absent);
     defer a.free(delivered_abort);
     const collect_missing = ordered.DecisionPlan.collectMissingAbort;
     try std.testing.expectError(error.InvalidTimelineOwner, collect_missing(missed, cancel_version, ids[0], &ids, .{}, coordinator));
@@ -1243,18 +1251,18 @@ test "retained read client search cohort intersects native primary pins after co
     untrusted.sample.certified = 1;
     try std.testing.expectError(error.InvalidTimelineDecision, collect_missing(missed, cancel_version, ids[1], &ids, .{}, untrusted));
     const missed_plan = try collect_missing(missed, cancel_version, ids[1], &ids, absent, live);
-    try std.testing.expectError(error.InvalidTimelineOwner, missed_plan.encode(a, target));
+    try std.testing.expectError(error.InvalidTimelineOwner, missed_plan.encode(a, target, &absent));
     for (0..5) |i| {
         var altered = missed_plan;
         const evidence = &altered.resolve.evidence.missing_abort;
         switch (i) {
-            0 => evidence.id[0] ^= 1,
-            1 => evidence.destination += 1,
-            2 => evidence.coordinator.timestamp += 1,
-            3 => evidence.coordinator.groups[1] += 1,
-            else => evidence.coordinator.certified = 1,
+            0 => altered.resolve.id[0] ^= 1,
+            1 => altered.resolve.binding[0] ^= 1,
+            2 => altered.resolve.timestamp += 1,
+            3 => evidence.groups[1] += 1,
+            else => evidence.lineages[1][0] ^= 1,
         }
-        try std.testing.expectError(error.InvalidTimelineDecision, altered.encode(a, idle_target));
+        try std.testing.expectError(error.InvalidTimelineDecision, altered.encode(a, idle_target, &absent));
     }
     var missed_proof = idle_proof;
     missed_proof.term = 10;

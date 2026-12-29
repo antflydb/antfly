@@ -46519,10 +46519,24 @@ pub const ApplyStore = struct {
         const prefix = try switch (Row) {
             metadata.TableRecord => tablePrefixForGroup(&buf, group_id),
             metadata.RangeRecord => rangePrefixForGroup(&buf, group_id),
+            metadata.SplitTransitionRecord => splitTransitionPrefixForGroup(&buf, group_id),
+            metadata.MergeTransitionRecord => mergeTransitionPrefixForGroup(&buf, group_id),
             else => @compileError("unsupported projection record"),
         };
-        const decode = if (Row == metadata.TableRecord) decodeTableRecord else decodeRangeRecord;
-        const freeRow = if (Row == metadata.TableRecord) metadata_table_manager.freeTable else metadata_table_manager.freeRange;
+        const decode = switch (Row) {
+            metadata.TableRecord => decodeTableRecord,
+            metadata.RangeRecord => decodeRangeRecord,
+            metadata.SplitTransitionRecord => decodeSplitTransitionRecord,
+            metadata.MergeTransitionRecord => decodeMergeTransitionRecord,
+            else => unreachable,
+        };
+        const freeRow = switch (Row) {
+            metadata.TableRecord => metadata_table_manager.freeTable,
+            metadata.RangeRecord => metadata_table_manager.freeRange,
+            metadata.SplitTransitionRecord => metadata_table_manager.freeSplitTransitionRecord,
+            metadata.MergeTransitionRecord => metadata_table_manager.freeMergeTransitionRecord,
+            else => unreachable,
+        };
         var rows: std.ArrayList(Row) = .empty;
         errdefer {
             for (rows.items) |row| freeRow(alloc, row);
@@ -58189,12 +58203,33 @@ pub const ApplyStore = struct {
     pub fn captureProvisioningCatalogWithScope(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        var tables: std.ArrayList(metadata.TableRecord) = if (scope == .all) .fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id)) else .empty;
+        return self.provisioningCatalogTxn(alloc, &txn, group_id, scope == .all);
+    }
+
+    /// publishStatementMergeTxn and publishStatementSplitTxn commit the
+    /// replacement cover and terminal marker together. Observe that same
+    /// invariant across the public partition and any staged owners.
+    pub fn captureReconciliationCatalog(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64) !apply_contract.ReconciliationCatalog {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const splits = try projectionRows(metadata.SplitTransitionRecord, alloc, &txn, group_id, .{});
+        errdefer self.freeSplitTransitions(alloc, splits);
+        const merges = try projectionRows(metadata.MergeTransitionRecord, alloc, &txn, group_id, .{});
+        errdefer self.freeMergeTransitions(alloc, merges);
+        return .{
+            .provisioning = try self.provisioningCatalogTxn(alloc, &txn, group_id, true),
+            .splits = splits,
+            .merges = merges,
+        };
+    }
+
+    fn provisioningCatalogTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, include_public: bool) !restore_staging.ProvisioningProjection {
+        var tables: std.ArrayList(metadata.TableRecord) = if (include_public) .fromOwnedSlice(try self.listTablesTxn(alloc, txn, group_id)) else .empty;
         errdefer {
             for (tables.items) |table| metadata_table_manager.freeTable(alloc, table);
             tables.deinit(alloc);
         }
-        var ranges: std.ArrayList(metadata.RangeRecord) = if (scope == .all) .fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id)) else .empty;
+        var ranges: std.ArrayList(metadata.RangeRecord) = if (include_public) .fromOwnedSlice(try self.listRangesTxn(alloc, txn, group_id)) else .empty;
         var jobs: std.ArrayList([]const u8) = .empty;
         var initial_fk_owners: std.ArrayList(restore_staging.ProvisioningProjection.InitialFkOwner) = .empty;
         errdefer initial_fk_owners.deinit(alloc);
@@ -58218,12 +58253,12 @@ pub const ApplyStore = struct {
             if (count > restore_staging.max_active_attempts or row.value.len != 16) return error.InvalidRestoreStaging;
             const id: restore_staging.Id = row.value[0..16].*;
             var key_buf: [256]u8 = undefined;
-            const job_bytes = (try stagingGet(&txn, try restore_staging.jobKey(&key_buf, group_id, id))) orelse return error.InvalidRestoreStaging;
+            const job_bytes = (try stagingGet(txn, try restore_staging.jobKey(&key_buf, group_id, id))) orelse return error.InvalidRestoreStaging;
             if (job_bytes.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
             var job = try std.json.parseFromSlice(restore_staging.Job, alloc, job_bytes, .{});
             defer job.deinit();
-            if (!try metadataIncarnationMatchesTxn(&txn, group_id, job.value.plan.expected_incarnation)) continue;
-            try overlayRestoreStagingProgressTxn(&txn, alloc, group_id, id, &job.value);
+            if (!try metadataIncarnationMatchesTxn(txn, group_id, job.value.plan.expected_incarnation)) continue;
+            try overlayRestoreStagingProgressTxn(txn, alloc, group_id, id, &job.value);
             // Drafts reserve identities and live source definitions, but may
             // not create target owners until immutable source cuts are bound.
             if (job.value.plan.preparing_sources) continue;
@@ -58300,7 +58335,7 @@ pub const ApplyStore = struct {
         const pa = projection_arena.allocator();
         var projections: ResolverProjectionCache = .empty;
         for (tables.items) |*table| {
-            const indexes = try self.resolverExecutionIndexesTxn(pa, &txn, group_id, table.table_id, table.indexes_json, &projections);
+            const indexes = try self.resolverExecutionIndexesTxn(pa, txn, group_id, table.table_id, table.indexes_json, &projections);
             const owned = try alloc.dupe(u8, indexes);
             alloc.free(table.indexes_json);
             table.indexes_json = owned;
@@ -81967,8 +82002,28 @@ fn checkPublishedStatementDonor(
         try std.testing.expectEqual(1, replacement.recovered);
         try std.testing.expectEqual(1, replacement.published);
     }
-    try source.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
-    try source.requireStatementActivation(group, plan.next, .{});
+    {
+        // Reproduce the former interleaving deterministically. A catalog
+        // gate serializes proposals, but cannot stop an admitted publication
+        // from applying between two independent storage reads.
+        var prior = try source.captureReconciliationCatalog(alloc, group);
+        defer prior.deinit(alloc);
+        try source.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
+        try source.requireStatementActivation(group, plan.next, .{});
+        var next = try source.captureReconciliationCatalog(alloc, group);
+        defer next.deinit(alloc);
+
+        var desired = metadata_table_manager.TableManager.initProvisioning(alloc);
+        defer desired.deinit();
+        try desired.replaceTopology(prior.provisioning.tables, prior.provisioning.ranges);
+        try desired.applyProjectedTerminalTransitions(prior.splits, prior.merges);
+        try std.testing.expect(desired.ranges.contains(plan.source));
+        try std.testing.expectError(error.TransitionTopologyConflict, desired.applyProjectedTerminalTransitions(prior.splits, next.merges));
+        try desired.replaceTopology(next.provisioning.tables, next.provisioning.ranges);
+        try desired.applyProjectedTerminalTransitions(next.splits, next.merges);
+        try std.testing.expect(!desired.ranges.contains(plan.source));
+        try std.testing.expect(desired.ranges.contains(plan.destination));
+    }
     const image = try source.snapshotBuilder().buildSnapshot(a, group);
     var target = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/post-merge", .{tmp.sub_path}) });
     defer target.deinit();

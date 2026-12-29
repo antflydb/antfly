@@ -205,7 +205,18 @@ pub fn retryStatementObservation(err: anyerror) bool {
 /// storage error after proposal is ambiguous and must never enter here.
 pub fn beforeMountedProposal(err: anyerror) anyerror {
     return switch (err) {
-        error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup => error.MountedOwnerPending,
+        error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup, error.TableNotMounted, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted => error.MountedOwnerPending,
+        else => err,
+    };
+}
+
+/// Only for admission and explicitly rejected conditional proposals.
+/// A BEGIN that could not have won its slot can visit another candidate.
+/// Transport errors and application failures have no such proof.
+pub fn mountedAdmissionFailure(begins: bool, err: anyerror) anyerror {
+    if (!begins) return err;
+    return switch (err) {
+        error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => error.GroupLeaderUnavailable,
         else => err,
     };
 }
@@ -294,6 +305,13 @@ test "retained read client search cohort distinguishes exhausted mounted prefix 
     for ([_]u64{ 1, 2, 4 }) |pause| try std.testing.expectEqual(pause * ms, try b.delay(error.PrefixChanged, 0));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, b.delay(error.PrefixChanged, 0));
     try std.testing.expectEqual(error.MountedOwnerPending, beforeMountedProposal(error.ReadUnavailable));
+    for ([_]anyerror{ ObservationBudget.exhausted(error.PrefixChanged), ObservationBudget.exhausted(error.MountedOwnerPending), error.PreDispatchDecisionAdmissionUnavailable }) |err| {
+        try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, err));
+        try std.testing.expectEqual(err, mountedAdmissionFailure(false, err));
+    }
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Timeout, error.Canceled, error.DecisionConflict }) |err|
+        try std.testing.expectEqual(err, mountedAdmissionFailure(true, err));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, mountedDelivery(error.StorageReadTemporarilyUnavailable));
     try std.testing.expectError(error.ReadUnavailable, mountedDelivery(error.ReadUnavailable));
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, b.delay(error.RaftBatchWriteOutcomeUnknown, 0));
 }

@@ -383,6 +383,9 @@ pub const RaftApplyStore = struct {
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
         return self.projectionWithAllocator(restore_staging.ProvisioningProjection, alloc, .{ .kind = .provisioning_catalog, .group_id = group_id });
     }
+    pub fn captureReconciliationCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !contract.ReconciliationCatalog {
+        return self.projectionWithAllocator(contract.ReconciliationCatalog, alloc, .{ .kind = .provisioning_catalog, .group_id = group_id, .arg0 = 2 });
+    }
     pub fn capturePrivateProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
         return self.projectionWithAllocator(restore_staging.ProvisioningProjection, alloc, .{ .kind = .provisioning_catalog, .group_id = group_id, .arg0 = 1 });
     }

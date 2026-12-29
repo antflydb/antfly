@@ -1340,19 +1340,40 @@ pub const DecisionPlan = union(enum) {
     const Resolution = struct {
         id: [16]u8,
         timestamp: u64,
-        groups: [64]u64,
-        lineages: [64][16]u8 = @splat(@splat(0)),
         count: u32,
         ordinal: u32,
         logical: ?[16]u8 = null,
 
-        // Only a coordinator commit carries votes. A follower that missed
-        // BEGIN must retain the independent coordinator proof for append.
+        // At append the ordered owner already holds a current participant
+        // observation. Bind that roster here instead of retaining another
+        // copy next to the votes. A missing BEGIN is the only case without
+        // a local observation, and an abort never needs votes.
+        binding: [32]u8,
         evidence: union(enum) {
             none,
             votes: [64][16]u8,
-            missing_abort: struct { id: [16]u8, destination: u64, coordinator: ParticipantProbe },
+            missing_abort: struct { groups: [64]u64, lineages: [64][16]u8 },
         } = .none,
+
+        // Process-local only. The durable entry still carries the complete
+        // group and lineage arrays, validated again at each participant.
+        fn bind(id: [16]u8, timestamp: u64, ordinal: u32, count: u32, roster: anytype) [32]u8 {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update(&id);
+            hash.update(std.mem.asBytes(&timestamp));
+            hash.update(std.mem.asBytes(&ordinal));
+            hash.update(std.mem.asBytes(&count));
+            hash.update(std.mem.sliceAsBytes(roster.groups[0..count]));
+            hash.update(std.mem.sliceAsBytes(roster.lineages[0..count]));
+            var result: [32]u8 = undefined;
+            hash.final(&result);
+            return result;
+        }
+
+        fn matches(self: *const Resolution, roster: anytype) bool {
+            if (self.count == 0 or self.count > 64 or self.ordinal >= self.count) return false;
+            return std.meta.eql(self.binding, bind(self.id, self.timestamp, self.ordinal, self.count, roster));
+        }
     };
 
     fn completionPlan(id: [16]u8, here: ParticipantProbe) DecisionPlan {
@@ -1440,31 +1461,20 @@ pub const DecisionPlan = union(enum) {
     }
 
     fn missingAbortFromRead(id: [16]u8, version: u64, destination: u64, groups: []const u64, ordinal: usize, coordinator: ParticipantProbe) !DecisionPlan {
-        var plan = DecisionPlan{ .resolve = .{
+        try coordinator.validate(groups[0]);
+        if (coordinator.phase != .aborted or coordinator.ordinal != 0 or coordinator.timestamp != version or
+            coordinator.certified != 0 or coordinator.retired != 0 or coordinator.count != groups.len or
+            !std.mem.eql(u64, coordinator.groups[0..coordinator.count], groups) or ordinal == 0 or
+            ordinal >= groups.len or groups[ordinal] != destination)
+            return error.InvalidTimelineDecision;
+        return .{ .resolve = .{
             .id = id,
             .timestamp = version,
-            .groups = @splat(0),
-            .lineages = coordinator.lineages,
-            .count = @intCast(groups.len),
+            .count = coordinator.count,
             .ordinal = @intCast(ordinal),
-            .evidence = .{ .missing_abort = .{ .id = id, .destination = destination, .coordinator = coordinator } },
+            .binding = Resolution.bind(id, version, @intCast(ordinal), coordinator.count, &coordinator),
+            .evidence = .{ .missing_abort = .{ .groups = coordinator.groups, .lineages = coordinator.lineages } },
         } };
-        @memcpy(plan.resolve.groups[0..groups.len], groups);
-        try verifyMissingAbort(&plan.resolve, destination);
-        return plan;
-    }
-
-    fn verifyMissingAbort(self: *const Resolution, destination: u64) !void {
-        const proof = &self.evidence.missing_abort;
-        if (self.logical != null or !std.meta.eql(self.id, proof.id) or self.count > self.groups.len or
-            self.ordinal == 0 or self.ordinal >= self.count or proof.destination != destination or
-            self.groups[self.ordinal] != destination) return error.InvalidTimelineDecision;
-        const state = &proof.coordinator;
-        try state.validate(self.groups[0]);
-        if (state.phase != .aborted or state.ordinal != 0 or state.timestamp != self.timestamp or
-            state.certified != 0 or state.retired != 0 or state.count != self.count or
-            !state.sameRoster(self))
-            return error.InvalidTimelineDecision;
     }
 
     pub fn collect(id: [16]u8, commit: bool, version: u64, local_state: ParticipantProbe, reader: anytype) !DecisionPlan {
@@ -1473,7 +1483,7 @@ pub const DecisionPlan = union(enum) {
         if (count == 0 or count > 64 or index >= count or version == 0) return error.InvalidTimelineDecision;
         if (local_state.phase == .committed or local_state.phase == .aborted) return error.DecisionConflict;
         if (local_state.phase != .prepared and (commit or local_state.phase != .begun)) return error.IncompletePrepare;
-        var result = DecisionPlan{ .resolve = .{ .id = id, .timestamp = version, .groups = local_state.groups, .lineages = local_state.lineages, .count = count, .ordinal = index } };
+        var result = DecisionPlan{ .resolve = .{ .id = id, .timestamp = version, .binding = Resolution.bind(id, version, index, count, &local_state), .count = count, .ordinal = index } };
         if (index == 0 and !commit) return result;
         if (index == 0) result.resolve.evidence = .{ .votes = undefined };
         var times: [64]Time = undefined;
@@ -1500,16 +1510,28 @@ pub const DecisionPlan = union(enum) {
         return result;
     }
 
-    pub fn encode(self: *const DecisionPlan, a: std.mem.Allocator, target: Target) ![]u8 {
+    pub fn encode(self: *const DecisionPlan, a: std.mem.Allocator, target: Target, observed: *const ParticipantProbe) ![]u8 {
         if (self.* != .resolve) return error.InvalidTimelineDecision;
         const decision = &self.resolve;
-        if (decision.ordinal >= decision.count or decision.count > 64 or decision.groups[decision.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
-        if (decision.evidence == .missing_abort) try verifyMissingAbort(decision, target.fence.route.group_id);
+        if (decision.ordinal >= decision.count or decision.count > 64) return error.InvalidTimelineOwner;
+        if (decision.evidence == .missing_abort) {
+            if (observed.phase != .absent or decision.logical != null or decision.ordinal == 0)
+                return error.InvalidTimelineDecision;
+            return encodeRoster(a, target, decision, &decision.evidence.missing_abort);
+        }
+        if (decision.count != observed.count or decision.ordinal != observed.ordinal) return error.InvalidTimelineDecision;
+        return encodeRoster(a, target, decision, observed);
+    }
+
+    fn encodeRoster(a: std.mem.Allocator, target: Target, decision: *const Resolution, roster: anytype) ![]u8 {
+        if (!decision.matches(roster)) return error.InvalidTimelineDecision;
+        if (roster.groups[decision.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
         if ((decision.ordinal == 0 and decision.logical != null) != (decision.evidence == .votes)) return error.InvalidTimelineVote;
-        return encodeCommand(a, target, .{ .id = decision.id, .groups = decision.groups[0..decision.count], .lineages = rosterLineages(decision), .operation = .{ .decision = .{
+        const count = decision.count;
+        return encodeCommand(a, target, .{ .id = decision.id, .groups = roster.groups[0..count], .lineages = if (std.mem.allEqual(u8, &roster.lineages[0], 0)) null else roster.lineages[0..count], .operation = .{ .decision = .{
             .timestamp = decision.timestamp,
             .commit = decision.logical,
-            .votes = if (decision.evidence == .votes) decision.evidence.votes[0..decision.count] else &.{},
+            .votes = if (decision.evidence == .votes) decision.evidence.votes[0..count] else &.{},
         } } });
     }
 };
@@ -1544,7 +1566,7 @@ pub fn needsReplayConfirmation(a: std.mem.Allocator, table: []const u8, group: u
     return terminalReplay(a, table, group, rows, sample) catch true;
 }
 
-fn sameReplayRecord(expected: anytype, current: *const ParticipantProbe) bool {
+fn sameReplayRecord(expected: *const ParticipantProbe, current: *const ParticipantProbe) bool {
     return expected.timestamp == current.timestamp and expected.ordinal == current.ordinal and
         current.sameRoster(expected);
 }
@@ -1574,7 +1596,8 @@ pub fn confirmReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows: 
                 return error.DecisionConflict;
         },
         .resolve => |*decision| {
-            if (txn != .resolve or !std.meta.eql(id, decision.id) or !sameReplayRecord(decision, &current))
+            if (txn != .resolve or !std.meta.eql(id, decision.id) or decision.timestamp != current.timestamp or
+                decision.count != current.count or decision.ordinal != current.ordinal or !decision.matches(&current))
                 return error.InvalidTimelineDecision;
             if (decision.logical) |logical| {
                 if (current.phase != .committed or !std.meta.eql(logical, current.logical)) return error.DecisionConflict;
@@ -1787,19 +1810,16 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
                 (resolution.status == .committed) != (selected.logical != null) or resolution.commit_version != selected.timestamp)
                 return error.InvalidTimelineDecision;
             try observed.validate(target.fence.route.group_id);
+            const missing = selected.evidence == .missing_abort;
+            const coordinator = if (missing) selected.evidence.missing_abort.groups[0] else observed.groups[0];
             if (resolution.statement_abort_group != 0 and
-                (resolution.status != .aborted or selected.count == 0 or selected.groups[0] != resolution.statement_abort_group)) return error.InvalidTimelineDecision;
-            if (selected.evidence == .missing_abort) {
-                if (observed.phase != .absent or resolution.status != .aborted) return error.InvalidTimelineDecision;
-                return collected.encode(a, target);
-            }
-            if (selected.count != observed.count or selected.ordinal != observed.ordinal or selected.count > 64 or
-                !observed.sameRoster(selected)) return error.InvalidTimelineDecision;
+                (resolution.status != .aborted or coordinator != resolution.statement_abort_group)) return error.InvalidTimelineDecision;
+            if (missing) return collected.encode(a, target, &observed);
             if (selected.logical) |instant| {
                 if (observed.phase != .prepared or std.mem.order(u8, &instant, &observed.logical) == .lt or
                     (selected.ordinal == 0 and (selected.evidence != .votes or !std.meta.eql(selected.evidence.votes[0], observed.logical)))) return error.InvalidTimelineVote;
             } else if (observed.phase != .begun and observed.phase != .prepared) return error.InvalidTimelineDecision;
-            return collected.encode(a, target);
+            return collected.encode(a, target, &observed);
         },
         .begin => |begin| {
             try requireLiteralControl(begin);

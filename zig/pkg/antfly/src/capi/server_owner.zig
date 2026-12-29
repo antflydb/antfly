@@ -2660,6 +2660,11 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .provisioning_catalog => blk: {
+            if (request.arg0 == 2) {
+                var catalog = handle.store.captureReconciliationCatalog(alloc, request.group_id) catch |err| break :blk storageOwnerStatusFromError(err);
+                defer catalog.deinit(alloc);
+                break :blk metadataProjectionJson(alloc, out_json, catalog);
+            }
             if (request.arg0 > 1) break :blk .invalid_argument;
             var value = handle.store.captureProvisioningCatalogWithScope(alloc, request.group_id, if (request.arg0 == 0) .all else .private) catch |err| break :blk storageOwnerStatusFromError(err);
             defer value.deinit(alloc);
