@@ -20638,22 +20638,6 @@ pub extern fn antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-/// One row through a prepared Q4_0 or Q4_K linear slot with
-/// `activation(x W^T) * rhs` in the reduction's epilogue; -20 for any other
-/// slot format.
-pub extern fn antfly_metal_decode_runtime_quant_linear_activation_rhs_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    linear_slot: usize,
-    in_dim: usize,
-    out_dim: usize,
-    rhs_handle: ?*anyopaque,
-    rhs_offset: usize,
-    activation_kind: u32,
-    output_handle: ?*anyopaque,
-    output_offset: usize,
-) c_int;
 pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_vision_mpp_projections(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;

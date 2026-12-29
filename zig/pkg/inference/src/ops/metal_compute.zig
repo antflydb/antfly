@@ -42051,52 +42051,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return argmaxTokenTensorOp(ctx, scores_ct, out_dim, suppress_token_ids);
     }
 
-    /// `activation(x W^T) * source[:, start..start + out_dim]` for one row
-    /// through the weight's Q4_0 or Q4_K linear slot (the slot `linearNoBias`
-    /// projects it with), the activation and multiply in the projection's
-    /// epilogue. Declines any other weight format or shape; the caller then
-    /// runs the projection, slice and activation multiply apart.
-    fn linearNoBiasActivationSliceLastDimOp(ctx: *anyopaque, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (rows != 1 or in_dim == 0 or out_dim == 0) return null;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const weight_buf = toBuf(weight);
-        const storage = weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage orelse return null;
-        if (!storage.tensor_type.eql(.{ .known = .Q4_0 }) and !storage.tensor_type.eql(.{ .known = .Q4_K })) return null;
-        const x = denseDeviceF32(input) orelse return null;
-        if (!deviceTensorMatchesLinearRows(&x, rows, in_dim)) return null;
-        const rhs = denseDeviceF32(source) orelse return null;
-        const source_width = rhs.elemCount();
-        if (start > source_width or out_dim > source_width - start) return null;
-        var zero_bias_view: Buf = undefined;
-        var zero_bias_shape: [1]i64 = undefined;
-        const zero_bias = try self.borrowedZeroBiasBuf(&zero_bias_view, &zero_bias_shape, out_dim);
-        const slot = (try self.ensureDynamicLinearSlot(weight, zero_bias, in_dim, out_dim)) orelse return null;
-        if (self.provider_impl.raw_linear_slot_kinds[slot] != .quantized) return null;
-        const kind = metal_runtime.ensureQuantizedRuntimeLinearSlotPrepared(self.provider_impl, slot, in_dim, out_dim);
-        if (kind != .q4_0 and kind != .q4_k) return null;
-        const shape = [_]i32{ 1, std.math.cast(i32, out_dim) orelse return null };
-        var output = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &shape);
-        const rc = metal_runtime.antfly_metal_decode_runtime_quant_linear_activation_rhs_device(
-            runtime,
-            x.deviceHandle(),
-            x.deviceByteOffset(),
-            slot,
-            in_dim,
-            out_dim,
-            rhs.deviceHandle(),
-            rhs.deviceByteOffset() + start * @sizeOf(f32),
-            @backingInt(activation),
-            output.deviceHandle(),
-            output.deviceByteOffset(),
-        );
-        if (rc != 0) {
-            self.retireTemporaryWorkspaceValue(&output);
-            return null;
-        }
-        return try self.ctFromOwnedMetalTensor(output);
-    }
-
     fn linearNoBiasArgmaxLastRowTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
         return linearNoBiasArgmaxLastRowSuppressTensorOp(ctx, input, weight, rows, in_dim, out_dim, &.{});
     }
@@ -43629,7 +43583,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
         vt.argmaxTokenTensor = argmaxTokenTensorOp;
         vt.linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp;
-        vt.linearNoBiasActivationSliceLastDim = linearNoBiasActivationSliceLastDimOp;
         vt.linearNoBiasArgmaxLastRowSuppressTensor = linearNoBiasArgmaxLastRowSuppressTensorOp;
         vt.clusterScreenedArgmaxTensor = clusterScreenedArgmaxTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
