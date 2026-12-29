@@ -160,6 +160,64 @@ stripped ReleaseFast CLI `ce6f01ba6d78` and library `ce79f2b52934`.
 These results cover local fixtures. They do not establish the state of
 a Kubernetes deployment or any cloud provider.
 
+### Placement changes, protected staging and source grants
+
+The following runs used stripped Debug packages on macOS arm64 with
+local inference disabled. Times are elapsed fixture times.
+
+| CLI SHA-256 prefix | Coverage | Result |
+|---|---|---|
+| `989defcac39a` before #2298 | Native document and relational transfers from plaintext v0.3.12 to encrypted Raft and QuePaxa | 4 passed in 219 s |
+| `989defcac39a` | Interrupted portable and native restore jobs from the same released writer | 2 passed in 229 s |
+| `989defcac39a` | [Mixed index rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on Raft and QuePaxa with LEANN envelope checks | 2 passed in 144 s |
+| `b2e909d8af62` after #2305 | [Source grants](../../zig/e2e/antfly/test_context_sources_auth.py) for independent hierarchy inputs and ranked descendants using live data, generated hits, generated documents and graph rows | 9 passed in 497 s |
+| `b2e909d8af62` | [Standby promotion](../../zig/e2e/antfly/test_standby.py) with rebound artifact sources, context vectors, ranked graph results, statements and Cypher | 5 passed in 406 s across two runs |
+| `b2e909d8af62` | Interrupted second voter replacement with retained mixed indexes on both consensus backends | 2 passed in 1,038 s |
+| `a4b5fce9035f` | [Embedding retry and graph grants](../../zig/e2e/antfly/test_context_sources_auth.py) across revoked and renewed access, including populated QuePaxa tables | 4 passed in 405 s |
+| `a4b5fce9035f` | [Remote document revocation](../../zig/e2e/antfly/test_remote_document_revocation.py) through point reads, pagination, joins and ranked replies on Raft and QuePaxa | 2 passed in 113 s |
+| `a4b5fce9035f` | [Mixed merge and rejoin](../../zig/e2e/antfly/test_encrypted_mixed_merge.py) on Raft, QuePaxa rollback and QuePaxa atomic merge | 3 passed in 171 s |
+
+The released writer was `d9c0ce1e605d`. The transfer cases interrupted
+the work by taking voters offline. The [decoder test](../../zig/pkg/antfly/src/storage/restore_owner.zig)
+exercises the narrower boundary after the first protected byte is
+acknowledged, before the part finishes. It checks that reopening rejects
+a changed range receipt. This distinguishes resumed progress from a
+restart that downloads the entire part again.
+
+After #2305, the [standby journal tests](../../zig/pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
+ran as part of the 11-case chaos suite. They checked reader admission,
+a cold seal, promotion and rejoin at the same fork. The 99 managed Raft
+proof tests included snapshot replay and dependency collection after
+removing the retiring root, its ML-DSA-87 verifier or the binding between
+them. Live key enumeration alone did not authorize those snapshots.
+
+The [recovery authority](../../scripts/recovery/archives.py) charges request
+serialization, staging, native verification, input checks and cleanup to
+one deadline. A retry gets a fresh deadline. A local run passed 7,426
+tests and 1,082 subtests. The 42 cases needing binaries passed separately
+with stripped ReleaseFast CLI `ce6f01ba6d78` and library `ce79f2b52934`.
+After the deadline and voter-walk changes, 325 selected tests passed,
+including refusal to accept just a QuePaxa WAL as evidence for the whole
+voter. The last authority changes passed 185 focused tests and three
+packaged checks. These selections overlap.
+
+### Local object storage recovery after #2305
+
+The [loopback checks](../../scripts/recovery/loopback_storage.py) ran
+with CLI `a4b5fce9035f` and Go proxy `444fa098d770`. The GCS fixture
+passed in 48 seconds. Its strict proxy observed four uploads, 24 media
+reads and 25 metadata reads. The S3 fixture passed on MinIO in 59 seconds.
+Both rejected a classical exchange, a smaller hybrid group and a classical
+leaf certificate before any application request. A separate transport test
+covered GCS and Azure Blob with both explicit and inherited TLS policies.
+
+The GCS emulator `1611a8fbd297` returned bytes despite a stale read
+condition. The client now checks a matching media tag or the JSON metadata
+for that exact generation. The round-trip test then failed on the emulator's
+stale conditional delete. A direct request reproduced deletion of a newer
+object. The conditional-delete requirement is unchanged. These are local
+archive and TLS results only.
+
 ### Interrupted restore jobs across released upgrades
 
 The [Raft upgrade fixture](../../zig/e2e/antfly/test_backup_restore.py)
