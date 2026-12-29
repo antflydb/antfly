@@ -822,7 +822,12 @@ python3 "$probe" "$binary" zig-out/routing.json --study routing \
   scorer uses the same extended-code refinement as ordinary leaf scans.
   Pruning requires geometric bounds on both sides of the comparison.
   For requests above 256 hits, insufficient distinct IDs or missing
-  proof, the experimental path scans the affected ranges.
+  proof, the experimental path scans the affected ranges. With float32
+  source blocks and no retained projection plane, the builder can train
+  from up to 8 MiB of temporary source bytes per leaf. It uses the
+  ordinary verified batch reader and retains the subgroup metadata only.
+  Inspect the broad probe's coverage for plans, grouped leaves, missing
+  groups and row snapshots before interpreting a zero skip count.
 * Routing uses a separate text fixture with nested eligibility sets.
   After the four standard passes it measures four queries at each of
   seven populations from 256 to 16,384. Automatic decisions run before
