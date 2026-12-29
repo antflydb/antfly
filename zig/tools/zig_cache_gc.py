@@ -419,6 +419,28 @@ def interrupted_removal(cache: Path) -> Path | None:
     return None
 
 
+def index_identity(index: Path) -> str:
+    # Index updates replace the file atomically. Compare the snapshot the
+    # build started from, without relying on wall-clock ordering.
+    try:
+        st = index.stat()
+    except FileNotFoundError:
+        return "absent"
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}"
+
+
+def start_direct_journal(cache: Path, maker: int) -> Path:
+    journal = cache / f"{DIRECT}{maker}"
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        staged = Path(tmp) / "records"
+        staged.mkdir(mode=0o700)
+        (staged / "receipt").write_text(
+            f"{uuid.uuid4().hex} {index_identity(cache / INDEX)}"
+        )
+        staged.rename(journal)
+    return journal
+
+
 def direct_journals(cache: Path) -> Iterator[Path]:
     for path in cache.iterdir():
         if path.name.startswith(DIRECT) and path.name[len(DIRECT) :].isdecimal():
@@ -462,23 +484,26 @@ def collect(
         if receipt.is_symlink():
             raise ValueError("redirected direct receipt")
         if not receipt.exists():
-            # Only an empty directory can remain after removing the receipt.
             if any(journal.iterdir()):
                 raise ValueError("missing direct receipt")
             continue
-        journal_id = receipt.read_text()
+        journal_id, _, snapshot = receipt.read_text().partition(" ")
+        if not DIGEST.fullmatch(journal_id) and all(
+            p == receipt for p in journal.iterdir()
+        ):
+            # An interrupted older recorder could leave a partial receipt.
+            continue
         validate(journal_id)
         receipts.add(journal_id)
         if journal_id in applied:
             continue
         records = read_records(cache, journal)
-        # A wrapper may have updated the index while a direct build was busy.
-        newer = (
-            not index.exists() or receipt.stat().st_mtime_ns > index.stat().st_mtime_ns
+        # A wrapper may have advanced the index during this build. Treat
+        # unordered observations and legacy receipts as history only.
+        authoritative = (
+            maker is not None and not backlog and snapshot == index_identity(index)
         )
-        destination = (
-            current if maker is not None and not backlog and newer else targets
-        )
+        destination = current if authoritative else targets
         for target, versions in records.items():
             observed.update(versions)
             history = destination.setdefault(target, {})
@@ -819,15 +844,34 @@ def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
         os.close(fd)
 
 
-def direct_build(cache: Path, zig: str, maker: int) -> None:
+def direct_build(
+    cache: Path, zig: str, maker: int, global_dir: str | None = None
+) -> None:
     """Run once before compilation, with no selected targets racing the sweep."""
     import fcntl
 
     mode = os.environ.get("ANTFLY_ZIG_CACHE_GC", "1")
-    if mode not in ("1", "dry-run") or maker != os.getppid():
+    if mode not in ("1", "dry-run"):
         return
     cwd = Path.cwd()
-    if private_cache(cwd, str(cache), os.environ.get("ZIG_GLOBAL_CACHE_DIR")) != cache:
+    if (
+        private_cache(
+            cwd, str(cache), global_dir or os.environ.get("ZIG_GLOBAL_CACHE_DIR")
+        )
+        != cache
+    ):
+        return
+    # The shell stays alive to prevent optional helper failures from
+    # failing the compile step. Only exempt its actual parent Maker.
+    if (
+        maker != os.getppid()
+        and int(
+            subprocess.check_output(
+                ["ps", "-p", str(os.getppid()), "-o", "ppid="], text=True
+            )
+        )
+        != maker
+    ):
         return
     # Watch and server invocations can execute the same graph repeatedly.
     command = subprocess.check_output(
@@ -866,21 +910,14 @@ def direct_build(cache: Path, zig: str, maker: int) -> None:
             if not collect(zig, cache, {}, preview=preview, maker=maker):
                 return
         if not preview:
-            journal = cache / f"{DIRECT}{maker}"
-            journal.mkdir(mode=0o700)
-            try:
-                (journal / "receipt").write_text(uuid.uuid4().hex)
-            except OSError:
-                (journal / "receipt").unlink(missing_ok=True)
-                journal.rmdir()
-                raise
+            start_direct_journal(cache, maker)
     finally:
         os.close(fd)
 
 
 if __name__ == "__main__":
     try:
-        direct_build(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]))
+        direct_build(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4])
     except BlockingIOError:
         pass
     except (

@@ -65,12 +65,10 @@ class CacheTest(unittest.TestCase):
         return {key: self.mapping[key] for key in keys}
 
     def direct_record(self, output):
-        journal = self.cache / f"{gc.DIRECT}12345"
-        journal.mkdir()
+        journal = gc.start_direct_journal(self.cache, 12345)
         (journal / "0").write_bytes(
             KEY.encode() + b"\0" + os.fsencode(output) + b"\0\0"
         )
-        (journal / "receipt").write_text(OTHER)
         (journal / "1.tmp").write_bytes(b"interrupted")
         return journal
 
@@ -104,6 +102,38 @@ class CacheTest(unittest.TestCase):
             gc.direct_build(self.cache, "zig", maker)
             self.assertTrue(fresh.is_dir() and self.new.exists())
             self.assertFalse(journal.exists() or self.old.exists())
+
+    def test_direct_receipt_with_same_timestamp_as_index(self):
+        journal = self.direct_record(self.new)
+        stamp = (self.cache / gc.INDEX).stat().st_mtime_ns
+        os.utime(journal / "receipt", ns=(stamp, stamp))
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.new.exists())
+
+    def test_receipt_is_published_only_after_a_complete_write(self):
+        with mock.patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                gc.start_direct_journal(self.cache, 12345)
+        self.assertEqual(list(gc.direct_journals(self.cache)), [])
+
+    def test_changed_index_keeps_direct_observations_as_history(self):
+        journal = self.direct_record(self.old)
+        with mock.patch.object(gc, "idle", return_value=False):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue(journal.exists())
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertTrue(self.new.exists())
+        self.assertIn(NEW, gc.read_index(self.cache / gc.INDEX).targets[KEY])
+
+    def test_interrupted_receipt_cannot_block_the_next_build(self):
+        journal = self.cache / f"{gc.DIRECT}12345"
+        journal.mkdir()
+        (journal / "receipt").write_text("partial")
+        gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertFalse(journal.exists())
 
     def test_wrapper_replaces_direct_observation_without_replay(self):
         journal = self.direct_record(self.old)
@@ -1042,6 +1072,10 @@ pub fn build(b: *std.Build) void {
             self.assertEqual(second.stat().st_mtime_ns, stamp)
             self.assertTrue((cache / gc.INDEX).exists())
             self.assertEqual(len(list(gc.direct_journals(cache))), 1)
+
+            # An unavailable or broken optional helper must not fail Zig.
+            (root / "tools/zig_cache_gc.py").write_text("raise SystemExit(7)")
+            subprocess.check_call([zig, "build"], cwd=root, env=env)
 
     def test_decoder_fails_closed(self):
         import io

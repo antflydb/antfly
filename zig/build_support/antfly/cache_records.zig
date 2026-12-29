@@ -300,13 +300,14 @@ pub fn automatic(b: *std.Build, helper: ?[]const u8) void {
             "/bin/sh",      "-c",
             \\case "${ANTFLY_ZIG_CACHE_GC-1}" in 1|dry-run) ;; *) exit 0 ;; esac
             \\test -f "$1" && command -v python3 >/dev/null || exit 0
-            \\exec python3 "$1" "$2" "$3" "$PPID"
+            \\python3 "$1" "$2" "$3" "$PPID" "$4" || echo "Skipping Zig cache cleanup: helper failed" >&2
             ,
             "antfly-cache",
         });
         prepare.addFileArg2(b.path(helper.?), .{ .make_absolute = true });
         prepare.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
         prepare.addFileArg2(.zig_exe, .{ .make_absolute = true });
+        prepare.addDirectoryArg2(.{ .relative = .{ .base = .global_cache } }, .{ .make_absolute = true });
         prepare.has_side_effects = true;
         prepare.setName("maintain local Zig cache");
         it = steps.keyIterator();
@@ -323,6 +324,7 @@ pub fn automatic(b: *std.Build, helper: ?[]const u8) void {
         // A trailing empty field distinguishes a complete record from a
         // short write that stops at a path boundary.
         const script = if (direct)
+            \\test "${ANTFLY_ZIG_CACHE_GC-1}" = 1 || exit 0
             \\dir="$1/antfly-direct-v9-$PPID"
             \\test -d "$dir" && test ! -L "$dir" || exit 0
             \\shift
