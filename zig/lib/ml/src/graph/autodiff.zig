@@ -45,6 +45,7 @@ const OpCode = node_mod.OpCode;
 const Shape = shape_mod.Shape;
 const DType = shape_mod.DType;
 const Builder = builder_mod.Builder;
+const ReversePlan = @import("training.zig").ReversePlan;
 
 pub const GradientError = error{
     /// A primitive op has no VJP rule defined.
@@ -142,8 +143,9 @@ fn appendBackwardPass(
     // Backward work outside paths that reach a requested differentiation
     // target cannot contribute to a requested gradient. Pruning it is also
     // what keeps frozen BF16 base weights out of trainable-weight VJPs.
-    const depends_on_wrt = try dependencyMaskFromWrt(allocator, graph, forward_count, wrt);
-    defer allocator.free(depends_on_wrt);
+    const plan = try ReversePlan.compile(allocator, graph, wrt);
+    defer plan.deinit(allocator);
+    const depends_on_wrt = plan.needed;
     if (wrt.len != 0 and !depends_on_wrt[loss]) {
         return error.NoGradientPath;
     }
@@ -152,18 +154,8 @@ fn appendBackwardPass(
     const loss_shape = graph.node(loss).output_shape;
     adjoints[loss] = try b.scalarConst(loss_shape.dtype, 1.0);
 
-    const topological_order = try forwardTopologicalOrder(allocator, graph, forward_count);
-    defer allocator.free(topological_order);
-
-    // Walk the forward DAG in reverse topological order. Rewrites can create
-    // later-ID dependencies of earlier-ID consumers, so reverse NodeId order
-    // is not a valid reverse-mode traversal.
-    var order_index = topological_order.len;
-    while (order_index > 0) {
-        order_index -= 1;
-        const node_id = topological_order[order_index];
-        if (adjoints[node_id] == null_node or !depends_on_wrt[node_id]) continue;
-
+    var cursor = plan.reverse();
+    while (cursor.next(adjoints)) |node_id| {
         // IMPORTANT: copy node data before VJP computation, because
         // VJP rules add new nodes to the graph which can reallocate
         // the node array and invalidate pointers into it.
@@ -190,7 +182,7 @@ fn appendBackwardPass(
     }
     if (wrt.len != 0 and !produced_gradient) {
         var boundaries_reported: usize = 0;
-        for (topological_order) |consumer| {
+        for (plan.order) |consumer| {
             if (adjoints[consumer] == null_node or !depends_on_wrt[consumer]) continue;
             const consumer_node = graph.node(consumer);
             for (consumer_node.getInputs()) |input| {
@@ -220,153 +212,6 @@ fn appendBackwardPass(
         param_grads[idx] = if (wrt_node == null_node) null_node else adjoints[wrt_node];
     }
     return param_grads;
-}
-
-/// Mark every forward node reachable from a requested differentiation target.
-///
-/// Lowering and graph rewrites are allowed to produce an edge whose input has
-/// a greater NodeId than its consumer, so a single increasing-ID scan is not a
-/// valid reachability algorithm. Build the input -> consumer adjacency in CSR
-/// form and traverse it from all WRT roots instead. This is O(V + E), visits
-/// each node once, and does not rely on NodeId order.
-fn dependencyMaskFromWrt(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
-    forward_count: u32,
-    wrt: []const NodeId,
-) ![]bool {
-    const node_count: usize = forward_count;
-    const consumer_counts = try allocator.alloc(usize, node_count);
-    defer allocator.free(consumer_counts);
-    @memset(consumer_counts, 0);
-
-    var edge_count: usize = 0;
-    for (0..node_count) |consumer_index| {
-        for (graph.node(@intCast(consumer_index)).getInputs()) |input| {
-            if (input >= forward_count) continue;
-            consumer_counts[input] = std.math.add(usize, consumer_counts[input], 1) catch
-                return error.GraphTooLarge;
-            edge_count = std.math.add(usize, edge_count, 1) catch return error.GraphTooLarge;
-        }
-    }
-
-    const offsets = try allocator.alloc(usize, node_count + 1);
-    defer allocator.free(offsets);
-    offsets[0] = 0;
-    for (consumer_counts, 0..) |count, node_index| {
-        offsets[node_index + 1] = std.math.add(usize, offsets[node_index], count) catch
-            return error.GraphTooLarge;
-    }
-
-    const next_slot = try allocator.dupe(usize, offsets[0..node_count]);
-    defer allocator.free(next_slot);
-    const consumers = try allocator.alloc(NodeId, edge_count);
-    defer allocator.free(consumers);
-    for (0..node_count) |consumer_index| {
-        for (graph.node(@intCast(consumer_index)).getInputs()) |input| {
-            if (input >= forward_count) continue;
-            consumers[next_slot[input]] = @intCast(consumer_index);
-            next_slot[input] += 1;
-        }
-    }
-
-    const depends_on_wrt = try allocator.alloc(bool, node_count);
-    errdefer allocator.free(depends_on_wrt);
-    @memset(depends_on_wrt, false);
-    var worklist = std.ArrayListUnmanaged(NodeId).empty;
-    defer worklist.deinit(allocator);
-    for (wrt) |root| {
-        if (root >= forward_count or depends_on_wrt[root]) continue;
-        depends_on_wrt[root] = true;
-        try worklist.append(allocator, root);
-    }
-
-    var head: usize = 0;
-    while (head < worklist.items.len) : (head += 1) {
-        const dependency = worklist.items[head];
-        for (consumers[offsets[dependency]..offsets[dependency + 1]]) |consumer| {
-            if (depends_on_wrt[consumer]) continue;
-            depends_on_wrt[consumer] = true;
-            try worklist.append(allocator, consumer);
-        }
-    }
-    return depends_on_wrt;
-}
-
-/// Return an input-before-consumer ordering of the immutable forward graph.
-/// Kahn's algorithm makes the ordering independent of NodeId assignment and
-/// rejects malformed cyclic forward graphs rather than silently dropping a
-/// gradient path. Complexity is O(V + E).
-fn forwardTopologicalOrder(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
-    forward_count: u32,
-) ![]NodeId {
-    const node_count: usize = forward_count;
-    const consumer_counts = try allocator.alloc(usize, node_count);
-    defer allocator.free(consumer_counts);
-    @memset(consumer_counts, 0);
-
-    const in_degree = try allocator.alloc(usize, node_count);
-    defer allocator.free(in_degree);
-    @memset(in_degree, 0);
-
-    var edge_count: usize = 0;
-    for (0..node_count) |consumer_index| {
-        for (graph.node(@intCast(consumer_index)).getInputs()) |input| {
-            if (input >= forward_count) return error.InvalidAutodiffGraphInput;
-            consumer_counts[input] = std.math.add(usize, consumer_counts[input], 1) catch
-                return error.GraphTooLarge;
-            in_degree[consumer_index] = std.math.add(usize, in_degree[consumer_index], 1) catch
-                return error.GraphTooLarge;
-            edge_count = std.math.add(usize, edge_count, 1) catch return error.GraphTooLarge;
-        }
-    }
-
-    const offsets_len = std.math.add(usize, node_count, 1) catch return error.GraphTooLarge;
-    const offsets = try allocator.alloc(usize, offsets_len);
-    defer allocator.free(offsets);
-    offsets[0] = 0;
-    for (consumer_counts, 0..) |count, node_index| {
-        offsets[node_index + 1] = std.math.add(usize, offsets[node_index], count) catch
-            return error.GraphTooLarge;
-    }
-
-    const next_slot = try allocator.dupe(usize, offsets[0..node_count]);
-    defer allocator.free(next_slot);
-    const consumers = try allocator.alloc(NodeId, edge_count);
-    defer allocator.free(consumers);
-    for (0..node_count) |consumer_index| {
-        for (graph.node(@intCast(consumer_index)).getInputs()) |input| {
-            consumers[next_slot[input]] = @intCast(consumer_index);
-            next_slot[input] += 1;
-        }
-    }
-
-    var ready = std.ArrayListUnmanaged(NodeId).empty;
-    defer ready.deinit(allocator);
-    for (in_degree, 0..) |degree, node_index| {
-        if (degree == 0) try ready.append(allocator, @intCast(node_index));
-    }
-
-    const order = try allocator.alloc(NodeId, node_count);
-    errdefer allocator.free(order);
-    var emitted: usize = 0;
-    var ready_head: usize = 0;
-    while (ready_head < ready.items.len) : (ready_head += 1) {
-        const dependency = ready.items[ready_head];
-        order[emitted] = dependency;
-        emitted += 1;
-
-        for (consumers[offsets[dependency]..offsets[dependency + 1]]) |consumer| {
-            std.debug.assert(in_degree[consumer] > 0);
-            in_degree[consumer] -= 1;
-            if (in_degree[consumer] == 0) try ready.append(allocator, consumer);
-        }
-    }
-
-    if (emitted != node_count) return error.AutodiffGraphCycle;
-    return order;
 }
 
 /// A caller-computed cotangent is a detached runtime parameter. Discrete
@@ -436,8 +281,9 @@ pub fn gradientWithSeeds(allocator: std.mem.Allocator, graph: *const Graph, seed
     const lowered_wrt = try allocator.alloc(NodeId, wrt.len);
     defer allocator.free(lowered_wrt);
     for (wrt, lowered_wrt) |id, *mapped| mapped.* = lowered.id_map[id];
-    const needed = try dependencyMaskFromWrt(allocator, &lowered.graph, forward_count, lowered_wrt);
-    defer allocator.free(needed);
+    const plan = try ReversePlan.compile(allocator, &lowered.graph, lowered_wrt);
+    defer plan.deinit(allocator);
+    const needed = plan.needed;
 
     const lowered_cotangents = try allocator.alloc(NodeId, seeds.len);
     defer allocator.free(lowered_cotangents);
@@ -447,7 +293,7 @@ pub fn gradientWithSeeds(allocator: std.mem.Allocator, graph: *const Graph, seed
         if (output == null_node or cotangent == null_node) return error.InvalidGradientSeed;
         mapped_cotangent.* = cotangent;
     }
-    const seed_dependent = try dependencyMaskFromWrt(allocator, &lowered.graph, forward_count, lowered_cotangents);
+    const seed_dependent = try plan.dependencies(allocator, &lowered.graph, lowered_cotangents);
     defer allocator.free(seed_dependent);
     for (seeds) |seed| if (seed_dependent[lowered.id_map[seed.output]]) return error.GradientSeedUsedByForward;
 
@@ -461,13 +307,8 @@ pub fn gradientWithSeeds(allocator: std.mem.Allocator, graph: *const Graph, seed
         try accumulate(&builder, adjoints, output, cotangent);
     }
 
-    const topological_order = try forwardTopologicalOrder(allocator, &lowered.graph, forward_count);
-    defer allocator.free(topological_order);
-    var order_index = topological_order.len;
-    while (order_index != 0) {
-        order_index -= 1;
-        const node_id = topological_order[order_index];
-        if (adjoints[node_id] == null_node or !needed[node_id]) continue;
+    var cursor = plan.reverse();
+    while (cursor.next(adjoints)) |node_id| {
         const node_copy = lowered.graph.node(node_id).*;
         try applyVjp(&builder, &lowered.graph, &node_copy, node_id, adjoints[node_id], adjoints, needed, true);
         if (lowered.graph.nodeCount() - forward_count > options.max_gradient_nodes) return error.GradientGraphLimitExceeded;
@@ -1727,8 +1568,9 @@ test "WRT dependency propagation handles non-topological lowered node IDs" {
     });
     const unrelated = try bld.parameter("unrelated", Shape.scalar(.f32));
 
-    const depends = try dependencyMaskFromWrt(allocator, &g, g.nodeCount(), &.{wrt});
-    defer allocator.free(depends);
+    const plan = try ReversePlan.compile(allocator, &g, &.{wrt});
+    defer plan.deinit(allocator);
+    const depends = plan.needed;
 
     try std.testing.expect(depends[wrt]);
     try std.testing.expect(depends[later_bridge]);

@@ -1,0 +1,403 @@
+# Qwen4 fine-tuning on GB10
+
+This comparison covers single-GPU, text-only LoRA on the vocabulary head of
+`RadixArk/Qwen4-35B-A3B-NVFP4` at revision
+`b5e5f103d0413640b83981af5b9cb932fd0e6d53`. The decoder stays frozen.
+The native decoder captured the same teacher-forced FP32 hidden rows for
+both trainers. The timings exclude feature capture, loading, initial scoring,
+final evaluation, checkpoint I/O and merging. They measure repeated updates
+after the model has processed the examples once. On small datasets, loading
+and feature capture can dominate the whole job.
+
+## Update performance
+
+One NVIDIA GB10, Nix Zig 0.17.0 ReleaseFast, CUDA 13.0 and PyTorch
+2.13.0+cu130. Each update uses 16 supervised tokens, rank 8, seed 7,
+learning rate 0.001, FP32 factors, a widened BF16 head and fused AdamW
+with zero weight decay. Each time is the median of five 256-update windows.
+Native runs used fresh processes and an existing feature cache. PyTorch
+warmed up before timing and reset its parameters and optimizer between
+replays. Both sides synchronize at the window boundaries. Native includes
+per-update metric readback and logging. PyTorch retains the loss and
+gradient norm on device until the window ends.
+
+| Implementation | Cached logits, ms/update | Direct head, ms/update |
+| --- | ---: | ---: |
+| Native | 1.416 | 19.007 |
+| PyTorch eager | 5.286 | — |
+| PyTorch CUDA Graph | 5.270 | — |
+| PyTorch eager with split reduction | 1.741 | — |
+| PyTorch CUDA Graph with split reduction | 1.676 | 19.249 |
+
+The fastest measured PyTorch variant used a custom autograd function.
+Both split the long reduction in `dZ = dY @ B` 128 ways. Native uses
+two cuBLASLt calls and reuses the existing workspace. PyTorch uses
+`bmm` followed by `sum`. For eligible SM121 shapes, the shared Zig/tile
+sparse cross-entropy kernel uses 1,024 threads per wide row. The earlier
+native path with cached logits took 5.56 ms per update with the original
+reduction and about 1.92 ms with just the split reduction. The different
+FP32 reduction orders can change the low bits of a training trajectory.
+For the uncapped entry point, CUDA 13.0.88 ptxas targeting SM121 reported
+22 registers per thread, one barrier and no spills for both revisions.
+Static shared memory per block increased from 40 to 136 bytes.
+The previous and current programs both come from
+[`cross_entropy.zig`](../../../../lib/tile/src/cross_entropy.zig).
+The CUDA test compares the wide loss and strided factor gradient with
+an independent FP64 calculation.
+
+The native 1,024-update check averaged 1.407 ms per step on the same
+256 rows. The optimized PyTorch graph median was 1.681 ms. This tests
+repeated epochs on a small dataset. It cannot establish large-corpus
+throughput. Disabling projection reuse exercises the fallback for a
+dataset too large for the configured cache.
+
+The projection table required 254,279,680 bytes and supplied all 256
+updates. Native peak tracked CUDA allocations during head training were
+2,360,870,528 bytes with the table and 2,106,590,848 bytes without it.
+These counts exclude decoder capture and other processes. A 256 MiB
+budget only fits 270 supervised tokens at this vocabulary size. See
+[cache sizing and resume](README.md#fine-tune-the-vocabulary-head-on-gb10).
+
+## Multi-token JSON requests
+
+Changing the 128 training answers to ten-token JSON completions including
+the terminator gave 1,280 supervised rows. The default cache budget fell
+back to direct projection automatically. With a 4,096 MiB budget, the
+trainer allocated 1,271,398,400 bytes for the table and hit on all 256
+updates. The resulting adapter and optimizer state were byte-identical.
+Mean validation NLL fell from 4.09188 to 0.20553. Repeated JSON syntax
+contributes to this metric, so it cannot measure queue accuracy on its own.
+
+| Feature cache | GPU logits | Native job, s | Native ms/update | Split PyTorch graph ms/update |
+| --- | --- | ---: | ---: | ---: |
+| Created | Direct | 165.56 | 18.999 | 19.331 |
+| Reused | Direct | 11.76 | 18.944 | 19.331 |
+| Reused | Cached | 7.35 | 1.421 | 1.678 |
+
+These are single native process timings. PyTorch replayed the same rows
+three times per projection mode and the table reports its median. The
+two direct rows share the same PyTorch control. Job times include model
+loading, scoring and saving the adapter and optimizer. The first job
+additionally loads the frozen decoder and captures the features.
+Loading and capture dominate that run. No end-to-end PyTorch job was timed.
+
+## Quality checks
+
+The fixture maps eight support categories to arbitrary colors. It contains
+32 distinct training requests with four prompt wrappers, 16 different
+validation requests, and 32 additional test requests reserved for serving.
+Each target has one color token and one turn terminator. The validation
+loss includes both. Label accuracy counts only colors.
+
+| Setting | Validation mean token NLL | Correct labels |
+| --- | ---: | ---: |
+| Frozen model | 3.65636 | 0/16 |
+| Rank 8, 256 updates, rate 0.001 | 0.92839 | 3/16 |
+| Rank 8, 1,024 updates, rate 0.001 | 0.70683 | 8/16 |
+| Rank 16, 512 updates, rate 0.002 | 0.60108 | 10/16 |
+
+The rank-16 configuration was selected using the validation split. Its
+training NLL was 0.00217, well below validation NLL. This small synthetic
+task exercises learning and portability. A deployment needs a separate
+quality gate on representative data.
+
+After merging the rank-16 update into the BF16 head, the native HTTP
+server generated 10/16 exact validation answers and 20/32 exact answers
+on the separate test requests. All 48 completions stopped naturally.
+The served model used greedy decoding with reasoning off.
+
+For the 256-step cached comparison against split PyTorch CUDA Graph,
+maximum absolute per-step differences were 0.00000752 in loss and
+0.000145 in gradient norm. Both adapter relative L2 differences were
+below 0.000004. Every validation token had the same top prediction.
+Native adapter and optimizer state were identical across cached and
+direct projection runs. On a separate 40-token fixture (batches of 16,
+16 and 8), resuming the direct run at step 17 with the cache enabled
+produced byte-identical adapter and AdamW state at step 64.
+
+## Reproduce
+
+From the repository root, set `MODEL_DIR` to the local checkpoint.
+Use pinned Zig and a CUDA Python environment with torch, numpy, blake3
+and safetensors. Only the framework comparison needs those Python packages.
+
+```sh
+set -eu
+pkg=zig/pkg/inference
+q=$pkg/scripts/qwen4
+d=.benchmark-results/qwen4-replay
+python3 "$q/training_fixture.py" "$d"
+(
+  cd "$pkg"
+  zig build qwen4-train-cuda test-cuda-frozen-head-training -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -Dstrip=true
+  zig build-exe scripts/qwen4/training_inputs.zig -O ReleaseFast -femit-bin=zig-out/bin/qwen4-training-inputs
+)
+trainer=$pkg/zig-out/bin/antfly-inference-qwen4-train-cuda
+for run in 1 2 3 4 5 quality sustained direct1 direct2 direct3 direct4 direct5; do
+  set -- --rank 8 --learning-rate 0.001 --steps 256
+  case "$run" in
+    quality) set -- --rank 16 --learning-rate 0.002 --steps 512 ;;
+    sustained) set -- --rank 8 --learning-rate 0.001 --steps 1024 ;;
+    direct*) set -- "$@" --logit-cache-mib 0 ;;
+  esac
+  ANTFLY_TRAIN_WINDOW=1 "$trainer" train "$MODEL_DIR" "$d/train.jsonl" "$d/$run" \
+    --eval-dataset "$d/eval.jsonl" --feature-cache "$d/cache" --save-state \
+    --batch-size 16 --seed 7 "$@" >"$d/$run.log" 2>&1
+  grep training_window "$d/$run.log"
+done
+cmp "$d/1/training_state.safetensors" "$d/direct1/training_state.safetensors"
+
+replay_qwen4() {
+  run=$1
+  shift
+  python3 "$q/benchmark_training.py" "$MODEL_DIR" "$d/cache" "$d/$run" \
+    "$pkg/zig-out/bin/qwen4-training-inputs" --native-log "$d/$run.log" "$@"
+}
+replay_qwen4 1
+replay_qwen4 1 --graph
+replay_qwen4 1 --split-k
+replay_qwen4 1 --graph --split-k
+replay_qwen4 sustained --graph --split-k
+replay_qwen4 direct1 --graph --split-k --no-cache
+replay_qwen4 quality --graph --split-k
+```
+
+Divide the logged `elapsed_ns` by `updates` and by 1,000,000 for milliseconds
+per update. The first run prepares the feature cache. Use fresh output
+directories to repeat a job. The replay validates cache and head digests, regenerates the
+initial adapter and in-place epoch shuffles using Zig, checks each logged
+loss and gradient norm, and compares the resulting adapter and predictions.
+
+To check the merged model, build the [native server](README.md#production-serving)
+and run the following in the same shell.
+
+```sh
+mkdir -p "$d/models/local"
+"$trainer" merge "$MODEL_DIR" "$d/quality" "$d/models/local/qwen4-adapter"
+zig/zig-out/bin/antfly-inference-http-server run --models-dir "$d/models" --host 127.0.0.1 --port 8090
+```
+
+In another shell, run the scorer. It counts exact responses and reports
+how many terminated naturally under greedy decoding with four output tokens.
+
+```sh
+python3 zig/pkg/inference/scripts/qwen4/training_fixture.py .benchmark-results/qwen4-replay --score-model local/qwen4-adapter
+```
+
+### Multi-token replay
+
+This second fixture asks for a JSON object with a queue and an action. To
+repeat the comparison after defining `replay_qwen4` above, use a fresh
+directory for the new feature rows.
+
+```sh
+d=.benchmark-results/qwen4-replay-json
+python3 "$q/training_fixture.py" "$d" --structured
+for run in first cached direct; do
+  budget=256
+  if [ "$run" = cached ]; then budget=4096; fi
+  time env ANTFLY_TRAIN_WINDOW=1 "$trainer" train "$MODEL_DIR" "$d/train.jsonl" "$d/$run" \
+    --eval-dataset "$d/eval.jsonl" --feature-cache "$d/cache" --save-state \
+    --batch-size 16 --rank 8 --steps 256 --seed 7 --logit-cache-mib "$budget" >"$d/$run.log" 2>&1
+  grep training_window "$d/$run.log"
+done
+cmp "$d/first/training_state.safetensors" "$d/cached/training_state.safetensors"
+replay_qwen4 cached --graph --split-k --repeats 3
+replay_qwen4 first --graph --split-k --no-cache --repeats 3
+```
+
+## Decoder and multimodal LoRA qualification
+
+The live trainer runs the pinned 35B-A3B NVFP4 checkpoint on one GB10
+through the [shared Zig plan](../../../../../docs/design/inference/training-graph.md).
+The head benchmarks above cover a different workload. The live trainer
+requires CUDA and the native tokenizer. Python is optional for preparing
+fixtures. PyTorch only appears in the benchmark comparison.
+
+These initial checks used the original host optimizer. See the GPU
+residency results below for the current execution path.
+
+| Scope | Projection targets | Rank 4 parameters | Loss at steps 1 and 2 on one repeated example |
+| --- | ---: | ---: | ---: |
+| Decoder, text | 594 | 13,773,728 | 0.46272 → 0.17206 |
+| Vision, invoice | 110 | 1,988,480 | 2.80206 → 2.06578 |
+| Joint, invoice | 704 | 15,762,208 | 2.80206 → 2.37080 |
+
+All targets received a nonzero B gradient in these checks. B starts at
+zero, so A first receives a gradient on the second update. Decoder LoRA
+covers all 40 blocks, including recurrent and full attention projections,
+shared experts and their gates, PLE key/value, hyperconnections and the
+final mixer. Vision LoRA covers the four projections in each of 27 blocks
+plus both merger projections. Routed expert weights, routing decisions,
+embedding tables, normalization weights, patch embedding and the readout
+stay frozen. The plan differentiates through the selected route weights
+and frozen layers as needed. MTP is outside the training plan.
+
+### GPU residency on GB10
+
+The shared Zig training plan schedules LoRA forward and backward,
+routed experts, recurrent scans, frozen readout and the optimizer
+boundary. CUDA keeps FP32 factors, gradients and AdamW moments on
+device between updates. Frozen contractions use BF16 operands.
+Training reads back the per-label losses and input gradient from the
+vocabulary operation. It never downloads the vocabulary logits.
+The host reads one norm per factor for coverage and clipping.
+
+The tape still synchronizes at projection and region boundaries. Native
+host Zig handles attention, normalization, discrete top-k selection,
+some pointwise operations and scoring reductions. This is partial GPU
+residency. Allocation depends on the sequence and expert selection.
+
+#### Joint invoice check
+
+On GB10, the rank-4 run repeated a single invoice for three updates
+with seed 7 and learning rate 0.0001. The trainer ran with an empty
+executable search path. Times are wall seconds between consecutive
+step reports, excluding startup, evaluation and checkpoint publication.
+Other processes shared the GPU for part of the test. These are short
+observations with different levels of contention.
+
+| Execution | Step 2 (s) | Step 3 (s) | Pre-update losses |
+| --- | ---: | ---: | --- |
+| Original host optimizer | 25.75 | 25.43 | 2.80206 → 2.37080 → 1.77587 |
+| CUDA optimizer, scan replay | 16.57 | 16.04 | 2.80206 → 1.99773 → 1.80648 |
+| CUDA optimizer, retained scan | 21.93 | 19.99 | 2.80206 → 1.99773 → 1.80648 |
+| Retained scan and shared inputs | 16.59 | 15.77 | 2.80206 → 1.99773 → 1.80648 |
+
+The final run averaged 16.18 seconds for the two warm updates against
+25.59 seconds for the control. The first report took 81.70 seconds
+including startup, versus 81.47 seconds for the control. Over all three
+updates, 29,564 active expert group visits required 240 routed stream
+fences. The tape also counted 4,473 matrix fences. These counters cover
+the named operations only. Both LoRA factors received nonzero gradients
+at all 704 targets on the last update.
+
+GPU reduction order and optimizer arithmetic changed the training
+trajectory. At step one the loss differed by 0.00000054 and the
+gradient norm by 0.027% from the host run. Subsequent losses diverged.
+An earlier CUDA activation implementation using device `expf` produced
+2.11384 on step one. A layer audit isolated BF16 midpoint changes in
+the SiLU product. The selected CUDA schedule follows Zig's ordered
+FP32 arithmetic up to conversion. A device regression test compares
+262,147 outputs and both input adjoints to the Zig reference.
+
+CUDA 13.0 `ptxas -arch=sm_121` reported 14 registers for gather, 20
+for SiLU, 32 for combine and 40 for route weight gradients, with no
+spills. The 23 existing entries retained their register, stack and
+spill counts. The same source regenerates byte-identical PTX.
+
+The `cuda` object in `result.json` reports invocation totals and
+high-water allocations. The retained scan removed 30 forward replays
+per update. It raised the saved pool from 1,691,123,264 bytes to
+2,038,950,464 bytes. Sharing immutable inputs across LoRA projections
+avoided 485,588,992 upload bytes per update and reduced the saved pool
+to 1,553,361,472 bytes. The separate scratch pool used 24,736,768
+bytes. Neither pool includes frozen weights, optimizer slots, BLAS
+workspace or host allocations.
+
+The scan replay and retained runs produced byte-identical weights and
+optimizer checkpoints. A separate run resumed after step one with
+input reuse enabled. Both the adapter file and the optimizer checkpoint
+matched the uninterrupted final build byte for byte. On a held-out news
+article, token loss fell from
+3.80028 at step one to 3.27774 at step three. Both predictions got
+two of three tokens right and missed the complete answer. This is a
+resume and scoring smoke test, with no evidence of higher accuracy.
+
+### Run a live plan
+
+Use a local model directory with the indexed shards, tokenizer and image
+processor files. Supply one JSON object per line. The final assistant
+reply and its turn-end token are the supervised suffix.
+
+```json
+{"image":"scan.png","messages":[{"role":"user","content":"Name the document type."},{"role":"assistant","content":"invoice"}]}
+```
+
+For `vision` and `joint`, put one image beside the JSONL file and use
+its basename. The image belongs to the last user turn. Omit the image
+for `decoder`. Limits are 256 input positions including image tokens
+and the teacher-forced prefix, 32 supervised tokens including turn end,
+768 image patches and rank 1–64. Each update consumes one row, cycling
+through the file. Initialization uses seed 7, alpha equal to rank,
+global clipping at 1 and AdamW with zero weight decay.
+
+```sh
+cd zig/pkg/inference
+zig build qwen4-train-cuda test-cuda-frozen-head-training -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -Dstrip=true
+trainer="$PWD/zig-out/bin/antfly-inference-qwen4-train-cuda"
+"$trainer" plan "$MODEL_DIR" joint 4
+"$trainer" live "$MODEL_DIR" joint train.jsonl first --steps 1
+"$trainer" live "$MODEL_DIR" joint train.jsonl second --steps 2 \
+  --resume-state first/training_state.safetensors --eval-dataset eval.jsonl
+"$trainer" score-live "$MODEL_DIR" joint eval.jsonl second
+"$trainer" generate-live "$MODEL_DIR" joint prompts.jsonl second --max-tokens 2
+"$trainer" merge "$MODEL_DIR" second merged
+"$trainer" generate-live "$PWD/merged" joint prompts.jsonl - --max-tokens 2
+```
+
+Use fresh output directories. Each published adapter contains the
+PEFT config and weights, `plan.json`, `result.json` and a checksummed
+optimizer checkpoint. Resume uses a total step count. Keep the same
+training records, rank, scope, learning rate and base. The identity
+covers the plan, head and target projection bytes, tokenized training
+inputs, images and optimizer settings. It does not hash every frozen
+expert. The resident AdamW path requires a fresh optimizer checkpoint.
+Earlier host-optimizer checkpoints fail the identity check. Adapter
+weights keep the same PEFT layout. A decoder run resumed at step one reproduced the uninterrupted
+two-step adapter byte for byte. A changed learning rate was rejected.
+
+For generation, omit the final assistant message from each prompt.
+The native CLI greedily recomputes the prefix at each step, up to 32
+generated tokens. Use `-` to run without an adapter. This checks the
+native model path independently of HTTP serving. Multi-image inputs,
+video, long contexts and live HTTP adapter attachment remain unqualified.
+
+### Precision after merging
+
+The decoder merge changed 594 projections across five copied shards.
+It verified 21,232,510,604 frozen bytes. An independent FP32 matrix
+product and BF16 rounding check matched all 1,772,437,504 target
+elements, of which 80,690,251 changed. Unaffected shards may be hard
+linked to the source and must remain immutable. Applying the same
+adapter again to the merged model failed the projection digest check.
+
+Test merged quality before deployment. The live adapter computes an
+FP32 residual separately. The merge rounds the sum into the BF16 base.
+For a two-token queue prompt the live adapter returned `Red` and turn
+end, while the merged model began `**Red`. A correct weight conversion
+does not guarantee identical greedy output.
+
+### Small held-out document check
+
+The original check below used the host optimizer.
+
+Use the [Decider field fixture](../glide/qualify_decider_field.py) with
+the pinned RVL-CDIP scans available locally. The preparation script
+selects two examples per class per split and rejects duplicate images.
+
+```sh
+python3 scripts/glide/qualify_decider_field.py prepare documents field-docs
+python3 scripts/qwen4/training_fixture.py scans --documents field-docs
+"$trainer" live "$MODEL_DIR" joint scans/train.jsonl joint-scans \
+  --eval-dataset scans/eval.jsonl --steps 8 --rank 4 --learning-rate 0.0001
+"$trainer" score-live "$MODEL_DIR" joint scans/eval.jsonl joint-scans
+```
+
+| Teacher-forced metric on eight held-out pages | Before | After |
+| --- | ---: | ---: |
+| Mean token negative log likelihood | 4.11590 | 0.53670 |
+| Correct tokens | 8/16 | 13/16 |
+| Exact label and turn end | 0/8 | 5/8 |
+| Whitespace-trimmed first label | 5/8 | 5/8 |
+
+A second eight-update run reproduced every adapter byte, with nonzero
+gradients for both factors of all 704 projections on the final step.
+The standalone scoring process reloaded those weights and reproduced
+the after-training scores. A separate greedy generation check on one
+invoice produced the token ` invoice` followed by turn end.
+
+The classes are invoice, form, letter and memo. Each label occupies one
+token. The improved exact score includes stopping behavior. First-label
+accuracy stayed flat. This short run checks training and serialization.
+It cannot establish a general classification improvement.

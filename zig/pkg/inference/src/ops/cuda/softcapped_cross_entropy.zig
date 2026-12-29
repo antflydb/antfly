@@ -99,7 +99,9 @@ pub const Module = struct {
 
     /// Writes per-row losses and replaces additive with the gradient of their mean.
     pub fn lossAndVjp(self: *Module, ctx: *Context, additive: Buffer, losses: Buffer, base: Buffer, targets: Buffer, rows: u32, width: u32, cap: f32, schedule: LossSchedule) !void {
-        if (rows == 0 or width == 0 or width > std.math.maxInt(u32) - threads or !std.math.isFinite(cap) or cap <= 0)
+        const plain_threads: u32 = if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
+            width >= 65536 and rows <= 64) 1024 else threads;
+        if (rows == 0 or width == 0 or width > std.math.maxInt(u32) - plain_threads or !std.math.isFinite(cap) or cap <= 0)
             return error.InvalidShape;
         const bytes = try std.math.mul(usize, @as(usize, rows) * width, 4);
         const row_bytes = @as(usize, rows) * 4;
@@ -111,7 +113,7 @@ pub const Module = struct {
         var inverse_rows = 1.0 / @as(f32, @floatFromInt(rows));
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &vocab, &softcap, &inverse_rows };
         switch (schedule) {
-            .uncapped => try self.program.launch(ctx, .plain_vjp, rows, 1, threads, &args),
+            .uncapped => try self.program.launch(ctx, .plain_vjp, rows, 1, plain_threads, &args),
             .fused => try self.program.launch(ctx, .loss_vjp, rows, 1, threads, &args),
             .wide_log_softmax => try self.program.launch(ctx, .wide_log_softmax_vjp, rows, 1, 1024, &args),
         }

@@ -6,6 +6,84 @@ existing operator in `ml.graph` whenever it can express the computation.
 Keep model dimensions, state and optimizer policy in the trainer. Device
 owners implement kernels and provide typed views of resident buffers.
 
+## Planning low-rank adapters across encoder and decoder boundaries
+
+[`ml.graph.training.adapters`](../../../zig/lib/ml/src/graph/adapter_plan.zig)
+uses the same `ml.graph.calls.compile` scheduler as inference segments.
+A model adapter supplies a list of named matrix bindings, their input and
+output widths, their roles and the kind of input available at execution.
+The graph contains a vision encoder, a causal decoder, a supervised
+readout and the two reverse calls. The requested parameter gradients
+are graph roots. Reachability decides which calls survive, including
+reverse calls through frozen modules. The compiled program stores compact
+source indices and the last consumer of each saved value. Inputs, device
+pointers, gradients and optimizer slots belong to the invocation.
+
+| Requested gradients | Input | Calls after pruning |
+| --- | --- | --- |
+| Head | Frozen features | Readout and head gradients |
+| Decoder | Tokens | Decoder, readout supplying a seed, decoder backward |
+| Vision | Image and tokens | Vision, decoder, readout, decoder backward, vision backward |
+| Decoder and vision | Image and tokens | Same path, with both sets of factor gradients |
+
+The native CUDA head trainer lowers the selected readout mode into
+`training.regions.readout`. The frozen projection cache is only legal
+at a frozen input boundary. For live inputs, the readout supplies a
+cotangent through both the frozen projection and any low-rank residual.
+The uncapped FP32 path retains FP32 for that contraction. The existing
+softcapped path rounds the seed for the BF16 weight operand.
+
+Inkling 2 CUDA records a decoder tape during prefill. Its all-target trainer
+passes the compiled joint plan to `SupervisedSuffix.backward`. That method
+runs the reverse part of the plan, zeroes the unsupervised prefix and
+publishes the suffix gradient at the selected precision. A missing vision
+adjoint fails before the executor touches any gradients.
+
+The [native Qwen4 executor](../../../zig/pkg/inference/src/finetune/qwen4_live.zig)
+binds the checkpoint, tokenizer, image layout and model topology. It
+follows the compiled region order for both forward and reverse calls.
+The Decider CUDA vision trainer also consumes this region plan. Even a
+vision-only update needs the decoder input gradient. The decoder can
+discard its saved states after transferring that gradient.
+
+Several lowerings share this contract.
+
+* Static graph training and seeded differentiation use
+  [ReversePlan](../../../zig/lib/ml/src/graph/reverse_plan.zig). A single
+  topological order supports dependency propagation, detached-seed
+  validation and reverse traversal. GLiNER and the generic autodiff
+  trainers enter through these graph APIs.
+* For linear stacks, `training.LayerVjp` specifies where to stop,
+  which layers update parameters and which visits own saved states.
+  Decider and the BERT and DeBERTa rerankers use this path.
+* Dynamic regions record invocation-local adjoints on
+  `training.ReverseTape`. The native CUDA tape and the typed Metal
+  sequence tape share reverse dispatch. A backend still owns the
+  derivative of each operation and the lifetime of its operands.
+* `training.LowRank` schedules both forward products and the four
+  adjoint products. The CUDA tape shares an immutable FP32 input
+  across projections on the same tape. Each projection saves its
+  own rank values. Scoring never reuses training bindings.
+* `training.RoutedFeedForward` groups active experts and orders
+  gather, expansion, activation, projection and reduction in both
+  directions. The planner validates the grouping before a device
+  kernel indexes it. The backend owns the buffers and contraction
+  precision. There is one stream fence per routed block per direction.
+* `training.regions.deltaCore` splits the recurrent region at the
+  raw scan output. Backward reads the saved convolution, gates and
+  innovation residual. A caller with fused output normalization can
+  use `training.regions.delta` instead. The frozen vocabulary region
+  supplies a mean loss seed without a trainable head.
+* Qwen4 binds these programs to the live decoder and vision graph.
+  `training.Update` orders the loss, gradient norm, clipping and
+  optimizer step. CUDA keeps factors, gradients and AdamW moments
+  resident. The host reads per-factor norm scalars for clipping and
+  coverage. Gemma vocabulary training uses the readout lowering.
+
+There is no Python execution dependency in these paths. See the
+[Qwen4 qualification](../../../zig/pkg/inference/scripts/qwen4/training.md#decoder-and-multimodal-lora-qualification)
+for coverage, host/device boundaries and differences after merging.
+
 ## Recording a differentiable forward
 
 Use a fresh `TracingCompute` with a weight manifest or resolver. Bind runtime

@@ -66,7 +66,11 @@ pub const Config = struct {
     target_modules: []const []const u8,
 
     pub fn validate(cfg: Config) !void {
-        if (!std.mem.eql(u8, cfg.peft_type, "LORA") or !std.mem.eql(u8, cfg.task_type, "CAUSAL_LM") or !std.mem.eql(u8, cfg.bias, "none") or cfg.r == 0 or !std.math.isFinite(cfg.lora_alpha) or cfg.lora_alpha <= 0 or cfg.target_modules.len == 0 or cfg.target_modules.len > layout.adapter_count) return error.InvalidAdapterConfig;
+        return cfg.validateWithLimit(layout.adapter_count);
+    }
+
+    pub fn validateWithLimit(cfg: Config, limit: usize) !void {
+        if (!std.mem.eql(u8, cfg.peft_type, "LORA") or !std.mem.eql(u8, cfg.task_type, "CAUSAL_LM") or !std.mem.eql(u8, cfg.bias, "none") or cfg.r == 0 or !std.math.isFinite(cfg.lora_alpha) or cfg.lora_alpha <= 0 or cfg.target_modules.len == 0 or cfg.target_modules.len > limit) return error.InvalidAdapterConfig;
     }
 };
 

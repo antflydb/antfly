@@ -132,6 +132,14 @@ The Basalt controls used the same input IDs and RadixArk checkpoint in separate 
 
 At each precision, every MTP configuration preserved all 15 ordinary timed responses byte for byte. Q8 changed all 15 essays relative to BF16. The four short factual checks passed in each configuration. These checks do not establish equivalent model quality.
 
+## Decoder and multimodal LoRA
+
+The [training guide](training.md#decoder-and-multimodal-lora-qualification)
+covers the native Zig/CUDA decoder and vision trainer, single-image chat
+records, optimizer resume, adapter scoring, greedy generation and BF16
+merging. The live trainer and the frozen vocabulary trainer below use
+the same Zig training planner. PyTorch is used for comparison only.
+
 ## Fine-tune the vocabulary head on GB10
 
 The trainer fits a text LoRA adapter for the BF16 `lm_head` of `RadixArk/Qwen4-35B-A3B-NVFP4`. The native CUDA decoder computes the hidden state that predicts each token of the final assistant reply, including the turn-end token. It uses the serving chat template with reasoning off and teacher-forces the reply through the frozen decoder. Prompt plus reply must fit the 2,048-position F16 cache. The Zig trainer updates both FP32 adapter matrices with the repository’s CUDA training kernels and cuBLASLt. Training and merging require no Python packages.
@@ -154,6 +162,14 @@ antfly inference chat "$PWD/merged-qwen4" --backend cuda --temperature 0 --reaso
 ```
 
 Both commands create a fresh output directory. `--batch-size` counts supervised tokens per update. Training caches one FP32 feature row and label per supervised token on disk (8,196 bytes), reuses the rows across updates, and removes the cache on exit. The adapter directory contains `adapter_model.safetensors`, `adapter_config.json`, and `result.json` with token counts, mean token loss before and after fitting, and the frozen head fingerprint used by the merge command.
+
+For repeated jobs, pass `--feature-cache DIR` to keep the validated feature rows across invocations. Protect this directory like the original data. Use `--save-state` for a resumable final state or `--checkpoint-every N` for periodic checkpoints. To continue, supply the same training inputs, seed, rank, batch size and learning rate, a new output directory, `--resume-state PATH/training_state.safetensors` and the desired **total** step count.
+
+The separate GPU logit cache defaults to 256 MiB. During the initial training-set evaluation the trainer saves the frozen head projection for each supervised row. It reorders those projections with the shuffled batches and keeps the adapter residual, loss and gradient live on every step. Each row costs 993,280 bytes at vocabulary size 248,320. To cache 4,096 rows use `--logit-cache-mib 3880` or more. A short final batch can use a different GEMM rounding order, so a second table for that shape is allocated only when both tables fit. With a single table, short batches and misses use the original projection.
+
+The cache stays within half the free device memory at allocation time. Jobs that cannot fit the full table, single-update jobs, distributed runs and quantization jobs use direct projection. Pass `--logit-cache-mib 0` to disable it. The cache is rebuilt on resume. Check `logit_cache_bytes` and `logit_cache_hits` in `result.json` for actual GPU table bytes and the number of updates served entirely from cached logits during this invocation.
+
+See [GB10 head training and PyTorch replay](training.md) for performance, limitations and reproduction commands.
 
 Merging adds `B @ A` to the original vocabulary head and rounds it to BF16. It creates a private copy of the shard containing the head and hard-links the other shards when the filesystem supports it, falling back to copies across filesystems. Before publishing, the merger validates the SafeTensors layout of every staged shard and checks that each indexed tensor exists in its assigned shard. The resulting model directory can be loaded by the native CUDA chat or HTTP runtime.
 

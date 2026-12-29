@@ -1,5 +1,5 @@
 // Copyright 2026 Antfly, Inc.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -261,4 +261,120 @@ extern "C" __global__ void antfly_gather_sigmoid_top8_adjoint_f32(
         d_denom[i] = -(raw_grad[i] * scale) * ((scores[i] / denominator) / denominator);
     const float ds = (raw_grad[lane] * scale) / denominator + sum_route_terms(d_denom);
     dx[ids[lane]] = (ds * (1.f - scores[lane])) * scores[lane];
+}
+
+// Float residual streams keep the expert projections in FP32. Only round at
+// the matrix input, after applying the route weight to a reverse seed.
+extern "C" __global__ void antfly_routed_gather_scaled_f32_to_bf16(
+    __nv_bfloat16* grouped, const float* source, const uint32_t* order,
+    const float* weights, unsigned width, unsigned topk
+) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const unsigned route = order[blockIdx.y];
+    float value = source[(size_t)(route / topk) * width + c];
+    if (weights) value *= weights[route];
+    grouped[(size_t)blockIdx.y * width + c] = __float2bfloat16_rn(value);
+}
+
+// Each token owns its accumulation. The plan lists grouped row indices in
+// expert order. Walk those rows in reverse for the two input adjoints.
+extern "C" __global__ void antfly_routed_combine_ordered_f32(
+    float* output, const float* first, const float* second, const float* weights,
+    const uint32_t* order, const uint32_t* slots, unsigned width, unsigned topk
+) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const size_t base = (size_t)blockIdx.y * topk;
+    float value = 0.0f;
+    for (unsigned i = 0; i < topk; ++i) {
+        const unsigned slot = slots[base + (second ? topk - 1 - i : i)];
+        const size_t at = (size_t)slot * width + c;
+        value += second ? first[at] + second[at] : first[at] * weights[order[slot]];
+    }
+    output[(size_t)blockIdx.y * width + c] = value;
+}
+
+// Preserve the existing left-to-right FP32 route dot, including its
+// separate product rounding. Each thread owns one route, with no atomics.
+extern "C" __global__ void antfly_routed_weight_adjoint_ordered_f32(
+    float* dw, const float* projected, const float* dy, const uint32_t* order,
+    unsigned width, unsigned topk, unsigned routes
+) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= routes) return;
+    const unsigned route = order[i];
+    const size_t token = (size_t)(route / topk) * width;
+    float sum = 0.0f;
+    for (unsigned c = 0; c < width; ++c)
+        sum += projected[(size_t)i * width + c] * dy[token + c];
+    dw[route] = sum;
+}
+
+// Arithmetic profile for replaying Zig's FP32 SiLU before BF16 publication.
+// Adapted from Zig 0.17 compiler_rt/exp.zig (exp_f32), derived from musl.
+// Copyright (c) Zig contributors. Copyright (c) 2005-2020 Rich Felker et al.
+// The MIT License (Expat)
+//
+// Copyright (c) Zig contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+// Keep each range reduction and polynomial operation separately rounded.
+// Even one BF16 midpoint crossing can redirect subsequent top-k selections.
+static __device__ float ordered_exp_f32(float x) {
+    const unsigned magnitude = __float_as_uint(x) & 0x7fffffffU;
+    if (magnitude <= 0x39000000U) return 1.0f + x;
+    if (magnitude >= 0x42aeac50U) {
+        if (isnan(x)) return x;
+        if (x > 0 && magnitude >= 0x42b17218U) return INFINITY;
+        if (x < 0 && magnitude >= 0x42cff1b5U) return 0;
+    }
+    int k = 0;
+    float hi = x, lo = 0;
+    if (magnitude > 0x3eb17218U) {
+        k = magnitude > 0x3f851592U
+            ? __float2int_rz(x * 1.4426950216f + copysignf(0.5f, x))
+            : (x < 0 ? -1 : 1);
+        hi -= k * 6.9314575195e-1f;
+        lo = k * 1.4286067653e-6f;
+        x = hi - lo;
+    }
+    const float square = x * x;
+    const float c = x - square * (1.6666625440e-1f - square * 2.7667332906e-3f);
+    const float y = 1.0f + (x * c / (2.0f - c) - lo + hi);
+    return ldexpf(y, k);
+}
+
+extern "C" __global__ void antfly_silu_product_f32_to_bf16_ordered_vjp(
+    const float* gate, const float* up, const float* seed,
+    __nv_bfloat16* output, __nv_bfloat16* dup, unsigned count
+) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float g = gate[i];
+    const float s = 1.0f / (1.0f + ordered_exp_f32(-g));
+    const float a = g * s;
+    if (seed) {
+        const float da = s * (1.0f + g * (1.0f - s));
+        output[i] = __float2bfloat16_rn((seed[i] * up[i]) * da);
+        dup[i] = __float2bfloat16_rn(seed[i] * a);
+    } else {
+        output[i] = __float2bfloat16_rn(a * up[i]);
+    }
 }

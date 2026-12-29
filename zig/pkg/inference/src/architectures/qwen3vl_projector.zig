@@ -2269,7 +2269,7 @@ pub fn prepareProjectedImageResident(
     return prepareImageCpu(allocator, cfg, bytes, limits, control, true);
 }
 
-fn patchNormalization(byte_domain: bool, mean: [3]f32, std_dev: [3]f32) [3][256]f32 {
+pub fn patchNormalization(byte_domain: bool, mean: [3]f32, std_dev: [3]f32) [3][256]f32 {
     if (!byte_domain) return image.normalizationTable(mean, std_dev, 1.0 / 255.0);
     // Decider's torchvision processor folds the rescale factor into the
     // normalization parameters. Rescaling the sample first puts byte 127
@@ -3245,7 +3245,7 @@ fn loadPatchWeight(
 
 /// Write one quantized RGB row straight into the model's merge-major C,H,W
 /// patches. Each sample uses the same F32 normalization table as dense RGB.
-const PatchRowWriter = struct {
+pub const PatchRowWriter = struct {
     output: []f32,
     normalization: [3][256]f32,
     geometry: Geometry,
@@ -3394,17 +3394,21 @@ fn addInterpolatedPositions(
     cfg: Config,
     geometry: Geometry,
 ) !void {
-    const table = try weights.positionValues(cfg);
-    const position_count = table.len / cfg.vision_hidden;
+    return addPositionTable(try weights.positionValues(cfg), hidden, cfg.vision_hidden, cfg.spatial_merge, geometry);
+}
+
+pub fn addPositionTable(table: []const f32, hidden: []f32, width: usize, merge: usize, geometry: Geometry) !void {
+    if (width == 0 or merge == 0 or table.len == 0 or table.len % width != 0 or geometry.grid_x != geometry.merged_x * merge or geometry.grid_y != geometry.merged_y * merge) return error.InvalidPositionEmbeddingShape;
+    const position_count = table.len / width;
     const side = exactSquareRoot(position_count) orelse return error.InvalidPositionEmbeddingShape;
-    if (hidden.len != geometry.patchCount() * cfg.vision_hidden) return error.InvalidPositionEmbeddingShape;
+    if (hidden.len != geometry.patchCount() * width) return error.InvalidPositionEmbeddingShape;
     var token: usize = 0;
     for (0..geometry.merged_y) |group_y| {
         for (0..geometry.merged_x) |group_x| {
-            for (0..cfg.spatial_merge) |inner_y| {
-                for (0..cfg.spatial_merge) |inner_x| {
-                    const y = group_y * cfg.spatial_merge + inner_y;
-                    const x = group_x * cfg.spatial_merge + inner_x;
+            for (0..merge) |inner_y| {
+                for (0..merge) |inner_x| {
+                    const y = group_y * merge + inner_y;
+                    const x = group_x * merge + inner_x;
                     const fy = interpolationCoordinate(y, geometry.grid_y, side);
                     const fx = interpolationCoordinate(x, geometry.grid_x, side);
                     const y0: usize = @intFromFloat(@floor(fy));
@@ -3413,12 +3417,12 @@ fn addInterpolatedPositions(
                     const x1 = @min(x0 + 1, side - 1);
                     const wy = fy - @as(f32, @floatFromInt(y0));
                     const wx = fx - @as(f32, @floatFromInt(x0));
-                    const dst = token * cfg.vision_hidden;
-                    for (0..cfg.vision_hidden) |h| {
-                        const p00 = table[(y0 * side + x0) * cfg.vision_hidden + h];
-                        const p01 = table[(y0 * side + x1) * cfg.vision_hidden + h];
-                        const p10 = table[(y1 * side + x0) * cfg.vision_hidden + h];
-                        const p11 = table[(y1 * side + x1) * cfg.vision_hidden + h];
+                    const dst = token * width;
+                    for (0..width) |h| {
+                        const p00 = table[(y0 * side + x0) * width + h];
+                        const p01 = table[(y0 * side + x1) * width + h];
+                        const p10 = table[(y1 * side + x0) * width + h];
+                        const p11 = table[(y1 * side + x1) * width + h];
                         hidden[dst + h] += (p00 * (1.0 - wx) + p01 * wx) * (1.0 - wy) +
                             (p10 * (1.0 - wx) + p11 * wx) * wy;
                     }

@@ -67,7 +67,8 @@ pub const cuda_source =
     \\    const float scale = Softcap ? cap : 1.0f;
     \\    const size_t row = (size_t)blockIdx.x * width;
     \\    const unsigned target = targets[blockIdx.x];
-    \\    __shared__ float partials[8];
+    \\    // The uncapped path also admits a 1024-thread block for wide rows.
+    \\    __shared__ float partials[Softcap ? 8 : 32];
     \\    __shared__ float maximum, denominator;
     \\
     \\    float local_max = -INFINITY;
@@ -79,7 +80,7 @@ pub const cuda_source =
     \\    }
     \\    float max_values[] = {local_max};
     \\    float* const planes[] = {partials};
-    \\    antfly_warp_block_statistics<true, 1, 8>(max_values, planes,
+    \\    antfly_warp_block_statistics<true, 1, (Softcap ? 8 : 0)>(max_values, planes,
     \\        [&](const float* value) { maximum = value[0]; }, -INFINITY);
     \\    __syncthreads();
     \\
@@ -87,7 +88,7 @@ pub const cuda_source =
     \\    for (unsigned i = threadIdx.x; i < width; i += blockDim.x)
     \\        local_sum += expf(scale * additive[row + i] - maximum);
     \\    float sum_values[] = {local_sum};
-    \\    antfly_warp_block_statistics<false, 1, 8>(sum_values, planes, [&](const float* value) {
+    \\    antfly_warp_block_statistics<false, 1, (Softcap ? 8 : 0)>(sum_values, planes, [&](const float* value) {
     \\        denominator = value[0];
     \\        losses[blockIdx.x] = target < width
     \\            ? logf(denominator) + (maximum - scale * additive[row + target])

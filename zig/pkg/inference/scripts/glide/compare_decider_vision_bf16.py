@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline BF16 Decider vision LoRA using the publisher graph and native adapter format."""
+"""Compare a captured native Decider vision LoRA update trajectory with publisher BF16."""
 
 import argparse
 import functools
@@ -22,12 +22,11 @@ import hashlib
 import json
 import math
 import os
-import tempfile
 import time
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 
 from check_decider_publisher import request
 from check_readout_training import cross_entropy, training_records
@@ -209,7 +208,7 @@ def evaluate(model, params, job, evaluation):
     return dict(rows=len(labels), correct=correct, nll=float(nll)), logits
 
 
-def train(job, model, directory, initial, *, timed=False):
+def _reference_steps(job, model, initial, *, timed=False, observe=None):
     rank, alpha = job.get("rank", 8), job.get("alpha", 16)
     scale = alpha / rank
     keys = targets(job, len(model.backbone.visual.blocks))
@@ -218,9 +217,8 @@ def train(job, model, directory, initial, *, timed=False):
     optimizer = torch.optim.AdamW(
         list(factors.values()), lr=job.get("learning_rate", 0.0001), weight_decay=0
     )
-    capture = job.get("capture_trajectory", False)
-    if capture:
-        save_file(factors, directory / "initial.safetensors")
+    if observe is not None:
+        observe("initial", factors)
     path = job["train_file"]
     rows, labels = prepare_split(job, "train", model.encoder)
     if not any(row.get("image_paths") for row in rows):
@@ -261,13 +259,13 @@ def train(job, model, directory, initial, *, timed=False):
             if any(not p.isfinite().all() for p in factors.values()):
                 raise ValueError("Nonfinite adapter update")
             losses.append(total)
-            if capture:
+            if observe is not None:
                 snapshot = {
                     **factors,
                     **{"grad." + k: v for k, v in grads.items()},
                     **{"grad." + k: v.grad for k, v in factors.items()},
                 }
-                save_file(snapshot, directory / f"step-{len(losses)}.safetensors")
+                observe(f"step-{len(losses)}", snapshot)
     if timed:
         torch.cuda.synchronize(model.device)
         elapsed = time.monotonic_ns() - start_ns
@@ -280,9 +278,9 @@ def train(job, model, directory, initial, *, timed=False):
         raise ValueError("No nonzero image gradients")
     _, params = projections(base, factors, scale)
     after, logits = evaluate(model, params, job, evaluation)
-    if capture:
-        save_file({"logits": logits}, directory / "eval_logits.safetensors")
-    save_file(factors, directory / "adapter_model.safetensors")
+    if observe is not None:
+        observe("eval_logits", {"logits": logits})
+
     report = dict(
         trainer="publisher_torch_bf16",
         backend="cuda",
@@ -304,12 +302,10 @@ def train(job, model, directory, initial, *, timed=False):
         initial_eval=before,
         final_eval=after,
     )
-    (directory / "report.json").write_text(
-        json.dumps(report, indent=2, allow_nan=False) + "\n"
-    )
+    return report, factors
 
 
-def run(job, initial=None, *, checkpoint_decoder=True):
+def _replay(job, initial, *, checkpoint_decoder=True):
     if (
         job.get("target") != "vision"
         or job.get("method") != "lora"
@@ -327,9 +323,6 @@ def run(job, initial=None, *, checkpoint_decoder=True):
     for key in ("alpha", "learning_rate"):
         if not 0 < job.get(key, 1) < math.inf:
             raise ValueError(f"Invalid {key}")
-    dest = Path(job["output_dir"])
-    if dest.exists():
-        raise FileExistsError(dest)
     from pplx_decider.model import Decider
     from torch.utils.checkpoint import checkpoint
 
@@ -341,22 +334,57 @@ def run(job, initial=None, *, checkpoint_decoder=True):
             block.forward = functools.partial(
                 checkpoint, block.forward, use_reentrant=False
             )
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        train(
-            job, model, Path(tmp), initial, timed=os.getenv("ANTFLY_TRAIN_WINDOW") == "1"
-        )
-        Path(tmp).rename(dest)
+    return _reference_steps(
+        job, model, initial, timed=os.getenv("ANTFLY_TRAIN_WINDOW") == "1"
+    )
+
+
+def compare(job, *, checkpoint_decoder=True):
+    native = Path(job["output_dir"])
+    report = json.loads((native / "report.json").read_text())
+    if report.get("trainer") != "zig" or report.get("target") != "vision":
+        raise ValueError("Expected a completed native Zig vision run")
+    initial = native / "initial.safetensors"
+    if not initial.is_file():
+        raise ValueError("Run native training with capture_trajectory enabled")
+    actual = load_file(native / "adapter_model.safetensors")
+    # These options affect native placement and precision only.
+    reference, factors = _replay(
+        dict(job, vision_precision="default", vision_cache_mib=0),
+        initial,
+        checkpoint_decoder=checkpoint_decoder,
+    )
+    for key in ("updates", "rank", "alpha", "target_weights"):
+        if report[key] != reference[key]:
+            raise ValueError(f"Native and reference runs disagree on {key}")
+    if not actual or actual.keys() != factors.keys():
+        raise ValueError("Mismatched adapter tensors")
+    worst = 0.0
+    for name, tensor in actual.items():
+        expected = factors[name].detach().cpu()
+        if tensor.shape != expected.shape:
+            raise ValueError(f"Shape mismatch for {name}")
+        delta = (tensor - expected).abs().max().item()
+        if not math.isfinite(delta):
+            raise ValueError(f"Nonfinite comparison for {name}")
+        worst = max(worst, delta)
+    steps = list(zip(report["step_nll"], reference["step_nll"], strict=True))
+    if len(steps) != report["updates"] or not steps:
+        raise ValueError("Incomplete update trajectory")
+    if any(not math.isfinite(a) or not math.isfinite(b) for a, b in steps):
+        raise ValueError("Nonfinite step loss")
+    return dict(
+        updates=len(steps),
+        max_abs_weight_error=worst,
+        max_abs_step_nll_error=max(abs(a - b) for a, b in steps),
+        native_step_nll=report["step_nll"],
+        reference_step_nll=reference["step_nll"],
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
-    parser.add_argument(
-        "--initial",
-        type=Path,
-        help="Optional native initial.safetensors for matched initialization",
-    )
     parser.add_argument(
         "--no-decoder-checkpointing",
         dest="checkpoint_decoder",
@@ -368,8 +396,8 @@ if __name__ == "__main__":
     # on the first AdamW step. Configure cuBLAS before creating the model.
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True)
-    run(
+    result = compare(
         json.loads(args.job.read_text()),
-        args.initial,
         checkpoint_decoder=args.checkpoint_decoder,
     )
+    print(json.dumps(result, indent=2, allow_nan=False))

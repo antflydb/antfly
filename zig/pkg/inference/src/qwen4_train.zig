@@ -38,6 +38,7 @@ const Options = struct {
     save_state: bool = false,
     resume_state: ?[]const u8 = null,
     checkpoint_every: u32 = 0,
+    logit_cache_mib: u32 = 256,
     rank: u32 = 8,
     steps: u32 = 32,
     batch_size: u32 = 16,
@@ -77,6 +78,8 @@ const Options = struct {
             } else if (std.mem.eql(u8, flag, "--checkpoint-every")) {
                 opts.checkpoint_every = try std.fmt.parseInt(u32, value, 10);
                 if (opts.checkpoint_every == 0) return error.InvalidArguments;
+            } else if (std.mem.eql(u8, flag, "--logit-cache-mib")) {
+                opts.logit_cache_mib = try std.fmt.parseInt(u32, value, 10);
             } else if (std.mem.eql(u8, flag, "--rank")) {
                 opts.rank = try std.fmt.parseInt(u32, value, 10);
             } else if (std.mem.eql(u8, flag, "--steps")) {
@@ -189,12 +192,13 @@ const Batcher = struct {
         return self.batch;
     }
 
-    fn evaluate(self: *Batcher, trainer: *training.Trainer, data: Dataset) !f64 {
+    fn evaluate(self: *Batcher, trainer: *training.Trainer, data: Dataset, warm: ?*training.ProjectionCache) !f64 {
         var sum: f64 = 0;
         var first: usize = 0;
         while (first < data.order.len) {
             const batch = try self.gather(trainer.ctx, data, first);
             sum += try trainer.evaluate(batch) * @as(f64, @floatFromInt(batch.rows));
+            if (warm) |cache| try cache.remember(trainer, data.order[first..][0..batch.rows]);
             first += batch.rows;
         }
         return sum / @as(f64, @floatFromInt(data.order.len));
@@ -296,8 +300,12 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
     var quantized = if (opts.quantization != null) try qat.Head.init(a, &trainer, opts.quantization.?) else null;
     defer if (quantized) |*q| q.deinit(a, &trainer);
     if (quantized) |*q| try q.bind(&trainer, true);
-    const before = if (world.rank == 0) try batches.evaluate(&trainer, data) else 0;
-    const eval_before = if (eval) |d| try batches.evaluate(&trainer, d) else null;
+    // Quantized training can change its effective head between steps.
+    const budget = if (opts.quantization == null and opts.steps > completed + 1) @as(usize, opts.logit_cache_mib) * 1024 * 1024 else 0;
+    var logits = try training.ProjectionCache.init(a, &trainer, data.order.len, budget);
+    defer logits.deinit(a, &trainer);
+    const before = if (world.rank == 0) try batches.evaluate(&trainer, data, &logits) else 0;
+    const eval_before = if (eval) |d| try batches.evaluate(&trainer, d, null) else null;
     var rng = std.Random.DefaultPrng.init(opts.seed);
     var first = data.order.len;
     // Replay only the deterministic host permutations. This preserves the
@@ -316,9 +324,11 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         const local = world.slice(first, end);
         var shard = data;
         shard.order = data.order[local.start..local.end];
-        const batch = try batches.gather(&ctx, shard, 0);
+        var batch = try batches.gather(&ctx, shard, 0);
+        batch.projected = try logits.gather(&trainer, shard.order);
         if (quantized) |*q| try q.bind(&trainer, opts.quantization.?.active(step - 1));
         const result = try trainer.train(batch, @intCast(step), opts.learning_rate);
+        if (batch.projected.len == 0) try logits.remember(&trainer, shard.order);
         const loss = if (trainer.group) |g| try g.meanLoss(&ctx, result.loss) else result.loss;
         if (world.rank == 0) std.debug.print("step={} tokens={} nll={d} grad_norm={d}\n", .{ step, end - first, loss, result.gradient_norm });
         first = end;
@@ -349,6 +359,8 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         .world_size = world.size,
         .resumed_steps = completed,
         .training_state = if (save) @as(?[]const u8, state.file_name) else null,
+        .logit_cache_bytes = logits.table.len,
+        .logit_cache_hits = logits.hits,
         .feature_storage = @tagName(opts.storage),
         .feature_cache_hit = store.hit != null,
         .features_blake3 = &std.fmt.bytesToHex(train_hash, .lower),
@@ -358,10 +370,10 @@ fn train(init: std.process.Init, model: []const u8, input: []const u8, output: [
         .base_head_sha256 = &digest,
         .train_tokens = data.order.len,
         .train_nll_before = before,
-        .train_nll_after = try batches.evaluate(&trainer, data),
+        .train_nll_after = try batches.evaluate(&trainer, data, null),
         .eval_tokens = if (eval) |d| d.order.len else 0,
         .eval_nll_before = eval_before,
-        .eval_nll_after = if (eval) |d| try batches.evaluate(&trainer, d) else null,
+        .eval_nll_after = if (eval) |d| try batches.evaluate(&trainer, d, null) else null,
     });
     try std.Io.Dir.renamePreserve(cwd, stage, cwd, output, io);
     if (save) try state.syncDirectory(io, std.fs.path.dirname(output) orelse ".");
@@ -387,9 +399,11 @@ fn trainingDigest(opts: Options, world: parallel.World, inputs: state.Digest, tr
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 2 and (std.mem.eql(u8, args[1], "live") or std.mem.eql(u8, args[1], "score-live") or std.mem.eql(u8, args[1], "generate-live"))) return @import("finetune/qwen4_live.zig").run(init, args);
+    if (args.len == 5 and std.mem.eql(u8, args[1], "plan")) return @import("finetune/qwen4_plan.zig").emit(init, args[2], args[3], try std.fmt.parseInt(u32, args[4], 10));
     if (args.len >= 5 and std.mem.eql(u8, args[1], "train")) return train(init, args[2], args[3], args[4], try Options.parse(args[5..]));
     if (args.len == 5 and std.mem.eql(u8, args[1], "merge")) return @import("finetune/lora_merge.zig").runCuda(init.io, args[2], args[3], args[4], .qwen4);
-    std.debug.print("usage: {s} merge MODEL ADAPTER OUTPUT_DIR\n       {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--save-state] [--qat-q8-0-start N | --ptq-q8-0 | --qat-q4-k-start N | --ptq-q4-k] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{ args[0], args[0] });
+    std.debug.print("usage: {s} live MODEL decoder|vision|joint TRAIN.jsonl OUTPUT [--eval-dataset FILE] [--resume-state FILE] [--rank N] [--steps N] [--learning-rate RATE]\n       {s} score-live MODEL decoder|vision|joint EVAL.jsonl ADAPTER [--rank N]\n       {s} generate-live MODEL decoder|vision|joint PROMPTS.jsonl ADAPTER|- [--rank N] [--max-tokens N]\n       {s} plan MODEL head|decoder|vision|joint RANK\n       {s} merge MODEL ADAPTER OUTPUT_DIR\n       {s} train MODEL DATASET.jsonl OUTPUT [--eval-dataset FILE] [--feature-storage shared|local] [--feature-cache DIR] [--logit-cache-mib N] [--save-state] [--qat-q8-0-start N | --ptq-q8-0 | --qat-q4-k-start N | --ptq-q4-k] [--checkpoint-every N] [--resume-state FILE] [--rank N] [--steps N] [--batch-size N] [--learning-rate RATE] [--seed N]\n", .{ args[0], args[0], args[0], args[0], args[0], args[0] });
     if (args.len != 2 or !std.mem.eql(u8, args[1], "--help")) return error.InvalidArguments;
 }
 
@@ -447,6 +461,8 @@ test "CUDA frozen vocabulary LoRA cache and resume options bind optimizer and da
     const opts = try Options.parse(&.{ "--save-state", "--steps", "4", "--feature-cache", "cache" });
     const digest = trainingDigest(opts, .{}, @splat(3), @splat(4));
     var changed = opts;
+    changed.logit_cache_mib = (try Options.parse(&.{ "--logit-cache-mib", "0" })).logit_cache_mib;
+    try std.testing.expectEqual(0, changed.logit_cache_mib);
     changed.steps += 1;
     changed.save_state = false;
     changed.cache = null;

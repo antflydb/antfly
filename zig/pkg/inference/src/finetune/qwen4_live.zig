@@ -1,0 +1,579 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Checkpoint and prompt bindings. VJPs belong to the shared native tape.
+const std = @import("std");
+const native = @import("../ops/cuda/training_tape.zig");
+const A = std.mem.Allocator;
+const Tape = native.Tape;
+const Row = native.Row;
+const Bank = @import("adapter_bindings.zig").Bank;
+const tokens = @import("../architectures/qwen4_graph.zig");
+const session = @import("../architectures/qwen4_session.zig");
+const vision = @import("../architectures/qwen4_vision.zig");
+const projector = @import("../architectures/qwen3vl_projector.zig");
+const Message = @import("../pipelines/generation.zig").Message;
+const Tokenizer = @import("inference_tokenizer").Tokenizer;
+const plans = @import("qwen4_plan.zig");
+const Record = struct { messages: []const struct { role: []const u8, content: []const u8 }, image: ?[]const u8 = null };
+fn readImage(a: A, io: std.Io, manifest: []const u8, name: []const u8) ![]const u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or !std.mem.eql(u8, std.fs.path.basename(name), name)) return error.InvalidImagePath;
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(manifest) orelse ".", name });
+    defer a.free(path);
+    var f = try Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer f.close(io);
+    if ((try f.stat(io)).kind != .file) return error.InvalidImagePath;
+    var reader = f.reader(io, &.{});
+    return reader.interface.allocRemaining(a, .limited(16 << 20)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => return err,
+    };
+}
+
+const Example = struct {
+    ids: []const i32,
+    labels: []const i32,
+    angles: []const f32,
+    visual: ?vision.PromptWithImage,
+    fn prepare(a: A, io: std.Io, tok: Tokenizer, line: []const u8, path: []const u8, images: bool, generating: bool) !Example {
+        const r = try std.json.parseFromSliceLeaky(Record, a, line, .{});
+        if (r.messages.len < @as(usize, if (generating) 1 else 2) or images != (r.image != null)) return error.InvalidTrainingConversation;
+        const reply = r.messages[r.messages.len - 1];
+        const text = try @import("jinja").Eval.trimWhitespace(reply.content);
+        if (!std.mem.eql(u8, reply.role, if (generating) "user" else "assistant") or text.len == 0 or std.mem.indexOf(u8, text, "<|") != null) return error.InvalidTrainingConversation;
+        const turns = try a.alloc(Message, r.messages.len - @as(usize, @intFromBool(!generating)));
+        for (turns, r.messages[0..turns.len]) |*msg, m| {
+            if (std.mem.indexOf(u8, m.content, "<|") != null) return error.UnsupportedControlToken;
+            msg.* = .{ .role = m.role, .content = m.content };
+        }
+        var visual: ?vision.PromptWithImage = null;
+        const prompt = if (r.image) |name| blk: {
+            const last = &turns[turns.len - 1];
+            if (!std.mem.eql(u8, last.role, "user")) return error.InvalidTrainingConversation;
+            const bytes = try readImage(a, io, path, name);
+            const parts = try a.alloc(Message.ContentPart, 2);
+            parts[0] = .{ .image = 0 };
+            parts[1] = .{ .text = last.content };
+            const imgs = try a.alloc([]const u8, 1);
+            imgs[0] = bytes;
+            last.content_parts = parts;
+            last.image_bytes = imgs;
+            last.content = "";
+            visual = try vision.buildPrompt(a, tok, turns, .off, tokens.max_ctx);
+            break :blk visual.?.ids;
+        } else try session.prompt(a, tok, turns, .off, tokens.max_ctx);
+        if (prompt.len == 0 or prompt.len > 256) return error.TrainingPrefixTooLong;
+        if (generating) return withPositions(a, prompt, &.{}, visual);
+        var list: std.ArrayList(i32) = .empty;
+        try list.appendSlice(a, prompt);
+        try session.appendTextIds(a, tok, &list, text);
+        try list.append(a, tokens.turn_end);
+        const n = list.items.len - 1;
+        if (n > 256 or n - prompt.len >= 32) return error.TrainingPrefixTooLong;
+        for (list.items[prompt.len..n]) |id| if (id < 0 or id >= tokens.end_of_text) return error.UnsupportedControlToken;
+        return withPositions(a, list.items[0..n], list.items[prompt.len..], visual);
+    }
+
+    fn withPositions(a: A, ids: []const i32, labels: []const i32, visual: ?vision.PromptWithImage) !Example {
+        const n = ids.len;
+        const angles = try a.alloc(f32, n * 32);
+        for (0..n) |i| for (0..32) |j| {
+            const axis = if (j % 3 == 2 and j >= 30) 0 else j % 3;
+            const pos: usize = if (visual) |v| if (i < v.ids.len) v.plan.mrope_positions[axis * v.ids.len + i] else @intCast(@as(i64, @intCast(i)) + v.plan.mrope_position_delta) else i;
+            angles[i * 32 + j] = @as(f32, @floatFromInt(pos)) / std.math.pow(f32, 1e7, @as(f32, @floatFromInt(j)) / 32);
+        };
+        return .{ .ids = ids, .labels = labels, .visual = visual, .angles = angles };
+    }
+};
+const Block = struct {
+    t: *Tape,
+    bank: *Bank,
+    base: []const u8,
+    fn child(m: Block, s: []const u8) !Block {
+        return .{ .t = m.t, .bank = m.bank, .base = try std.mem.concat(m.t.a, u8, &.{ m.base, s }) };
+    }
+    fn raw(m: Block, s: []const u8, n: usize) ![]const u8 {
+        return m.bank.raw((try m.child(s)).base, n);
+    }
+    fn f(m: Block, s: []const u8, n: usize) ![]f32 {
+        return m.bank.floats(m.t.a, (try m.child(s)).base, n);
+    }
+    fn proj(m: Block, s: []const u8, x: Row, k: usize, n: usize) !Row {
+        const name = (try m.child(s)).base;
+        const y = try m.t.linear(x, try m.bank.matrix(m.t.a, name, k, n, false), m.bank.params.get(name));
+        if (std.mem.startsWith(u8, name, "model.visual.")) {
+            const bias = try (try m.child(s)).f(".bias", n);
+            for (0..y.v.len / n) |i| native.add(y.v[i * n ..][0..n], bias, 1);
+        }
+        return y;
+    }
+    fn norm(m: Block, s: []const u8, x: Row) !Row {
+        const layer = try m.child(s);
+        return m.t.norm(x, try layer.f(".weight", 1152), try layer.f(".bias", 1152), 1152, 0);
+    }
+    fn image(m: Block, bytes: []const u8) !Row {
+        const t = m.t;
+        const a = t.a;
+        const mod = @import("../pipelines/image.zig");
+        const geo = try vision.imageGeometry(bytes);
+        const count = geo.patchCount();
+        if (count > 768) return error.TrainingImageTooLarge;
+        const pixels = try mod.decodeRgba(a, bytes);
+        defer pixels.deinit(a);
+        const patches = try t.zeros(count * 768);
+        var wr = projector.PatchRowWriter{ .output = patches, .normalization = projector.patchNormalization(false, @splat(0.5), @splat(0.5)), .geometry = geo, .patch = 16, .merge = 2, .profile = false };
+        try mod.resizePillowRgb8RowsBanded(a, pixels, geo.width, geo.height, &wr, 1);
+        const x = try t.row(count * 1536);
+        for (0..count * 3) |i| for (0..2) |j| {
+            @memcpy(x.v[(i * 2 + j) * 256 ..][0..256], patches[i * 256 ..][0..256]);
+        };
+        var h = try m.proj("patch_embed.proj", x, 1536, 1152);
+        try projector.addPositionTable(try m.f("pos_embed.weight", 2304 * 1152), h.v, 1152, 2, geo);
+        const pos = try projector.visionPositions(a, geo, 2);
+        const angles = try t.zeros(count * 36);
+        for (0..count) |i| for (0..36) |j| {
+            angles[i * 36 + j] = @as(f32, @floatFromInt(pos[(j / 18) * count + i])) / std.math.pow(f32, 10000, @as(f32, @floatFromInt(j % 18)) / 18);
+        };
+        for (0..27) |i| {
+            const b = try m.child(try std.fmt.allocPrint(a, "blocks.{d}.", .{i}));
+            const quantized = try b.proj("attn.qkv", try b.norm("norm1", h), 1152, 3456);
+            const q = try t.rotate(try t.slice(quantized, 3456, 0, 1152), angles, count, 72);
+            const k = try t.rotate(try t.slice(quantized, 3456, 1152, 1152), angles, count, 72);
+            const att = try t.attention(q, k, try t.slice(quantized, 3456, 2304, 1152), count, 72, false);
+            h = try t.sum(h, try b.proj("attn.proj", att, 1152, 1152));
+            const up = try b.proj("mlp.linear_fc1", try b.norm("norm2", h), 1152, 4304);
+            h = try t.sum(h, try b.proj("mlp.linear_fc2", try t.act(up, .gelu_tanh, 1), 4304, 1152));
+        }
+        const merged = try m.proj("merger.linear_fc1", try m.norm("merger.norm", h), 4608, 4608);
+        return m.proj("merger.linear_fc2", try t.act(merged, .gelu, 1), 4608, 2048);
+    }
+    fn ple(m: Block, x: Row, ids: []const i32) !Row {
+        const t = m.t;
+        const prefix = "ple_embedding.";
+        var cfg: [35]u64 = undefined;
+        var start: usize = 0;
+        inline for (.{ "layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes" }, .{ 3, 16, 16 }) |name, num| {
+            const bytes = try m.raw(prefix ++ name, 8 * num);
+            for (0..num) |i| cfg[start + i] = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
+            start += num;
+        }
+        const scale: f32 = @bitCast(std.mem.readInt(u32, (try m.raw(prefix ++ "ngram_embedding.weight_scale", 4))[0..4], .little));
+        const e = try t.row(ids.len * 2048);
+        for (ids, 0..) |id, i| {
+            const prev: u64 = if (i > 0) @intCast(ids[i - 1]) else tokens.end_of_text;
+            const prev2: u64 = if (i > 1 and prev != tokens.end_of_text) @intCast(ids[i - 2]) else tokens.end_of_text;
+            for (0..16) |j| {
+                if (cfg[19 + j] == 0) return error.InvalidNgramTable;
+                const hash = @as(u64, @intCast(id)) *% cfg[0] ^ prev *% cfg[1] ^ (if (j >= 8) prev2 *% cfg[2] else 0);
+                const index = hash % cfg[19 + j] + cfg[3 + j];
+                const rows = tokens.nvfp4.rows_per_shard;
+                const raw_table = try m.raw(try std.fmt.allocPrint(t.a, prefix ++ "ngram_embedding.shard_{d}.weight", .{index / rows}), rows * 128);
+                for (raw_table[index % rows * 128 ..][0..128], e.v[i * 2048 + j * 128 ..][0..128]) |c, *v| v.* = @import("../runtime/kv/pool.zig").fp8E4M3ToF32(c) * scale;
+            }
+        }
+        const key = try t.norm(try m.proj("key_proj", e, 2048, 8192), try m.f("norm_key.weight", 8192), null, 2048, 1);
+        const q = try t.norm(x, try m.f("norm_query.weight", 8192), null, 2048, 1);
+        const score = try t.reduce(try t.product(q, key, 8192, 1), 8192, 4, 2048, 1.0 / @sqrt(2048.0));
+        const gates = try t.act(try t.act(score, .root, 1), .sigmoid, 1);
+        const v = try m.proj("value_proj", e, 2048, 2048);
+        const gated = try t.product(try t.product(try ones(t, x.v.len), v, 8192, 1), gates, 8192, 2048);
+        const input = try t.norm(gated, try m.f("norm_conv.weight", 8192), null, 2048, 1);
+        return t.sum(x, try t.sum(gated, try t.act(try t.causalConv(input, try m.f("conv1d.weight", 8192 * 4), 8192, 3), .silu, 1)));
+    }
+    fn ones(t: *Tape, n: usize) !Row {
+        const x = try t.row(n);
+        @memset(x.v, 1);
+        return x;
+    }
+    fn recurrent(m: Block, x: Row) !Row {
+        const t = m.t;
+        const core = try t.delta(try m.proj("in_proj_qkv", x, 2048, 8192), try m.proj("in_proj_a", x, 2048, 32), try m.proj("in_proj_b", x, 2048, 32), try m.f("conv1d.weight", 8192 * 4), try m.f("A_log", 32), try m.f("dt_bias", 32));
+        const h = try t.norm(core, try m.f("norm.weight", 128), null, 128, 0);
+        const z = try t.act(try m.proj("in_proj_z", x, 2048, 4096), .sigmoid, 1);
+        return m.proj("out_proj", try t.product(h, z, 4096, 1), 4096, 2048);
+    }
+    fn attention(m: Block, x: Row, ex: Example) !Row {
+        const t = m.t;
+        const raw_q = try m.proj("q_proj", x, 2048, 8192);
+        const q = try t.norm(try t.slice(raw_q, 512, 0, 256), try m.f("q_norm.weight", 256), null, 256, 1);
+        const k = try t.norm(try m.proj("k_proj", x, 2048, 512), try m.f("k_norm.weight", 256), null, 256, 1);
+        const v = try m.proj("v_proj", x, 2048, 512);
+        const count = ex.ids.len;
+        const out = try t.attention(try t.rotate(q, ex.angles, count, 256), try t.rotate(k, ex.angles, count, 256), v, count, 256, true);
+        const g = try t.act(try t.slice(raw_q, 512, 256, 256), .sigmoid, 1);
+        return m.proj("o_proj", try t.product(out, g, 4096, 1), 4096, 2048);
+    }
+
+    fn expert(m: Block, x: Row) !Row {
+        const t = m.t;
+        const up = try m.proj("up_proj", x, 2048, 512);
+        const gate = try t.act(try m.proj("gate_proj", x, 2048, 512), .silu, 1);
+        return m.proj("down_proj", try t.product(gate, up, 512, 1), 512, 2048);
+    }
+    fn moe(m: Block, x: Row) !Row {
+        const t = m.t;
+        const n = x.v.len / 2048;
+        const router = try m.proj("gate", x, 2048, 256);
+        const picks = try t.a.alloc(usize, n * 8);
+        const ids = try t.a.alloc(u32, n * 8);
+        for (0..n) |i| {
+            var scores: [256]f32 = router.v[i * 256 ..][0..256].*;
+            for (0..8) |j| {
+                var best: usize = 0;
+                for (scores, 0..) |v, k| {
+                    if (v > scores[best]) best = k;
+                }
+                scores[best] = -std.math.inf(f32);
+                picks[i * 8 + j] = i * 256 + best;
+                ids[i * 8 + j] = @intCast(best);
+            }
+        }
+        const chosen = try t.row(n * 8);
+        try t.move(router, chosen, 1, picks, try t.indices(n * 8, 0, 1), false);
+        const probs = try t.probabilities(chosen, 8);
+        const plan = try Graph.RoutedFeedForward.compile(t.a, ids, 8, 256);
+        const experts = try t.a.alloc(native.Expert, plan.groups.len);
+        for (experts, plan.groups) |*expert_weights, group| {
+            const block = try m.child(try std.fmt.allocPrint(t.a, "experts.{d}.", .{group.expert}));
+            expert_weights.* = .{
+                .up = try m.bank.matrix(t.a, (try block.child("up_proj")).base, 2048, 512, true),
+                .gate = try m.bank.matrix(t.a, (try block.child("gate_proj")).base, 2048, 512, true),
+                .down = try m.bank.matrix(t.a, (try block.child("down_proj")).base, 512, 2048, true),
+            };
+        }
+        const routed = try t.routed(x, probs, plan, experts);
+        const shared = try (try m.child("shared_expert.")).expert(x);
+        const gate = try t.act(try m.proj("shared_expert_gate", x, 2048, 1), .sigmoid, 1);
+        return t.sum(routed, try t.product(shared, gate, 2048, 2048));
+    }
+    fn mix(m: Block, res: Row) !struct { Row, Row } {
+        const t = m.t;
+        const normalized = try t.norm(res, try m.f("hc_norm.weight", 8192), null, 2048, 1);
+        const low = try t.act(try m.proj("input_mix_weight_down", normalized, 8192, 256), .silu, 0.25);
+        const gate = try t.act(try m.proj("input_mix_weight_up", low, 256, 8192), .sigmoid, 1);
+        return .{ try t.reduce(try t.product(normalized, gate, 8192, 1), 8192, 2048, 1, 0.25), normalized };
+    }
+    fn inject(m: Block, res: Row, x: Row, update: Row) !Row {
+        const t = m.t;
+        const gate = try t.act(try m.proj("block_inject_weight", x, 8192, 4), .sigmoid, 0.25);
+        const expanded = try t.product(try ones(t, x.v.len), update, 8192, 1);
+        return t.sum(res, try t.product(expanded, try t.act(gate, .identity, 2), 8192, 2048));
+    }
+    fn decoder(m: Block, ex: Example, visual: ?Row) !Row {
+        const t = m.t;
+        const a = t.a;
+        const embeds = try m.raw("embed_tokens.weight", 248320 * 2048 * 2);
+        const x = try t.row(ex.ids.len * 2048);
+        for (ex.ids, 0..) |token, i| {
+            if (token < 0 or token >= 248320) return error.InvalidToken;
+            const start = @as(usize, @intCast(token)) * 4096;
+            for (x.v[i * 2048 ..][0..2048], 0..) |*p, j| p.* = native.widen(std.mem.readInt(u16, embeds[start + 2 * j ..][0..2], .little));
+        }
+        if (visual) |img| {
+            const span = ex.visual.?.plan.visual_spans[0];
+            if (span.token_count * 2048 != img.v.len) return error.InvalidImageShape;
+            try t.move(img, x, 2048, try t.indices(span.token_count, 0, 1), try t.indices(span.token_count, span.token_offset, 1), false);
+        }
+        var res = try t.product(try ones(t, ex.ids.len * 8192), x, 8192, 1);
+        for (0..40) |i| {
+            const layer = try m.child(try std.fmt.allocPrint(a, "layers.{d}.", .{i}));
+            errdefer std.log.err("decoder layer {d}", .{i});
+            if (i == 1) res = try (try layer.child("ple.")).ple(res, ex.ids);
+            const att = try layer.child("attn_hyper_connection.");
+            const h, const normed = try att.mix(res);
+            const mixed = if (@import("../architectures/qwen4_ops.zig").isAttentionLayer(i)) try (try layer.child("self_attn.")).attention(h, ex) else try (try layer.child("linear_attn.")).recurrent(h);
+            res = try att.inject(res, normed, mixed);
+            const ffn = try layer.child("mlp_hyper_connection.");
+            const ff, const nf = try ffn.mix(res);
+            res = try ffn.inject(res, nf, try (try layer.child("mlp.")).moe(ff));
+        }
+        const rows = @max(1, ex.labels.len);
+        const last = res.sub((ex.ids.len - rows) * 8192, rows * 8192);
+        return (try (try m.child("hyper_connection_mixer.")).mix(last))[0];
+    }
+};
+const Metrics = struct { single_token: usize = 0, trimmed_first: usize = 0, nll: f64 = 0, correct: usize = 0, exact: usize = 0, labels: usize = 0, records: usize = 0 };
+fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, training: bool, tok: ?Tokenizer, next: ?*i32) !Metrics {
+    defer bank.engine.finishInvocation();
+    var encoder = Tape{ .a = a, .e = bank.engine, .record = training };
+    var trunk = encoder;
+    var head = encoder;
+    var image: ?Row = null;
+    var hidden: ?Row = null;
+    var stats = Metrics{ .labels = ex.labels.len, .records = 1 };
+    for (bound.plan.steps()) |step| switch (step.op) {
+        .vision => image = try (Block{ .t = &encoder, .bank = bank, .base = "model.visual." }).image(ex.visual.?.image_bytes),
+        .decoder => hidden = try (Block{ .t = &trunk, .bank = bank, .base = "model.language_model." }).decoder(ex, image),
+        .readout_vjp => {
+            const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size, false);
+            if (training) {
+                if (bound.plan.readout != .features or next != null) return error.InvalidTrainingGraph;
+                stats.nll = try head.seedReadout(hidden.?, matrix, ex.labels);
+                continue;
+            }
+            const logits = try head.linear(hidden.?, matrix, null);
+            if (next) |out| {
+                if (training or ex.labels.len != 0) return error.InvalidArguments;
+                var best: usize = 0;
+                for (logits.v, 0..) |v, j| {
+                    if (!std.math.isFinite(v)) return error.NonfiniteLoss;
+                    if (v > logits.v[best]) best = j;
+                }
+                out.* = @intCast(best);
+                return stats;
+            }
+            for (ex.labels, 0..) |label, i| {
+                const row = logits.sub(i * tokens.vocab_size, tokens.vocab_size);
+                var best: usize = 0;
+                for (row.v, 0..) |v, j| {
+                    if (v > row.v[best]) best = j;
+                }
+                const target: usize = @intCast(label);
+                if (i == 0 and ex.labels.len == 2) if (tok) |tokenizer| {
+                    const actual = try tokenizer.decode(a, &.{@intCast(best)});
+                    const wanted = try tokenizer.decode(a, &.{label});
+                    stats.single_token = 1;
+                    stats.trimmed_first = @intFromBool(std.mem.eql(u8, std.mem.trim(u8, actual, " \t\r\n"), std.mem.trim(u8, wanted, " \t\r\n")));
+                };
+                stats.correct += @intFromBool(best == target);
+                const gap = row.v[best] - row.v[target];
+                var sum: f64 = 0;
+                for (row.v) |z| sum += @exp(z - row.v[best]);
+                stats.nll += gap + @log(sum);
+            }
+            if (!std.math.isFinite(stats.nll)) return error.NonfiniteLoss;
+            stats.exact = @intFromBool(stats.correct == stats.labels);
+        },
+        .decoder_vjp => if (training) try trunk.backward(),
+        .vision_vjp => if (training) try encoder.backward(),
+    };
+    return stats;
+}
+
+const Graph = @import("ml").graph.training;
+const Step = struct {
+    a: A,
+    bank: *Bank,
+    bound: plans.Bound,
+    ex: Example,
+    step: usize,
+    lr: f32,
+    scale: f32 = 1,
+    pub fn lossAndVjp(d: *Step, _: usize) !f64 {
+        try d.bank.zero();
+        const r = try execute(d.a, d.bank, d.bound, d.ex, true, null, null);
+        return r.nll / @as(f64, @floatFromInt(r.labels));
+    }
+    pub fn reduce(_: *Step, _: Graph.Reduction) !void {}
+    pub fn norm(d: *Step) !f64 {
+        return d.bank.norm();
+    }
+    pub fn accumulate(_: *Step, _: usize, _: u32) !void {
+        return error.UnsupportedAccumulation;
+    }
+    pub fn clip(d: *Step, n: f64) !f32 {
+        d.scale = @floatCast(@min(1, 1 / (n + 1e-6)));
+        return d.scale;
+    }
+    pub fn apply(d: *Step) !void {
+        try d.bank.update(d.step, d.lr, d.scale);
+    }
+};
+const Dir = std.Io.Dir;
+const writer = @import("safetensors_checkpoint.zig");
+pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+    if (args.len < 6) return error.InvalidArguments;
+    const path = args[2];
+    const scope = args[3];
+    const data_path = args[4];
+    const output = args[5];
+    const a = init.arena.allocator();
+    const io = init.io;
+    var rank: u32 = 4;
+    var steps: usize = 1;
+    const generating = std.mem.eql(u8, args[1], "generate-live");
+    var limit: usize = 8;
+    const scoring = std.mem.eql(u8, args[1], "score-live");
+    var eval_path: ?[]const u8 = null;
+    var restart: ?[]const u8 = null;
+    var rate: f32 = 1e-4;
+    var i: usize = 6;
+    while (i < args.len) : (i += 2) {
+        if (i + 1 == args.len) return error.InvalidArguments;
+        const val = args[i + 1];
+        const option = args[i];
+        if (std.mem.eql(u8, option, "--rank")) {
+            rank = try std.fmt.parseInt(u32, val, 10);
+        } else if (generating and std.mem.eql(u8, option, "--max-tokens")) {
+            limit = try std.fmt.parseInt(usize, val, 10);
+        } else if (scoring or generating) {
+            return error.InvalidArguments;
+        } else if (std.mem.eql(u8, option, "--eval-dataset")) {
+            eval_path = val;
+        } else if (std.mem.eql(u8, option, "--resume-state")) {
+            restart = val;
+        } else if (std.mem.eql(u8, option, "--steps")) {
+            steps = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, option, "--learning-rate")) {
+            rate = try std.fmt.parseFloat(f32, val);
+        } else return error.InvalidArguments;
+    }
+    if (limit == 0 or limit > 32 or steps == 0 or steps > 1000000 or !(rate > 0 and rate < 1) or rank == 0 or rank > 64) return error.InvalidArguments;
+    const base = try @import("qwen4_head.zig").Head.open(init.gpa, path);
+    defer base.shards.deinit();
+    const bound = try plans.bind(a, base, scope, rank);
+    if (bound.plan.input == .features) return error.DetachedTrainingInput;
+    var man = try @import("../models/manifest.zig").loadFromDir(init.gpa, path);
+    defer man.deinit();
+    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromDir(init.gpa, .cwd(), io, man.tokenizer_json_path orelse return error.MissingTokenizer);
+    defer hf.deinitSelf();
+    const data = try Dir.cwd().readFileAlloc(io, data_path, a, .limited(64 << 20));
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    var examples: std.ArrayList(Example) = .empty;
+    while (lines.next()) |line| try examples.append(a, try Example.prepare(a, io, hf.tokenizer(), line, data_path, bound.plan.targets.vision, generating));
+    if (examples.items.len == 0) return error.EmptyTrainingBatch;
+    var ctx = try @import("../ops/cuda/context.zig").CudaContext.initDefault();
+    defer ctx.deinit();
+    var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = init.gpa, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var bank = try Bank.init(a, base.shards, &e, bound.projections, rank, 7);
+    defer bank.deinit();
+    if (generating and std.mem.eql(u8, output, "-")) {
+        bank.params.clearRetainingCapacity();
+        return generate(init, &bank, bound, examples.items, hf.tokenizer(), limit);
+    }
+    // Materialize the identity before running a forward or mutating any optimizer state.
+    const digest = base.digest();
+    const projections = try bound.projectionDigest(a, base);
+    const tok = hf.tokenizer();
+    if (scoring or generating) {
+        try validateAdapter(a, io, output, bound, &digest, &projections);
+        try bank.read(io, output, false);
+        if (generating) return generate(init, &bank, bound, examples.items, tok, limit);
+        const report = try evaluate(init.gpa, &bank, bound, examples.items, tok);
+        const result = try std.json.Stringify.valueAlloc(a, report, .{});
+        try std.Io.File.stdout().writeStreamingAll(io, result);
+        return;
+    }
+    var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.forNewOutput(init.gpa, io, output);
+    defer stage.deinit();
+    var validation: std.ArrayList(Example) = .empty;
+    if (eval_path) |file| {
+        var eval = std.mem.tokenizeScalar(u8, try Dir.cwd().readFileAlloc(io, file, a, .limited(64 << 20)), '\n');
+        while (eval.next()) |line| try validation.append(a, try Example.prepare(a, io, tok, line, file, bound.plan.targets.vision, false));
+        if (validation.items.len == 0) return error.EmptyEvaluationBatch;
+    }
+    var hash = state.Hasher.init(.{});
+    hash.update("adapter-adamw-clip-1-resident-v2");
+    hash.update(&digest);
+    hash.update(&projections);
+    hash.update(bound.json);
+    state.hashInt(&hash, u32, @bitCast(rate));
+    for (examples.items) |ex| {
+        state.hashInt(&hash, u64, ex.ids.len);
+        hash.update(std.mem.sliceAsBytes(ex.ids));
+        state.hashInt(&hash, u64, ex.labels.len);
+        hash.update(std.mem.sliceAsBytes(ex.labels));
+        if (ex.visual) |v| {
+            state.hashInt(&hash, u64, v.image_bytes.len);
+            hash.update(v.image_bytes);
+        }
+    }
+    const identity = state.finish(hash);
+    const completed = if (restart) |file| try bank.checkpoint(io, file, @intCast(steps), identity, true) else 0;
+    const before = try evaluate(init.gpa, &bank, bound, validation.items, tok);
+    for (completed..steps) |step| {
+        var arena = std.heap.ArenaAllocator.init(init.gpa);
+        defer arena.deinit();
+        var d = Step{ .a = arena.allocator(), .ex = examples.items[step % examples.items.len], .bank = &bank, .bound = bound, .step = step + 1, .lr = rate };
+        const r = try (Graph.Update{}).execute(&d);
+        std.debug.print("step={d} loss={d} norm={d} active={d}/{d}\n", .{ step + 1, r.loss, r.gradient_norm, bank.active(.b), bound.projections.len });
+    }
+
+    const after = try evaluate(init.gpa, &bank, bound, validation.items, tok);
+    const out = stage.path;
+    try bank.download();
+    try writer.save(a, try std.fs.path.join(a, &.{ out, "adapter_model.safetensors" }), bank.tensors);
+    try bank.read(io, out, true);
+    _ = try bank.checkpoint(io, out, @intCast(steps), identity, false);
+    const modules = try a.alloc([]const u8, bound.projections.len);
+    for (modules, bound.projections) |*dest, p| dest.* = p.module;
+    const config = try std.json.Stringify.valueAlloc(a, .{ .base_model_name_or_path = path, .peft_type = "LORA", .task_type = "CAUSAL_LM", .r = rank, .lora_alpha = rank, .bias = "none", .lora_dropout = 0, .inference_mode = true, .target_modules = modules }, .{});
+    inline for (.{ "adapter_config.json", "plan.json" }, .{ config, bound.json }) |file, bytes| try Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, file }), .data = bytes });
+    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active(.b), .active_a = bank.active(.a), .cuda = e.metrics, .before = before, .after = after, .reload_exact = true });
+    try stage.publish(output);
+}
+const state = @import("cuda_lora_state.zig");
+fn evaluate(a: A, bank: *Bank, bound: plans.Bound, examples: []const Example, tok: Tokenizer) !?Metrics {
+    if (examples.len == 0) return null;
+    var total = Metrics{};
+    for (examples) |ex| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const r = try execute(arena.allocator(), bank, bound, ex, false, tok, null);
+        inline for (@typeInfo(Metrics).@"struct".field_names) |field| @field(total, field) += @field(r, field);
+    }
+    total.nll /= @as(f64, @floatFromInt(total.labels));
+    std.debug.print("evaluation nll={d} exact={d}/{d} trimmed first label={d}/{d}\n", .{ total.nll, total.exact, total.records, total.trimmed_first, total.single_token });
+    return total;
+}
+fn validateAdapter(a: A, io: std.Io, dir: []const u8, bound: plans.Bound, digest: []const u8, projections: []const u8) !void {
+    var folder = try Dir.cwd().openDir(io, dir, .{});
+    defer folder.close(io);
+    const plan = try folder.readFileAlloc(io, "plan.json", a, .limited(1 << 20));
+    const config = try folder.readFileAlloc(io, "adapter_config.json", a, .limited(1 << 20));
+    try bound.validate(try std.json.parseFromSliceLeaky(plans.Config, a, config, .{}), plan);
+    const report = try folder.readFileAlloc(io, "result.json", a, .limited(1 << 20));
+    const meta = try std.json.parseFromSliceLeaky(struct { base_head_sha256: []const u8, base_projection_sha256: []const u8 }, a, report, .{ .ignore_unknown_fields = true });
+    if (!std.mem.eql(u8, meta.base_head_sha256, digest)) return error.BaseHeadMismatch;
+    if (!std.mem.eql(u8, meta.base_projection_sha256, projections)) return error.BaseProjectionMismatch;
+}
+
+// Greedy qualification path. Re-prefill each step so generation exercises
+// exactly the same plan, visual splice and position IDs as the loss.
+fn generate(init: std.process.Init, bank: *Bank, bound: plans.Bound, examples: []const Example, tok: Tokenizer, limit: usize) !void {
+    for (examples) |prompt| {
+        if (prompt.ids.len + limit - 1 > 256) return error.TrainingPrefixTooLong;
+        var ids: [257]i32 = undefined;
+        @memcpy(ids[0..prompt.ids.len], prompt.ids);
+        var n = prompt.ids.len;
+        var stop: ?i32 = null;
+        for (0..limit) |_| {
+            var arena = std.heap.ArenaAllocator.init(init.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const ex = try Example.withPositions(a, ids[0..n], &.{}, prompt.visual);
+            var next: i32 = undefined;
+            _ = try execute(a, bank, bound, ex, false, null, &next);
+            if (next == tokens.turn_end or next == tokens.end_of_text) {
+                stop = next;
+                break;
+            }
+            ids[n] = next;
+            n += 1;
+        }
+        const reply = ids[prompt.ids.len..n];
+        var result = std.heap.ArenaAllocator.init(init.gpa);
+        defer result.deinit();
+        const a = result.allocator();
+        const content = if (reply.len == 0) "" else try tok.decode(a, reply);
+        const json = try std.json.Stringify.valueAlloc(a, .{ .ids = reply, .text = content, .stop = stop }, .{});
+        try std.Io.File.stdout().writeStreamingAll(init.io, json);
+        try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
+    }
+}

@@ -713,26 +713,35 @@ pub const Request = struct {
         return .{ .hidden = hidden, .norm = w, .pos = pos, .images = images, .merger_input = merger_input, .visual_rows = visual_rows, .checkpoints = checkpoints, .states = states };
     }
 
-    pub fn backward(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, seed_hidden: CT) !void {
+    /// The marker loss has already supplied the readout cotangent.
+    /// A vision-only adapter still needs the entire frozen decoder VJP.
+    pub fn backward(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, seed_hidden: CT, schedule: *const graph.adapters.Plan) !void {
+        var dy = seed_hidden;
+        for (schedule.steps()) |node| switch (node.op) {
+            .vision, .decoder, .readout_vjp => continue,
+            .decoder_vjp => dy = try j.decoderVjp(tape, layout, pass, dy),
+            .vision_vjp => try j.visionVjp(tape, layout, pass, dy),
+        };
+        const bf16 = j.d.projection_math == .bf16;
+        if (bf16) for (j.adapters) |*adapter| {
+            var scope = Frame{ .d = j.d };
+            defer scope.deinit();
+            try adapter.finishRequest(&scope);
+        };
+    }
+
+    fn decoderVjp(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, seed_hidden: CT) !CT {
         const cb = j.d.cb;
         const c = j.c;
         const n = layout.tokenCount();
-        const h = c.hidden_size;
         const midloop = j.midloop;
         const pos = pass.pos;
         const checkpoints = pass.checkpoints;
-        const first_saved = checkpoints.len - pass.states.len;
-        const images = pass.images;
-        const merger_input = pass.merger_input;
-        const joint = merger_input != null;
-        const visual_rows = pass.visual_rows;
-        const depth = c.vision_num_hidden_layers;
-        const bf16 = j.d.projection_math == .bf16;
+        var reverse = try graph.LayerVjp.compile(checkpoints.len, 0, 0, pass.states.len);
         var dy = seed_hidden;
         var skip: ?CT = null;
-        var visit: usize = checkpoints.len;
-        while (visit != 0) {
-            visit -= 1;
+        while (reverse.next()) |instruction| {
+            const visit = instruction.index;
             const step = decoder.layerStep(visit, midloop);
             var f = Frame{ .d = j.d };
             defer f.deinit();
@@ -741,7 +750,7 @@ pub const Request = struct {
                 cb.free(tape.take(dy));
                 dy = skip.?;
             }
-            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos, .saved = if (visit >= first_saved) &pass.states[visit - first_saved] else null };
+            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos, .saved = if (instruction.saved) |slot| &pass.states[slot] else null };
             var dx = try layer.apply(checkpoints[visit], dy);
             if (layer.saved) |s| {
                 s.block.owner.deinit();
@@ -756,6 +765,18 @@ pub const Request = struct {
             cb.free(tape.take(checkpoints[visit]));
             dy = try tape.own(f.take(dx));
         }
+        return dy;
+    }
+
+    fn visionVjp(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, dy: CT) !void {
+        const cb = j.d.cb;
+        const c = j.c;
+        const h = c.hidden_size;
+        const images = pass.images;
+        const merger_input = pass.merger_input;
+        const joint = merger_input != null;
+        const visual_rows = pass.visual_rows;
+        const depth = c.vision_num_hidden_layers;
         const merged_dx = if (merger_input) |input| blk: {
             var f = Frame{ .d = j.d };
             defer f.deinit();
@@ -777,12 +798,13 @@ pub const Request = struct {
             else
                 try tape.own(try cb.sliceRows2D(j.a, dy, span.token_offset, span.token_count, h));
             patch_offset += image.n;
-            var i: usize = if (joint) depth else depth + 1;
-            while (i > j.first) {
-                i -= 1;
+            const count: usize = if (joint) depth else depth + 1;
+            var reverse = try graph.LayerVjp.compile(count, j.first, count, 0);
+            while (reverse.next()) |instruction| {
+                const i = instruction.index;
                 var f = Frame{ .d = j.d };
                 defer f.deinit();
-                if (i == j.first) {
+                if (instruction.boundary) {
                     if (image.boundary) |boundary| if (boundary.saved) |saved| {
                         const input = try f.expanded(saved.input, image.n, saved.adapter.input);
                         try saved.adapter.accumulate(&f, input, g, image.n);
@@ -796,11 +818,6 @@ pub const Request = struct {
                 g = try tape.own(f.take(dx));
             }
         }
-        if (bf16) for (j.adapters) |*adapter| {
-            var scope = Frame{ .d = j.d };
-            defer scope.deinit();
-            try adapter.finishRequest(&scope);
-        };
     }
 };
 

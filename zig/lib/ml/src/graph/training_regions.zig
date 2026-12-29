@@ -129,10 +129,11 @@ pub const Op = enum {
     gradient_sum,
     gradient_scale,
     adamw_f32,
+    zeros_like,
 
     fn arity(op: Op) u8 {
         return switch (op) {
-            .expand_block_scaled, .gradient_copy, .widen_bf16, .narrow_bf16 => 1,
+            .zeros_like, .expand_block_scaled, .gradient_copy, .widen_bf16, .narrow_bf16 => 1,
             .contrastive_loss_vjp, .prefix_normalize_vjp, .adamw_f32 => 4,
             .affine_norm_vjp,
             .dense_vjp,
@@ -465,6 +466,41 @@ pub fn relative(a: Allocator, need_kv: bool) !Program(Relative) {
 pub const Delta = enum { mixed, conv, a, b, decay, z, norm, dy, qkv, gates, scan, y, dout, dscan, dgates, dx };
 
 pub fn delta(a: Allocator, backward: bool) !Program(Delta) {
+    return deltaRegion(a, backward, true);
+}
+
+/// Split the same region at the raw scan output when the caller owns the
+/// subsequent normalization. The VJP consumes the retained forward values.
+pub const DeltaCore = struct {
+    program: Program(Delta),
+    split: usize,
+
+    pub fn forward(self: *const DeltaCore) []const Program(Delta).Step {
+        return self.program.steps()[0..self.split];
+    }
+    pub fn backward(self: *const DeltaCore) []const Program(Delta).Step {
+        return self.program.steps()[self.split..];
+    }
+};
+
+pub fn deltaCore(a: Allocator) !DeltaCore {
+    const plan = try deltaRegion(a, true, false);
+    for (plan.steps(), 0..) |step, i| {
+        if (step.dst == .scan) return .{ .program = plan, .split = i + 1 };
+    }
+    return error.MissingTrainingOutput;
+}
+
+test "raw delta core splits before the adjoints and never replays the scan" {
+    const plan = try deltaCore(std.testing.allocator);
+    try std.testing.expectEqual(3, plan.forward().len);
+    try std.testing.expectEqual(3, plan.backward().len);
+    try std.testing.expectEqual(Delta.scan, plan.forward()[2].dst);
+    try std.testing.expectEqual(Delta.dscan, plan.backward()[0].dst);
+    try std.testing.expectEqual(Delta.dy, plan.backward()[0].args[3]);
+}
+
+fn deltaRegion(a: Allocator, backward: bool, gated: bool) !Program(Delta) {
     var r = Region(Delta){ .graph = Graph.init(a) };
     defer r.graph.deinit();
     for ([_]Delta{ .mixed, .conv, .a, .b, .z, .dy }) |x| try r.input(x, matrix);
@@ -473,12 +509,13 @@ pub fn delta(a: Allocator, backward: bool) !Program(Delta) {
     try r.emit(.qkv, .depthwise_l2, &.{ .mixed, .conv }, matrix);
     try r.emit(.gates, .delta_gates, &.{ .a, .b, .decay }, matrix);
     try r.emit(.scan, .delta_scan, &.{ .qkv, .gates }, bundle);
-    try r.emit(.y, .gated_rms, &.{ .scan, .z, .norm }, matrix);
-    try r.emit(.dout, .gated_rms_vjp, &.{ .scan, .z, .norm, .dy }, bundle);
+    if (gated) try r.emit(.y, .gated_rms, &.{ .scan, .z, .norm }, matrix);
+    if (gated) try r.emit(.dout, .gated_rms_vjp, &.{ .scan, .z, .norm, .dy }, bundle);
     // dscan carries the saved residual along with the QKV and gate adjoints.
-    try r.emit(.dscan, .delta_scan_vjp, &.{ .qkv, .gates, .scan, .dout }, bundle);
+    try r.emit(.dscan, .delta_scan_vjp, &.{ .qkv, .gates, .scan, if (gated) .dout else .dy }, bundle);
     try r.emit(.dgates, .delta_gates_vjp, &.{ .a, .decay, .gates, .dscan }, bundle);
     try r.emit(.dx, .depthwise_l2_vjp, &.{ .mixed, .conv, .qkv, .dscan }, matrix);
+    if (!gated) return r.compile(&.{ .scan, .dx, .dgates });
     return r.compile(if (backward) &.{ .dx, .dout, .dgates } else &.{.y});
 }
 
@@ -868,6 +905,28 @@ test "materialized low rank adapter only contracts live factors in the required 
 pub const Readout = enum { x, frozen, a, b, labels, policy, cached, base, rank, delta, seed, frozen_dx, dz, db, da, dx, combined };
 pub const ReadoutMode = enum { score, weights, features, joint };
 
+/// A frozen vocabulary projection still contributes an input VJP. Its
+/// additive logits are a zero binding, overwritten with the mean loss seed.
+pub fn frozenReadout(a: Allocator) !Program(Readout) {
+    var r = Region(Readout){ .graph = Graph.init(a) };
+    defer r.graph.deinit();
+    try r.input(.x, matrix);
+    for ([_]Readout{ .frozen, .labels, .policy }) |v| try r.input(v, binding);
+    try r.emit(.base, .frozen_projection, &.{ .x, .frozen }, matrix);
+    try r.emit(.delta, .zeros_like, &.{.base}, matrix);
+    try r.emit(.seed, .vocabulary_loss_vjp, &.{ .delta, .base, .labels, .policy }, bundle);
+    try r.emit(.frozen_dx, .frozen_projection_vjp, &.{ .seed, .frozen }, matrix);
+    const plan = try r.compile(&.{ .seed, .frozen_dx });
+    try plan.requireOrder(&.{ .base, .delta, .seed, .frozen_dx });
+    return plan;
+}
+
+test "frozen vocabulary VJP keeps the seed and omits all adapter products" {
+    const plan = try frozenReadout(std.testing.allocator);
+    try std.testing.expectEqual(4, plan.steps().len);
+    try std.testing.expectEqual(Readout.frozen_dx, plan.steps()[3].dst);
+}
+
 /// A loss node owns both scalar rows and dlogits, reusing the dead additive
 /// logit buffer. The ordinary low-rank rule records all four contractions.
 /// Choosing roots specializes evaluation, head training and decoder seeding.
@@ -878,14 +937,12 @@ pub fn readout(a: Allocator, mode: ReadoutMode, cached: bool, rule: @import("tra
     for ([_]Readout{ .x, .a, .b, .cached }) |v| try r.input(v, matrix);
     for ([_]Readout{ .frozen, .labels, .policy }) |v| try r.input(v, binding);
     try r.emit(.base, .frozen_projection, &.{ .x, .frozen }, matrix);
-    try r.emit(.rank, .linear, &.{ .x, .a }, matrix);
-    try r.emit(.delta, .linear, &.{ .rank, .b }, matrix);
-    try r.emit(.seed, .vocabulary_loss_vjp, &.{ .delta, if (cached) .cached else .base, .labels, .policy }, bundle);
-    try r.emit(.frozen_dx, .frozen_projection_vjp, &.{ .seed, .frozen }, matrix);
-
     const training = @import("training.zig");
     const Recorder = struct {
         region: *Region(Readout),
+        pub fn project(self: @This(), _: training.Linear, dst: Readout, left: Readout, right: Readout) !void {
+            try self.region.emit(dst, .linear, &.{ left, right }, matrix);
+        }
         pub fn contract(self: @This(), comptime target: training.LowRank.Target, _: training.Linear.Product, dst: Readout, left: Readout, right: Readout) !void {
             const op: Op = switch (target) {
                 .da, .db => .linear_weight_vjp,
@@ -894,6 +951,10 @@ pub fn readout(a: Allocator, mode: ReadoutMode, cached: bool, rule: @import("tra
             try self.region.emit(dst, op, &.{ left, right }, matrix);
         }
     };
+    try rule.forward(.{ .x = Readout.x, .a = Readout.a, .b = Readout.b, .z = Readout.rank, .delta = Readout.delta }, Recorder{ .region = &r });
+    try r.emit(.seed, .vocabulary_loss_vjp, &.{ .delta, if (cached) .cached else .base, .labels, .policy }, bundle);
+    try r.emit(.frozen_dx, .frozen_projection_vjp, &.{ .seed, .frozen }, matrix);
+
     try rule.backward(.rank_first, .{
         .x = Readout.x,
         .z = Readout.rank,

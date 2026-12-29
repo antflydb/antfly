@@ -893,16 +893,13 @@ fn trainTopLayerCachedBertExact(
         const predicted = reranker_head.scoreHead(head, cls);
         const diff = predicted - @as(f64, entry.score);
         var grad_out = try allocator.alloc(f32, final_cache.out.len);
-        defer allocator.free(grad_out);
         @memset(grad_out, 0);
         for (0..summary.hidden_size) |i| grad_out[i] = @floatCast(2.0 * diff * @as(f64, head.weight[i]));
         var grad_hidden = grad_out;
-        var owns_grad_hidden = true;
-        defer if (owns_grad_hidden) allocator.free(grad_hidden);
-        var rev_i: usize = caches.len;
-        while (rev_i > 0) {
-            rev_i -= 1;
-            const update_enabled = rev_i == 0;
+        defer allocator.free(grad_hidden);
+        var reverse = try @import("ml").graph.training.LayerVjp.compile(caches.len, 0, 1, caches.len);
+        while (reverse.next()) |layer| {
+            const rev_i = layer.index;
             const next_grad_hidden = try backwardBertExactTopLayerFromGrad(
                 allocator,
                 &runtimes[rev_i],
@@ -912,11 +909,10 @@ fn trainTopLayerCachedBertExact(
                 options.learning_rate,
                 options.max_grad_norm,
                 options.use_schedule_free,
-                update_enabled,
+                layer.update,
             );
-            if (owns_grad_hidden) allocator.free(grad_hidden);
+            allocator.free(grad_hidden);
             grad_hidden = next_grad_hidden;
-            owns_grad_hidden = true;
         }
         metrics.examples_seen += 1;
         metrics.average_loss += diff * diff;
@@ -963,9 +959,10 @@ fn trainTopLayerCachedBertExactAll(
         @memset(grad_hidden, 0);
         for (0..summary.hidden_size) |i| grad_hidden[i] = @floatCast(2.0 * diff * @as(f64, head.weight[i]));
 
-        var rev_i: usize = caches.len;
-        while (rev_i > 0) {
-            rev_i -= 1;
+        defer allocator.free(grad_hidden);
+        var reverse = try @import("ml").graph.training.LayerVjp.compile(caches.len, 0, caches.len, caches.len);
+        while (reverse.next()) |layer| {
+            const rev_i = layer.index;
             const next_grad_hidden = try backwardBertExactTopLayerFromGrad(
                 allocator,
                 &runtimes[rev_i],
@@ -975,12 +972,11 @@ fn trainTopLayerCachedBertExactAll(
                 options.learning_rate,
                 options.max_grad_norm,
                 options.use_schedule_free,
-                true,
+                layer.update,
             );
             allocator.free(grad_hidden);
             grad_hidden = next_grad_hidden;
         }
-        allocator.free(grad_hidden);
 
         metrics.examples_seen += 1;
         metrics.average_loss += diff * diff;
@@ -1031,10 +1027,10 @@ fn trainTopLayerCachedDebertaExactIfSupported(
         var grad_hidden = try allocator.alloc(f32, final_cache.out.len);
         @memset(grad_hidden, 0);
         for (0..summary.hidden_size) |i| grad_hidden[i] = @floatCast(2.0 * diff * @as(f64, head.weight[i]));
-        var rev_i: usize = caches.len;
-        while (rev_i > 0) {
-            rev_i -= 1;
-            const update_enabled = rev_i == 0;
+        defer allocator.free(grad_hidden);
+        var reverse = try @import("ml").graph.training.LayerVjp.compile(caches.len, 0, 1, caches.len);
+        while (reverse.next()) |layer| {
+            const rev_i = layer.index;
             const next_grad_hidden = try backwardDebertaExactTopLayerFromGrad(
                 allocator,
                 &runtimes[rev_i],
@@ -1045,12 +1041,11 @@ fn trainTopLayerCachedDebertaExactIfSupported(
                 options.learning_rate,
                 options.max_grad_norm,
                 options.use_schedule_free,
-                update_enabled,
+                layer.update,
             );
             allocator.free(grad_hidden);
             grad_hidden = next_grad_hidden;
         }
-        allocator.free(grad_hidden);
         metrics.examples_seen += 1;
         metrics.average_loss += diff * diff;
         metrics.mean_score += predicted;
@@ -1219,9 +1214,10 @@ fn trainTopLayerCachedDebertaExactAll(
         var grad_hidden = try allocator.alloc(f32, final_cache.out.len);
         @memset(grad_hidden, 0);
         for (0..summary.hidden_size) |i| grad_hidden[i] = @floatCast(2.0 * diff * @as(f64, head.weight[i]));
-        var rev_i: usize = caches.len;
-        while (rev_i > 0) {
-            rev_i -= 1;
+        defer allocator.free(grad_hidden);
+        var reverse = try @import("ml").graph.training.LayerVjp.compile(caches.len, 0, caches.len, caches.len);
+        while (reverse.next()) |layer| {
+            const rev_i = layer.index;
             const next_grad_hidden = try backwardDebertaExactTopLayerFromGrad(
                 allocator,
                 &runtimes[rev_i],
@@ -1232,12 +1228,11 @@ fn trainTopLayerCachedDebertaExactAll(
                 options.learning_rate,
                 options.max_grad_norm,
                 options.use_schedule_free,
-                true,
+                layer.update,
             );
             allocator.free(grad_hidden);
             grad_hidden = next_grad_hidden;
         }
-        allocator.free(grad_hidden);
         metrics.examples_seen += 1;
         metrics.average_loss += diff * diff;
         metrics.mean_score += predicted;

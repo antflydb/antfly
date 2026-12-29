@@ -182,6 +182,7 @@ const TokenRows = struct {
 };
 
 const Job = struct {
+    backward_plan: graph.adapters.Plan,
     a: A,
     io: std.Io,
     d: *kernels.Device,
@@ -331,7 +332,7 @@ const Job = struct {
             const grad = try f.norm(last, pass.norm, null, try upload(&f, d, 1, h), h, c.norm_eps, c.norm_weight_offset);
             if (!try cb.copyRows2D(j.a, dy, readout, grad, 0, 1, h)) return error.UnsupportedResidentQwenVision;
         }
-        if (backward) try request.backward(&tape, layout, &pass, dy);
+        if (backward) try request.backward(&tape, layout, &pass, dy, &j.backward_plan);
         return m;
     }
     /// Evaluate each complete state through the same packed forward as the
@@ -579,7 +580,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer cache.owner.deinit();
     var lookup = if (embedding.table) |t| try TokenRows.init(tmp, t.shape, c.hidden_size) else null;
     defer if (lookup) |rows| if (rows.table) |table| cb.free(table);
-    const j = Job{ .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
+    const j = Job{ .backward_plan = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true }), .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, cfg);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, null);

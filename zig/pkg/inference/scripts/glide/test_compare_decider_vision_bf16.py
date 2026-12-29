@@ -23,7 +23,7 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import load_file, save_file
 
-import train_decider_vision_bf16 as bf
+import compare_decider_vision_bf16 as bf
 from check_vision_training import check_local_updates
 
 
@@ -40,7 +40,9 @@ class PublisherVisionTraining(unittest.TestCase):
             block = SimpleNamespace(forward=torch.sin)
             model = SimpleNamespace(
                 device=torch.device("cuda:0"),
-                backbone=SimpleNamespace(language_model=SimpleNamespace(layers=[block])),
+                backbone=SimpleNamespace(
+                    language_model=SimpleNamespace(layers=[block])
+                ),
             )
             module = SimpleNamespace(Decider=lambda *args, **kwargs: model)
             job = dict(
@@ -52,17 +54,45 @@ class PublisherVisionTraining(unittest.TestCase):
             with (
                 self.subTest(enabled=enabled),
                 patch.dict("sys.modules", {"pplx_decider.model": module}),
-                patch.object(bf, "train") as train,
+                patch.object(bf, "_reference_steps") as train,
             ):
                 if enabled:
-                    bf.run(job)
+                    bf._replay(job, None)
                     self.assertIs(block.forward.func, checkpoint)
                     self.assertEqual(block.forward.args, (torch.sin,))
                     self.assertFalse(block.forward.keywords["use_reentrant"])
                 else:
-                    bf.run(job, checkpoint_decoder=False)
+                    bf._replay(job, None, checkpoint_decoder=False)
                     self.assertIs(block.forward, torch.sin)
                 train.assert_called_once()
+
+    def test_comparison_requires_native_capture_and_preserves_weights(self):
+        job = dict(output_dir=self.root)
+        report = dict(
+            trainer="zig",
+            target="vision",
+            updates=1,
+            rank=1,
+            alpha=1,
+            target_weights=["a"],
+            step_nll=[0.25],
+        )
+        (self.root / "report.json").write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "capture_trajectory"):
+            bf.compare(job)
+        weights = self.root / "adapter_model.safetensors"
+        save_file({"a": torch.ones(1)}, weights)
+        save_file({"a": torch.zeros(1)}, self.root / "initial.safetensors")
+        before = weights.read_bytes()
+        with patch.object(
+            bf,
+            "_replay",
+            return_value=(dict(report, step_nll=[0.5]), {"a": torch.zeros(1)}),
+        ):
+            result = bf.compare(job)
+        self.assertEqual(result["max_abs_weight_error"], 1)
+        self.assertEqual(result["max_abs_step_nll_error"], 0.25)
+        self.assertEqual(weights.read_bytes(), before)
 
     def test_targets(self):
         self.assertEqual(bf.targets({}, 2), ["visual.blocks.1.mlp.linear_fc2.weight"])
@@ -193,7 +223,7 @@ class PublisherVisionTraining(unittest.TestCase):
             )
 
         with self.assertRaisesRegex(ValueError, "Overlapping"):
-            bf.train(job, model, self.root, None)
+            bf._reference_steps(job, model, None)
         job["eval_file"] = self.root / "eval.jsonl"
         job["eval_file"].write_text(
             "".join(json.dumps(dict(r, text="eval")) + "\n" for r in rows)
@@ -206,13 +236,19 @@ class PublisherVisionTraining(unittest.TestCase):
             patch("builtins.print") as output,
         ):
             clock.monotonic_ns.side_effect = [25, 120]
-            bf.train(job, model, self.root, None, timed=True)
+
+            def capture(key, tensors):
+                save_file(tensors, self.root / f"{key}.safetensors")
+
+            report, factors = bf._reference_steps(
+                job, model, None, timed=True, observe=capture
+            )
+            capture("adapter_model", factors)
             self.assertEqual(sync.call_count, 2)
             sync.assert_called_with(model.device)
             output.assert_called_once_with(
                 "training_window updates=3 elapsed_ns=95 peak_bytes=2048", flush=True
             )
-        report = json.loads((self.root / "report.json").read_text())
         self.assertEqual(report["updates"], 3)
         self.assertEqual(report["trainer"], "publisher_torch_bf16")
         self.assertEqual(
@@ -231,7 +267,7 @@ class PublisherVisionTraining(unittest.TestCase):
             dict(batch_size=0),
         ]:
             with self.assertRaises(ValueError):
-                bf.run(dict(method="lora", target="vision", **extra))
+                bf._replay(dict(method="lora", target="vision", **extra), None)
 
     def test_glide_rows_share_decider_supervision_and_retain_image_order(self):
         path = self.root / "rows.jsonl"

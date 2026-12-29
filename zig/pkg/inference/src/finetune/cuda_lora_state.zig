@@ -50,12 +50,12 @@ pub const History = @import("training_controls.zig").Monitor.Snapshot;
 
 fn Layout(comptime n: usize, comptime history_bytes: usize) type {
     const history = history_bytes != 0;
-    if (n != 6 and n != 9) @compileError("unexpected LoRA slot count");
+    if (n != 3 and n != 6 and n != 9) @compileError("unexpected LoRA slot count");
     return struct {
-        const names = all_names[all_names.len - n ..];
-        const version: f32 = if (history_bytes > @sizeOf(History)) 4 else if (history) 3 else if (n == 6) 2 else 1;
+        const names = if (n == 3) &[_][]const u8{ "adapter.values", "adapter.adam_m", "adapter.adam_v" } else all_names[all_names.len - n ..];
+        const version: f32 = if (n == 3) 5 else if (history_bytes > @sizeOf(History)) 4 else if (history) 3 else if (n == 6) 2 else 1;
         const prefix = 34 + history_bytes;
-        const Metadata = [if (n == 6 or history) prefix + 32 else 34]f32;
+        const Metadata = [if (n <= 6 or history) prefix + 32 else 34]f32;
     };
 }
 
@@ -104,7 +104,7 @@ pub fn saveProgress(a: std.mem.Allocator, io: std.Io, output: []const u8, ctx: *
     metadata[1] = @floatFromInt(steps);
     encode(digest, metadata[2..34]);
     if (with_history) encode(history.*, metadata[34..L.prefix]);
-    if (buffers.len == 6 or with_history) {
+    if (buffers.len <= 6 or with_history) {
         var payload: [names.len][]const f32 = undefined;
         for (&payload, tensors[0..names.len], 0..) |*data, tensor, i| {
             data.* = tensor.data;
@@ -173,7 +173,7 @@ pub fn restoreProgress(a: std.mem.Allocator, io: std.Io, path: []const u8, ctx: 
         data.* = try readValues(&reader, name, device.len / 4);
         try validateSlot(data.*, i);
     }
-    if ((buffers.len == 6 or with_history) and !matches(checksum(metadata[0..L.prefix], payload), metadata[L.prefix..])) return error.TrainingStateChecksumMismatch;
+    if ((buffers.len <= 6 or with_history) and !matches(checksum(metadata[0..L.prefix], payload), metadata[L.prefix..])) return error.TrainingStateChecksumMismatch;
     if (with_history) {
         for (history, metadata[34..L.prefix]) |*byte, f| {
             if (!std.math.isFinite(f) or f < 0 or f > 255 or @trunc(f) != f) return error.InvalidLoraTrainingState;

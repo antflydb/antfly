@@ -111,11 +111,7 @@ pub const Tape = struct {
         try t.emit(back, k, p, vs, .{ p.rows, 1 }, .{ 32, 1 });
     }
     pub fn backward(t: *Tape) !void {
-        var i = t.reverse.items.len;
-        while (i > 0) {
-            i -= 1;
-            try t.reverse.items[i].run(t.rt);
-        }
+        try @import("ml").graph.training.ReverseTape.replay(t.reverse.items, t.rt, Launch.run);
     }
     pub fn copy(t: *Tape, back: bool, src: *const Tensor, dst: *const Tensor, rows: u32, width: u32, stride: u32, offset: u32, gather: bool, add: bool) !void {
         return t.copyRows(back, src, dst, rows, width, stride, offset, gather, add, false);

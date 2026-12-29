@@ -369,7 +369,8 @@ pub const Trainer = struct {
             for ([_]Buffer{ expert.gradients.a, expert.gradients.b }) |dst| try tape.math.zeroF32(self.model.ctx, dst, @intCast(dst.len / 4));
         }
         var binding = SeedBinding{ .trainer = self, .tape = tape, .batch = result.batch, .grad = tape.get(.feature_grad) };
-        return result.suffix.backward(if (self.reference != null) .bf16_values_f32 else .f32, &binding);
+        const plan = if (self.head.joint_plan) |*plan| plan else return error.UnsupportedFeatureAdjoint;
+        return result.suffix.backward(plan, if (self.reference != null) .bf16_values_f32 else .f32, &binding);
     }
 
     const SeedBinding = struct {
@@ -381,8 +382,8 @@ pub const Trainer = struct {
         pub fn zeroPrefix(self: *@This(), count: u32) !void {
             try self.tape.math.zeroF32(self.trainer.model.ctx, self.grad, count);
         }
-        pub fn readoutVjp(self: *@This(), suffix: training.SupervisedSuffix) !f64 {
-            return self.trainer.head.seedTrainingGradient(self.batch, try suffix.view(f32, self.grad));
+        pub fn readoutVjp(self: *@This(), suffix: training.SupervisedSuffix, mode: training.regions.ReadoutMode) !f64 {
+            return self.trainer.head.seedLiveGradient(self.batch, mode, try suffix.view(f32, self.grad));
         }
         pub fn roundSeed(self: *@This(), count: u32) !void {
             try self.tape.math.roundF32ThroughBf16(self.trainer.model.ctx, self.grad, self.grad, count);

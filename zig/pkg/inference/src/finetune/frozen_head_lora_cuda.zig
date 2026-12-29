@@ -98,6 +98,9 @@ pub const Trainer = struct {
     loss: Loss = .{},
     math: TrainingMath,
     plans: std.EnumArray(regions.ReadoutMode, ?regions.Program(regions.Readout)) = .initFill(null),
+    head_plan: graph.adapters.Plan,
+    joint_plan: ?graph.adapters.Plan = null,
+    cached_weights: ?regions.Program(regions.Readout) = null,
     norm_plan: @import("../ops/cuda/training_math.zig").NormPlan = .{},
     optimizer: slots.Update,
     head: ?Buffer,
@@ -112,6 +115,7 @@ pub const Trainer = struct {
     a: Parameter = .{},
     b: Parameter = .{},
     workspace: Buffer = .{},
+    split_k: linear_lora.SplitK = .{},
     base_logits: Buffer = .{},
     delta: Buffer = .{},
     rank_rows: Buffer = .{},
@@ -163,7 +167,9 @@ pub const Trainer = struct {
                 .uncapped_f32 => try cuda.validateRegion(weight, head_bytes, 4),
             };
         } else if (projection == .uncapped_f32) return error.InvalidShape;
+        const head_plan = try graph.adapters.Plan.compile(allocator, .features, .{ .head = true });
         var self: Trainer = .{
+            .head_plan = head_plan,
             .ctx = ctx,
             .blas = blas,
             .optimizer = try slots.Update.init(allocator),
@@ -177,12 +183,18 @@ pub const Trainer = struct {
             .projection = projection,
         };
         errdefer self.deinit();
-        for (std.meta.tags(regions.ReadoutMode)) |mode| {
-            if ((mode == .features or mode == .joint) and (head == null or projection == .uncapped_f32)) continue;
-            self.plans.set(mode, try regions.readout(allocator, mode, head == null, .{
-                .linear = .{ .rows = max_rows, .inputs = hidden, .outputs = vocab },
-                .rank = rank,
-            }));
+        const rule = graph.LowRank{
+            .linear = .{ .rows = max_rows, .inputs = hidden, .outputs = vocab },
+            .rank = rank,
+        };
+        self.plans.set(.score, try regions.readout(allocator, .score, head == null, rule));
+        self.plans.set(head_plan.readout, try head_plan.lowerReadout(allocator, head == null, rule));
+        if (head != null) {
+            for ([_]bool{ false, true }) |train_head| {
+                const live = try graph.adapters.Plan.compile(allocator, .text, .{ .decoder = true, .head = train_head });
+                if (train_head) self.joint_plan = live;
+                self.plans.set(live.readout, try live.lowerReadout(allocator, false, rule));
+            }
         }
         const initial = try allocator.alloc(f32, a_count);
         defer allocator.free(initial);
@@ -192,9 +204,10 @@ pub const Trainer = struct {
         for (initial) |*value| value.* = (2 * random.float(f32) - 1) * bound;
         self.a = try Parameter.init(allocator, ctx, a_count, initial);
         self.b = try Parameter.init(allocator, ctx, b_count, null);
-        const Slot = enum { workspace, rank_rows, rank_gradient, delta, base, loss };
+        const Slot = enum { workspace, rank_rows, rank_gradient, delta, base, loss, ones };
         const plan = try cuda.WorkspaceLayout(Slot).initAligned(.init(.{
             .workspace = 8 * 1024 * 1024,
+            .ones = if (projection == .uncapped_f32 and linear_lora.SplitK.eligible(ctx, vocab, rank)) linear_lora.SplitK.bytes else 0,
             .rank_rows = rank_bytes,
             .rank_gradient = rank_bytes,
             .delta = logits_bytes,
@@ -204,6 +217,7 @@ pub const Trainer = struct {
         self.scratch = try Buffer.alloc(ctx, plan.bytes);
         const views = try plan.bindNamed(self.scratch);
         self.workspace = views.get(.workspace);
+        if (views.get(.ones).len != 0) self.split_k = try linear_lora.SplitK.init(ctx, views.get(.ones));
         self.rank_rows = views.get(.rank_rows);
         self.rank_gradient = views.get(.rank_gradient);
         self.delta = views.get(.delta);
@@ -259,19 +273,27 @@ pub const Trainer = struct {
     }
 
     /// Seed the decoder backward pass with the feature cotangent of the
-    /// supervised vocabulary loss. The frozen BF16 contraction reads rounded
-    /// logit gradients and accumulates to F32. The LoRA branch stays F32.
+    /// supervised vocabulary loss. Only the softcapped BF16 projection
+    /// rounds its seed. The uncapped projection and LoRA branch stay F32.
+    pub fn seedLiveGradient(self: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer) !f64 {
+        if (mode != .joint and mode != .features) return error.UnsupportedFeatureAdjoint;
+        return self.runReadout(batch, mode, output);
+    }
+
     pub fn seedFeatureGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.runReadout(batch, .features, output);
+        return self.seedLiveGradient(batch, .features, output);
     }
 
     pub fn seedTrainingGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
-        return self.runReadout(batch, .joint, output);
+        return self.seedLiveGradient(batch, .joint, output);
     }
 
     fn runReadout(self: *Trainer, batch: Batch, mode: regions.ReadoutMode, output: Buffer) !f64 {
-        const program = if (self.plans.getPtrConst(mode).*) |*plan| plan else return error.UnsupportedFeatureAdjoint;
-        if (batch.rows == 0 or batch.rows > self.max_rows or (self.head != null and batch.projected.len != 0)) return error.InvalidShape;
+        if (batch.rows == 0 or batch.rows > self.max_rows) return error.InvalidShape;
+        const use_cache = self.head != null and batch.projected.len != 0;
+        if (use_cache and (mode != .weights or self.merged_head != null or self.cached_weights == null or
+            batch.projected.ptr != self.base_logits.ptr)) return error.InvalidShape;
+        const program = if (use_cache) &self.cached_weights.? else if (self.plans.getPtrConst(mode).*) |*plan| plan else return error.UnsupportedFeatureAdjoint;
         const features = mode == .features or mode == .joint;
         const count = if (features) try std.math.mul(u32, batch.rows, self.hidden) else 0;
         const logit_count = if (features) try std.math.mul(u32, batch.rows, self.vocab) else 0;
@@ -280,7 +302,7 @@ pub const Trainer = struct {
         var backward = self.adapterAdjoint(batch);
         if (features) {
             try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
-                @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
+                if (self.projection == .softcapped_bf16) @as(usize, count) * 2 else 0, @as(usize, count) * 4, @as(usize, count) * 4,
             }, .{ 2, 4, 4 }, 2);
             // The rounded frozen gradient dies before the adapter input VJP.
             const bytes = @as(usize, count) * 4;
@@ -289,7 +311,7 @@ pub const Trainer = struct {
         }
         if (mode == .weights or mode == .joint) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
         const rule = if (mode != .score) try linear_lora.validate(backward) else null;
-        const lowering = linear_lora.Lowering{ .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
+        const lowering = linear_lora.Lowering{ .split_k = self.split_k, .ctx = self.ctx, .blas = self.blas, .workspace = self.workspace };
         const reg = std.EnumArray(regions.Readout, Buffer).init(.{
             .x = batch.f32,
             .frozen = self.merged_head orelse self.head orelse .{},
@@ -329,7 +351,11 @@ pub const Trainer = struct {
                     try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, dst, lhs, rhs, self.workspace, batch.rows, if (inner) self.hidden else self.rank, if (inner) self.rank else self.vocab);
                 },
                 .vocabulary_loss_vjp => loss = try self.readLoss(batch.rows, lhs, rhs, reg.get(step.args[2])),
-                .frozen_projection_vjp => {
+                .frozen_projection_vjp => if (self.projection == .uncapped_f32) {
+                    // dX = dLogits @ W, in the same precision as the forward.
+                    const dense = graph.Linear{ .rows = batch.rows, .inputs = self.hidden, .outputs = self.vocab };
+                    try lowering.contract(.dx, dense.inputGradient(), dst, lhs, rhs);
+                } else {
                     const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
                     try self.loss.convertF32(self.ctx, rounded, lhs, logit_count);
                     _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(self.ctx, dst, rounded, rhs, self.workspace, batch.rows, self.hidden, self.vocab, .{});
@@ -410,7 +436,7 @@ const HeadUpdate = struct {
     rate: f64,
 
     pub fn lossAndVjp(self: *@This(), _: usize) !f64 {
-        return self.trainer.runReadout(self.batch, .weights, .{});
+        return self.trainer.runReadout(self.batch, self.trainer.head_plan.readout, .{});
     }
     pub fn reduce(self: *@This(), comptime op: graph.Reduction) !void {
         if (op != .mean) @compileError("expected mean of independent gradients");
@@ -423,5 +449,95 @@ const HeadUpdate = struct {
     pub fn apply(self: *@This()) !void {
         try self.trainer.update(self.step, self.rate);
         try self.trainer.ctx.synchronize();
+    }
+};
+
+/// Reuse immutable F32 vocabulary projections across shuffled updates. The
+/// caller supplies stable training row IDs, never evaluation IDs. Full and
+/// short batches get separate slots because cuBLASLt can round them differently.
+/// Neither the values nor their validity bits are checkpoint state.
+pub const ProjectionCache = struct {
+    table: Buffer = .{},
+    valid: []bool = &.{},
+    row_count: usize = 0,
+    hits: usize = 0,
+
+    pub fn init(a: std.mem.Allocator, trainer: *Trainer, rows: usize, budget: usize) !ProjectionCache {
+        if (budget == 0 or rows == 0 or trainer.world.size != 1 or trainer.projection != .uncapped_f32 or
+            trainer.head == null or trainer.merged_head != null) return .{};
+        if (trainer.cached_weights != null) return error.InvalidShape;
+        const stride = @as(usize, trainer.vocab) * @sizeOf(f32);
+        if (rows > budget / stride) return .{};
+        const available = (try trainer.ctx.memoryInfo()).free_bytes;
+        const capacity = @min(budget, available / 2) / stride;
+        if (rows > capacity) return .{};
+        // Prefer full batches if a second table would exceed the budget.
+        const slots_needed = if (rows % trainer.max_rows != 0 and rows <= capacity / 2) rows * 2 else rows;
+        const bytes = slots_needed * stride;
+        var table = Buffer.alloc(trainer.ctx, bytes) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded => return .{},
+            else => return err,
+        };
+        errdefer table.free(trainer.ctx);
+        const valid = a.alloc(bool, slots_needed) catch {
+            table.free(trainer.ctx);
+            return .{};
+        };
+        errdefer a.free(valid);
+        @memset(valid, false);
+        trainer.cached_weights = try trainer.head_plan.lowerReadout(a, true, .{
+            .linear = .{ .rows = trainer.max_rows, .inputs = trainer.hidden, .outputs = trainer.vocab },
+            .rank = trainer.rank,
+        });
+        return .{ .table = table, .valid = valid, .row_count = rows };
+    }
+
+    pub fn deinit(self: *ProjectionCache, a: std.mem.Allocator, trainer: *Trainer) void {
+        if (self.table.len == 0) return;
+        trainer.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        self.table.free(trainer.ctx);
+        a.free(self.valid);
+        trainer.cached_weights = null;
+        self.* = .{};
+    }
+
+    fn offset(self: ProjectionCache, trainer: *const Trainer, n: usize) ?usize {
+        if (n == 0 or self.row_count == 0) return null;
+        if (n == trainer.max_rows) return 0;
+        if (self.valid.len > self.row_count and n == self.row_count % trainer.max_rows) return self.row_count;
+        return null;
+    }
+
+    /// The frozen projection remains live after a score or weight-only VJP.
+    /// Missing row/shape pairs are filled by the first batch that needs them.
+    pub fn remember(self: *ProjectionCache, trainer: *Trainer, ids: []const usize) !void {
+        const start = self.offset(trainer, ids.len) orelse return;
+        const stride = @as(usize, trainer.vocab) * @sizeOf(f32);
+        try trainer.ctx.makeCurrent();
+        for (ids, 0..) |id, i| {
+            if (id >= self.row_count) return error.InvalidShape;
+            if (self.valid[start + id]) continue;
+            const dst = try self.table.borrowRange((start + id) * stride, stride);
+            try dst.copyFromCurrentDevice(trainer.ctx, try trainer.base_logits.borrowRange(i * stride, stride), stride);
+            self.valid[start + id] = true;
+        }
+    }
+
+    /// Return a borrowed view in the existing projection scratch. All copies
+    /// and consumers use the trainer stream, including on a cache miss.
+    pub fn gather(self: *ProjectionCache, trainer: *Trainer, ids: []const usize) !Buffer {
+        const start = self.offset(trainer, ids.len) orelse return .{};
+        for (ids) |id| {
+            if (id >= self.row_count) return error.InvalidShape;
+            if (!self.valid[start + id]) return .{};
+        }
+        const stride = @as(usize, trainer.vocab) * @sizeOf(f32);
+        try trainer.ctx.makeCurrent();
+        for (ids, 0..) |id, i| {
+            const dst = try trainer.base_logits.borrowRange(i * stride, stride);
+            try dst.copyFromCurrentDevice(trainer.ctx, try self.table.borrowRange((start + id) * stride, stride), stride);
+        }
+        self.hits += 1;
+        return trainer.base_logits;
     }
 };

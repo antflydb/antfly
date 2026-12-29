@@ -1411,37 +1411,20 @@ one warmup, excluding preprocessing and model load. Each mode repeated
 the same two decisions exactly after an intervening OCR request and a
 text-only request. These timings cover one two-page input on GB10.
 
-#### Publisher BF16 vision training
+#### Publisher BF16 vision comparison
 
-For applications that need the publisher's BF16 backward pass,
-[`train_decider_vision_bf16.py`](train_decider_vision_bf16.py) trains
-through the released Transformers model on a single CUDA device.
-It keeps the decoder frozen and checkpoints decoder blocks to limit
-activation memory. To benchmark the memory and time tradeoff, run with
-`ANTFLY_TRAIN_WINDOW=1`, then repeat in a fresh process with a new
-output directory and `--no-decoder-checkpointing`. This flag keeps
-decoder activations live through backward and can substantially raise
-peak memory. Both modes use the same optimizer and numerical settings.
+Run the native Zig trainer with `capture_trajectory` enabled. The offline
+[BF16 comparison](compare_decider_vision_bf16.py) reads its initial
+factors, final adapter and per-step losses. It replays the publisher
+graph with deterministic PyTorch algorithms on one CUDA device and
+prints the maximum absolute differences in final weights and step
+losses. It does not publish an adapter. The optional
+`--no-decoder-checkpointing` switch affects only the reference replay.
+It increases memory use by keeping decoder activations through backward.
 
-The trainer inserts the effective BF16 projection
-weights into the graph for each optimizer batch. It sums their BF16
-gradients across requests before differentiating the low-rank update
-and running AdamW in FP32 on the CPU. A split request retains all of
-its questions in attention. Only the selected labels contribute to
-the current loss. A text-only step has zero projection gradients and
-advances AdamW, including its running moments.
-
-The resulting adapter uses the native merger and the same individual
-reload checks. Its report identifies the trainer as `publisher_torch_bf16`.
-The CLI enables deterministic PyTorch algorithms. Without that setting,
-two fresh runs on a split OCR request differed by 1.18% in the first
-dense gradient and 20.29% in the second. AdamW can amplify even small
-differences near zero. Two deterministic runs reproduced every saved
-tensor and the report byte for byte. The trainer checks encoded tokens,
-image grids and pixels for train/evaluation overlap and input changes.
-Replay compares two uses of the publisher graph with different weight
-application and gradient calculations. These results do not establish
-BF16 equivalence for the Zig backward pass.
+The following archived measurements used the earlier offline publisher
+implementation. Its results do not establish BF16 equivalence for the
+Zig backward pass.
 
 The [BF16 vision runs](cuda-gb10-decider-publisher-vision.json) used
 Torch 2.13.0 and Transformers 5.22.1 on GB10. The six-step OCR jobs
@@ -2289,21 +2272,13 @@ python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE
 PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision publisher --trajectory
 ```
 
-To train with the publisher's BF16 graph, use the trusted source package
-from the same checkpoint. This example uses the initial factors from
-the native job above for a paired comparison. Omit `--initial` to start
-from a deterministic random A and a zero B. Use a new output directory
-and the default `vision_eval=training`. The publisher path evaluates
-its own BF16 logits and has no native activation cache.
+For an optional comparison against the publisher graph, use the trusted
+source package from the same checkpoint. The following command reads
+the preceding native job with trajectory capture enabled. It emits
+comparison metrics on stdout and leaves the native adapter unchanged.
 
 ```sh
-python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/bf16" lora --images --vision --epochs 2
-job="$R/bf16/job.json"
-PYTHONPATH="$FLASH/source/src" python3 "$S/train_decider_vision_bf16.py" "$job" \
-  --initial "$R/vision/run/initial.safetensors"
-python3 "$S/check_vision_training.py" updates "$job"
-PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision publisher --trajectory
-python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
+PYTHONPATH="$FLASH/source/src" python3 "$S/compare_decider_vision_bf16.py" "$R/native-bf16/job.json"
 ```
 
 To run the balanced image-only learning fixture and the memory sweep,

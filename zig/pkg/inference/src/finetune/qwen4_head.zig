@@ -42,6 +42,8 @@ pub const Head = struct {
     }
 
     pub fn digest(self: Head) [64]u8 {
+        var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(self.reader.file_bytes, self.raw);
+        defer scan.deinit();
         var sum: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(self.raw, &sum, .{});
         return std.fmt.bytesToHex(sum, .lower);

@@ -19,8 +19,109 @@
 //! A lowering owns the buffers and stream. Only scalars cross this boundary.
 const std = @import("std");
 pub const regions = @import("training_regions.zig");
+/// A linear stack can lower its VJP without allocating a graph node per layer.
+/// Layers in [first,train_end) own parameters. Later frozen layers still pass
+/// the seed back. A suffix of saved activations replaces recomputation.
+pub const LayerVjp = struct {
+    first: usize,
+    train_end: usize,
+    saved_from: usize,
+    pending: usize,
+
+    pub const Step = struct { index: usize, update: bool, saved: ?usize, boundary: bool };
+
+    pub fn compile(depth: usize, first: usize, train_end: usize, saved_tail: usize) !LayerVjp {
+        if (first > train_end or train_end > depth or saved_tail > depth) return error.InvalidLayerSchedule;
+        return .{ .first = first, .train_end = train_end, .pending = depth, .saved_from = depth - saved_tail };
+    }
+
+    pub fn next(self: *LayerVjp) ?Step {
+        if (self.pending == self.first) return null;
+        self.pending -= 1;
+        const i = self.pending;
+        return .{ .index = i, .update = i < self.train_end, .saved = if (i >= self.saved_from) i - self.saved_from else null, .boundary = i == self.first };
+    }
+};
+
+test "layer VJP crosses frozen layers, replays the uncached prefix and stops at the target" {
+    var stack = try LayerVjp.compile(5, 1, 3, 2);
+    for ([_]usize{ 4, 3, 2, 1 }) |i| {
+        const step = stack.next().?;
+        try std.testing.expectEqual(i, step.index);
+        try std.testing.expectEqual(i <= 2, step.update);
+        try std.testing.expectEqual(i == 1, step.boundary);
+        try std.testing.expectEqual(@as(?usize, if (i >= 3) i - 3 else null), step.saved);
+    }
+    try std.testing.expect(stack.next() == null);
+    try std.testing.expectError(error.InvalidLayerSchedule, LayerVjp.compile(3, 2, 1, 1));
+    try std.testing.expectError(error.InvalidLayerSchedule, LayerVjp.compile(3, 0, 3, 4));
+}
+
+/// Per-invocation adjoints for dynamic operations inside a planned region.
+/// Records and their captured views borrow the invocation arena. Consume each
+/// tape once, after all downstream regions have supplied their cotangents.
+pub const ReverseTape = struct {
+    const Call = struct { data: *anyopaque, run: *const fn (*anyopaque) anyerror!void };
+    calls: std.ArrayList(Call) = .empty,
+    sealed: bool = false,
+
+    pub fn save(self: *ReverseTape, arena: std.mem.Allocator, data: anytype) !void {
+        if (self.sealed) return error.ReverseTapeConsumed;
+        const D = @TypeOf(data);
+        const saved = try arena.create(D);
+        saved.* = data;
+        try self.calls.append(arena, .{ .data = saved, .run = struct {
+            fn apply(ptr: *anyopaque) anyerror!void {
+                const d: *D = @ptrCast(@alignCast(ptr));
+                try d.reverse();
+            }
+        }.apply });
+    }
+    pub fn backward(self: *ReverseTape) !void {
+        if (self.sealed) return error.ReverseTapeConsumed;
+        self.sealed = true;
+        try replay(self.calls.items, {}, struct {
+            fn run(c: *const Call, _: void) !void {
+                try c.run(c.data);
+            }
+        }.run);
+    }
+
+    /// Statically typed device tapes can share reverse dispatch without
+    /// allocating closures. A command captures the resources it needs.
+    pub fn replay(calls: anytype, ctx: anytype, comptime run: anytype) !void {
+        var i = calls.len;
+        while (i != 0) {
+            i -= 1;
+            try run(&calls[i], ctx);
+        }
+    }
+};
+
+test "dynamic reverse tape runs in dependency order and rejects replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Op = struct {
+        value: *usize,
+        id: usize,
+        pub fn reverse(d: @This()) !void {
+            d.value.* = d.value.* * 10 + d.id;
+        }
+    };
+    var result: usize = 0;
+    var tape = ReverseTape{};
+    for (1..4) |id| try tape.save(arena.allocator(), Op{ .value = &result, .id = id });
+    try tape.backward();
+    try std.testing.expectEqual(321, result);
+    try std.testing.expectError(error.ReverseTapeConsumed, tape.backward());
+    try std.testing.expectError(error.ReverseTapeConsumed, tape.save(arena.allocator(), Op{ .value = &result, .id = 4 }));
+}
+
+pub const ReversePlan = @import("reverse_plan.zig").ReversePlan;
+pub const adapters = @import("adapter_plan.zig");
 test {
     _ = regions;
+    _ = adapters;
 }
 
 pub const Reduction = enum { sum, mean };
@@ -108,12 +209,24 @@ pub const SupervisedSuffix = struct {
         return buffer.borrowRange(try std.math.mul(usize, self.prefix, @sizeOf(T)), try std.math.mul(usize, self.supervised, @sizeOf(T)));
     }
 
-    pub fn backward(self: SupervisedSuffix, publication: Publication, executor: anytype) !f64 {
-        if (self.prefix != 0) try executor.zeroPrefix(self.prefix);
-        const loss = try executor.readoutVjp(self);
-        if (publication == .bf16_values_f32) try executor.roundSeed(self.prefix + self.supervised);
-        try executor.decoderVjp();
-        return loss;
+    /// Replay the reverse part of a compiled live plan on already recorded tapes.
+    /// Validate the requested adjoints before publishing any gradients.
+    pub fn backward(self: SupervisedSuffix, plan: *const adapters.Plan, publication: Publication, executor: anytype) !f64 {
+        const has_vision = @hasDecl(@TypeOf(executor.*), "visionVjp");
+        if (plan.readout != .features and plan.readout != .joint) return error.DetachedTrainingInput;
+        if (plan.targets.vision and !has_vision) return error.MissingVisionAdjoint;
+        var loss: ?f64 = null;
+        for (plan.steps()) |node| switch (node.op) {
+            .vision, .decoder => continue,
+            .readout_vjp => {
+                if (self.prefix != 0) try executor.zeroPrefix(self.prefix);
+                loss = try executor.readoutVjp(self, plan.readout);
+                if (publication == .bf16_values_f32) try executor.roundSeed(self.prefix + self.supervised);
+            },
+            .decoder_vjp => try executor.decoderVjp(),
+            .vision_vjp => if (has_vision) try executor.visionVjp(),
+        };
+        return loss orelse error.InvalidExecutionSchedule;
     }
 };
 
@@ -125,7 +238,8 @@ test "supervised suffix seeds the matching rows before decoder backward" {
             try std.testing.expectEqual(6, count);
             self.order = self.order * 10 + 1;
         }
-        pub fn readoutVjp(self: *@This(), layout: SupervisedSuffix) !f64 {
+        pub fn readoutVjp(self: *@This(), layout: SupervisedSuffix, mode: regions.ReadoutMode) !f64 {
+            try std.testing.expectEqual(.joint, mode);
             try std.testing.expectEqual(4, layout.supervised);
             self.order = self.order * 10 + 2;
             if (self.fail) return error.Abort;
@@ -139,15 +253,18 @@ test "supervised suffix seeds the matching rows before decoder backward" {
             self.order = self.order * 10 + 4;
         }
     };
+    const schedule = try adapters.Plan.compile(std.testing.allocator, .text, .{ .decoder = true, .head = true });
+    const image = try adapters.Plan.compile(std.testing.allocator, .multimodal, .{ .vision = true });
     const plan = try SupervisedSuffix.init(5, 2, 2);
     var probe = Probe{};
-    try std.testing.expectEqual(@as(f64, 0.75), try plan.backward(.bf16_values_f32, &probe));
+    try std.testing.expectError(error.MissingVisionAdjoint, plan.backward(&image, .f32, &probe));
+    try std.testing.expectEqual(@as(f64, 0.75), try plan.backward(&schedule, .bf16_values_f32, &probe));
     try std.testing.expectEqual(1234, probe.order);
     probe = .{};
-    _ = try (try SupervisedSuffix.init(2, 2, 2)).backward(.f32, &probe);
+    _ = try (try SupervisedSuffix.init(2, 2, 2)).backward(&schedule, .f32, &probe);
     try std.testing.expectEqual(24, probe.order);
     probe = .{ .fail = true };
-    try std.testing.expectError(error.Abort, plan.backward(.bf16_values_f32, &probe));
+    try std.testing.expectError(error.Abort, plan.backward(&schedule, .bf16_values_f32, &probe));
     try std.testing.expectEqual(12, probe.order);
     try std.testing.expectError(error.InvalidShape, SupervisedSuffix.init(1, 2, 1));
     try std.testing.expectError(error.InvalidShape, SupervisedSuffix.init(1, 0, 1));
@@ -333,6 +450,13 @@ pub const LowRank = struct {
 
     pub const Order = enum { rank_first, weight_first };
     pub const Target = enum { dz, db, da, dx };
+
+    /// Both the region recorder and resident executors consume this order.
+    pub fn forward(s: LowRank, buffers: anytype, executor: anytype) !void {
+        if (s.rank == 0 or s.linear.rows == 0 or s.linear.inputs == 0 or s.linear.outputs == 0) return error.InvalidShape;
+        try executor.project(.{ .rows = s.linear.rows, .inputs = s.linear.inputs, .outputs = s.rank }, buffers.z, buffers.x, buffers.a);
+        try executor.project(.{ .rows = s.linear.rows, .inputs = s.rank, .outputs = s.linear.outputs }, buffers.delta, buffers.z, buffers.b);
+    }
 
     pub fn product(s: LowRank, comptime target: Target) Linear.Product {
         const outer = Linear{ .rows = s.linear.rows, .inputs = s.rank, .outputs = s.linear.outputs };
@@ -723,4 +847,127 @@ test "residual plan records repeated restores, message sources and distinct adjo
     try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(2, 2).compile(&.{ save, restore }));
     try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 1).compile(&.{next}));
     try std.testing.expectError(error.InvalidResidualSchedule, ResidualPlan(1, 2).compile(&.{replace}));
+}
+
+test "supervised suffix propagates through frozen decoder into vision" {
+    const Tape = struct {
+        order: u32 = 0,
+        pub fn zeroPrefix(_: *@This(), _: u32) !void {
+            return error.UnexpectedPrefix;
+        }
+        pub fn roundSeed(_: *@This(), _: u32) !void {
+            return error.UnexpectedRounding;
+        }
+        pub fn readoutVjp(self: *@This(), _: SupervisedSuffix, mode: regions.ReadoutMode) !f64 {
+            try std.testing.expectEqual(.features, mode);
+            self.order = 1;
+            return 1;
+        }
+        pub fn decoderVjp(self: *@This()) !void {
+            self.order = self.order * 10 + 2;
+        }
+        pub fn visionVjp(self: *@This()) !void {
+            self.order = self.order * 10 + 3;
+        }
+    };
+    var tape = Tape{};
+    const suffix = try SupervisedSuffix.init(1, 1, 1);
+    const detached = try adapters.Plan.compile(std.testing.allocator, .features, .{ .head = true });
+    try std.testing.expectError(error.DetachedTrainingInput, suffix.backward(&detached, .f32, &tape));
+    const schedule = try adapters.Plan.compile(std.testing.allocator, .multimodal, .{ .vision = true });
+    _ = try suffix.backward(&schedule, .f32, &tape);
+    try std.testing.expectEqual(123, tape.order);
+}
+
+/// Frozen gated experts with trainable upstream routing. All matrices share
+/// the same widths. A backend may batch the two elementwise phases across
+/// groups. Save the preactivation pair and projected routes for the VJP.
+/// The program and its compact permutation tables borrow the invocation arena.
+pub const RoutedFeedForward = struct {
+    pub const Group = struct { expert: u32, start: u32, count: u32 };
+    rows: u32,
+    top_k: u32,
+    order: []const u32,
+    slots: []const u32,
+    groups: []const Group,
+
+    pub fn compile(arena: std.mem.Allocator, ids: []const u32, top_k: u32, experts: u32) !RoutedFeedForward {
+        if (ids.len == 0 or top_k == 0 or top_k > experts or ids.len % top_k != 0 or ids.len > std.math.maxInt(u32)) return error.InvalidTrainingRoute;
+        const offsets = try arena.alloc(u32, @as(usize, experts) + 1);
+        defer arena.free(offsets);
+        const order = try arena.alloc(u32, ids.len);
+        const slots = try arena.alloc(u32, ids.len);
+        try groupRoutes(ids, top_k, offsets, order, slots);
+        // Reduce by expert index, independent of the router's top-k ordering.
+        var i: usize = 0;
+        while (i < ids.len) : (i += top_k) std.mem.sort(u32, slots[i..][0..top_k], {}, std.sort.asc(u32));
+        var groups: std.ArrayList(Group) = .empty;
+        for (0..experts) |id| {
+            const count = offsets[id + 1] - offsets[id];
+            if (count != 0) try groups.append(arena, .{ .expert = @intCast(id), .start = offsets[id], .count = count });
+        }
+        return .{ .rows = @intCast(ids.len / top_k), .top_k = top_k, .order = order, .slots = slots, .groups = groups.items };
+    }
+
+    /// Validate indexing before a backend hands these arrays to device code.
+    /// Each token visits strictly increasing grouped slots and each group
+    /// contains at most one route per token.
+    pub fn validate(plan: RoutedFeedForward) !void {
+        const count = plan.order.len;
+        if (plan.rows == 0 or plan.top_k == 0 or plan.slots.len != count or
+            count != @as(u64, plan.rows) * plan.top_k or count > std.math.maxInt(u32)) return error.InvalidTrainingRoute;
+        var cursor: usize = 0;
+        for (plan.groups, 0..) |g, i| {
+            if (g.start != cursor or g.count == 0 or g.count > count - cursor or
+                (i > 0 and plan.groups[i - 1].expert >= g.expert)) return error.InvalidTrainingRoute;
+            const end = cursor + g.count;
+            for (plan.order[cursor..end], cursor..) |route, j| {
+                if (route >= count or (j > cursor and route / plan.top_k <= plan.order[j - 1] / plan.top_k)) return error.InvalidTrainingRoute;
+            }
+            cursor = end;
+        }
+        if (cursor != count) return error.InvalidTrainingRoute;
+        for (plan.slots, 0..) |slot, i| {
+            if (slot >= count or plan.order[slot] / plan.top_k != i / plan.top_k or
+                (i % plan.top_k != 0 and plan.slots[i - 1] >= slot)) return error.InvalidTrainingRoute;
+        }
+    }
+
+    pub fn forward(plan: RoutedFeedForward, op: anytype) !void {
+        try op.gather(false);
+        for (plan.groups, 0..) |group, i| try op.expand(group, i);
+        try op.activate(false);
+        for (plan.groups, 0..) |group, i| try op.project(group, i, false);
+        try op.combine(false);
+    }
+
+    pub fn backward(plan: RoutedFeedForward, op: anytype) !void {
+        try op.routeVjp();
+        try op.gather(true);
+        for (plan.groups, 0..) |group, i| try op.project(group, i, true);
+        try op.activate(true);
+        for (plan.groups, 0..) |group, i| try op.expandVjp(group, i);
+        try op.combine(true);
+    }
+};
+
+test "routed FFN plan omits inactive experts and preserves the forward reduction order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try RoutedFeedForward.compile(arena.allocator(), &.{ 4, 1, 2, 4, 4, 2 }, 2, 6);
+    try p.validate();
+    var bad = p;
+    bad.slots = &.{ 0, 3, 1, 4, 2, 6 };
+    try std.testing.expectError(error.InvalidTrainingRoute, bad.validate());
+    bad = p;
+    bad.groups = p.groups[1..];
+    try std.testing.expectError(error.InvalidTrainingRoute, bad.validate());
+    bad = p;
+    bad.order = &.{ 1, 2, 5, 0, 0, 4 };
+    try std.testing.expectError(error.InvalidTrainingRoute, bad.validate());
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 5, 0, 3, 4 }, p.order);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 1, 4, 2, 5 }, p.slots);
+    try std.testing.expectEqual(3, p.groups.len);
+    try std.testing.expectEqualDeep(RoutedFeedForward.Group{ .expert = 4, .start = 3, .count = 3 }, p.groups[2]);
+    try std.testing.expectError(error.InvalidTrainingRoute, RoutedFeedForward.compile(arena.allocator(), &.{ 1, 1 }, 2, 3));
 }

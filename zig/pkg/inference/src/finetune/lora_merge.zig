@@ -40,7 +40,7 @@ fn copy(io: std.Io, src: Dir, dst: Dir, name: []const u8) !void {
     defer a.free(z);
     if (fclonefileat(file.handle, dst.handle, z.ptr, 0) != 0) try Dir.copyFile(src, name, dst, name, io, .{});
 }
-fn copyBase(io: std.Io, src: Dir, dst: Dir, qwen_head: ?qwen.Head) !void {
+fn copyBase(io: std.Io, src: Dir, dst: Dir, qwen_head: ?qwen.Head, changed: ?*const std.StringHashMapUnmanaged(void)) !void {
     if (qwen_head) |head| {
         // Visit the index so a missing frozen shard fails before publication.
         var copied: std.StringHashMapUnmanaged(void) = .empty;
@@ -48,7 +48,7 @@ fn copyBase(io: std.Io, src: Dir, dst: Dir, qwen_head: ?qwen.Head) !void {
         var shards = head.shards.index.weight_map.valueIterator();
         while (shards.next()) |name| {
             if ((try copied.getOrPut(a, name.*)).found_existing) continue;
-            if (std.mem.eql(u8, name.*, head.shard)) {
+            if (if (changed) |set| set.contains(name.*) else std.mem.eql(u8, name.*, head.shard)) {
                 try copy(io, src, dst, name.*);
             } else {
                 Dir.hardLink(src, name.*, dst, name.*, io, .{ .follow_symlinks = true }) catch {
@@ -278,7 +278,7 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     // the extra target or any output checkpoint can be copied.
     const inkling = if (family == .inkling2) try inklingBinding(io, adapters, scratch) else Binding{};
     if (family == .inkling2) try inkling.validate(use_cuda, package, cfg.target_modules.len);
-    try cfg.validate();
+    if (family == .qwen4) try cfg.validateWithLimit(704) else try cfg.validate();
     const path = try adapters.realPathFileAlloc(io, "adapter_model.safetensors", scratch);
     var lora = try st.MMapReader.openFileAbsolute(a, path);
     defer lora.deinit();
@@ -286,16 +286,29 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     if (lora.header.tensors.count() != cfg.target_modules.len * 2) return error.InvalidAdapterConfig;
     var base = if (family == .inkling2) try ck.Checkpoint.open(a, model) else try qwen.Head.open(a, model);
     defer if (family == .inkling2) base.deinit() else base.shards.deinit();
+    var live: ?@import("qwen4_plan.zig").Bound = null;
+    var affected: std.StringHashMapUnmanaged(void) = .empty;
     const shard = if (family == .inkling2) inkling_shard else base.shard;
     var qat: ?@import("qat_codec.zig").Schedule = null;
     const base_reader = if (family == .inkling2) &base.reader else base.reader;
     if (family == .qwen4) {
         const report = try adapters.readFileAlloc(io, "result.json", scratch, .limited(1 << 20));
-        const binding = (try std.json.parseFromSlice(struct { base_head_sha256: []const u8, qat: ?Schedule = null }, scratch, report, .{ .ignore_unknown_fields = true })).value;
+        const binding = (try std.json.parseFromSlice(struct { scope: ?[]const u8 = null, base_projection_sha256: ?[]const u8 = null, base_head_sha256: []const u8, qat: ?Schedule = null }, scratch, report, .{ .ignore_unknown_fields = true })).value;
         if (!std.mem.eql(u8, binding.base_head_sha256, &base.digest())) return error.BaseHeadMismatch;
         qat = binding.qat;
         if (qat == null) try rejectOrphanOverlay(io, adapters);
-        if (cfg.r > qwen.spec.input or cfg.target_modules.len != 1 or !std.mem.eql(u8, cfg.target_modules[0], qwen.spec.module)) return error.InvalidAdapterConfig;
+        if (binding.scope) |scope| {
+            if (qat != null) return error.InvalidAdapterConfig;
+            const bound = try @import("qwen4_plan.zig").bind(scratch, base, scope, cfg.r);
+            try bound.validate(cfg, try adapters.readFileAlloc(io, "plan.json", scratch, .limited(1 << 20)));
+            if (!std.mem.eql(u8, binding.base_projection_sha256 orelse return error.BaseProjectionMismatch, &try bound.projectionDigest(scratch, base))) return error.BaseProjectionMismatch;
+            for (cfg.target_modules) |name| {
+                const key = try std.mem.concat(scratch, u8, &.{ name, ".weight" });
+                const entry = try base.shards.findTensorMetaWithShard(key);
+                try affected.put(scratch, entry.shard_name, {});
+            }
+            live = bound;
+        } else if (cfg.r > qwen.spec.input or cfg.target_modules.len != 1 or !std.mem.eql(u8, cfg.target_modules[0], qwen.spec.module)) return error.InvalidAdapterConfig;
     } else {
         const state = @import("inkling2_training_state.zig");
         qat = inkling.qat;
@@ -305,7 +318,7 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     }
     var dst = try cwd.openDir(io, stage.path, .{});
     defer dst.close(io);
-    try copyBase(io, src, dst, if (family == .qwen4) base else null);
+    try copyBase(io, src, dst, if (family == .qwen4) base else null, if (live != null) &affected else null);
     if (family == .qwen4) {
         // Validate the actual staged links and copies, including every frozen shard.
         var staged = try @import("../models/manifest.zig").loadFromDir(a, stage.path);
@@ -333,6 +346,44 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
     var gpu: cuda.Runtime = undefined;
     if (use_cuda and qat == null) try gpu.init();
     defer if (use_cuda and qat == null) gpu.deinit();
+    if (family == .qwen4) if (live) |bound| {
+        var frozen: usize = 0;
+        var changed: usize = 0;
+        const ranges = try scratch.alloc(Range, bound.projections.len);
+        // Only independently copied shards may be opened for writing.
+        var iter = affected.keyIterator();
+        while (iter.next()) |name| {
+            const copied = try dst.openFile(io, name.*, .{});
+            const permissions = blk: {
+                defer copied.close(io);
+                const perms = (try copied.stat(io)).permissions;
+                try copied.setPermissions(io, @fromBackingInt(@backingInt(perms) | 0o200));
+                break :blk perms;
+            };
+            const file = try dst.openFile(io, name.*, .{ .mode = .read_write });
+            defer file.close(io);
+            var count: usize = 0;
+            var original: ?*const st.MMapReader = null;
+            for (bound.projections) |p| {
+                const key = try std.mem.concat(scratch, u8, &.{ p.module, ".weight" });
+                const entry = try base.shards.findTensorMetaWithShard(key);
+                if (!std.mem.eql(u8, entry.shard_name, name.*)) continue;
+                original = entry.reader;
+                const spec = layout.AdapterProjection{ .module = p.module, .native = key, .input = p.inputs, .output = p.outputs };
+                const pair = (try live_adapter.readPair(scratch, &lora, cfg, spec)) orelse return error.InvalidAdapterConfig;
+                ranges[count] = try mergeProjection(&gpu, io, file, entry.reader, spec, cfg.r, 1, pair.a, pair.b);
+                changed += @intFromBool(ranges[count].changed);
+                count += 1;
+            }
+            try file.setPermissions(io, permissions);
+            try file.sync(io);
+            var merged_file = try st.MMapReader.openFileAbsoluteWithOptions(a, try dst.realPathFileAlloc(io, name.*, scratch), std.math.maxInt(usize), st.max_header_size, .{ .allow_e4m3fn = true });
+            defer merged_file.deinit();
+            frozen += try verifyFrozen((original orelse return error.MissingWeight).file_bytes, merged_file.file_bytes, ranges[0..count]);
+        }
+        try dst.writeFile(io, .{ .sub_path = "merge-report.json", .data = try std.json.Stringify.valueAlloc(scratch, .{ .projections = bound.projections.len, .changed_projections = changed, .shards = affected.count(), .verified_frozen_bytes = frozen }, .{}) });
+        return stage.publish(output);
+    };
     var provider: ?Provider = if (use_cuda or qat != null) null else try Provider.create();
     defer if (!use_cuda) {
         if (provider) |*active| active.deinitOwned();
