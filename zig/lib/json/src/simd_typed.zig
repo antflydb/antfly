@@ -288,21 +288,21 @@ pub const Parser = struct {
     }
 
     // One implementation per primitive, independent of the enclosing record.
-    inline fn readField(self: *Parser, field: *const record.Field, destination: ?[*]u8, comptime missing: bool) json.ParseError(json.Scanner)!void {
+    inline fn readField(self: *Parser, field: *const record.Field, destination: ?[*]u8) json.ParseError(json.Scanner)!void {
         const address = if (destination) |p| p + field.offset else null;
         if (field.nested) {
             const child = field.payload.nested;
-            const present = !missing and !(field.optional and self.consumeNull());
+            const present = !(field.optional and self.consumeNull());
             const output = if (field.optional and address != null) child.set_optional(address.?, present) else address;
             if (present) try self.readRecord(child, output);
             return;
         }
-        if (field.payload.adapter) |read| return read(self, address, missing);
+        if (field.payload.adapter) |read| return read(self, address);
         switch (field.kind) {
             inline else => |kind| {
                 const T = kind.Type();
                 if (field.optional) {
-                    const value: ?T = if (missing or self.consumeNull()) null else try self.parseType(T);
+                    const value: ?T = if (self.consumeNull()) null else try self.parseType(T);
                     if (destination) |p| {
                         const ptr: *?T = @ptrCast(@alignCast(p + field.offset));
                         ptr.* = value;
@@ -332,6 +332,9 @@ pub const Parser = struct {
         self.skipWhitespace();
         if (!self.consume('{')) return error.UnexpectedToken;
         self.skipWhitespace();
+        if (dest) |out| {
+            if (layout.initial) |initial| @memcpy(out[0..layout.size], initial[0..layout.size]);
+        }
         var seen: u64 = 0;
         if (!self.consume('}')) {
             while (true) {
@@ -347,7 +350,7 @@ pub const Parser = struct {
                         .use_first => null,
                         .use_last => dest,
                     };
-                    try self.readField(field, target, false);
+                    try self.readField(field, target);
                     seen |= bit;
                 } else if (self.options.ignore_unknown_fields) {
                     try self.skipUnknown();
@@ -359,17 +362,6 @@ pub const Parser = struct {
             }
         }
         if (seen & layout.required != layout.required) return error.MissingField;
-        if (dest == null) return;
-        if (seen == 0) {
-            const initial: [*]const u8 = @ptrCast(layout.empty.?);
-            @memcpy(dest.?[0..layout.size], initial[0..layout.size]);
-            return;
-        }
-        var missing = layout.defaults & ~seen;
-        while (missing != 0) : (missing &= missing - 1) {
-            const field = &layout.fields[@ctz(missing)];
-            try self.readField(field, dest, true);
-        }
     }
 
     // A scanner is only needed for the individual custom value. This preserves

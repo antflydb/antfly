@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Primitive fields use compact type IDs. Only complex values and non-null
-//! defaults need typed adapters. All records share the same lookup loop.
+//! Primitive fields use compact type IDs. Only complex values need typed
+//! adapters. All records share the same lookup loop.
 const std = @import("std");
 const Parser = @import("simd_typed.zig").Parser;
 
@@ -49,7 +49,7 @@ pub const Kind = enum(u8) {
     }
 };
 
-pub const Reader = *const fn (*Parser, ?[*]u8, bool) std.json.ParseError(std.json.Scanner)!void;
+pub const Reader = *const fn (*Parser, ?[*]u8) std.json.ParseError(std.json.Scanner)!void;
 
 pub const Field = struct {
     name: []const u8,
@@ -66,11 +66,10 @@ pub const Layout = struct {
     fields: []const Field,
     slots: []const u8,
     required: u64,
-    defaults: u64,
-    // Records with no required fields can initialize an empty object in a
-    // single copy. Keep the typed value so optional tags and pointers retain
-    // their Zig representation, including non-null defaults.
-    empty: ?*const anyopaque,
+    // The compiler constructs the typed defaults once, including optional
+    // tags and pointers. Required slots remain undefined until read and the
+    // required mask prevents returning an incomplete record.
+    initial: ?[*]const u8,
     size: usize,
     // Let Zig establish the optional payload address and tag for each type.
     set_optional: *const fn ([*]u8, bool) ?[*]u8,
@@ -141,10 +140,10 @@ fn eligible(comptime T: type, comptime primitive_only: bool) bool {
     return true;
 }
 
-fn adapter(comptime F: type, comptime default: ?F) Reader {
+fn adapter(comptime F: type) Reader {
     return struct {
-        fn read(parser: *Parser, address: ?[*]u8, missing: bool) std.json.ParseError(std.json.Scanner)!void {
-            const value = if (missing) default orelse unreachable else try parser.readNested(F);
+        fn read(parser: *Parser, address: ?[*]u8) std.json.ParseError(std.json.Scanner)!void {
+            const value = try parser.readNested(F);
             if (@sizeOf(F) == 0) return;
             if (address) |ptr| {
                 const field: *F = @ptrCast(@alignCast(ptr));
@@ -164,12 +163,13 @@ pub fn get(comptime T: type) *const Layout {
         var fields: [n]Field = undefined;
         var slots: [capacity]u8 = @splat(0);
         var required: u64 = 0;
+        var defaults: T = undefined;
         for (info.field_names, info.field_types, info.field_attrs, metadata(T), 0..) |name, F, attrs, meta, i| {
             const optional = @typeInfo(F) == .optional;
             const kind = Kind.of(if (optional) @typeInfo(F).optional.child else F);
-            const custom_default = if (attrs.defaultValue(F)) |v| !optional or v != null else false;
+            if (attrs.defaultValue(F)) |value| @field(defaults, name) = value;
             const Child = if (optional) @typeInfo(F).optional.child else F;
-            const nested = !custom_default and supports(Child);
+            const nested = supports(Child);
             fields[i] = .{
                 .name = meta[0],
                 .offset = @offsetOf(T, name),
@@ -178,7 +178,7 @@ pub fn get(comptime T: type) *const Layout {
                 .payload = if (nested)
                     .{ .nested = get(Child) }
                 else
-                    .{ .adapter = if (kind == null or custom_default) adapter(F, attrs.defaultValue(F)) else null },
+                    .{ .adapter = if (kind == null) adapter(F) else null },
                 .optional = optional,
                 .reject_null = meta[2],
             };
@@ -189,13 +189,12 @@ pub fn get(comptime T: type) *const Layout {
         }
         const table = slots;
         const values = fields;
-        const empty: ?*const T = if (required == 0) &T{} else null;
+        const initial = defaults;
         const result = Layout{
-            .empty = empty,
+            .initial = if (@popCount(required) == n) null else @ptrCast(&initial),
             .fields = &values,
             .slots = &table,
             .required = required,
-            .defaults = std.math.maxInt(u64) >> @intCast(64 - n) & ~required,
             .size = @sizeOf(T),
             .set_optional = struct {
                 fn set(address: [*]u8, present: bool) ?[*]u8 {
