@@ -4082,7 +4082,7 @@ pub const ProvisionedTableReadSource = struct {
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
         var delay: u64 = std.time.ns_per_ms;
         var admission_error: anyerror = error.Timeout;
-        var next_route_check: u64 = 0;
+        var route_check: StatementRouteCheck = .{};
         while (true) {
             try checkQueryDeadline(req);
             if (platform_time.monotonicNs() >= deadline) return admission_error;
@@ -4136,28 +4136,15 @@ pub const ProvisionedTableReadSource = struct {
                 } else turn.leave();
                 last_retry = err;
                 if (remaining == 0) return exhausted;
-                // A retired group will never elect another leader. Repeated
-                // lookups against the same captured routes cannot distinguish
-                // that case from a remount. After releasing the whole failed
-                // acquisition, check the table epoch once on displacement
-                // and at most once per quarter second during a long election.
-                // Never reopen a published reader or a retained cut.
+                // No readers survive this attempt. Check the complete routing
+                // cut only after releasing the owners. A stale donor will
+                // never elect a leader and an installing owner can catch up.
                 if (displaced and prepared.statement_timeline != null and req.native_query_cut == null and
-                    prepared.routes.len != 0 and (bounds_changed or
-                    (attempt_start >= next_route_check and (turn.phase == .route or delay >= 4 * std.time.ns_per_ms))))
+                    prepared.routes.len != 0 and route_check.due(budget.nowNs(), bounds_changed or turn.phase == .route or delay >= 4 * std.time.ns_per_ms))
                 {
                     const fence = prepared.fenceAt(0, budget.deadline_ns, req.cancellation);
-                    confirmDisplacedStatementRoute(a, self.catalog, table, fence, budget) catch |refresh_err| switch (refresh_err) {
-                        error.CatalogRoutingSnapshotTimeout => return error.Timeout,
-                        error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => {},
-                        else => return refresh_err,
-                    };
-                    next_route_check = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
-                }
-                // The physical owner has changed bounds but the authority
-                // still publishes the old cover. No retry on the same route
-                // can make that cut safe. Surface a retryable handoff.
-                if (bounds_changed) return exhausted;
+                    try route_check.verify(a, self.catalog, table, fence, budget, bounds_changed);
+                } else if (bounds_changed and (req.native_query_cut != null or prepared.routes.len == 0)) return exhausted;
                 // A failed nonblocking fence and a pending index have
                 // different wakeup conditions. Do not phase-lock concurrent
                 // captures to the replay polling interval. There may be
@@ -14899,12 +14886,30 @@ fn selectorHasQualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
     };
 }
 
-/// Only requests that can discover another table need an authoritative
-/// catalog-wide projection. Ordinary one-table reads use the cached compact
-/// projection and let each storage owner validate the carried route fence.
-/// Looking for the exact JSON key is deliberately conservative: a false
-/// positive costs one authoritative capture, while a false negative could mix
-/// table generations across a distributed join.
+// A mismatched range can be either ahead of its route (handoff) or
+// behind (an owner is still installing). Give the latter a full discovery
+// interval to catch up. Only repeated *confirmed* mismatches can report a
+// pending handoff. A topology change always returns to the outer route loop.
+const StatementRouteCheck = struct {
+    next: u64 = 0,
+    same_cover: bool = false,
+
+    fn due(self: @This(), now: u64, displaced: bool) bool {
+        return displaced and now >= self.next;
+    }
+
+    fn verify(self: *@This(), a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table: []const u8, fence: metadata_api.CatalogRouteFence, budget: table_catalog.RoutingBudget, bounds_changed: bool) !void {
+        defer self.next = budget.nowNs() +| 250 * std.time.ns_per_ms;
+        confirmDisplacedStatementRoute(a, catalog, table, fence, budget) catch |err| switch (err) {
+            error.CatalogRoutingSnapshotTimeout => return error.Timeout,
+            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => return,
+            else => return err,
+        };
+        if (bounds_changed and self.same_cover) return error.StorageReadTemporarilyUnavailable;
+        self.same_cover = bounds_changed;
+    }
+};
+
 // A positive cached route can still describe the parent after a split.
 // Once admission rejects it, reacquire from the authority after unwinding
 // the entire attempt. Never refresh individual owners inside a statement.
@@ -14973,12 +14978,17 @@ test "retained read client search cohort rechecks displacement outside the captu
     defer pinned.deinit();
     const receiver = try pinned.fenceForGroup(7, 11, .{});
     const donor = try pinned.fenceForGroup(7, 12, .{});
-    try confirmDisplacedStatementRoute(a, pinned.catalog(), "docs", receiver, .{});
+    var check: StatementRouteCheck = .{};
+    try std.testing.expect(check.due(0, true));
+    try check.verify(a, pinned.catalog(), "docs", receiver, .{}, true);
+    try std.testing.expect(!check.due(check.next - 1, true));
+    try std.testing.expect(check.due(check.next, true));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, check.verify(a, pinned.catalog(), "docs", receiver, .{}, true));
     ranges[0].end_key = null;
     fixture.current = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = ranges[0..1] }, .{});
     defer fixture.current.release();
     for ([_]metadata_api.CatalogRouteFence{ receiver, donor }) |old| {
-        try std.testing.expectError(error.TopologyChanged, confirmDisplacedStatementRoute(a, pinned.catalog(), "docs", old, .{}));
+        try std.testing.expectError(error.TopologyChanged, check.verify(a, pinned.catalog(), "docs", old, .{}, true));
     }
     try std.testing.expectEqual(1, fixture.current.refs.load(.acquire));
     try std.testing.expectEqual(1, previous.refs.load(.acquire));
@@ -15044,6 +15054,12 @@ test "retained read client search cohort cancels routing on the first lookup, re
     try std.testing.expectEqual(1, generation.refs.load(.acquire));
 }
 
+/// Only requests that can discover another table need an authoritative
+/// catalog-wide projection. Ordinary one-table reads use the cached compact
+/// projection and let each storage owner validate the carried route fence.
+/// Looking for the exact JSON key is deliberately conservative: a false
+/// positive costs one authoritative capture, while a false negative could mix
+/// table generations across a distributed join.
 fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
     if (req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or distributed_reachable.requestHasLeaf(req)) return true;
     return std.mem.indexOf(u8, req.aggregations_json, "\"algebraic_join\"") != null;

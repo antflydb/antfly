@@ -1893,7 +1893,7 @@ pub const Fixture = struct {
             for (fixture.data_api_uris, 0..) |uri, i| {
                 if (fixture.data_api_uri_live[i] and std.mem.startsWith(u8, request.uri, uri)) target = i + 1;
             }
-            const start = fixture.sim.monotonic_ns;
+            const request_started = fixture.sim.monotonic_ns;
             const response = try self.inner.execute(alloc, request);
             if (response.status >= 400) {
                 self.failures +|= 1;
@@ -1906,7 +1906,7 @@ pub const Fixture = struct {
                         if (std.mem.indexOf(u8, response.body, label) != null) break label;
                     } else "unclassified";
                     std.debug.print("vopr private transition t={} elapsed={} round={} attempt={} target={?d} status={} cause={s}\n", .{
-                        start, fixture.sim.monotonic_ns -| start, fixture.driver_rounds, self.failures, target, response.status, code,
+                        request_started, fixture.sim.monotonic_ns -| request_started, fixture.driver_rounds, self.failures, target, response.status, code,
                     });
                 }
             }

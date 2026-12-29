@@ -19914,11 +19914,11 @@ fn checkStatementColdOpen(marked: bool) !void {
                 const daughter = split_mixed.destination.group;
                 try std.testing.expect(try ApplyStore.stagingGet(&private, try rangeKeyForGroup(&dest_key, group, daughter)) == null);
                 inline for (.{ statementSplitFreezeKey, statementSplitDecisionKey }, .{ encoded_freeze, encoded_decision }) |keyFor, proposal| {
-                    const guard = try keyFor(&dest_key, group, prior_mixed.table);
-                    try private.put(guard, proposal);
+                    const guard_key = try keyFor(&dest_key, group, prior_mixed.table);
+                    try private.put(guard_key, proposal);
                     try std.testing.expect(try ApplyStore.placementInSuccessorTxn(&private, group, daughter));
                     try std.testing.expect(!try ApplyStore.placementInSuccessorTxn(&private, group, 999999));
-                    try private.delete(guard);
+                    try private.delete(guard_key);
                 }
                 try std.testing.expect(!try ApplyStore.placementInSuccessorTxn(&private, group, daughter));
             }
