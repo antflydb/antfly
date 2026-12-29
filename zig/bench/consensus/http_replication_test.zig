@@ -35,7 +35,7 @@ test "QuePaxa HTTP peer startup unwinds each allocation failure" {
     const Check = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var executor: transport.StdHttpExecutor = undefined;
-            try antfly.quepaxa.initPeerExecutor(&executor, alloc, 1 << 20);
+            try antfly.replication.transport.initPeerExecutor(&executor, alloc, 1 << 20);
             defer executor.deinit();
             try std.testing.expect(executor.cfg.resolve_before_connect);
             try std.testing.expectEqual(1 << 20, executor.cfg.max_response_bytes);
@@ -73,7 +73,7 @@ test "QuePaxa HTTP peers reuse independent connections across cancellation witho
     const uri = try std.mem.concat(a, u8, &.{ listener.base_uri, antfly.quepaxa.peer_route });
     defer a.free(uri);
     var owner: transport.StdHttpExecutor = undefined;
-    try antfly.quepaxa.initPeerExecutor(&owner, a, 1 << 20);
+    try antfly.replication.transport.initPeerExecutor(&owner, a, 1 << 20);
     defer owner.deinit();
     const executor = owner.executor();
     try std.testing.expect(executor.supportsConcurrentRequests());
@@ -116,7 +116,7 @@ test "QuePaxa HTTP timed peer call reclaims its worker budget after timeout and 
     try cluster.init(group_id);
     defer cluster.deinit();
     var executor: transport.StdHttpExecutor = undefined;
-    try antfly.quepaxa.initPeerExecutor(&executor, a, 1 << 20);
+    try antfly.replication.transport.initPeerExecutor(&executor, a, 1 << 20);
     defer executor.deinit();
     // One controller, one HTTPX request and its watchdog. A stranded
     // task would prevent the next probe from using the same budget.
@@ -163,38 +163,68 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     setVersion(&cluster.peers[1], 45);
     setVersion(&cluster.peers[2], 43);
     try cluster.peers[0].requireDecoderVersion(43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
+    // The old quorum is current, but replacing the second voter would leave
+    // the only other retained voter below the decoder floor.
+    const retained = [_]u64{ members[0], members[2] };
+    try cluster.peers[0].requireDecoderQuorum(45);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderQuorumSupportAmong(45, &retained));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderQuorumAmong(45, &retained));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
     setVersion(&cluster.peers[2], 45);
+    try std.testing.expectEqual(.supported, try cluster.peers[0].decoderSupport(45));
     try cluster.peers[0].requireDecoderVersion(45);
-    cluster.stop(2);
+    cluster.stop(1);
+    try std.testing.expectEqual(.unavailable, try cluster.peers[0].decoderSupport(45));
+    try std.testing.expectEqual(.supported, try cluster.peers[0].decoderQuorumSupportAmong(45, &retained));
+    try std.testing.expectEqual(.unavailable, try cluster.peers[0].decoderQuorumSupportAmong(45, members[0..2]));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
+    // A known incompatibility is conclusive even when a different
+    // member cannot be reached. The result must not depend on voter order.
+    setVersion(&cluster.peers[2], 43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderQuorumSupportAmong(45, &members));
+    setVersion(&cluster.peers[2], 45);
+    setVersion(&cluster.peers[0], 43);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[2].decoderSupport(45));
 }
 
 test "QuePaxa HTTP repeats a truncated capability probe within budget but never replays a vote" {
     const H = transport.http_common;
     const Link = struct {
         inner: H.RequestExecutor,
+        target: []const u8,
         calls: usize = 0,
+        other_calls: usize = 0,
         lost: usize = 1,
         mode: enum { deliver, expire, reject } = .deliver,
-        tag: ?@import("quepaxa").wire.Tag = null,
-        first_timeout: u32 = 0,
+        tags: [2]?@import("quepaxa").wire.Tag = @splat(null),
+        timeouts: [2]?u32 = @splat(null),
+
+        fn expectOneRetry(link: *const @This()) !void {
+            try std.testing.expectEqual(2, link.calls);
+            try std.testing.expectEqual(1, link.other_calls);
+            try std.testing.expectEqual(link.tags[0].?, link.tags[1].?);
+            try std.testing.expect(link.timeouts[1].? > 0 and link.timeouts[1].? <= link.timeouts[0].?);
+        }
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: H.HttpRequest) !H.HttpResponse {
             const link: *@This() = @ptrCast(@alignCast(ptr));
+            // Both peers are probed concurrently. A different peer's first
+            // request has a different nonce and must never consume this fault.
+            if (!std.mem.eql(u8, req.uri, link.target)) {
+                link.other_calls += 1;
+                return link.inner.execute(alloc, req);
+            }
             link.calls += 1;
             if (link.mode == .reject) return .{ .status = 503 };
             if (link.mode == .expire) {
                 try std.testing.io.sleep(.fromMilliseconds(3), .awake);
                 return error.UpstreamResponseTruncated;
             }
-            const tag = try Log.PeerProtocol.tag(req.body);
-            if (link.calls == 1) {
-                link.tag = tag;
-                link.first_timeout = req.timeout_ms.?;
-            } else if (link.calls == 2) {
-                try std.testing.expectEqual(link.tag.?, tag);
-                try std.testing.expect(req.timeout_ms.? <= link.first_timeout);
+            if (link.calls <= link.tags.len) {
+                link.tags[link.calls - 1] = try Log.PeerProtocol.tag(req.body);
+                link.timeouts[link.calls - 1] = req.timeout_ms;
             }
             var response = try link.inner.execute(alloc, req);
             if (link.calls > link.lost) return response;
@@ -213,29 +243,33 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     }
     const peer = &cluster.peers[0];
     const upstream = peer.transport;
-    var link: Link = .{ .inner = upstream };
+    const target = peer.config.endpoints[1];
+    var link: Link = .{ .inner = upstream, .target = target };
     peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
     defer peer.transport = upstream;
 
     try peer.requireDecoderVersion(45);
-    try std.testing.expectEqual(3, link.calls); // Two attempts for voter 1, one for voter 2.
-    link = .{ .inner = upstream, .lost = 2 };
+    try link.expectOneRetry();
+    link = .{ .inner = upstream, .target = target, .lost = 2 };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
-    try std.testing.expectEqual(2, link.calls);
-    link = .{ .inner = upstream, .mode = .reject };
+    try link.expectOneRetry();
+    link = .{ .inner = upstream, .target = target, .mode = .reject };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
-    link = .{ .inner = upstream, .mode = .expire };
+    try std.testing.expectEqual(1, link.other_calls);
+    link = .{ .inner = upstream, .target = target, .mode = .expire };
     peer.config.request_timeout_ms = 1;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqual(1, link.other_calls);
 
     peer.config.request_timeout_ms = 2000;
-    link = .{ .inner = upstream };
+    link = .{ .inner = upstream, .target = target };
     var rng = std.Random.DefaultPrng.init(41);
     var proposal = try peer.log.proposeWithPayload(1, Log.digest(1, "value"), 1, "value");
     try std.testing.expectError(error.UpstreamResponseTruncated, peer.vote(1, try proposal.request(1, rng.random())));
     try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqual(0, link.other_calls);
 }
 
 test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
@@ -367,18 +401,39 @@ test "QuePaxa HTTP finishes a voter snapshot after the donor replaces its genera
         replacement_dir: std.Io.Dir,
         replacement_log: *Log,
         rotated: bool = false,
+        key: [32]u8,
+        shortened_expiry: ?i96 = null,
+        renewed_expiry: ?i96 = null,
+        replayed: bool = false,
 
         fn request(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             var reply = try self.transport.execute(alloc, req);
             errdefer reply.deinit(alloc);
+            const transfer = &self.donor.voter_snapshot_transfers[1];
+            transfer.mutex.lockUncancelable(std.testing.io);
+            defer transfer.mutex.unlock(std.testing.io);
             if (!self.rotated and reply.status == 200) {
                 self.donor.mutex.lockUncancelable(std.testing.io);
                 self.donor.log = self.replacement_log;
                 self.donor.voter_snapshot_dir = self.replacement_dir;
                 self.donor.mutex.unlock(std.testing.io);
                 try self.old.deleteFile(std.testing.io, Snapshot.image_name);
+                // Model time passing during a long transfer without sleeping.
+                transfer.image.?.expires_ns -= 30 * std.time.ns_per_s;
+                self.shortened_expiry = transfer.image.?.expires_ns;
                 self.rotated = true;
+            } else if (self.renewed_expiry == null) {
+                try std.testing.expect(transfer.image.?.expires_ns > self.shortened_expiry.?);
+                self.renewed_expiry = transfer.image.?.expires_ns;
+                // The next attempt must resume at the first unconfirmed byte.
+                return error.HandoffUnavailable;
+            } else if (!self.replayed) {
+                const frame = try Log.PeerProtocol.decode(&self.key, Log.PeerProtocol.handoff_piece_overhead + 64, req.body);
+                try std.testing.expectEqual(@as(u64, 64), frame.message.voter_snapshot_chunk.offset);
+                try std.testing.expectEqual(self.renewed_expiry.?, transfer.image.?.expires_ns);
+                try std.testing.expectEqual(@as(u64, 128), transfer.image.?.sent_until);
+                self.replayed = true;
             }
             return reply;
         }
@@ -391,13 +446,20 @@ test "QuePaxa HTTP finishes a voter snapshot after the donor replaces its genera
         .old = old.dir,
         .replacement_dir = newer.dir,
         .replacement_log = &newer_log,
+        .key = offer.history.transfer.key,
     };
     offer.history.transfer.transport = .{ .ptr = &rotate, .vtable = &.{ .execute = Rotate.request } };
     offer.history.transfer.max_bytes = Log.PeerProtocol.handoff_piece_overhead + 64;
-    const file = try old.dir.createFile(io, "received", .{ .read = true });
+    var recipient = std.testing.tmpDir(.{});
+    defer recipient.cleanup();
+    var generation = std.testing.tmpDir(.{});
+    defer generation.cleanup();
+    try std.testing.expectError(error.HandoffUnavailable, offer.stageSnapshot(a, io, recipient.dir, generation.dir));
+    try std.testing.expectError(error.FileNotFound, generation.dir.access(io, Snapshot.image_name, .{}));
+    try offer.stageSnapshot(a, io, recipient.dir, generation.dir);
+    const file = try generation.dir.openFile(io, Snapshot.image_name, .{});
     defer file.close(io);
-    try std.testing.expect(try offer.history.downloadSnapshot(a, io, file));
-    try std.testing.expect(rotate.rotated);
+    try std.testing.expect(rotate.rotated and rotate.replayed);
     var received: [bytes.len]u8 = undefined;
     try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &received, 0));
     try std.testing.expectEqualSlices(u8, &bytes, &received);
@@ -405,6 +467,98 @@ test "QuePaxa HTTP finishes a voter snapshot after the donor replaces its genera
     try std.testing.expect(!try other.downloadSnapshot(a, io, file));
     const selected = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
     try std.testing.expectEqual(2, selected.snapshot.index);
+    const transfer = &donor.voter_snapshot_transfers[1];
+    transfer.mutex.lockUncancelable(io);
+    transfer.image.?.expires_ns = 0;
+    transfer.mutex.unlock(io);
+    donor.pruneVoterSnapshotTransfers();
+    try std.testing.expect(transfer.image == null);
+}
+
+test "QuePaxa HTTP voter repair resumes only a matching checkpoint and enrollment" {
+    const io = std.testing.io;
+    const http = transport.http_common;
+    const Wire = Log.PeerProtocol;
+    const Donor = struct {
+        const key: [32]u8 = @splat(11);
+        const limit = 1024;
+        image: [32]u8 = @splat(22),
+        offsets: [16]u64 = undefined,
+        count: usize = 0,
+        interrupt: bool = true,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const frame = try Wire.decode(&key, limit, request.body);
+            const chunk = frame.message.voter_snapshot_chunk;
+            self.offsets[self.count] = chunk.offset;
+            self.count += 1;
+            const unavailable = chunk.image_id != null and !std.meta.eql(chunk.image_id.?, self.image);
+            if (chunk.offset != 0 and !unavailable and self.interrupt) return error.HandoffUnavailable;
+            return .{ .status = 200, .body = try Wire.encode(alloc, &key, limit, .{
+                .from = frame.to,
+                .to = frame.from,
+                .slot = frame.slot,
+                .correlation = try Wire.tag(request.body),
+                .message = if (unavailable) .handoff_snapshot_unavailable else .{ .handoff_snapshot_piece = .{
+                    .image_id = self.image,
+                    .total = 64,
+                    .offset = chunk.offset,
+                    .bytes = &self.image,
+                } },
+            }) };
+        }
+    };
+    var remote: Donor = .{};
+    var offer: Group.VoterSnapshotDonor = .{
+        .snapshot = .{ .index = 7, .hash = @splat(1) },
+        .history = .{
+            .upper = 7,
+            .config = .{ .node = members[0], .group = group_id, .epoch = 1, .members = members, .application = 31, .ordered_membership = true, .incarnation = @splat(1) },
+            .transfer = .{
+                .group = group_id,
+                .epoch = 1,
+                .donor = members[0],
+                .receiver = members[1],
+                .key = Donor.key,
+                .endpoint = "http://donor.test",
+                .transport = .{ .ptr = &remote, .vtable = &.{ .execute = Donor.execute } },
+                .max_bytes = Donor.limit,
+                .timeout_ms = 5000,
+            },
+        },
+    };
+    var root = std.testing.tmpDir(.{});
+    defer root.cleanup();
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    // Neither a different prefix at the same index nor a new incarnation
+    // can consume partial bytes from the previous attempt.
+    for (0..3) |i| {
+        if (i == 1) offer.snapshot.hash = @splat(2);
+        if (i == 2) offer.history.config.incarnation = @splat(2);
+        remote.count = 0;
+        try std.testing.expectError(error.HandoffUnavailable, offer.stageSnapshot(a, io, root.dir, target.dir));
+        try std.testing.expectEqualSlices(u64, &.{ 0, 32 }, remote.offsets[0..remote.count]);
+        try std.testing.expectError(error.FileNotFound, target.dir.access(io, Group.compaction_snapshot_name, .{}));
+    }
+    offer.history.transfer.context.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, offer.stageSnapshot(a, io, root.dir, target.dir));
+    offer.history.transfer.context = .{};
+    // Another voter at the same cut can have different physical bytes.
+    // It declines the old image ID and supplies an entirely new image.
+    offer.history.config.node = members[2];
+    offer.history.transfer.donor = members[2];
+    remote.image = @splat(33);
+    remote.interrupt = false;
+    remote.count = 0;
+    try offer.stageSnapshot(a, io, root.dir, target.dir);
+    try std.testing.expectEqualSlices(u64, &.{ 32, 0, 32 }, remote.offsets[0..remote.count]);
+    const file = try target.dir.openFile(io, Group.compaction_snapshot_name, .{});
+    defer file.close(io);
+    var received: [64]u8 = undefined;
+    try std.testing.expectEqual(received.len, try file.readPositionalAll(io, &received, 0));
+    try std.testing.expectEqualSlices(u8, &(remote.image ++ remote.image), &received);
 }
 
 test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
@@ -1089,6 +1243,81 @@ test "QuePaxa HTTP batches waiting reads without reusing an in-flight or complet
     try std.testing.expectEqual(6, peer.read_probes.rounds);
 }
 
+test "QuePaxa HTTP read probes replace a stalled or failed preferred voter and join each losing call" {
+    const Http = transport.http_common;
+    const Gate = struct {
+        inner: Http.RequestExecutor,
+        target: []const u8,
+        stall: bool = true,
+        entered: std.Io.Event = .unset,
+        canceled: std.Io.Event = .unset,
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = std.testing.io;
+            if (std.mem.eql(u8, request.uri, self.target)) {
+                self.entered.set(io);
+                if (!self.stall) return error.ConnectionRefused;
+                // waitTimeout can report Timeout on a spurious wakeup,
+                // including while the group is being canceled. Wait in a
+                // cancellable sleep so only actual cancellation sets proof.
+                io.sleep(.fromSeconds(5), .awake) catch |err| {
+                    self.canceled.set(io);
+                    return err;
+                };
+                return error.StalledProbeExpired;
+            }
+            const end = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+            while (!self.entered.isSet()) {
+                self.entered.waitTimeout(io, .{ .deadline = end }) catch |err| switch (err) {
+                    error.Canceled => return err,
+                    error.Timeout => if (end.compare(.lte, std.Io.Clock.Timestamp.now(io, .awake))) return err,
+                };
+            }
+            return self.inner.execute(alloc, request);
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    const peer = &cluster.peers[0];
+    peer.config.batch_read_probes = true;
+    var rng = std.Random.DefaultPrng.init(124);
+    var sink = struct {
+        pub fn appliedIndex(_: *@This(), _: u64) !u64 {
+            return 0;
+        }
+        pub fn applyEntry(_: *@This(), _: Log.Entry) !void {
+            return error.UnexpectedApplication;
+        }
+    }{};
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    const first = std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true) orelse return error.MissingPreferredPeer;
+    try std.testing.expect(first == 1 or first == 2);
+    const second = 3 - first;
+    var gate = Gate{ .inner = peer.transport, .target = peer.config.endpoints[first] };
+    peer.transport = .{ .ptr = &gate, .vtable = &.{ .execute = Gate.execute, .supports_concurrent_requests = Gate.concurrent } };
+    defer peer.transport = gate.inner;
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    if (!gate.entered.isSet()) return error.PreferredProbeSkipped;
+    if (!gate.canceled.isSet()) return error.StalledProbeNotCanceled;
+    try std.testing.expectEqual(@as(?usize, second), std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true));
+    try std.testing.expectEqual(false, peer.read_probes.preferred[first]);
+    gate.target = peer.config.endpoints[second];
+    gate.stall = false;
+    gate.entered.reset();
+    try std.testing.expectEqual(0, try peer.readBarrier(&sink, rng.random(), 0, 0));
+    if (!gate.entered.isSet()) return error.ReplacementProbeSkipped;
+    try std.testing.expectEqual(@as(?usize, first), std.mem.indexOfScalar(bool, &peer.read_probes.preferred, true));
+    // A failed member still blocks a request that needs all voters.
+    for (&cluster.peers) |*voter| voter.config.read_capabilities = 1;
+    try std.testing.expectError(error.ReadCapabilityUnavailable, peer.requireAllCapabilities(1));
+}
+
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
     try exerciseColdRead(null);
 }
@@ -1225,19 +1454,26 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     const Sink = struct {
         index: u64 = 0,
         failure: ?anyerror = null,
+        once: bool = false,
+        attempts: usize = 0,
+        retryable: bool = true,
 
         pub fn appliedIndex(self: *@This(), group: u64) !u64 {
             try std.testing.expectEqual(group_id, group);
             return self.index;
         }
 
-        pub fn isApplyRetryable(_: *@This(), err: anyerror) bool {
-            return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        pub fn isApplyRetryable(self: *@This(), err: anyerror) bool {
+            return self.retryable and (err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStorageFull);
         }
 
         pub fn applyEntry(self: *@This(), entry: anytype) !void {
             try std.testing.expectEqual(self.index + 1, entry.slot.index);
-            if (self.failure) |err| return err;
+            self.attempts += 1;
+            if (self.failure) |err| {
+                if (self.once) self.failure = null;
+                return err;
+            }
             try std.testing.expectEqualStrings(if (entry.slot.index == 1) "first" else "second", entry.content.bytes());
             self.index = entry.slot.index;
         }
@@ -1264,6 +1500,40 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     sink.failure = null;
     try std.testing.expectEqual(Group.FollowStatus.idle, try follower.followOnce(2, &sink, 8));
     try std.testing.expectEqual(@as(u64, 2), sink.index);
+
+    // Read repair may yield the writer without acquiring another quorum or
+    // resetting the number of entries this request can durably apply.
+    follower.config.batch_read_probes = true;
+    const rounds = follower.read_probes.rounds;
+    var repairing: Sink = .{ .failure = error.RaftApplyWriterUnavailable, .once = true };
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, follower.readBarrier(&repairing, rng.random(), 1, 0));
+    try std.testing.expectEqual(1, repairing.index);
+    try std.testing.expectEqual(2, repairing.attempts);
+    try std.testing.expectEqual(rounds + 1, follower.read_probes.rounds);
+    repairing.failure = error.StorageOwnerAdmissionPending;
+    try std.testing.expectEqual(2, try follower.readBarrier(&repairing, rng.random(), 1, 0));
+    try std.testing.expectEqual(4, repairing.attempts);
+    try std.testing.expectEqual(rounds + 2, follower.read_probes.rounds);
+
+    var busy: Sink = .{ .failure = error.RaftApplyWriterUnavailable };
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, follower.readBarrier(&busy, rng.random(), 1, 0));
+    try std.testing.expectEqual(2, busy.attempts);
+    busy.retryable = false;
+    try std.testing.expectError(error.RaftApplyWriterUnavailable, follower.readBarrier(&busy, rng.random(), 1, 0));
+    try std.testing.expectEqual(3, busy.attempts);
+    try std.testing.expectEqual(0, busy.index);
+
+    // A full projection can resume in the follower, but a strong read
+    // must fail without spending its writer-contention budget on ENOSPC.
+    var full: Sink = .{ .failure = error.ApplyStorageFull };
+    try std.testing.expectError(error.ApplyStorageFull, follower.readBarrier(&full, rng.random(), 64, 0));
+    try std.testing.expectEqual(1, full.attempts);
+    try std.testing.expectEqual(0, full.index);
+    try std.testing.expectEqual(Group.FollowStatus.unavailable, try follower.followOnce(2, &full, 8));
+    try std.testing.expectEqual(0, full.index);
+    full.failure = null;
+    try std.testing.expectEqual(2, try follower.readBarrier(&full, rng.random(), 64, 0));
+    try std.testing.expectEqual(4, full.attempts);
 }
 
 test "QuePaxa HTTP follower batches cold catch-up within the response budget and rejects invalid range requests" {

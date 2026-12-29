@@ -20,11 +20,16 @@ def server_command(binary, role):
 
 
 class MetadataCluster:
-    def __init__(self, binary, root, *, voters=3, log_dir=None):
+    default_incarnation = "2" * 32
+
+    def __init__(
+        self, binary, root, *, voters=3, log_dir=None, quorum_ranked_sql=False
+    ):
         self.binary = binary
         self.root = root
         self.voters = voters
         self.log_dir = log_dir
+        self.quorum_ranked_sql = quorum_ranked_sql
         self.processes = {}
         self.logs = {}
         self.cluster = {}
@@ -67,7 +72,7 @@ class MetadataCluster:
         mode=None,
         claim=None,
         *,
-        incarnation="2" * 32,
+        incarnation=default_incarnation,
         binary=None,
         catalog=False,
         catalog_compact_after_entries=None,
@@ -124,6 +129,9 @@ class MetadataCluster:
         if mode is not None:
             group = (1 << 63) | 1 if catalog else 901
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
+            if self.quorum_ranked_sql:
+                assert catalog
+                profile["quorum_ranked_sql"] = True
             if catalog_compact_after_entries is not None:
                 assert catalog
                 profile["compact_after_entries"] = catalog_compact_after_entries

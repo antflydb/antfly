@@ -445,6 +445,10 @@ jobs:
             scripts/verify_local_backup_recovery.py \
             scripts/test_verify_local_backup_recovery.py \
             scripts/test_storage_callback_abi.py \
+            scripts/bench/cluster_portable_backup.py \
+            scripts/bench/test_cluster_portable_backup.py \
+            scripts/bench/embedded_archive_export.py \
+            scripts/bench/test_embedded_archive_export.py \
             scripts/bench/embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
@@ -457,6 +461,7 @@ jobs:
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
             scripts/test_managed_generations.py \
+            scripts/test_checkpoint_archive.py \
             scripts/test_checkpoint_journal_retention.py \
             scripts/collect_quepaxa_catalog_inventory.py \
             scripts/verify_quepaxa_activation.py \
@@ -844,6 +849,14 @@ jobs:
       - name: Test optional OpenBLAS dispatch and fallback
         run: python3 zig/tools/verify_runtime_openblas.py --openblas-library /usr/lib/x86_64-linux-gnu/libopenblas.so.0
 
+      - name: Test process allocator against the Linux release glibc baseline
+        working-directory: zig
+        run: |
+          unset MALLOC_MMAP_THRESHOLD_ MALLOC_TRIM_THRESHOLD_ MALLOC_MMAP_MAX_ MALLOC_TOP_PAD_ GLIBC_TUNABLES
+          ANTFLY_TEST_GLIBC_MALLOPT=1 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
+          ANTFLY_TEST_GLIBC_MALLOPT=0 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
+          zig test lib/platform/src/process_memory.zig -lc -target x86_64-linux-gnu.2.28
+
       - name: Test native static-musl process execution
         working-directory: zig
         run: |
@@ -873,7 +886,13 @@ jobs:
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
-          antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+          antfly-storage-contract-bin leann-storage-bench -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Check encrypted LEANN benchmark enrollment and cold rankings
+        if: needs.changes.outputs.zig_tests == 'true'
+        run: >-
+          python3 -B scripts/bench/leann_storage_encryption.py
+          --rows 128 --dims 16 --queries 8 --pairs 1
 
       - name: Verify managed Raft proofs and terminal journal retirement
         if: needs.changes.outputs.zig_tests == 'true'
@@ -1395,7 +1414,7 @@ jobs:
           # The following test step retains its 25-minute execution bound.
           cd zig
           python3 tools/run_bounded_zig_build.py build capi \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
           cd ..
           python3 scripts/ci/prepare_lite_previous_reader.py --strip
 
@@ -1409,7 +1428,7 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
           python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
@@ -1666,7 +1685,7 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
           python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
@@ -1897,7 +1916,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [runtime-1, runtime-2, runtime-3, runtime-4, storage, storage-ownership]
+        shard: [runtime-1, runtime-2, runtime-3, runtime-4, storage, storage-ownership, remote-only]
     env:
       ANTFLY_ZIG_MAX_RSS: "21474836480"
       ZIG_LOCAL_CACHE_DIR: /mnt/cache/antfly/zig/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}/zig-local
@@ -1976,6 +1995,23 @@ jobs:
         if: matrix.shard == 'storage'
         working-directory: zig
         run: python3 -u -m tools.run_build_cache_contracts storage
+
+      - name: Build and exercise the server and C library without local inference
+        if: matrix.shard == 'remote-only'
+        working-directory: zig
+        shell: bash
+        run: |
+          python3 tools/run_bounded_zig_build.py -- build antfly capi capi-smoke cli-smoke-test storage-boundary-bench \
+            -Dlocal-inference=false -Dcpu=baseline -Doptimize=debug -Dstrip=true -j6 --summary all 2>&1 | tee "$RUNNER_TEMP/remote-only.log"
+          if grep -E 'compile lib antfly-(runtime-inference|inference-core) ' "$RUNNER_TEMP/remote-only.log"; then
+            echo "Unexpected local inference archive in the build graph" >&2
+            exit 1
+          fi
+          # A remote-only server must ignore local engine settings inherited from its host.
+          export ANTFLY_INFERENCE_KERNEL_JIT_MODE=invalid-for-local-inference
+          export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+          export ANTFLY_E2E_QUEPAXA=1
+          uv run --locked --project e2e/antfly python -m pytest -q e2e/antfly/test_shared_inference_credentials.py
 
       - name: Verify physical storage compilation ownership
         if: matrix.shard == 'storage-ownership'
@@ -2305,6 +2341,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: >-
           uv run --project py/packages/embedded --locked python -m pytest -q
+          scripts/bench/test_embedded_archive_export.py
           scripts/test_managed_lifecycle.py
           scripts/test_recovery_authority.py
           scripts/test_recovery_digest.py
@@ -2492,7 +2529,7 @@ jobs:
         env:
           ANTFLY_BIN: zig/zig-out/bin/antfly
         run: >-
-          uv run --no-project --with pytest --with cryptography --with requests --with blake3 python -m pytest -q
+          uv run --locked --project zig/e2e/antfly python -m pytest -q
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
@@ -2502,6 +2539,7 @@ jobs:
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_managed_generations.py
+          scripts/test_checkpoint_archive.py
           scripts/test_checkpoint_journal_retention.py
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
@@ -2536,6 +2574,10 @@ jobs:
           scripts/test_verify_gcs_backup_recovery.py
           scripts/test_verify_aws_storage_encryption.py
           scripts/test_verify_gcp_disk_retirement.py
+      - name: Check portable backup measurements with the E2E cluster fixtures
+        run: >-
+          uv run --locked --project zig/e2e/antfly python -m pytest -q
+          -c zig/e2e/antfly/pyproject.toml scripts/bench/test_cluster_portable_backup.py
       - name: Verify retained tenant generations on Raft and QuePaxa
         timeout-minutes: 10
         env:

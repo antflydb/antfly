@@ -72,6 +72,7 @@ from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import (
     assert_created_index,
+    precommit_batch_retry_delay,
     retry_index_creation,
     wait_until,
     write_private_fixture,
@@ -92,6 +93,7 @@ from recovery_files import (
 )
 from replication_coverage import assert_catalog_outcome
 from replication_recovery_workload import (
+    assert_generated_coverage,
     assert_recovery_index,
     assert_strong_scan,
     assert_workload_state,
@@ -106,11 +108,18 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
+    from recovery.authority import pin_file
     from recovery import envelope_rotation
-    from recovery.batch_admission import precommit_retry_delay
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
+    from recovery.generations import current_generations, recovery_generation
     from recovery.key_dependency import restore_decoder_owner
+    from recovery.replica_directories import (
+        CATALOG_JOBS,
+        DATA_JOBS,
+        add_catalog_jobs,
+        job_directory,
+    )
     from recovery.retained_inventory import (
         restore_primary_envelopes,
         directory_envelope_members,
@@ -985,6 +994,90 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
             assert actual == expected, cluster.debug_logs()
 
 
+def _enroll_internal_store_root(proof, authorities, debug_logs):
+    # Keep the CLI representation intact. Internal identity and Ed25519
+    # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
+    assert proof.get("replaces_root") is None
+    identity = dict(proof["identity"])
+    identity["root_incarnation"] = int(identity["root_incarnation"])
+    identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+    if "pq_key_id" in identity:
+        identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
+    proof = dict(
+        proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
+    )
+    deadline = time.monotonic() + 45
+
+    def call(voter, query):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout("store root enrollment deadline expired")
+        body = json.dumps(query).encode()
+        return requests.post(
+            f"{voter}/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": str(
+                    max(1, min(5000, int(remaining * 1000)))
+                ),
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=min(6, remaining),
+        )
+
+    def confirmed():
+        voters = authorities()
+        if not voters:
+            return False
+        for voter in voters:
+            try:
+                response = call(voter, {"store_root_enrollment_status": identity})
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if response.status_code in (404, 503):
+                return False
+            assert _check_response(response) == identity
+        return True
+
+    # Only explicit non-application permits a new submission. After
+    # transport loss or an unknown outcome, observe the exact identity.
+    attempt = 0
+    while time.monotonic() < deadline:
+        voters = authorities()
+        if not voters:
+            time.sleep(0.2)
+            continue
+        voter = voters[attempt % len(voters)]
+        attempt += 1
+        try:
+            response = call(voter, {"store_root_enroll": proof})
+        except (requests.ConnectionError, requests.Timeout):
+            response = None
+        if response is not None:
+            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            if response.ok:
+                assert response.json() == identity
+            elif response.status_code == 503 and outcome == "not-applied-v1":
+                if wait_until(
+                    confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
+                ):
+                    return
+                continue
+            elif response.status_code != 503 or outcome != "unknown-v1":
+                _check_response(response)
+        assert wait_until(confirmed, timeout_s=max(0, deadline - time.monotonic())), (
+            debug_logs()
+        )
+        return
+    pytest.fail(
+        f"store root enrollment {identity['store_id']} did not converge\n{debug_logs()}"
+    )
+
+
 def _store_root_proof(binary, volume, node_id, incarnation):
     proof = subprocess.run(
         [
@@ -1241,11 +1334,17 @@ def _lookup_doc_from_url(
     *,
     timeout_s=10.0,
     consistency: str | None = None,
+    fields: str | None = None,
 ) -> dict | None:
+    params = {}
+    if consistency is not None:
+        params["consistency"] = consistency
+    if fields is not None:
+        params["fields"] = fields
     try:
         response = session.get(
             f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
-            params={"consistency": consistency} if consistency is not None else None,
+            params=params or None,
             timeout=timeout_s,
         )
         if response.status_code >= 400:
@@ -1452,6 +1551,46 @@ def _remote_backup_location(backend: str) -> str:
     return f"{scheme}://{bucket}/{prefix}"
 
 
+def _native_lifecycle_reads(cluster, session, query):
+    yield from _lifecycle_catalog_reads(
+        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
+    )
+
+
+def _lifecycle_catalog_reads(origins, session, query):
+    body = json.dumps(query).encode()
+    for origin in origins:
+        response = session.post(
+            origin + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        if response.status_code in (409, 503, 504):
+            continue
+        assert response.ok, (response.status_code, response.text)
+        yield response.json()
+
+
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
+        boot = observed.get("record") or {}
+        if (
+            observed["registration_current"]
+            and boot.get("phase") == "ready"
+            and boot["generation"] > previous_generation
+        ):
+            return boot
+    return None
+
+
 def _create_native_archive(cluster, session, payload):
     # The decoder gate rejects preparation before publication and releases
     # the reservation. Never replay a timeout or an ambiguous write.
@@ -1510,9 +1649,17 @@ def _wait_for_relational_index_publication(
     scope = "/databases/default/namespaces/public" if qualified else ""
     status_url = f"{base}{scope}/tables/{table}/indexes/{index}/publication"
     last_status = None
+    refreshed_owner = False
+
+    def published_schema():
+        schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))[
+            "schema"
+        ]
+        assert schema["version"] == receipt["schema_version"]
+        return schema
 
     def published():
-        nonlocal last_status
+        nonlocal last_status, refreshed_owner
         if cluster is not None:
             cluster.assert_processes_alive()
         try:
@@ -1525,13 +1672,27 @@ def _wait_for_relational_index_publication(
             return False
         if response.status_code in (503, 504):
             return False
+        if (
+            not refreshed_owner
+            and response.status_code == 409
+            and response.json() == {"error": "CatalogGenerationChanged"}
+        ):
+            # A concurrent publication can advance the schema between the two
+            # guarded status reads. Re-observe only the expected successor.
+            # The original token and immutable table ID must still match.
+            published_schema()
+            refreshed_owner = True
+            return False
         last_status = _check_response(response)
+        if last_status["publication_token"] != token:
+            pytest.fail("index publication token changed during observation")
+        assert last_status["index_type"] == "relational"
         assert last_status["index_name"] == index
         assert last_status["table_id"] == receipt["table_id"]
-        assert last_status["state"] not in ("failed", "canceled"), last_status
+        assert last_status["state"] not in ("failed", "canceled")
         return (
             last_status["state"] == "published"
-            and not last_status["replication_pending"]
+            and last_status["replication_pending"] is False
         )
 
     if not wait_until(published, timeout_s=90):
@@ -1542,7 +1703,7 @@ def _wait_for_relational_index_publication(
         }
         logs = cluster.debug_logs() if cluster is not None else ""
         pytest.fail(f"index publication stalled: {json.dumps(status)}\n{logs}")
-    schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
+    schema = published_schema()
     (definition,) = (
         entry
         for entry in (schema.get("relational_indexes") or [])
@@ -1795,20 +1956,38 @@ def _create_cluster_table_when_admitted(
                 assert receipt.get("status") == committed_statuses[outcome], (
                     f"table create cannot be reconciled from this receipt: {receipt}"
                 )
+            if last_response.status_code in (202, 409):
+                try:
+                    publication = last_response.json()
+                except ValueError:
+                    publication = None
+                if (
+                    isinstance(publication, dict)
+                    and publication.get("code") == "fk_initial_create_publication"
+                ):
+                    # The candidate identity survives a lost admission reply.
+                    # Only visibility of that child can settle the outcome.
+                    assert (last_response.status_code, publication.get("state")) in (
+                        (202, "pending"),
+                        (409, "admission_unknown"),
+                    ), "unexpected initial FK publication outcome"
+                    assert re.fullmatch(
+                        r"[0-9a-f]{32}", publication.get("publication_id", "")
+                    ), "invalid initial FK publication ID"
+                    for field in ("catalog_id", "table_id"):
+                        assert re.fullmatch(
+                            r"[1-9][0-9]*", publication.get(field, "")
+                        ), f"invalid initial FK publication {field}"
+                    return await_observed_create(
+                        verify_definition=False,
+                        expected_table_id=int(publication["table_id"]),
+                    )
             if unknown or committed:
                 # A durable proposal may have committed. Never send another
                 # POST, even when visibility is delayed or reads are shed.
                 return await_observed_create(verify_definition=True)
             if last_response.status_code == 202:
                 result = _check_response(last_response)
-                if (
-                    result.get("code") == "fk_initial_create_publication"
-                    and result.get("state") == "pending"
-                ):
-                    return await_observed_create(
-                        verify_definition=False,
-                        expected_table_id=int(result["table_id"]),
-                    )
                 if result.get("status") in (
                     "committed_visibility_pending",
                     "committed_repair_required",
@@ -1860,6 +2039,59 @@ def _create_cluster_table_when_admitted(
             f"last_observation={last_observation.text if last_observation is not None else None}\n"
             f"{cluster.debug_logs()}"
         ) from exc
+
+
+@pytest.mark.parametrize(
+    "status,state,observed_id,failure",
+    [
+        (202, "pending", 17, None),
+        (409, "admission_unknown", 17, None),
+        (409, "admission_unknown", 18, "does not match the reserved publication"),
+        (409, "pending", 17, "unexpected initial FK publication outcome"),
+    ],
+)
+def test_setup_create_follows_only_the_reserved_child(
+    status, state, observed_id, failure
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def reply(code, body=None):
+        result = requests.Response()
+        result.status_code = code
+        result._content = json.dumps(body).encode()
+        return result
+
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        reply(404),
+        reply(404),
+        reply(200, {"name": "child", "table_id": str(observed_id)}),
+    ]
+    session.post.return_value = reply(
+        status,
+        {
+            "code": "fk_initial_create_publication",
+            "state": state,
+            "publication_id": "a1" * 16,
+            "catalog_id": "4",
+            "table_id": "17",
+        },
+    )
+    cluster = SimpleNamespace(
+        data_api_urls=["http://fixture"],
+        assert_processes_alive=Mock(),
+        debug_logs=Mock(return_value=""),
+        table_ids={},
+    )
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            _create_cluster_table_when_admitted(cluster, session, "child", {})
+        assert not cluster.table_ids
+    else:
+        _create_cluster_table_when_admitted(cluster, session, "child", {})
+        assert cluster.table_ids == {"child": 17}
+    session.post.assert_called_once()
 
 
 def _seed_cluster_docs_when_writable(
@@ -1933,7 +2165,7 @@ def _constraint_probe_outcome(response, expected_error):
             return False
     if response.status_code == 503 and text == "write unavailable":
         return False
-    if _precommit_batch_retry_delay(response) is not None:
+    if precommit_batch_retry_delay(response) is not None:
         return False
     raise AssertionError(
         f"expected {expected_error}, got {response.status_code}: {text}"
@@ -1980,7 +2212,7 @@ def _assert_constraint_rejected(
             del observations[:-8]
             if _constraint_probe_outcome(response, expected_error):
                 return
-            delay = _precommit_batch_retry_delay(response)
+            delay = precommit_batch_retry_delay(response)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -2082,10 +2314,40 @@ def test_unique_claim_probes_are_independent_bounded_and_joined(monkeypatch, fai
     assert all(session.closed and session.used for session in sessions)
 
 
-def _precommit_batch_retry_delay(response) -> float | None:
-    if response.status_code != 503:
-        return None
-    return precommit_retry_delay(response.status_code, response.content)
+def _matches_batch_document(actual, expected):
+    if actual is None:
+        return False
+    if "_embeddings" not in expected:
+        return actual == expected
+    # The ordinary document projection omits external embeddings. A projected
+    # dense vector is a JSON array even when the batch supplied packed f32s.
+    # Require the full document and exact stored precision for every input.
+    supplied = expected["_embeddings"]
+    observed = actual.get("_embeddings")
+    if not isinstance(supplied, dict) or not isinstance(observed, dict):
+        return False
+    if {k: v for k, v in actual.items() if k != "_embeddings"} != {
+        k: v for k, v in expected.items() if k != "_embeddings"
+    }:
+        return False
+    for name, vector in supplied.items():
+        value = observed.get(name)
+        if not isinstance(value, list) or not value:
+            return False
+        try:
+            if isinstance(vector, str):
+                raw = base64.b64decode(vector, validate=True)
+            elif isinstance(vector, list):
+                raw = struct.pack(f"<{len(vector)}f", *vector)
+            else:
+                # A descriptor or a sparse field omitted from the projection
+                # cannot prove the submitted values.
+                return False
+            if struct.pack(f"<{len(value)}f", *value) != raw:
+                return False
+        except (ValueError, OverflowError, struct.error):
+            return False
+    return True
 
 
 def _batch_cluster_docs_when_writable(
@@ -2161,7 +2423,12 @@ def _batch_cluster_docs_when_writable(
             # after admission. A reported abort is safe to retry; constraint
             # violations and unknown outcomes do not match either response.
             return None
-        if (retry_delay := _precommit_batch_retry_delay(last_response)) is not None:
+        if (
+            last_response.status_code == 409
+            and last_response.text.strip() == "write outcome unknown"
+        ):
+            return "outcome_unknown"
+        if (retry_delay := precommit_batch_retry_delay(last_response)) is not None:
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
         if last_response.status_code == 500:
@@ -2174,8 +2441,6 @@ def _batch_cluster_docs_when_writable(
                 # pre-commit abort. Reconcile effects without another write.
                 return {"code": "transaction_outcome_unknown"}
         if last_response.status_code == 409:
-            if last_response.text.strip() == "write outcome unknown":
-                return {"code": "transaction_outcome_unknown"}
             try:
                 payload = last_response.json()
             except ValueError:
@@ -2227,8 +2492,9 @@ def _batch_cluster_docs_when_writable(
                         key,
                         timeout_s=min(10.0, remaining),
                         consistency="read_index",
+                        fields="*,_embeddings" if "_embeddings" in expected else None,
                     )
-                    if actual != expected:
+                    if not _matches_batch_document(actual, expected):
                         return False
                     matched += 1
                 for key in deletes:
@@ -2504,6 +2770,7 @@ class ThreeByThreeBackupCluster:
         shared_bootstrap_admin: bool = False,
         enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
+        metadata_peer_stack: ExitStack | None = None,
         repair_placements: bool = False,
         default_shards_per_table: int = 3,
         data_voters: int | None = None,
@@ -2542,6 +2809,10 @@ class ThreeByThreeBackupCluster:
         self.process_env = dict(os.environ)
         if shared_bootstrap_admin:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = secrets.token_hex(16)
+        else:
+            # A caller's own cluster settings must not silently turn distinct
+            # bootstrap accounts into one shared principal in the fixture.
+            self.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_INSTANCE", None)
         self.repair_failed_stores = repair_failed_stores
         self.voter_primary_keyrings: dict[int, Path] = {}
         self.voter_consensus_keyrings: dict[int, dict[str, str]] = {}
@@ -2611,6 +2882,13 @@ class ThreeByThreeBackupCluster:
             setup.callback(self.port_reservations.close)
 
             self.metadata_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.metadata_peer_links = None
+            if metadata_peer_stack is not None:
+                from tenant_peer_links import peer_links
+
+                self.metadata_peer_links = metadata_peer_stack.enter_context(
+                    peer_links(self.metadata_raft_ports)
+                )
             self.metadata_admin_ports = list(self.port_reservations.reserve_many(3))
             self.metadata_admin_urls = [
                 f"http://{self.host}:{port}" for port in self.metadata_admin_ports
@@ -2660,6 +2938,7 @@ class ThreeByThreeBackupCluster:
             self.last_metadata_statuses: list[dict | None] = []
             self.last_metadata_snapshots: list[dict | None] = []
             self.last_metadata_snapshot_observations: list[dict] = []
+            self.last_table_identity_observations: list[dict] = []
             self._metadata_probe_executor = ThreadPoolExecutor(
                 max_workers=len(self.metadata_admin_urls),
                 thread_name_prefix="metadata-probe",
@@ -2755,10 +3034,18 @@ class ThreeByThreeBackupCluster:
         write_private_fixture(self.config_path, config)
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
+        config_path = self.config_path
+        if self.metadata_peer_links is not None:
+            config = json.loads(config_path.read_text())
+            config["metadata"]["raft_urls"].update(
+                self.metadata_peer_links.urls[node_id]
+            )
+            config_path = self.root / f"voter-{node_id}.json"
+            write_private_fixture(config_path, config)
         command = [
             *self.metadata_command_prefix,
             "--config",
-            str(self.config_path),
+            str(config_path),
             "--id",
             str(node_id),
             "--raft-host",
@@ -2953,7 +3240,6 @@ class ThreeByThreeBackupCluster:
             return wait_for_server(
                 url,
                 path=self.metadata_ready_path,
-                timeout=30.0,
                 processes=metadata_processes,
             )
 
@@ -2963,8 +3249,12 @@ class ThreeByThreeBackupCluster:
             strict=True,
         ):
             if not live:
+                # A different voter may have exited before it opened its log.
+                # Distinguish that from a live listener missing readiness.
+                self.assert_processes_alive()
                 raise RuntimeError(
-                    f"metadata server failed to start at {url}\n{self.debug_logs()}"
+                    f"metadata readiness expired at {url}{self.metadata_ready_path}\n"
+                    f"{self.debug_logs()}"
                 )
 
         if (
@@ -3011,7 +3301,6 @@ class ThreeByThreeBackupCluster:
         def ready(url):
             return wait_for_server(
                 url,
-                timeout=30.0,
                 processes=processes,
                 allow_unauthorized=self.data_status_requires_auth,
             )
@@ -3022,8 +3311,9 @@ class ThreeByThreeBackupCluster:
             strict=True,
         ):
             if not live:
+                self.assert_processes_alive()
                 raise RuntimeError(
-                    f"data server failed to start at {url}\n{self.debug_logs()}"
+                    f"data readiness expired at {url}/status\n{self.debug_logs()}"
                 )
 
         if not wait_until(
@@ -3177,93 +3467,13 @@ class ThreeByThreeBackupCluster:
         )
 
     def _enroll_root_internally(self, proof: dict) -> None:
-        # Keep the CLI representation intact. Internal identity and Ed25519
-        # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
-        assert proof.get("replaces_root") is None
-        identity = dict(proof["identity"])
-        identity["root_incarnation"] = int(identity["root_incarnation"])
-        identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-        if "pq_key_id" in identity:
-            identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
-        proof = dict(
-            proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
-        )
-        deadline = time.monotonic() + 45
-
-        def call(voter, query):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise requests.Timeout("store root enrollment deadline expired")
-            body = json.dumps(query).encode()
-            return requests.post(
-                f"{voter}/internal/v1/system-catalog",
-                data=body,
-                headers={
-                    **internal_service_headers(),
-                    **setting_authority_header(body, "admin"),
-                    "Content-Type": "application/json",
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": str(
-                        max(1, min(5000, int(remaining * 1000)))
-                    ),
-                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                },
-                timeout=min(6, remaining),
-            )
-
         def authorities():
             if self.backend == "quepaxa":
                 return self.metadata_admin_urls
             leader = self.metadata_leader_id_once(request_timeout_s=1)
             return [] if leader is None else [self.metadata_admin_urls[leader - 1]]
 
-        def confirmed():
-            voters = authorities()
-            if not voters:
-                return False
-            for voter in voters:
-                try:
-                    response = call(voter, {"store_root_enrollment_status": identity})
-                except (requests.ConnectionError, requests.Timeout):
-                    return False
-                if response.status_code in (404, 503):
-                    return False
-                assert _check_response(response) == identity
-            return True
-
-        # Only explicit non-application permits a new submission. After
-        # transport loss or an unknown outcome, observe the exact identity.
-        attempt = 0
-        while time.monotonic() < deadline:
-            voters = authorities()
-            if not voters:
-                time.sleep(0.2)
-                continue
-            voter = voters[attempt % len(voters)]
-            attempt += 1
-            try:
-                response = call(voter, {"store_root_enroll": proof})
-            except (requests.ConnectionError, requests.Timeout):
-                response = None
-            if response is not None:
-                outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-                if response.ok:
-                    assert response.json() == identity
-                elif response.status_code == 503 and outcome == "not-applied-v1":
-                    if wait_until(
-                        confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
-                    ):
-                        return
-                    continue
-                elif response.status_code != 503 or outcome != "unknown-v1":
-                    _check_response(response)
-            assert wait_until(
-                confirmed, timeout_s=max(0, deadline - time.monotonic())
-            ), self.debug_logs()
-            return
-        pytest.fail(
-            f"store root enrollment {identity['store_id']} did not converge\n{self.debug_logs()}"
-        )
+        _enroll_internal_store_root(proof, authorities, self.debug_logs)
 
     def metadata_snapshot_response(
         self, index: int, *, request_timeout_s: float
@@ -3354,18 +3564,35 @@ class ThreeByThreeBackupCluster:
                 return False
         return True
 
+    @property
+    def supports_identified_document_batches(self) -> bool:
+        # The data voters own the receipt, including in mixed deployments.
+        return self.data_backend == "quepaxa"
+
     def refresh_table_identity(
         self, table_name: str, session: requests.Session | None = None
     ) -> bool:
         # Restore publishes a fresh physical owner behind the logical name.
         # Capture its authoritative public binding before topology convergence.
-        for base in self.data_api_urls:
+        # A cold majority can require an authenticated quorum read and peer
+        # rediscovery. Bound connection establishment separately from that read.
+        self.last_table_identity_observations = []
+        for index, base in enumerate(self.data_api_urls):
+            observation = {"gateway": index}
+            self.last_table_identity_observations.append(observation)
+            started = time.monotonic()
             try:
                 get = requests.get if session is None else session.get
-                response = get(f"{base}/tables/{table_name}", timeout=1.0)
-            except requests.RequestException:
+                response = get(f"{base}/tables/{table_name}", timeout=(1.0, 5.0))
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                observation["error"] = type(exc).__name__
                 continue
-            if response.status_code in (404, 503):
+            finally:
+                observation["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            observation["status"] = response.status_code
+            if response.status_code in (404, 503, 504):
                 continue
             response.raise_for_status()
             self.table_ids[table_name] = int(response.json()["table_id"])
@@ -3389,20 +3616,27 @@ class ThreeByThreeBackupCluster:
         if any(snapshot is None for snapshot in snapshots):
             return None
 
+        expected_table = self.table_ids.get(table_name)
         topology = None
         placements = None
         for snapshot in snapshots:
             assert snapshot is not None
-            table_id = self.table_ids.get(table_name) or next(
+            # A cached ID selects the incarnation. Every catalog replica
+            # must still contain it in the same view as its ranges.
+            table_id = next(
                 (
                     int(table.get("table_id", 0))
                     for table in snapshot.get("tables", [])
                     if isinstance(table, dict)
-                    and table.get("logical_name", table.get("name")) == table_name
+                    and (
+                        int(table.get("table_id", 0)) == expected_table
+                        if expected_table is not None
+                        else table.get("logical_name", table.get("name")) == table_name
+                    )
                 ),
                 None,
             )
-            if table_id is None:
+            if not table_id:
                 return None
             group_ids = {
                 int(record.get("group_id", 0))
@@ -3664,6 +3898,11 @@ class ThreeByThreeBackupCluster:
                 "[metadata-snapshot-observations]\n"
                 f"{self.last_metadata_snapshot_observations!r}"
             )
+        if self.last_table_identity_observations:
+            parts.append(
+                "[table-identity-observations]\n"
+                f"{self.last_table_identity_observations!r}"
+            )
         for index, snapshot in enumerate(self.last_metadata_snapshots, start=1):
             if snapshot is None:
                 continue
@@ -3671,7 +3910,16 @@ class ThreeByThreeBackupCluster:
                 f"[metadata-{index}-restore-state]\n"
                 + json.dumps(
                     {
+                        "reported_status": _metadata_status_observations(
+                            [snapshot.get("status")]
+                        )[0],
+                        "table_ids": [
+                            table.get("table_id")
+                            for table in snapshot.get("tables", [])
+                        ],
+                        "placement_count": len(snapshot.get("placement_intents", [])),
                         "ranges": snapshot.get("ranges", []),
+                        "split_transitions": snapshot.get("split_transitions", []),
                         "restore_progresses": snapshot.get("restore_progresses", []),
                     },
                     sort_keys=True,
@@ -4560,6 +4808,8 @@ def three_by_three_backup_cluster(
     with ExitStack() as stack:
         if isinstance(options, dict):
             options = options.copy()
+            if options.pop("metadata_peer_faults", False):
+                options["metadata_peer_stack"] = stack
             if fixture := options.pop("inference_config_fixture", None):
                 options["inference_config"] = request.getfixturevalue(fixture)
             if options.pop("shared_document_artifacts", False):
@@ -5128,7 +5378,12 @@ def test_setup_batch_preserves_identity_after_split_conflict():
         {"retryable": False},
         {"status": "committed_pending"},
         {"transaction_id": "opaque"},
+        {"admission_outcome": "accepted"},
+        {"mutation_outcome": "unknown"},
+        {"catalog_receipt": {}},
+        {"ddl_receipt": {}},
         {"retry_after_ms": True},
+        {"retry_after_ms": 2**32},
     ],
 )
 def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
@@ -5416,6 +5671,52 @@ def test_setup_batch_observes_tenant_keys_as_single_path_segments():
     ]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_setup_batch_observes_external_vectors_without_replaying(packed):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    vector = [4.02, -2.75]
+    raw = struct.pack("<2f", *vector)
+    supplied = base64.b64encode(raw).decode() if packed else vector
+    expected = {"body": "row", "_embeddings": {"profiles": supplied}}
+    projected = {
+        "body": "row",
+        "_embeddings": {"profiles": list(struct.unpack("<2f", raw))},
+    }
+    for other in (
+        {"body": "row"},
+        {**projected, "body": "older"},
+        {"body": "row", "_embeddings": {"profiles": [4.02]}},
+        {"body": "row", "_embeddings": {"profiles": [4.02, -2.74]}},
+        {"body": "row", "_embeddings": {"different": vector}},
+    ):
+        assert not _matches_batch_document(other, expected)
+
+    session = Mock()
+    session.post.return_value = SimpleNamespace(
+        status_code=409, text="write outcome unknown"
+    )
+    session.get.return_value = Mock(status_code=200, json=lambda: projected)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster, session, "rows", inserts={"item": expected}
+        )
+        is None
+    )
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+    assert session.get.call_args.kwargs["params"] == {
+        "consistency": "read_index",
+        "fields": "*,_embeddings",
+    }
+
+
 def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
     from types import SimpleNamespace
 
@@ -5428,10 +5729,14 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
         calls.append("post")
         assert kwargs["timeout"] == 30
         clock[0] = 30.0
-        return SimpleNamespace(status_code=409, text="write outcome unknown")
+        response = requests.Response()
+        response.status_code = 409
+        response._content = b"write outcome unknown"
+        return response
 
-    def lookup(_session, _base, _table, key, *, timeout_s, consistency):
+    def lookup(_session, _base, _table, key, *, timeout_s, consistency, fields):
         assert consistency == "read_index"
+        assert fields is None
         calls.append(key)
         assert timeout_s == 10
         if key == "a" and calls.count(key) == 2:
@@ -5642,6 +5947,7 @@ def _admit_metadata_transition(
     deadline = clock() + timeout_s
     observation_only = False
     last = None
+    observation_error = None
     while (remaining := deadline - clock()) > 0:
         if observation_only:
             try:
@@ -5651,7 +5957,7 @@ def _admit_metadata_transition(
                     )
                     return
             except (requests.Timeout, requests.ConnectionError) as error:
-                last = str(error)
+                observation_error = str(error)
         else:
             try:
                 response = submit(remaining)
@@ -5684,7 +5990,117 @@ def _admit_metadata_transition(
                 or (outcome == "not-proposed-v1" and not_admitted)
             ), last
         sleep(min(0.1, max(0, deadline - clock())))
-    raise AssertionError(f"metadata transition admission deadline exceeded: {last}")
+    raise AssertionError(
+        f"metadata transition admission deadline exceeded: {last}; "
+        f"{observation_only=} {observation_error=}"
+    )
+
+
+def _admit_table_split(
+    client,
+    urls,
+    snapshot_response,
+    snapshot,
+    table_id,
+    split_key,
+    *,
+    route=0,
+):
+    """Resolve a lost split reply using the exact source and new attempt."""
+    physical = next(
+        record["name"]
+        for record in snapshot["tables"]
+        if int(record["table_id"]) == table_id
+    )
+    source = next(
+        row
+        for row in snapshot["ranges"]
+        if int(row["table_id"]) == table_id
+        and row["start_key"] < split_key
+        and (not row.get("end_key") or split_key < row["end_key"])
+    )
+    source_group = int(source["group_id"])
+    attempt = int(source.get("split_attempt_epoch", 0)) + 1
+
+    def submit_split(remaining):
+        nonlocal route
+        base_uri = urls[route]
+        route = (route + 1) % len(urls)
+        return client.post(
+            f"{base_uri}/internal/v1/tables/{quote(physical, safe='')}/split",
+            headers=internal_service_headers(),
+            json={"split_key": split_key},
+            timeout=min(10, remaining),
+        )
+
+    def observe_split(remaining):
+        nonlocal route
+        response = snapshot_response(route, request_timeout_s=min(2, remaining))
+        route = (route + 1) % len(urls)
+        if response.status_code in (503, 504):
+            return False
+        current = _check_response(response)
+        return any(
+            int(record["source_group_id"]) == source_group
+            and int(record["attempt_epoch"]) == attempt
+            and int(record["table_contract"]["table_id"]) == table_id
+            and record["split_key"] == split_key
+            for record in current.get("split_transitions", [])
+        )
+
+    _admit_metadata_transition(submit_split, observe_split)
+
+
+def test_manual_split_lost_reply_observes_the_next_attempt_only(monkeypatch):
+    snapshot = {
+        "tables": [{"table_id": 7, "name": "table:7"}],
+        "ranges": [
+            {
+                "table_id": 7,
+                "group_id": 13,
+                "start_key": "",
+                "end_key": None,
+                "split_attempt_epoch": 1,
+            }
+        ],
+    }
+    transition = {
+        "source_group_id": 13,
+        "table_contract": {"table_id": 7},
+        "split_key": "doc:m",
+        "attempt_epoch": 2,
+    }
+    calls = []
+
+    def submit(url, **kwargs):
+        assert url.endswith("/tables/table%3A7/split")
+        assert kwargs["json"] == {"split_key": "doc:m"}
+        calls.append("submit")
+        raise requests.Timeout("lost reply")
+
+    observations = iter(
+        [
+            {**transition, "attempt_epoch": 1},
+            {**transition, "table_contract": {"table_id": 8}},
+            transition,
+        ]
+    )
+
+    def observe(route, *, request_timeout_s):
+        calls.append(route)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {"split_transitions": [next(observations)]}
+        ).encode()
+        return response
+
+    monkeypatch.setitem(globals(), "internal_service_headers", dict)
+    monkeypatch.setattr(requests, "post", submit)
+    _admit_table_split(
+        requests, ["http://a", "http://b"], observe, snapshot, 7, "doc:m"
+    )
+    assert calls == ["submit", 1, 0, 1]
 
 
 def _exercise_online_document_merge(
@@ -5703,7 +6119,7 @@ def _exercise_online_document_merge(
     indexes=None,
     documents=None,
     timings=None,
-    request_headers=None,
+    request_auth=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
     if expect_quepaxa_ineligible:
@@ -5712,8 +6128,8 @@ def _exercise_online_document_merge(
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
     session.headers.update({"Content-Type": "application/json", "Connection": "close"})
-    if request_headers is not None:
-        session.headers.update(request_headers)
+    if request_auth is not None:
+        session.auth = request_auth
     table_config = {
         "num_shards": 3,
         "description": "online merge admission and receiver receipts",
@@ -6091,6 +6507,60 @@ def _replication_backends(**options):
 
 
 both_replication_backends = _replication_backends()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_manual_split_requires_enrolled_quorum_before_reservation(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    name = f"enrolled_split_{time.time_ns()}"
+    with requests.Session() as client:
+        _create_cluster_table_when_admitted(cluster, client, name, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        table_id, (source,) = topology
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        physical = next(
+            row["name"] for row in snapshot["tables"] if row["table_id"] == table_id
+        )
+        response = client.post(
+            f"{cluster.metadata_admin_urls[0]}/internal/v1/tables/"
+            f"{quote(physical, safe='')}/split",
+            headers=internal_service_headers(),
+            json={"split_key": "doc:m"},
+            timeout=10,
+        )
+        assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+        assert response.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] == "true"
+        for current in cluster.metadata_snapshots(request_timeout_s=5):
+            assert current is not None, cluster.debug_logs()
+            assert not any(
+                row["source_group_id"] == source for row in current["split_transitions"]
+            )
+        cluster._enroll_store_roots()
+        _admit_table_split(
+            client,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            snapshot,
+            table_id,
+            "doc:m",
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=2), timeout_s=90
+        ), cluster.debug_logs()
+        final = cluster.metadata_snapshot(0, request_timeout_s=5)
+        transition = next(
+            r for r in final["split_transitions"] if r["source_group_id"] == source
+        )
+        assert transition["attempt_epoch"] == 1
+        assert transition["phase"] == "finalized"
 
 
 @_replication_backends(auth_enabled=True, metadata_auth_enabled=False)
@@ -7476,6 +7946,7 @@ def _wait_for_active_leann(cluster, group, node, name):
         ring,
         name,
         replicated=cluster.backend == "quepaxa",
+        poll=True,
     )
     assert wait_until(probe, timeout_s=30), (primary, name, cluster.debug_logs())
 
@@ -7924,6 +8395,41 @@ def test_vector_probe_reports_server_error_without_retry_or_payload(tmp_path):
     assert "private" not in message.lower()
     assert "query_failed_InternalFailure" in message
     assert "query_failed_FileNotFound" in message
+
+
+def test_mixed_profile_probe_waits_for_majority_skip_after_restart(monkeypatch):
+    from types import SimpleNamespace
+
+    import replication_recovery_workload as workload
+
+    samples = iter(((34, 32, False), (35, 33, False), (35, 33, True)))
+
+    def status(url, *, timeout):
+        assert url == "http://replica/tables/mixed/indexes/generated"
+        assert 0 < timeout <= 5
+        covered, skipped, healthy = next(samples)
+        coverage = dict(
+            source_total=35,
+            covered=covered,
+            skipped=skipped,
+            produced=2,
+            healthy=healthy,
+        )
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"status": {"coverage": coverage}}
+        )
+
+    def settle(probe, *, timeout_s):
+        assert timeout_s == 45
+        assert not probe()
+        assert not probe()
+        return probe()
+
+    monkeypatch.setattr(workload, "wait_until", settle)
+    assert_generated_coverage(
+        SimpleNamespace(get=status), "http://replica", "mixed", skipped=33, produced=2
+    )
+    assert next(samples, None) is None
 
 
 def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatch):
@@ -8629,7 +9135,7 @@ _REPLAY_CAUSES = {
         b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
     ),
     "publication_deferred": _PUBLICATION_DEFERRALS,
-    "proposal_deferred": _PUBLICATION_DEFERRALS,
+    "proposal_deferred": _PUBLICATION_DEFERRALS | {b"TopologyChanged"},
     "publication_rejected": frozenset(
         b"stale_source stale_catalog sealed_source invalid_output baseline_pending "
         b"graph_cycle graph_constraint_capacity graph_constraint_pending".split()
@@ -8835,6 +9341,14 @@ def _replay_observation(path, offset=0, *, groups=()):
                 if cause in _REPLAY_CAUSES[event]:
                     label = f"{event}_{cause.decode('ascii')}"
                     labels.append(label)
+                    if event == "proposal_deferred" and (
+                        phase := re.search(
+                            rb" ledger=(true|false) phase=(work|routing|prepare|submit) error=",
+                            line,
+                        )
+                    ):
+                        origin = "ledger" if phase[1] == b"true" else "direct"
+                        labels.append(f"{label}_{origin}_{phase[2].decode('ascii')}")
                     if event == "publication_rejected" and (
                         mode := re.search(
                             rb"artifact publication rejected mode=(publish|census|complete_streams|reconcile_units|append_chunks|prune_chunks|request_extraction) producer=",
@@ -8982,6 +9496,30 @@ def test_replay_observation_distinguishes_split_owners(tmp_path):
     assert summary == _replay_observation(path, cut)
     assert summary["publication_deferred"] == 3
     assert summary["generated_last"] == (2, 1)
+    assert "private" not in repr(summary)
+
+
+def test_replay_observation_attributes_topology_deferrals_to_the_failed_phase(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(
+        b"artifact publication proposal deferred group_id=31 chunk=0 ledger=true phase=routing error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=1 ledger=false phase=submit error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=31 chunk=2 ledger=true phase=private error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=0 ledger=true phase=work error=private\n"
+    )
+    summary = _replay_observation(path, groups=(31, 50))
+    assert summary["proposal_deferred"] == 4
+    assert summary["proposal_deferred_TopologyChanged"] == 3
+    assert summary["by_group"][31] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 2,
+        "proposal_deferred_TopologyChanged_ledger_routing": 1,
+    }
+    assert summary["by_group"][50] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 1,
+        "proposal_deferred_TopologyChanged_direct_submit": 1,
+    }
     assert "private" not in repr(summary)
 
 
@@ -10145,6 +10683,56 @@ def _restart_pending_handoff(
     return admitted
 
 
+def _vector_writer_progress(pending):
+    """Wait for each WAL's writer to move before crashing the voter again."""
+
+    def checkpoint(wal):
+        try:
+            return recovery_generation(wal.with_name("CURRENT"))
+        except FileNotFoundError:
+            return None
+
+    stopped = {wal: (checkpoint(wal), wal.stat().st_size) for wal in pending}
+
+    def moved(wal, old, size):
+        try:
+            if wal.stat().st_size < size:
+                return True
+        except FileNotFoundError:
+            return True
+        current = checkpoint(wal)
+        return current is not None and current != old
+
+    # This is a scheduling hint only. Neither a control replacement nor a
+    # truncated or retired tail proves that the next stopped cut is complete.
+    return lambda: all(moved(wal, *cut) for wal, cut in stopped.items())
+
+
+def test_vector_writer_progress_requires_each_checkpoint_before_reaudit(tmp_path):
+    postings = tmp_path / "postings" / "wal-1.afpw"
+    vectors = tmp_path / "vectors" / "wal-4.afvw"
+    for wal in (postings, vectors):
+        wal.parent.mkdir()
+        wal.write_bytes(b"prefix and tail")
+    pointer = postings.with_name("CURRENT")
+    pointer.write_bytes(b"old")
+    moved = _vector_writer_progress([postings, vectors])
+    with postings.open("ab") as stream:
+        stream.write(b"append")
+    assert not moved()
+    vectors.with_name("CURRENT").write_bytes(b"first publication")
+    assert not moved()
+    staged = pointer.with_suffix(".next")
+    staged.write_bytes(b"new")
+    staged.replace(pointer)
+    assert moved()
+    moved = _vector_writer_progress([postings, vectors])
+    postings.unlink()
+    assert not moved()
+    vectors.write_bytes(b"prefix")
+    assert moved()
+
+
 def _membership_observation(snapshots, group, voters):
     """Keep endpoint and voter gaps distinct without logging application data."""
     fields = (
@@ -10425,6 +11013,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             )
             assert result is not None and result["inserted"] == len(page)
             if generated:
+                # A successful profile ranking alone leaves generated skips
+                # unaccounted for. Settle both projections at each batch cut
+                # before adding more work to the replacement history.
                 _check_vector_probes(
                     cluster,
                     session,
@@ -10432,9 +11023,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                     [("profiles", _leann_vector(offset), page[0])],
                     apis=[writer],
                     timeout_s=120,
-                    loaded_profiles=offset + len(page)
-                    if cluster.backend == "quepaxa"
-                    else None,
+                    loaded_profiles=offset + len(page),
                 )
         profile_probes = [
             ("profiles", _leann_vector(i), profile_keys[i])
@@ -10478,15 +11067,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             total = len(profile_keys) + len(expected)
             produced = sum("content" in row for row in expected.values())
             for api in apis:
-                coverage = _check_response(
-                    session.get(f"{api}/tables/{table}/indexes/generated", timeout=10)
-                )["status"]["coverage"]
-                assert coverage["source_total"] == coverage["covered"] == total, (
-                    coverage
+                assert_generated_coverage(
+                    session, api, table, total - produced, produced
                 )
-                assert coverage["produced"] == produced, coverage
-                assert coverage["skipped"] == total - produced, coverage
-                assert coverage["healthy"] is True, coverage
         if leann:
             for node in voters:
                 _wait_for_active_leann(cluster, group, node, "profiles")
@@ -10578,6 +11161,29 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         retired_profiles.add(previous)
         profile_probes[0] = ("profiles", _leann_vector(7), winner)
         markers.extend(embedded_markers(winner.encode()))
+
+    def recover_writer_extents(nodes, voters, expected, expected_chunks):
+        # A gateway can satisfy the probes before the local encrypted writer
+        # has reopened. Stop only after each pending writer has had a chance
+        # to publish its recovered extent. A later append needs another cut.
+        pending = {wal for node in nodes for wal in audit(node)}
+        for _ in range(3):
+            moved = _vector_writer_progress(pending)
+            cluster.restart_crashed_nodes(
+                metadata=False, indices=[node - 4 for node in nodes]
+            )
+            assert check(voters, expected) == expected_chunks
+            assert provider.stats() == cut
+            if pending:
+                assert wait_until(moved, timeout_s=30, interval_s=0.25), pending
+            for node in nodes:
+                proc = cluster.data_procs[node - 4]
+                proc.kill()
+                proc.wait(timeout=10)
+            pending = {wal for node in nodes for wal in audit(node)}
+            if not pending:
+                return
+        pytest.fail(f"writer recovery left uncommitted vector WALs: {pending}")
 
     if chained:
         (catalog_id,) = {
@@ -10858,18 +11464,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             # Catch-up after the initial replay can append to a WAL that
             # already has a committed prefix. Fence those appends through
             # the writer before pinning the exact extent of the lost disk.
-            audit(outgoing)
-            for _ in range(3):
-                cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
-                assert check(original, docs) == chunks
-                assert provider.stats() == cut
-                lost = cluster.data_procs[outgoing - 4]
-                lost.kill()
-                lost.wait(timeout=10)
-                pending = audit(outgoing)
-                if not pending:
-                    break
-            assert not pending, pending
+            recover_writer_extents([outgoing], original, docs, chunks)
             directories = []
             stores = _assert_table_protection(
                 cluster,
@@ -11077,27 +11672,14 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             assert provider.stats() == cut
         assert rotated.keys() == successors
 
-        def stop_and_audit():
-            for node in successors:
-                proc = cluster.data_procs[node - 4]
-                proc.kill()
-                proc.wait(timeout=10)
-            return {node: paths for node in successors if (paths := audit(node))}
-
         # Catch-up can append after an empty or nonempty CURRENT prefix.
         # Recover the active tails on every voter before the exact-extent
         # inventory. Frame authentication alone cannot establish commitment.
-        stop_and_audit()
-        for _ in range(3):
-            cluster.restart_crashed_nodes(
-                metadata=False, indices=[n - 4 for n in successors]
-            )
-            assert check(successors, docs | fresh) == updated
-            assert provider.stats() == cut
-            pending = stop_and_audit()
-            if not pending:
-                break
-        assert not pending, pending
+        for node in successors:
+            proc = cluster.data_procs[node - 4]
+            proc.kill()
+            proc.wait(timeout=10)
+        recover_writer_extents(successors, successors, docs | fresh, updated)
         inventories = []
         for node in successors:
             root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
@@ -11180,6 +11762,7 @@ def _rewrap_stopped_groups(
     held=None,
     history_ring=None,
     expect_open=False,
+    expect_issuer=False,
 ):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
@@ -11245,8 +11828,16 @@ def _rewrap_stopped_groups(
         }
         for name in before
     }
-    count = 1 + 2 * len(groups)
-    assert len(before) == count
+    directories = [_session_directory(root, identity)]
+    if expect_issuer:
+        issuer = job_directory(DATA_JOBS, directories[0][1])
+        directories.append((root / issuer.path, issuer.owner))
+    for group in groups:
+        directories.extend(
+            _table_directory_stores(root, group, identity, cluster.backend)
+        )
+    assert set(before) == {str(path.relative_to(root)) for path, _ in directories}
+    count = len(directories)
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
     assert set(json.loads(invoke())["pending"]) == set(before)
     # Discard the first reply. A new process must recover progress from
@@ -11263,11 +11854,6 @@ def _rewrap_stopped_groups(
         assert row["store_id"] == before[name]["store_id"]
         assert row["wrapping_key_id"] == key_id
         assert row["sha256"] != before[name]["sha256"]
-    directories = [_session_directory(root, identity)]
-    for group in groups:
-        directories.extend(
-            _table_directory_stores(root, group, identity, cluster.backend)
-        )
     for path, owner in directories:
         _verify_directory_key(cluster.cli_binary, path, owner, successor, key_id)
         _verify_directory_key(
@@ -11542,6 +12128,28 @@ def _prepare_rotated_recovery(cluster, copies, roots, successor):
     return _check_voter_fleet(manifest, roots, report, [prior], 2, rotated=True)
 
 
+def _rewrap_retained_store(binary, directory, copies, profiles, successor, old, new):
+    """Change only the detached envelope and its dependents' envelope pins."""
+    path = str(directory / "directory.key")
+    (envelope,) = (row for row in copies if row["path"] == path)
+    owner = envelope["owner"]
+    profile = envelope["recovery_profile"]
+    current = Path(profiles[profile]["keyring"])
+    before = envelope_rotation.verify(binary, directory, owner, current, (old,))
+    assert before["sha256"] == envelope["sha256"]
+    envelope_rotation.rewrap(binary, directory, owner, current, successor)
+    after = envelope_rotation.verified_successor(
+        binary, directory, owner, current, successor, {"id": old}, {"id": new}, before
+    )
+    envelope["sha256"] = after["sha256"]
+    profiles[profile] = {"keyring": str(successor)}
+    for row in copies:
+        if row.get("envelope") == path:
+            assert row["envelope_sha256"] == before["sha256"]
+            assert row["recovery_profile"] == profile
+            row["envelope_sha256"] = after["sha256"]
+
+
 def _verify_rotated_recovery(
     cluster, plan, successor, voters, lost_scope, retained_primary, markers
 ):
@@ -11661,51 +12269,106 @@ def _verify_rotated_recovery(
     assert "dependency_manifest" not in rejected
     assert "approved voter rotation" in rejected["fleet"]["voter_recovery"]["reason"]
 
-    if retained_primary is not None:
-        # The new quorum has advanced both indexes and can recover without
-        # the old key. Its clearance must not extend to the pre-loss image.
-        root, copies, rings = retained_primary
-        _assert_markers_absent(root, markers)
-        envelopes = [row for row in copies if row["format"] == "directory_key"]
-        assert {Path(row["path"]).parent for row in envelopes} == {
-            root,
-            root / "change_journal",
-        }
-        for row in envelopes:
-            _verify_directory_key(
-                cluster.cli_binary,
-                Path(row["path"]).parent,
-                row["owner"],
-                successor,
-                None,
-                require_unavailable=True,
+    def verify_lost(prior=None):
+        # Even a fully rewrapped table cannot attest to the rest of the lost disk.
+        started, lost = lost_scope
+        complete = dict(
+            settings,
+            not_before=min(started, settings["not_before"]),
+            scopes=[*settings["scopes"], lost],
+            fleet_retiring_keys=sorted(
+                set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
+            ),
+        )
+        blocked = verify(complete, 2)
+        assert blocked["status"] == "unverified"
+        assert "dependency_manifest" not in blocked
+        assert blocked["fleet"]["unverified_scopes"] == ["lost"]
+        if prior is not None:
+            decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
+            assert decisions[prior["key"]]["status"] == "unverified"
+            assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+
+    if retained_primary is None:
+        verify_lost()
+        return
+
+    # The quorum can recover without the predecessor. The detached table and
+    # its independent change journal still require it until each is rewrapped.
+    root, copies, rings = retained_primary
+    journal = root / "change_journal"
+    envelopes = [row for row in copies if row["format"] == "directory_key"]
+    assert {Path(row["path"]).parent for row in envelopes} == {root, journal}
+    for row in envelopes:
+        _verify_directory_key(
+            cluster.cli_binary,
+            Path(row["path"]).parent,
+            row["owner"],
+            successor,
+            None,
+            require_unavailable=True,
+        )
+    supplied = json.loads(rings.read_bytes())
+    profile_names = {row["recovery_profile"] for row in envelopes}
+    profiles = {name: supplied[name] for name in profile_names}
+    rings = plan.parent / "retained-mixed-profiles.json"
+    inventory = plan.parent / "retained-mixed.json"
+    retiring = settings["fleet_retiring_keys"]
+    (old,) = retiring
+    new = json.loads(successor.read_bytes())["active"]
+    # Derive the expected dependencies from the physical layout, independently
+    # of the envelope and profile links being checked.
+    all_refs = {row["ref"] for row in copies}
+    journal_refs = {
+        row["ref"] for row in copies if Path(row["path"]).is_relative_to(journal)
+    }
+    assert journal_refs and journal_refs < all_refs
+    for directory, required in (
+        (None, all_refs),
+        (root, journal_refs),
+        (journal, set()),
+    ):
+        if directory is not None:
+            _rewrap_retained_store(
+                cluster.cli_binary, directory, copies, profiles, successor, old, new
             )
-        inventory = plan.parent / "retained-mixed.json"
+        _assert_markers_absent(root, markers)
+        rings.write_text(json.dumps(profiles))
         inventory.write_text(json.dumps(dict(version=1, copies=copies)))
-        retiring = settings["fleet_retiring_keys"]
         coverage, report = _audit_stopped_volume(
-            cluster, root, inventory, rings, retiring, copies, lost=False
+            cluster,
+            root,
+            inventory,
+            rings,
+            retiring,
+            copies,
+            lost=False,
+            required=required,
         )
         assert coverage["envelope_count"] == 2 and coverage["secondary_index_sha256"]
         _assert_independent_journals(
             copies, {row["ref"]: row for row in report["copies"]}
         )
-        settings["scopes"].append(
-            _stopped_volume_scope("retained", root, inventory, report, retiring)
+        settings["scopes"] = [
+            scope,
+            _stopped_volume_scope("retained", root, inventory, report, retiring),
+        ]
+        if directory is None:
+            # A complete live roster still leaves the offline envelopes unaccounted for.
+            unclassified = verify(settings, 2)
+            assert "dependency_manifest" not in unclassified
+            assert unclassified["fleet"]["unverified_scopes"] == []
+            assert (
+                "directory envelope missing"
+                in unclassified["fleet"]["voter_recovery"]["reason"]
+            )
+            settings["voter_recovery"]["retained_directories"] = {
+                "retained": [row["ref"] for row in envelopes]
+            }
+        retained = verify(settings, 1 if required else 0)
+        assert retained["status"] == (
+            "retirement_dependency" if required else "verified_clear"
         )
-        # A complete live roster still leaves the offline envelopes unaccounted for.
-        unclassified = verify(settings, 2)
-        assert "dependency_manifest" not in unclassified
-        assert unclassified["fleet"]["unverified_scopes"] == []
-        assert (
-            "directory envelope missing"
-            in unclassified["fleet"]["voter_recovery"]["reason"]
-        )
-        settings["voter_recovery"]["retained_directories"] = {
-            "retained": [row["ref"] for row in envelopes]
-        }
-        retained = verify(settings, 1)
-        assert retained["status"] == "retirement_dependency"
         recovery = retained["fleet"]["voter_recovery"]
         assert recovery["status"] == "verified"
         assert recovery["store_count"] == len(expected)
@@ -11719,25 +12382,18 @@ def _verify_rotated_recovery(
             item["resource"]["ref"]: item["sha256"] for item in archive["resources"]
         } == {row["ref"]: row["sha256"] for row in copies}
         (prior,) = retained["fleet"]["keys"]
+        assert prior["key"] == old and prior["status"] == retained["status"]
         assert {(dep["scope_id"], dep["ref"]) for dep in prior["dependencies"]} == {
-            ("retained", row["ref"]) for row in copies
+            ("retained", ref) for ref in required
         }
-
-    # A retained table cannot attest to the rest of the lost voter disk.
-    started, lost = lost_scope
-    settings["not_before"] = min(started, settings["not_before"])
-    settings["scopes"].append(lost)
-    settings["fleet_retiring_keys"] = sorted(
-        set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
-    )
-    blocked = verify(settings, 2)
-    assert blocked["status"] == "unverified"
-    assert "dependency_manifest" not in blocked
-    assert blocked["fleet"]["unverified_scopes"] == ["lost"]
-    if retained_primary is not None:
-        decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
-        assert decisions[prior["key"]]["status"] == "unverified"
-        assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+        refs = [item["resource"]["ref"] for item in archive["resources"]]
+        assert {
+            (refs[use["resource_index"]], key["key_reference"])
+            for key in retained["dependency_manifest"]["key_index"]
+            for use in key["resources"]
+            if use["scope_id"] == "retained"
+        } == {(ref, old if ref in required else new) for ref in all_refs}
+        verify_lost(prior)
 
 
 def _exercise_raft_replacement(
@@ -12951,7 +13607,11 @@ def _check_voter_fleet(
         # Even an otherwise valid inventory cannot stand in for the
         # independently approved, resumable rotation of every voter.
         stale = json.loads(plan.read_bytes())
-        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = "0" * 64
+        # A zero pin is rejected before inventory reconciliation. Supply a
+        # well-formed pin for the wrong receipt to exercise the fleet verdict.
+        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = hashlib.sha256(
+            b"another voter's rotation receipt"
+        ).hexdigest()
         stale_path = inventory.parent / "stale-rotation.json"
         stale_path.write_text(json.dumps(stale))
         rejected = subprocess.run(
@@ -13167,6 +13827,23 @@ def _rotate_raft_snapshots(
     return reference, None
 
 
+def _frozen_statement_detail(exc):
+    """Parse the two PGWire receipts accepted by the frozen import fixture."""
+    try:
+        detail = json.loads(exc.diag.message_detail or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(detail, dict) or not isinstance(detail.get("retryable"), bool):
+        return {}
+    if detail.keys() == {"retryable"}:
+        return detail
+    if detail.keys() == {"transaction_id", "retryable"}:
+        tx = detail["transaction_id"]
+        if isinstance(tx, str) and re.fullmatch("[0-9a-f]{32}", tx):
+            return detail
+    return {}
+
+
 def _advance_frozen_checkpoint(db, amount):
     """Retry one refused compaction setup write, only outside a transaction."""
     psycopg = pytest.importorskip("psycopg")
@@ -13181,16 +13858,124 @@ def _advance_frozen_checkpoint(db, amount):
             or exc.sqlstate != "58000"
             or exc.diag.message_primary
             != "The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator."
-            or not isinstance(
-                detail := json.loads(exc.diag.message_detail or "{}"), dict
-            )
-            or detail.keys() != {"retryable"}
-            or detail["retryable"] is not True
+            or _frozen_statement_detail(exc) != {"retryable": True}
         ):
             raise
         time.sleep(0.25)
         result = db.execute(statement)
     assert result.rowcount == 1
+
+
+def _drive_frozen_compaction(cluster, db, amount):
+    """Observe a lost reply on a fresh connection without issuing another UPDATE."""
+    psycopg = pytest.importorskip("psycopg")
+    try:
+        _advance_frozen_checkpoint(db, amount)
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        # This fixture is the only writer. Each amount is assigned once, in
+        # increasing order, after the import commits 53. A stale read or a
+        # different row cannot establish this particular update.
+        detail = _frozen_statement_detail(exc)
+        if (
+            db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            or detail.get("retryable") is not False
+        ):
+            raise
+        if "transaction_id" in detail:
+            _observe_committed_transaction(
+                cluster,
+                cluster.pgwire_ports.index(db.info.port),
+                detail["transaction_id"],
+            )
+        with cluster.connect() as observer:
+            observed = partial(
+                _frozen_read,
+                observer,
+                "SELECT amount FROM frozen_transfer WHERE id = 1",
+                [(amount,)],
+            )
+            if not wait_until(observed, timeout_s=30):
+                raise
+        print("confirmed a frozen checkpoint update after an uncertain reply")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "visible",
+        "committed",
+        "aborted",
+        "committed_stale",
+        "stale",
+        "active",
+        "retryable",
+        "zero",
+        "receipt",
+        "invalid",
+        "missing",
+    ],
+)
+def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+
+    state = psycopg.pq.TransactionStatus
+    info = SimpleNamespace(transaction_status=state.IDLE, port=1002)
+    identified = case in ("committed", "aborted", "committed_stale")
+    tx = "a" * 32
+    detail = {
+        "retryable": '{"retryable":true}',
+        "zero": '{"retryable":0}',
+        "receipt": '{"retryable":false,"transaction_id":"abc"}',
+        "invalid": "{",
+        "missing": None,
+    }.get(case, '{"retryable":false}')
+    if identified:
+        detail = json.dumps(dict(retryable=False, transaction_id=tx))
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(message_detail=detail)
+
+    def lose_reply(statement):
+        if case == "active":
+            info.transaction_status = state.INTRANS
+        raise Unknown()
+
+    writer = SimpleNamespace(
+        autocommit=True,
+        info=info,
+        execute=Mock(side_effect=lose_reply),
+    )
+    observer = Mock(autocommit=True)
+    stale = case in ("stale", "committed_stale")
+    observer.execute.return_value.fetchall.return_value = [(53 if stale else 54,)]
+    cluster = SimpleNamespace(
+        connect=lambda: nullcontext(observer), pgwire_ports=[1001, 1002]
+    )
+    decision = Mock(
+        side_effect=AssertionError("aborted") if case == "aborted" else None
+    )
+    monkeypatch.setitem(globals(), "_observe_committed_transaction", decision)
+    if case in ("visible", "committed"):
+        _drive_frozen_compaction(cluster, writer, 54)
+    else:
+        with pytest.raises(AssertionError if stale or case == "aborted" else Unknown):
+            _drive_frozen_compaction(cluster, writer, 54)
+    if identified:
+        decision.assert_called_once_with(cluster, 1, tx)
+    else:
+        decision.assert_not_called()
+    writer.execute.assert_called_once_with(
+        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    )
+    if stale or case in ("visible", "committed"):
+        observer.execute.assert_called_once_with(
+            "SELECT amount FROM frozen_transfer WHERE id = 1"
+        )
+    else:
+        observer.execute.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -13344,14 +14129,10 @@ def _finish_transaction_once(cluster, db, statement):
             assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
-        detail = json.loads(exc.diag.message_detail or "{}")
-        tx = detail.get("transaction_id")
-        if (
-            not isinstance(tx, str)
-            or not re.fullmatch("[0-9a-f]{32}", tx)
-            or detail.get("retryable") is not False
-        ):
+        detail = _frozen_statement_detail(exc)
+        if "transaction_id" not in detail or detail["retryable"] is not False:
             raise
+        tx = detail["transaction_id"]
 
     _observe_transaction_decision(
         cluster, cluster.pgwire_ports.index(db.info.port), tx, expected
@@ -13798,8 +14579,146 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     )
 
 
+def _catalog_job_request(endpoint, path, *, body=None):
+    # Job IDs belong to the accepting process. A proxy or redirect could
+    # silently turn a cold read into a read from a surviving voter.
+    with requests.Session() as client:
+        client.trust_env = False
+        return client.request(
+            "GET" if body is None else "POST",
+            endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog" + path,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            json=body,
+            allow_redirects=False,
+            timeout=10,
+        )
+
+
+def _queue_catalog_jobs(endpoint, root, marker, *, repair_first):
+    def ready():
+        response = _catalog_job_request(endpoint, "")
+        if response.status_code in (404, 502, 503, 504):
+            return False
+        assert response.status_code == 200, response.status_code
+        return True
+
+    assert wait_until(ready, timeout_s=30)
+    journal = root / CATALOG_JOBS
+    assert not journal.exists()
+    routes = [
+        ("/repair/jobs", "cursor"),
+        ("/artifacts/summary/reprocess-jobs", "from_key"),
+    ]
+    jobs = {}
+    # Exercise either store opening the shared journal first. Never retry
+    # a POST that could already have allocated a durable job ID.
+    for path, field in routes if repair_first else reversed(routes):
+        value = f"{marker}-{field}"
+        response = _catalog_job_request(
+            endpoint, path, body={"advance": False, field: value}
+        )
+        assert response.status_code == 202, response.status_code
+        job = response.json()
+        assert job["phase"] == "queued" and job[field] == value
+        assert "owner_table_id" not in job and 2**51 <= job["job_id"] < 2**53
+        assert (journal / "directory.key").is_file()
+        jobs[f"{path}/{job['job_id']}"] = job
+    return jobs
+
+
+def _check_catalog_jobs(endpoint, issued, foreign, *, cluster=None):
+    assert len(issued) == len(foreign) == 2 and issued.keys().isdisjoint(foreign)
+    outcome = None
+
+    def read(path, job, local):
+        nonlocal outcome
+        try:
+            response = _catalog_job_request(endpoint, path)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            outcome = type(exc).__name__
+            return False
+        outcome = response.status_code
+        if response.status_code in (502, 503, 504):
+            return False
+        if local:
+            assert response.status_code == 200, response.status_code
+            assert response.json() == job
+        else:
+            assert response.status_code == 404, response.status_code
+            assert str(job["job_id"]) not in response.text
+            assert (job.get("from_key") or job["cursor"]) not in response.text
+            assert (
+                '"job_id"' not in response.text
+                and '"owner_table_id"' not in response.text
+            )
+        return True
+
+    for local, jobs in ((True, issued), (False, foreign)):
+        for path, job in jobs.items():
+            if not wait_until(partial(read, path, job, local), timeout_s=30):
+                role = "local" if local else "foreign"
+                operation = path.rsplit("/", 1)[0]
+                import re
+
+                errors = set(
+                    re.findall(
+                        r"context dependency read failed err=([A-Za-z0-9_]{1,96})\b",
+                        cluster.debug_logs() if cluster is not None else "",
+                    )
+                )
+                pytest.fail(
+                    f"{role} catalog {operation} status unavailable ({outcome}, {sorted(errors)})"
+                )
+
+
+@pytest.mark.parametrize("change", ["redirect", "cursor", "foreign", "leak", "marker"])
+def test_cold_catalog_jobs_require_exact_issuer_state(monkeypatch, change):
+    from types import SimpleNamespace
+
+    endpoint = "http://metadata-voter-2"
+    base = endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog"
+    issued = {
+        "/repair/jobs/21": {"job_id": 21, "cursor": "repair"},
+        "/artifacts/summary/reprocess-jobs/22": {"job_id": 22, "from_key": "summary"},
+    }
+    foreign = {
+        "/repair/jobs/31": {"job_id": 31, "cursor": "private"},
+        "/artifacts/summary/reprocess-jobs/32": {"job_id": 32, "from_key": "private"},
+    }
+    seen = []
+
+    def request(session, method, url, *, auth, json, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects and timeout > 0
+        assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert method == "GET" and json is None and url.startswith(base)
+        path = url.removeprefix(base)
+        seen.append(path)
+        job = issued.get(path)
+        status, text = (200, "") if job else (404, "not found")
+        if invalid:
+            if change == "redirect":
+                status = 307
+            elif change == "cursor" and job and "cursor" in job:
+                job = job | {"cursor": "stale"}
+            elif change == "foreign" and path in foreign:
+                status, job = 200, foreign[path]
+            elif change == "leak" and path in foreign:
+                text = str(foreign[path]["job_id"])
+            elif change == "marker" and path in foreign:
+                text = "private"
+        return SimpleNamespace(status_code=status, text=text, json=lambda: job)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    invalid = False
+    _check_catalog_jobs(endpoint, issued, foreign)
+    assert seen == [*issued, *foreign]
+    invalid = True
+    with pytest.raises(AssertionError):
+        _check_catalog_jobs(endpoint, issued, foreign)
+
+
 def _rolling_catalog_rotation(monkeypatch, request, backend):
-    """Keep a writable majority while replacing catalog and account keys."""
+    """Keep a writable majority while replacing catalog, issuer and account keys."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
@@ -13896,6 +14815,26 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 if raft_catalog_caught_up(statuses, [1, 2, 3], incarnation, cut):
                     return statuses
 
+            endpoints = cluster.metadata_admin_urls
+            job_marker = secrets.token_hex(32)
+            markers = [
+                *embedded_markers(marker.encode()),
+                *embedded_markers(job_marker.encode()),
+            ]
+            jobs = {
+                index: _queue_catalog_jobs(
+                    endpoint,
+                    cluster.root / f"metadata-{index + 1}-replicas",
+                    f"{job_marker}-{index + 1}",
+                    repair_first=index % 2 == 0,
+                )
+                for index, endpoint in enumerate(endpoints)
+            }
+            for index, endpoint in enumerate(endpoints):
+                _check_catalog_jobs(
+                    endpoint, jobs[index], jobs[(index + 1) % 3], cluster=cluster
+                )
+
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
             prior_after = None
@@ -13903,6 +14842,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
             accounts = {}
+            envelopes = {}
             steps = []
             for amount, index in enumerate(order, 1):
                 if raft:
@@ -13929,7 +14869,13 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 proc = cluster.metadata_procs[index]
                 proc.kill()
                 proc.wait(timeout=10)
-                _assert_markers_absent(root, [marker.encode()])
+                _assert_markers_absent(root, markers)
+                # Metadata-only voters must never manufacture a local data
+                # store while checking a job's publication audience.
+                assert not list(root.glob("group-*/table-db"))
+                for mount in (root, auth_root):
+                    found, required, _, _ = directory_envelope_members(mount)
+                    assert not [p.relative_to(mount) for p in required - found]
                 command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
                 auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
                 assert plan["auth"] == auth.document()
@@ -13941,6 +14887,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         for t in catalog_targets(node, incarnation.encode().hex())
                     }
                 )
+                add_catalog_jobs(stores)
                 stores["auth"] = auth.target()
                 assert plan["stores"].keys() == stores.keys()
                 records = _catalog_account_counts(
@@ -13993,6 +14940,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     cut = during[0]["index"]
                     assert cut > before[0]["index"]
                 assert cut and cut > previous
+                projection = step("--advance")
+                assert projection["pending"] == [CATALOG_JOBS, "auth"]
+                for label in projection["pending"]:
+                    assert projection["stores"][label] == plan["stores"][label]
+                assert step() == projection
                 catalog_only = step("--advance")
                 assert catalog_only["pending"] == ["auth"]
                 assert catalog_only["stores"]["auth"] == plan["stores"]["auth"]
@@ -14011,6 +14963,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     assert row == completed["stores"][label]
                     assert row["store_id"] == plan["stores"][label]["store_id"]
                     identities.add(row["store_id"])
+                    envelopes[path / "directory.key"] = (
+                        target.owner,
+                        role + "-next",
+                        row["sha256"],
+                    )
                     _verify_directory_key(
                         binary,
                         path,
@@ -14054,12 +15011,17 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         node,
                         prior_prefix,
                     )
+                _check_catalog_jobs(
+                    endpoints[index], jobs[index], jobs[(index + 1) % 3]
+                )
                 steps.append([node, cut])
-            assert len(identities) == 9
+            assert len(identities) == len(envelopes) == 12
             auth_ring.rename(work / "withdrawn-AUTH.json")
+            rings["METADATA"].rename(work / "withdrawn-METADATA.json")
+            survivors = (order[0], order[2])
             cluster.restart_cold_majority(
                 metadata=True,
-                voters=(order[0], order[2]),
+                voters=survivors,
                 inspect_stopped=partial(
                     _audit_rolling_catalog,
                     binary,
@@ -14068,12 +15030,16 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     incarnation,
                     accounts,
                     next_rings,
+                    envelopes,
+                    markers,
                 ),
             )
             with cluster.connect_after_recovery() as db:
                 assert wait_until(
                     partial(_frozen_read, db, query, [(3, marker)]), timeout_s=45
                 )
+            for index, peer in (survivors, survivors[::-1]):
+                _check_catalog_jobs(endpoints[index], jobs[index], jobs[peer])
         finally:
             cluster.stop()
     request.node.user_properties.append(
@@ -14128,8 +15094,10 @@ def test_rolling_catalog_account_audit_rejects_invalid_recovery(monkeypatch, cha
         _catalog_account_counts("antfly", auth, "AUTH-next", receipt)
 
 
-def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_rings):
-    """Verify every stopped account store and its catalog using successor keys only."""
+def _audit_rolling_catalog(
+    binary, backend, work, incarnation, accounts, next_rings, envelopes, markers
+):
+    """Match every stopped store to its approved successor receipt after restart."""
     scripts = REPO_ROOT.parent / "scripts"
     collect = [
         sys.executable,
@@ -14141,8 +15109,8 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     if backend == "quepaxa":
         collect.extend(["--incarnation", incarnation])
     roots = []
-    expected = {}
     for node, (root, auth, receipt, records) in accounts.items():
+        _assert_markers_absent(root, markers)
         roots.extend([root, auth.root])
         collect.extend(["--voter", str(node), root])
         if backend == "quepaxa":
@@ -14152,15 +15120,15 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
             _catalog_account_counts(binary, auth, next_rings["AUTH"], receipt)
             == records
         )
-        expected[auth.root / "directory.key"] = (auth.owner, receipt["sha256"])
     inventory = work / "rolling-inventory.json"
     inventory.write_bytes(subprocess.check_output(collect, timeout=30))
     copies = json.loads(inventory.read_bytes())["copies"]
+    directories = [row for row in copies if row["format"] == "directory_key"]
+    assert len(directories) == len(envelopes)
     assert {
-        Path(row["path"]): (row["owner"], row["sha256"])
-        for row in copies
-        if row["format"] == "directory_key" and row["recovery_profile"] == "AUTH-next"
-    } == expected
+        Path(row["path"]): (row["owner"], row["recovery_profile"], row["sha256"])
+        for row in directories
+    } == envelopes
     profiles = work / "rolling-profiles.json"
     profiles.write_text(
         json.dumps(
@@ -14191,7 +15159,7 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     assert report["status"] == "verified_clear"
     assert sorted(
         item["envelope_count"] for item in report["directory_envelope_coverage"]
-    ) == [1, 1, 1, 2, 2, 2]
+    ) == [1, 1, 1, 3, 3, 3]
 
 
 def _metadata_rotation_plan(
@@ -15019,7 +15987,18 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 def try_admit(db):
                     try:
                         db.execute("BEGIN")
-                    except psycopg.errors.TooManyConnections:
+                    except psycopg.errors.TooManyConnections as exc:
+                        # Quorum read and command admission failures also use
+                        # 53300. Neither proves the occupied slot survived.
+                        primary = exc.diag.message_primary or ""
+                        detail = json.loads(exc.diag.message_detail or "{}")
+                        if (
+                            not primary.startswith(
+                                "SQL execution capacity is temporarily exhausted."
+                            )
+                            or detail.get("retryable") is not True
+                        ):
+                            raise
                         assert (
                             db.info.transaction_status
                             == psycopg.pq.TransactionStatus.IDLE
@@ -15967,7 +16946,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _advance_frozen_checkpoint(db, amount)
+                    _drive_frozen_compaction(cluster, db, amount)
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
@@ -19012,21 +19991,9 @@ def _check_voter_retirement(
         },
     }
 
-    def check(expected_exit, *extra):
+    def check(expected_exit, *, checkpoint=None):
         plan.write_text(json.dumps(settings))
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
-                "--dependency-manifest",
-                *extra,
-                plan,
-            ],
-            check=False,
-            capture_output=True,
-            timeout=30,
-        )
+        result, _ = _verify_live_voters(plan, recovery, checkpoint=checkpoint)
         assert result.returncode == expected_exit, (result.stdout, result.stderr)
         output = json.loads(result.stdout)
         fleet = output["fleet"]
@@ -19145,7 +20112,7 @@ def _check_voter_retirement(
         ],
         retained_dependency=True,
     )
-    final = check(1, "--resume-from", checkpoint)
+    final = check(1, checkpoint=checkpoint)
     assert final["voter_recovery"]["rolling"]["group_count"] == 1
 
 
@@ -19626,17 +20593,7 @@ def _roll_audited_voters(
         snapshot_voters=snapshot_voters,
         admitted=admitted,
     )
-    result, _ = _run_rolling_verification(
-        [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
-            "--resume-from",
-            checkpoint,
-            "--dependency-manifest",
-            plan,
-        ],
-    )
+    result, _ = _verify_live_voters(plan, recovery, checkpoint=checkpoint)
     assert result.returncode == 0, (result.stderr, result.stdout[:1500])
     verified = json.loads(result.stdout)
     assert verified["fleet"]["voter_recovery"]["store_count"] == 18
@@ -19716,6 +20673,76 @@ def _roll_audited_voters(
     assert reason in blocked["fleet"]["voter_recovery"]["reason"]
 
 
+def _verify_live_voters(plan, report, *, checkpoint=None, output=None):
+    """Repeat a discarded live observation within one verification deadline."""
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+    ]
+    if output is not None:
+        command.append("--rotation-progress")
+    else:
+        command.append("--dependency-manifest")
+    inputs = [plan, report]
+    if checkpoint is not None:
+        command.extend(["--resume-from", checkpoint])
+        inputs.append(checkpoint)
+    command.append(plan)
+    pins = [pin for path in inputs for pin in pin_file(path)]
+    return _run_rolling_verification(command, output, pins=pins)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["advanced", "published", "rejected", "plan", "report", "checkpoint", "expired"],
+)
+def test_live_voter_verification_retries_only_discarded_samples(
+    monkeypatch, tmp_path, case
+):
+    inputs = {name: tmp_path / name for name in ("plan", "report", "checkpoint")}
+    for path in inputs.values():
+        path.write_bytes(b"original")
+    output = tmp_path / "step"
+    attempts = []
+    now = 0
+
+    def verify(command, *, capture_output, timeout):
+        nonlocal now
+        assert capture_output and 0 < timeout <= 30
+        attempts.append((tuple(command), timeout))
+        if len(attempts) > 1:
+            assert case == "advanced" and len(attempts) == 2
+            assert attempts[0][0] == tuple(command) and attempts[0][1] > timeout
+            output.write_bytes(b"verified")
+            return subprocess.CompletedProcess(command, 3, b"verified", b"")
+        now += 30 if case == "expired" else 1
+        if case in inputs:
+            inputs[case].write_bytes(b"changed")
+        elif case == "published":
+            output.write_bytes(b"unverified")
+        reason = (
+            "invalid successor keyring for voter"
+            if case == "rejected"
+            else "retirement evidence changed during fleet reconciliation"
+        )
+        failure = json.dumps({"status": "unverified", "reason": reason}).encode()
+        return subprocess.CompletedProcess(command, 2, failure, b"")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", verify)
+        patch.setattr(time, "monotonic", lambda: now)
+        if case in inputs:
+            with pytest.raises(AssertionError, match="verification inputs changed"):
+                _verify_live_voters(**inputs, output=output)
+            assert len(attempts) == 1 and not output.exists()
+            return
+        result, _ = _verify_live_voters(**inputs, output=output)
+    assert len(attempts) == (2 if case == "advanced" else 1)
+    assert result.returncode == (3 if case == "advanced" else 2)
+    assert output.exists() == (case in {"advanced", "published"})
+
+
 def _sample_rolling_placement(cluster, name, groups, stopped=None):
     snapshots = cluster.metadata_snapshots(request_timeout_s=5, annotate_names=False)
     assert len(snapshots) == len(cluster.metadata_admin_urls)
@@ -19753,7 +20780,7 @@ def test_rolling_placement_discards_partial_samples(monkeypatch):
         _sample_rolling_placement(cluster, "cluster", {}, 7)
 
 
-def _run_rolling_verification(command, output=None):
+def _run_rolling_verification(command, output=None, *, pins=()):
     # A serving QuePaxa voter can advance even during the directory sync
     # after exclusive rename. Exit 2 never acknowledges that file. Preserve
     # it and rerun the entire audit from the last acknowledged checkpoint
@@ -19766,15 +20793,17 @@ def _run_rolling_verification(command, output=None):
         args = list(command)
         candidate = output
         if output is not None:
-            if attempt:
+            if attempt and os.path.lexists(output):
                 candidate = output.with_name(
                     f"{output.stem}-retry-{attempt}{output.suffix}"
                 )
             if os.path.lexists(candidate):
                 raise FileExistsError(candidate)
             args.extend(["--checkpoint-out", candidate])
+        assert current_generations(pins), "rolling verification inputs changed"
         result = subprocess.run(args, capture_output=True, timeout=remaining)
-        if result.returncode != 2 or attempt == 3:
+        assert current_generations(pins), "rolling verification inputs changed"
+        if result.returncode != 2 or result.stderr or attempt == 3:
             return result, candidate
         reply = json.loads(result.stdout)
         cursor_race = reply == {
@@ -19793,9 +20822,24 @@ def _run_rolling_verification(command, output=None):
             ]
             and (candidate is None or not os.path.lexists(candidate))
         )
-        if not (cursor_race or sampling_race):
+        # Discard a changed live inventory only with pinned input files
+        # and no published output. A failed proof is never retry evidence.
+        discarded = (
+            pins
+            and reply
+            == {
+                "status": "unverified",
+                "reason": "retirement evidence changed during fleet reconciliation",
+            }
+            and (candidate is None or not os.path.lexists(candidate))
+        )
+        delay = 0.1 * (attempt + 1)
+        if (
+            not (cursor_race or sampling_race or discarded)
+            or time.monotonic() + delay >= deadline
+        ):
             return result, candidate
-        time.sleep(0.1 * (attempt + 1))
+        time.sleep(delay)
 
 
 @pytest.mark.parametrize(
@@ -19986,7 +21030,7 @@ def _roll_recovered_voters(
                 for snapshot in cluster.last_metadata_snapshots
             )
 
-        assert wait_until(ready, timeout_s=60)
+        assert wait_until(ready, timeout_s=60), cluster.debug_logs()
         snapshots = cluster.last_metadata_snapshots
         assert len(snapshots) == len(cluster.metadata_admin_urls) > 0
         for snapshot in snapshots:
@@ -20071,13 +21115,6 @@ def _roll_recovered_voters(
         output = plan.with_name(
             f"step-{len(report['voters'])}-{len(report['final'])}.json"
         )
-        command = [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
-            "--rotation-progress",
-            *(["--resume-from", checkpoint] if checkpoint else []),
-        ]
         if checkpoint is None and expected_snapshot_key:
             # Omit only the transfer key from the last affected voter. No
             # restart checkpoint may be issued, even for unaffected peers.
@@ -20088,11 +21125,7 @@ def _roll_recovered_voters(
             )
             missing = plan.with_name("missing-transfer-key.json")
             missing.write_text(json.dumps(incomplete))
-            denied = subprocess.run(
-                [*command, missing, "--checkpoint-out", output],
-                capture_output=True,
-                timeout=30,
-            )
+            denied, _ = _verify_live_voters(missing, recovery, output=output)
             assert denied.returncode == 2 and not output.exists(), denied.stderr
             assert json.loads(denied.stdout)["failures"] == [
                 {
@@ -20100,8 +21133,10 @@ def _roll_recovered_voters(
                     "reason": "invalid successor keyring for voter",
                 }
             ]
-        result, output = _run_rolling_verification([*command, plan], output)
-        assert result.returncode == 3, (result.stdout, result.stderr, output.exists())
+        result, output = _verify_live_voters(
+            plan, recovery, checkpoint=checkpoint, output=output
+        )
+        assert result.returncode == 3, (result.stdout, result.stderr)
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
         assert progress["retained_dependency"] is retained_dependency
@@ -20176,10 +21211,13 @@ def _roll_recovered_voters(
         during = sorted(map(str, read(others)), key=int)
         assert during == step["required_placement_survivors"][str(group)]
         # Prove quorum service as well as local availability on both peers.
+        probe_rows = (
+            documents if expected is None else {"retained": documents["retained"]}
+        )
         _assert_group_local_rows(
             cluster,
             topology,
-            documents if expected is None else {"retained": documents["retained"]},
+            probe_rows,
             voters={positions[n] for n in others},
             consistency="read_index",
         )
@@ -20219,6 +21257,10 @@ def _roll_recovered_voters(
         )
         assert after_digest == observed_membership
         if not raft:
+            # Drive application on the returning voter even on an idle shard.
+            _assert_group_local_rows(
+                cluster, topology, probe_rows, voters={index}, consistency="read_index"
+            )
             checkpoint_fields["data_checkpoints"]["after"] = require_sample(
                 lambda: capture.after(data_sample()), f"durable catch-up of {node}"
             )
@@ -20986,7 +22028,10 @@ def _three_by_three_cluster_backup_restore(
                 encoding="utf-8"
             )
         )
-        (repository / ".antfly-incomplete" / f"{head['attempt_id']}.json").unlink()
+        # Repository maintenance can already have retired the published
+        # attempt. Only the pinned artifact above must exist before removal.
+        marker = repository / ".antfly-incomplete" / f"{head['attempt_id']}.json"
+        marker.unlink(missing_ok=True)
 
     if cold_restart_after_backup:
         # Reopen the repository after killing both service roles. The source
@@ -21616,6 +22661,23 @@ class _QuePaxaDrain:
         return frontend
 
 
+def _assert_relocated_batch_receipts(client, base, table, receipts):
+    endpoint = f"{base}/tables/{table}/batch"
+    for identity, original, receipt in receipts:
+        headers = {"Idempotency-Key": identity}
+        replay = client.post(endpoint, json=original, headers=headers, timeout=30)
+        assert replay.status_code == 201 and replay.json() == receipt, replay.text
+        conflict = client.post(
+            endpoint,
+            json={"deletes": list(original["inserts"]), "sync_level": "write"},
+            headers=headers,
+            timeout=30,
+        )
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.text == "Idempotency-Key was already used for a different batch"
+    return replay, conflict
+
+
 def _successor_rows(cluster, topology, endpoints, rows):
     # A gateway can forward a read. Require a complete local range scan on
     # both successors, including the newer value of the replayed key.
@@ -21647,8 +22709,9 @@ def _exercise_quepaxa_drain_and_cold_recovery(
     assert not capture or disjoint
 
     if disjoint:
-        # Capture the receipt before replacing any voter. A later update
-        # makes replay distinguishable from returning the original outcome.
+        # Opaque and windowed keys have separate indexes and WAL records.
+        # A later update makes replay distinguishable from returning either
+        # original outcome, even when both writes reported the same count.
         key = "8:000"
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
         (group,) = (
@@ -21659,23 +22722,36 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             and (entry["end_key"] is None or key < entry["end_key"])
         )
         assert group in groups
-        headers = {"Idempotency-Key": f"{group}:before-serial-drain"}
-        original = {"sync_level": "write", "inserts": {key: {"title": "original"}}}
-        # Split activation can explicitly abort a conflicting attempt.
-        # Use the shared admission rules and keep the same request identity.
+        receipts = []
         with requests.Session() as session:
-            receipt = _batch_cluster_docs_when_writable(
-                cluster,
-                session,
-                table,
-                inserts=original["inserts"],
-                idempotency_key=headers["Idempotency-Key"],
+            rows = {key: {"title": "windowed"}}
+            issued = session.post(
+                f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                json={"sync_level": "write", "inserts": rows},
+                headers={"Idempotency-Key": f"issue:{group}"},
+                timeout=30,
             )
-        assert receipt is not None and receipt["status"] == "committed", receipt
-        later = {key: {"title": "later update"}}
-        if capture:
-            later[key]["content"] = secrets.token_hex(24)
-        with requests.Session() as session:
+            assert issued.status_code == 200, (issued.text, cluster.debug_logs())
+            windowed = issued.json()["idempotency_key"]
+            assert windowed.startswith("windowed-v1."), issued.json()
+            for identity, inserts in (
+                (f"{group}:before-serial-drain", {key: {"title": "original"}}),
+                (windowed, rows),
+            ):
+                # Split activation may explicitly abort an attempt. Keep the
+                # same identity through the shared admission path.
+                receipt = _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts=inserts, idempotency_key=identity
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                assert_workload_state(
+                    session, cluster.data_api_urls[0], table, table_id, rows=inserts
+                )
+                original = {"sync_level": "write", "inserts": inserts}
+                receipts.append((identity, original, receipt))
+            later = {key: {"title": "later update"}}
+            if capture:
+                later[key]["content"] = secrets.token_hex(24)
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=later)
         expected_rows = {**expected_rows, **later}
 
@@ -21704,22 +22780,9 @@ def _exercise_quepaxa_drain_and_cold_recovery(
             except AssertionError as error:
                 raise AssertionError(f"{error}\n{drain.diagnostics()}") from error
             if disjoint:
-                endpoint = f"{base}/tables/{table}/batch"
-                replay = client.post(
-                    endpoint, json=original, headers=headers, timeout=30
+                replay, conflict = _assert_relocated_batch_receipts(
+                    client, base, table, receipts
                 )
-                assert replay.status_code == 201 and replay.json() == receipt, (
-                    replay.text
-                )
-                conflict = client.post(
-                    endpoint,
-                    json={"deletes": list(later), "sync_level": "write"},
-                    headers=headers,
-                    timeout=30,
-                )
-                assert (
-                    conflict.status_code == 409 and "already used" in conflict.text
-                ), conflict.text
                 assert_workload_state(client, base, table, table_id, rows=later)
                 if capture:
                     warm = _successor_rows(cluster, topology, live, expected_rows)
@@ -21753,14 +22816,8 @@ def _exercise_quepaxa_drain_and_cold_recovery(
                         ANTFLY_PUBLIC_API_ROOT
                     )
                 assert_workload_state(client, base, table, table_id, rows=expected_rows)
-                replay = client.post(
-                    f"{base}/tables/{table}/batch",
-                    json=original,
-                    headers=headers,
-                    timeout=30,
-                )
-                assert replay.status_code == 201 and replay.json() == receipt, (
-                    replay.text
+                replay, conflict = _assert_relocated_batch_receipts(
+                    client, base, table, receipts
                 )
                 assert_workload_state(client, base, table, table_id, rows=later)
                 if capture:
@@ -22384,13 +23441,14 @@ def test_cross_backend_table_recovery(
 
 
 _RAFT_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first")
-
-
-@e2e_resource("antfly_process")
-@pytest.mark.skipif(
+_REQUIRE_QUEPAXA = pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
+
+
+@e2e_resource("antfly_process")
+@_REQUIRE_QUEPAXA
 @pytest.mark.parametrize(
     "source_backend,target_backend", [("raft", "quepaxa"), ("quepaxa", "raft")]
 )
@@ -22422,20 +23480,17 @@ def test_encrypted_replica_handoff(
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize(
-    "source_backend",
+    "source_backend,target_backend",
     [
-        "raft",
+        pytest.param("raft", "raft", id="raft"),
         pytest.param(
-            "quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
+            "quepaxa", "quepaxa", id="quepaxa-restore", marks=_REQUIRE_QUEPAXA
         ),
+        pytest.param("quepaxa", "raft", id="quepaxa", marks=_REQUIRE_QUEPAXA),
     ],
 )
 def test_encrypted_lost_volume_recovery(
-    request, monkeypatch, source_backend, storage_mode
+    request, monkeypatch, source_backend, target_backend, storage_mode
 ):
     """Export from the surviving quorum after a permanent voter disk loss."""
     from encrypted_volumes import encrypted_disk
@@ -22446,13 +23501,13 @@ def test_encrypted_lost_volume_recovery(
             work,
             monkeypatch,
             source_backend,
-            "raft",
+            target_backend,
             "encrypted-portable",
             True,
             storage_mode,
             offline,
-            raft_recipient=True,
-            protect_raft_replica=True,
+            raft_recipient=target_backend == "raft",
+            protect_raft_replica=target_backend == "raft",
             indexed_handoff=storage_mode == "document",
             lose_source_volume=True,
         )
@@ -22554,6 +23609,7 @@ def test_released_plaintext_raft_rolling_upgrade(
             storage_mode,
             roll_order,
             shard_count,
+            through_restarted_voter=os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1",
         ) as (cluster, _, _):
             cluster.assert_processes_alive()
 
@@ -22616,6 +23672,7 @@ def test_released_plaintext_raft_verifier_upgrade(
             storage_mode,
             order,
             1,
+            through_restarted_voter=True,
             observe_release=observe_release,
         ) as (cluster, retained, rejected):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
@@ -22679,6 +23736,7 @@ def _rolled_plaintext_raft(
     roll_order,
     shard_count,
     *,
+    through_restarted_voter,
     observe_release=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
@@ -22722,8 +23780,17 @@ def _rolled_plaintext_raft(
             # Keep one untouched row per shard alongside the overwritten row.
             before = rows("before", "unchanged")
             _seed_cluster_docs_when_writable(cluster, session, table, before)
-            primaries = list(cluster.root.rglob("table-db"))
-            assert len(primaries) == 3 * shard_count
+            # A quorum can acknowledge the seed before the third replica
+            # even creates its table-db. Prove the released binary applied
+            # every row locally before inspecting roots or rolling a voter.
+            _assert_group_local_rows(cluster, original, before)
+            primaries = {
+                cluster._data_volume(node)
+                / f"data-{node}-replicas/group-{gid}/table-db"
+                for node in cluster.data_node_ids
+                for gid in original[1]
+            }
+            assert set(cluster.root.rglob("table-db")) == primaries
             assert not any((path / "directory.key").exists() for path in primaries)
             if observe_release is not None:
                 observe_release(cluster)
@@ -22787,13 +23854,10 @@ def _rolled_plaintext_raft(
                             consistency="read_index",
                         )
                     active = cluster.wait_for_group_leader(group)["leader_store_id"]
-                    # Separate replication compatibility from forwarding a
-                    # new request envelope to a released leader.
+                    # Writing only through the incumbent can hide a newer
+                    # gateway sending an unreadable batch to a released leader.
                     target = cluster.data_node_ids.index(int(active))
-                    if (
-                        not metadata
-                        and os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
-                    ):
+                    if not metadata and through_restarted_voter:
                         target = index
                     if metadata:
                         upgraded_metadata.add(index)
@@ -22817,7 +23881,7 @@ def _rolled_plaintext_raft(
                             json={"sync_level": "write", "inserts": denied},
                             timeout=15,
                         )
-                        assert _precommit_batch_retry_delay(rejected) is not None, (
+                        assert precommit_batch_retry_delay(rejected) is not None, (
                             rejected.text
                         )
                         assert (
@@ -22906,23 +23970,20 @@ def _rolled_plaintext_raft(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
 @pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 def test_released_plaintext_raft_rolling_encrypted_transfer(
-    monkeypatch, storage_mode, target_backend, roll_order
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    target_backend,
+    roll_order,
 ):
     """Export the actual post-upgrade roots, including the mixed-version writes."""
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
-    monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -22936,27 +23997,21 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
             roll_order=roll_order,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 def test_released_plaintext_raft_to_encrypted_quepaxa(
-    monkeypatch, storage_mode, backup_format
+    monkeypatch, request, pinned_plaintext_writer, storage_mode, backup_format
 ):
-    from encrypted_volumes import encrypted_image
+    from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
-    with encrypted_image("released-raft") as work:
+    with encrypted_disk("released-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
             monkeypatch,
@@ -22965,27 +24020,26 @@ def test_released_plaintext_raft_to_encrypted_quepaxa(
             backup_format,
             False,
             storage_mode,
-            None,
-            released_raft_binary=released,
+            volume_offline,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 @pytest.mark.parametrize("protection", ["primary", "transfer"])
 def test_released_plaintext_raft_to_keyed_raft(
-    monkeypatch, storage_mode, backup_format, protection
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    backup_format,
+    protection,
 ):
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
     with encrypted_disk("released-to-keyed-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -22999,7 +24053,8 @@ def test_released_plaintext_raft_to_keyed_raft(
             raft_recipient=True,
             protect_raft_replica=protection == "transfer",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
@@ -23360,7 +24415,9 @@ def _lose_voter_volume(
     return (lost["started_at"], scope), retained
 
 
-def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *, lost):
+def _audit_stopped_volume(
+    cluster, replica, inventory, rings, key_ids, copies, *, lost, required=None
+):
     result = subprocess.run(
         [
             sys.executable,
@@ -23379,15 +24436,22 @@ def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *
         capture_output=True,
         timeout=60,
     )
-    assert result.returncode == (2 if lost else 1), (
+    if required is None:
+        required = {row["ref"] for row in copies}
+    code = 2 if lost else int(bool(required))
+    assert result.returncode == code, (
         result.stderr,
         result.stdout[:1024],
     )
     report = json.loads(result.stdout)
-    assert report["status"] == ("unverified" if lost else "retirement_dependency")
-    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (item["ref"] for item in copies), "unverified" if lost else "requires_key"
+    statuses = ("verified_clear", "retirement_dependency", "unverified")
+    assert report["status"] == statuses[code]
+    expected = dict.fromkeys(
+        (row["ref"] for row in copies), "unverified" if lost else "verified_other_key"
     )
+    if not lost:
+        expected.update(dict.fromkeys(required, "requires_key"))
+    assert {row["ref"]: row["status"] for row in report["copies"]} == expected
     (coverage,) = report["directory_envelope_coverage"]
     assert coverage["path"] == str(replica)
     assert coverage["status"] == ("unverified" if lost else "verified")
@@ -23768,6 +24832,7 @@ def _cross_backend_table_recovery(
     released_raft_binary=None,
     roll_order=None,
     lose_source_volume=False,
+    transfer_request=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -23847,7 +24912,7 @@ def _cross_backend_table_recovery(
         )
         encrypted_raft_source = source_backend == "raft" and source_encrypted
         encrypted_handoff = source_encrypted and (
-            encrypted_raft_source or protect_raft_replica
+            encrypted_raft_source or protect_raft_replica or target_backend == "quepaxa"
         )
         if source_encrypted and source_backend == "quepaxa":
             configure_quepaxa()
@@ -23877,6 +24942,7 @@ def _cross_backend_table_recovery(
                         storage_mode,
                         roll_order,
                         shard_count,
+                        through_restarted_voter=True,
                     )
                 )
             else:
@@ -23904,8 +24970,8 @@ def _cross_backend_table_recovery(
                 )
                 if indexes:
                     indexes.backfill(source, source_topology[1])
-            if lose_source_volume:
                 _assert_group_local_rows(source, source_topology, documents)
+            if lose_source_volume:
                 if source_backend == "quepaxa":
                     # The first backup may require an all-voter decoder
                     # barrier. Activate it before losing a member, then remove
@@ -24093,21 +25159,20 @@ def _cross_backend_table_recovery(
                 assert backup["status"] == "completed", backup
         assert not source.root.exists()
 
+        if source_encrypted and source_backend == "quepaxa":
+            # A same-engine restore must also work with only the rewrapped
+            # archive. Retire every source key before creating a fresh roster.
+            for setting in keyrings:
+                (work / f"{setting}.json").unlink()
+                monkeypatch.delenv(setting)
+            monkeypatch.delenv(snapshot_scope)
         if target_backend == "quepaxa":
             configure_quepaxa()
-        else:
-            for setting in keyrings:
-                if setting in os.environ:
-                    Path(os.environ[setting]).unlink()
-                    monkeypatch.delenv(setting)
-            monkeypatch.delenv(snapshot_scope, raising=False)
-            if raft_recipient:
-                target_primary_keyring = keyring(
-                    work / "raft-primary.json", "migration"
-                )
-                monkeypatch.setenv(
-                    "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
-                )
+        elif raft_recipient:
+            target_primary_keyring = keyring(work / "raft-primary.json", "migration")
+            monkeypatch.setenv(
+                "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
+            )
         target = ThreeByThreeBackupCluster(
             binary,
             backend=target_backend,
@@ -24489,6 +25554,38 @@ def _cross_backend_table_recovery(
             # Allow new artifacts created by index repair during recovery.
             for path, digest in recovery_envelopes.items():
                 assert file_sha256(path) == digest, path
+            if transfer_request is not None:
+                assert released_raft_binary and plaintext_migration
+                assert volume_offline is not None and (
+                    raft_recipient or target.backend == "quepaxa"
+                )
+                target.assert_processes_alive()
+                restarted = {*target.metadata_procs, *target.data_procs}
+                assert len(restarted) == len(stopping) and restarted.isdisjoint(
+                    stopping
+                )
+                verified_stores = len(store_ids) if raft_recipient else len(stores)
+                assert len(recovery_envelopes) >= verified_stores
+                observed = {
+                    "roll_order": roll_order or "direct",
+                    "backend": target.backend,
+                    "storage_mode": storage_mode,
+                    "backup_format": backup_format,
+                    "protection": "primary"
+                    if raft_recipient and not protect_raft_replica
+                    else "transfer",
+                    "shards": len(topology[1]),
+                    "plaintext_primaries": len(source_primaries),
+                    "verified_data_stores": verified_stores,
+                    "unchanged_envelopes": len(recovery_envelopes),
+                    "restarted_processes": len(restarted),
+                    "cold_rows_per_voter": len(documents) + 1,
+                    "rejected_rows_per_voter": len(rejected_rows),
+                }
+                transfer_request.node.user_properties.append(
+                    ("released_transfer", json.dumps(observed, sort_keys=True))
+                )
+                record_volume_evidence(transfer_request, archive_remount=True)
             if rejoin_relational_index:
                 _rejoin_migrated_relational_index(
                     target,

@@ -77,12 +77,23 @@ pub const AddRuntimeOptions = struct {
     native_enrichment: *std.Build.Step.Compile,
     native_inference: *std.Build.Step.Compile,
 };
+pub const RuntimeArtifacts = [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile;
+
+/// Focused roles, qualification tests and benchmarks use the same storage
+/// dependencies, in consumer-to-provider order for static linking.
+pub fn linkStorageRuntime(module: *std.Build.Module, artifacts: RuntimeArtifacts, local_inference: bool) void {
+    for ([_]RuntimeLibraryUnit{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit| {
+        if (unit == .inference and !local_inference) continue;
+        module.linkLibrary(artifacts[@backingInt(unit)].?);
+    }
+}
+
 pub const AddRuntimeResult = struct {
     runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
     antfly_main_tests: *std.Build.Step.Compile,
     antfly_main: *std.Build.Step.Compile,
     run_linked_inference_abi_integration: *std.Build.Step.Run,
-    runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
+    runtime_library_artifacts: RuntimeArtifacts,
 };
 
 pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
@@ -98,12 +109,14 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const production_antfly_imports = options.production_antfly_imports;
     const antfly_client_pkg_mod = options.antfly_client_pkg_mod;
     const capi_mod = options.capi_mod;
+    const local_inference = production_antfly_imports.local_inference;
     const main_module_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("pkg/antfly/src/main.zig"),
         .target = target,
         .optimize = optimize,
         .sanitize_thread = sanitize_thread,
         .imports = &.{
+            .{ .name = "antfly_build_capabilities", .module = production_antfly_imports.build_capabilities },
             .{ .name = "antfly-client", .module = antfly_client_pkg_mod },
             .{ .name = "structlog", .module = structlog_mod },
             .{ .name = "antfly_platform", .module = platform_mod },
@@ -131,7 +144,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     });
 
     var runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
-    var runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
+    var runtime_library_artifacts: RuntimeArtifacts = @splat(null);
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
     const cli_optimize = b.option(std.lang.Optimize, "cli-optimize", "Optimization of the CLI runtime entry module (defaults to product mode)") orelse optimize;
@@ -189,12 +202,6 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         if (unit == .storage_kernel) {
             const capi_options = b.addOptions();
             capi_options.addOption(bool, "linked_storage", true);
-            // This archive is shared by the default `libantfly` and by the
-            // `antfly` executable. Both link the inference runtime archive
-            // in-process (see `link_anchor.zig` and the embedded library
-            // composition), so the
-            // embedded-inference construction path is always available.
-            capi_options.addOption(bool, "inference_enabled", true);
             role_mod.addOptions("capi_build_options", capi_options);
         }
         addMacosSdkPaths(b, role_mod, target);
@@ -291,13 +298,16 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // Install the exact production owners for emitted-code attribution. This
     // reuses their compiler steps; it does not create a second build profile.
     const archive_step = b.step("runtime-archives", "Install all production runtime and physical owner archives for attribution");
-    for (runtime_library_artifacts) |artifact| if (artifact) |owner|
+    for (runtime_library_link_order) |unit| {
+        if (!local_inference and unit == .inference) continue;
+        const owner = runtime_library_artifacts[@backingInt(unit)].?;
         archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);
+    }
     if (options.native_storage) |owner| {
         archive_step.dependOn(&b.addInstallArtifact(owner, .{}).step);
         b.step("runtime-unit-storage-engine", "Compile only the shared physical storage engine").dependOn(&owner.step);
     }
-    archive_step.dependOn(&b.addInstallArtifact(options.native_inference, .{}).step);
+    if (local_inference) archive_step.dependOn(&b.addInstallArtifact(options.native_inference, .{}).step);
     b.step("runtime-unit-inference-core", "Compile only the shared physical inference engine").dependOn(&options.native_inference.step);
 
     const query_archives = b.step("query-owner-archives", "Install the independently compiled storage adapter and complete query owner archives");
@@ -313,14 +323,13 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         production_antfly_imports.storage_boundary.configureProfile(client, false, true, .all);
         const capi_options = b.addOptions();
         capi_options.addOption(bool, "linked_storage", true);
-        capi_options.addOption(bool, "inference_enabled", true);
         client.addOptions("capi_build_options", capi_options);
         client.addImport("antfly_storage_root", client);
         const probe_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage_owner_linkage_probe.zig"), .target = target, .optimize = optimize });
         probe_mod.addImport("storage_client", shared_library.storageConsumerModule(b, client));
         probe_mod.linkLibrary(owner);
         production_antfly_imports.build_info.link(probe_mod);
-        probe_mod.linkLibrary(options.native_inference);
+        if (local_inference) probe_mod.linkLibrary(options.native_inference);
         probe_mod.linkLibrary(options.native_enrichment);
         const run = shared_library.addStorageProbe(b, probe_mod, "storage-server-owner-linkage-probe");
         _ = run.addOutputDirectoryArg("storage-server-owner-linkage");
@@ -359,6 +368,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const run_linked_inference_abi_integration = b.addRunArtifact(linked_inference_abi_integration);
 
     for (runtime_library_link_order) |unit| {
+        if (!local_inference and unit == .inference) continue;
         antfly_main.root_module.linkLibrary(runtime_library_artifacts[@backingInt(unit)].?);
     }
     // ELF's archive extraction must see the adapter's undefined calls before
@@ -368,6 +378,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const additional_role = if (runtime_artifact_role == .inference) null else runtime_artifact_role;
     for ([_]?RuntimeArtifactRole{ .inference, additional_role }) |maybe_role| {
         const role = maybe_role orelse continue;
+        if (!local_inference and role == .inference) continue;
         const role_options = b.addOptions();
         role_options.addOption(RuntimeArtifactRole, "role", role);
 
@@ -382,6 +393,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         role_mod.link_libc = link_libc;
         addMacosSdkPaths(b, role_mod, target);
         role_mod.addOptions("runtime_artifact_options", role_options);
+        role_mod.addImport("antfly_build_capabilities", production_antfly_imports.build_capabilities);
         production_antfly_imports.build_info.link(role_mod);
 
         const role_name = @tagName(role);
@@ -396,7 +408,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
                 role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.cli)].?);
                 role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.distributed)].?);
             },
-            .data, .metadata => {
+            .data, .metadata, .standalone => {
                 role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.distributed)].?);
                 role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.api_kernel)].?);
             },
@@ -404,18 +416,8 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
                 role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.inference)].?);
                 if (production_antfly_imports.shared_inference_core) role_exe.root_module.linkLibrary(options.native_inference);
             },
-            .standalone => {
-                role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.distributed)].?);
-                role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.api_kernel)].?);
-                role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.inference)].?);
-            },
         }
-        if (role != .inference) {
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.storage_kernel)].?);
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.local_query)].?);
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.enrichment_compute)].?);
-            role_exe.root_module.linkLibrary(runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.inference)].?);
-        }
+        if (role != .inference) linkStorageRuntime(role_mod, runtime_library_artifacts, local_inference);
         if (strip) {
             var visited = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
             defer visited.deinit();

@@ -1916,25 +1916,27 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expectEqualSlices(u8, &metadata.value.dispatch.?.native_inputs_digest, &completed.outcome.value.record.?.binding.inputs_digest);
         try std.testing.expectEqual(metadata.value.dispatch.?.native_claim_allocation, completed.outcome.value.record.?.cleanup.claim_allocation);
         try std.testing.expect(!std.mem.eql(u8, &metadata.value.dispatch.?.native_schema_digest, &metadata.value.dispatch.?.table_guard.owner.schema_digest));
-        var signing_completion = try execution.cancelCompletionStep(alloc, &owners, &metadata, plan.before.name, cancel_request, .{});
+        var checkpoint_request = request;
+        checkpoint_request.operation = .cancel_complete;
+        var signing_completion = try execution.step(alloc, &owners, &metadata, plan.before.name, checkpoint_request, .{});
         defer signing_completion.deinit();
-        try std.testing.expect(signing_completion == .completed);
-        const value = &signing_completion.completed;
+        try std.testing.expect(signing_completion == .canceling and signing_completion.canceling.result == .completed);
+        const value = &signing_completion.canceling.result.completed;
         try std.testing.expect(value.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try value.ack());
         value.root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, value.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, signing_completion.signNative(signing_root, 2, 3, 4));
         value.root_generation -= 1;
         const retained_receipt = value.outcome.value.receipt;
         value.outcome.value.replication_pending = true;
         value.outcome.value.error_name = "ReplicationOutboxPending";
         value.outcome.value.receipt = null;
         try std.testing.expect(!value.needsSigning());
-        try std.testing.expectError(error.NativeIndexSigningUnavailable, value.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.NativeIndexSigningUnavailable, signing_completion.signNative(signing_root, 2, 3, 4));
         value.outcome.value.replication_pending = false;
         value.outcome.value.error_name = null;
         value.outcome.value.receipt = retained_receipt;
-        try value.signNative(signing_root, 2, 3, 4);
+        try signing_completion.signNative(signing_root, 2, 3, 4);
         const cleanup_ack = (try value.ack()).?;
         try cleanup_ack.validate();
         try std.testing.expectEqualDeep(completed.outcome.value.record.?, cleanup_ack.cancellation.?.record);
@@ -1963,9 +1965,9 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expectEqualDeep(cleanup_progress.head, metadata.value.head);
         try std.testing.expectEqual(@as(usize, 1), metadata.cleanup_acks);
         const release_intent = metadata.value.cancellation_release.?.intent();
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, 0, signing_root.root_incarnation, .{}));
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation + 1, signing_root.root_incarnation, .{}));
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, other_root, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, 0, signing_root.root_incarnation, null, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation + 1, signing_root.root_incarnation, null, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, other_root, null, .{}));
         {
             var unchanged = try owners.nativeIndexOwnerCancellationState(alloc, group, plan.before.name, owner_identity, .{});
             defer unchanged.deinit();
@@ -1973,13 +1975,13 @@ test "native index owner adapter executes fresh permission stages and recovers r
             try std.testing.expectEqual(completed.outcome.value.position.sequence, unchanged.value.source.sequence);
             try std.testing.expect(unchanged.value.binding != null);
         }
-        var released = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, .{});
+        var released = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, null, .{});
         defer released.deinit();
         try std.testing.expectEqual(root_generation, released.root_generation);
         try std.testing.expect(!released.outcome.value.duplicate and released.outcome.value.receipt != null);
         try std.testing.expectEqual(.cancel_released, released.outcome.value.receipt.?.action);
         try std.testing.expectEqual(completed.outcome.value.position.sequence + 1, released.outcome.value.position.sequence);
-        var release_retry = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, .{});
+        var release_retry = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, null, .{});
         defer release_retry.deinit();
         try std.testing.expect(release_retry.outcome.value.duplicate);
         try std.testing.expectEqualDeep(released.outcome.value.receipt, release_retry.outcome.value.receipt);
@@ -1988,16 +1990,17 @@ test "native index owner adapter executes fresh permission stages and recovers r
         metadata.value.cancellation_release.?.decision_digest[0] ^= 1;
         try std.testing.expectError(error.InvalidCatalogRecord, execution.cancelReleaseStep(alloc, &owners, &metadata, plan.before.name, cancel_request, .{}));
         metadata.value.cancellation_release.?.decision_digest[0] ^= 1;
-        var receiving_release = try execution.cancelReleaseStep(alloc, &owners, &metadata, plan.before.name, cancel_request, .{});
+        checkpoint_request.operation = .cancel_release;
+        var receiving_release = try execution.step(alloc, &owners, &metadata, plan.before.name, checkpoint_request, .{});
         defer receiving_release.deinit();
-        try std.testing.expect(receiving_release == .released and receiving_release.released.outcome.value.duplicate);
-        const terminal = &receiving_release.released;
+        try std.testing.expect(receiving_release == .canceling and receiving_release.canceling.result == .released and receiving_release.canceling.result.released.outcome.value.duplicate);
+        const terminal = &receiving_release.canceling.result.released;
         try std.testing.expect(terminal.needsSigning());
         try std.testing.expectEqual(@as(?publication.Ack, null), try terminal.ack());
         terminal.pinned_root_generation += 1;
-        try std.testing.expectError(error.IndexOwnerReceiptChanged, terminal.signNative(signing_root, 2, 3, 4));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, receiving_release.signNative(signing_root, 2, 3, 4));
         terminal.pinned_root_generation -= 1;
-        try terminal.signNative(signing_root, 2, 3, 4);
+        try receiving_release.signNative(signing_root, 2, 3, 4);
         const release_ack = (try terminal.ack()).?;
         try release_ack.validate();
         try std.testing.expect(release_ack.cancellation == null);
@@ -3388,6 +3391,8 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     });
     const txn_id: db_mod.types.TxnId = .{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
     const txn_participant = "table2:00000008:articles:7001";
+    const peer = "table2:00000008:articles:7002";
+    const peers: []const []const u8 = &.{ "table2:00000008:articles:7003", "table2:00000008:articles:7004" };
     try std.testing.expect((try write_source.source().txnBeginGroupLocal(
         alloc,
         7001,
@@ -3396,7 +3401,7 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         5_000,
         0,
         true,
-        &.{txn_participant},
+        &.{ txn_participant, peer, peers[0], peers[1] },
     )) != null);
     try std.testing.expectEqual(
         db_mod.types.TxnStatus.pending,
@@ -3423,6 +3428,37 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         0,
         .full_index,
     )) != null);
+    // A deadline sends journal acknowledgements through the cancellable
+    // batch port. The standalone owner must still execute transaction
+    // controls and keep mixed document effects out of that dispatcher.
+    {
+        const distributed = @import("../api/distributed_txn.zig");
+        var canceled = std.atomic.Value(bool).init(true);
+        const token: db_mod.types.CancellationToken = .fromAtomic(&canceled);
+        const ack: distributed.TxnAcknowledgeRequest = .{ .txn_id = txn_id, .participant = peer };
+        try std.testing.expectError(error.Canceled, distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, token));
+        // Hold admission with a reader. Cancel only once this ACK has
+        // actually queued. The next attempt must not find a leaked waiter.
+        {
+            const Waiter = struct {
+                fn check(ptr: *const anyopaque) !void {
+                    const writer: *table_writes.ProvisionedTableWriteSource = @ptrCast(@alignCast(@constCast(ptr)));
+                    if (writer.testingGroupOperationWaiterCount("articles", 7001) != 0) return error.Canceled;
+                }
+            };
+            var read = write_source.readPreparation().beginRead("articles", .general).?;
+            defer read.deinit();
+            try std.testing.expectError(error.Canceled, distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, .{ .ptr = &write_source, .check_fn = Waiter.check }));
+            try std.testing.expectEqual(0, write_source.testingGroupOperationWaiterCount("articles", 7001));
+        }
+        canceled.store(false, .release);
+        try std.testing.expect((try distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, token)) != null);
+        try std.testing.expectError(error.InvalidTxnRequest, write_source.source().batchGroupLocalWithCancellation(alloc, 7001, "articles", .{
+            .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = peers } },
+            .deletes = &.{"doc:a"},
+        }, token));
+        try std.testing.expect((try distributed.acknowledgeManyGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", .{ .txn_id = txn_id, .participants = peers }, token)) != null);
+    }
     try std.testing.expect((try write_source.source().txnAcknowledgeGroupLocal(
         alloc,
         7001,

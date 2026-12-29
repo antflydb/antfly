@@ -21,9 +21,11 @@ const std = @import("std");
 const transactions = @import("../../transactions.zig");
 const record = @import("connection_record.zig");
 const prepared = @import("prepared.zig");
+const erased = @import("antfly_local_sources").storage_backend_erased;
 const RequestAdmission = @import("antfly_local_sources").common_request_admission.RequestAdmission;
 const settings = @import("antfly_local_sources").sql_setting_catalog;
 
+const RoutingContext = @import("antfly_local_sources").api_operation.RequestContext;
 const directory_key = "\x00sql-connection-directory-v1";
 pub const max_connections = 128;
 pub const max_overlay_entries = record.max_overlay_entries;
@@ -32,26 +34,117 @@ const Directory = struct { entries: []const Entry = &.{} };
 
 pub const Owned = std.json.Parsed(record.Record);
 
+/// Describe and pull-based reads have no executing command ticket. Only the
+/// TEMP owner already enrolled by this socket may supply their private schema.
+/// Observe its journal entry and the live connection on the same read cut.
+pub const WireTemporaryRead = struct {
+    const producer = @import("command_producer.zig");
+    const Owner = producer.TemporaryOwner;
+
+    id: [32]u8,
+    principal: []const u8,
+    node: u64,
+    instance: [16]u8,
+    database: []const u8,
+    now_ms: u64,
+
+    pub fn capture(self: WireTemporaryRead, store: *transactions.DurableSessionStore, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext) !?Owner {
+        try context.ensureActive();
+        return switch (store.backend) {
+            .docstore => |backend| blk: {
+                var txn = try backend.beginReadTxn();
+                defer txn.abort();
+                break :blk try self.captureTxn(a, &txn);
+            },
+            .runtime => |backend| blk: {
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    const logical = try record.key(&self.id);
+                    var txn = try store.beginRoutingReadForKeys(backend, context, &.{ &producer.sourceKey(self.id), &logical });
+                    defer txn.abort();
+                    break :blk self.captureTxn(a, &txn) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
+            },
+        };
+    }
+
+    fn captureTxn(self: WireTemporaryRead, a: std.mem.Allocator, txn: anytype) !?Owner {
+        var command = (try producer.readTxn(a, txn, self.id)) orelse return null;
+        defer command.deinit();
+        const retained = command.value.temporary_owner orelse return null;
+        // FINISH can still be in the outbox after a completed statement.
+        if (command.value.recovery or command.value.registration.lease.expires_at_ms <= self.now_ms or
+            (command.value.phase != .idle and command.value.phase != .finishing)) return error.SqlConnectionBusy;
+        var live = try loadTxn(txn, a, self.id, self.principal, self.node, self.now_ms);
+        defer live.deinit();
+        const connection = live.value;
+        if (connection.state == .beginning or connection.state == .uncertain) return error.SqlConnectionBusy;
+        if (connection.durable_http or !std.mem.eql(u8, connection.database, self.database) or
+            !std.meta.eql(connection.wire_epoch, @as(?[16]u8, self.instance))) return error.SqlTemporaryRelationNotOwned;
+        const owner = try @import("../catalog/relation_lifetimes.zig").ownerFromConnection(connection, self.instance, self.node);
+        if (!retained.eql(owner)) return error.SqlTemporaryRelationNotOwned;
+        return owner;
+    }
+};
+
 pub fn load(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64) !Owned {
     return loadWithCommand(store, alloc, id, principal, owner_node_id, now_ms, null);
 }
 /// An executing command can outlive the connection's idle-resource TTL. Only
 /// its exact, unexpired source fence permits that bypass, in the same read view.
 pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence) !Owned {
+    return loadControlled(store, alloc, id, principal, owner_node_id, now_ms, fence, .{});
+}
+
+pub fn loadControlled(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence, context: RoutingContext) !Owned {
+    return loadChecked(store, alloc, id, principal, owner_node_id, now_ms, if (fence) |ticket| .{ .fence = ticket } else .idle, context);
+}
+
+const Frame = @import("advisory_execution.zig").Frame;
+const Registration = @import("../../../system_catalog/lock_authority.zig").scopes.Registration;
+const CommandCheck = union(enum) {
+    idle,
+    fence: *const @import("../../../system_catalog/command_fence.zig").Fence,
+    executing: struct { frame: *const Frame, registration: *Registration },
+};
+
+pub const ExecutingConnection = struct {
+    connection: Owned,
+    registration: Registration,
+};
+
+/// PID enrollment needs the command's actor, executor and lease as well
+/// as the connection generation. Read both from one session snapshot.
+pub fn loadExecuting(frame: *const Frame, alloc: std.mem.Allocator, owner_node_id: u64, now_ms: u64, context: RoutingContext) !ExecutingConnection {
+    var registration: Registration = undefined;
+    const owned = try loadChecked(frame.source, alloc, frame.connection, frame.principal, owner_node_id, now_ms, .{
+        .executing = .{ .frame = frame, .registration = &registration },
+    }, context);
+    return .{ .connection = owned, .registration = registration };
+}
+
+fn loadChecked(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, check: CommandCheck, context: RoutingContext) !Owned {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
             defer txn.abort();
-            break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence);
+            break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, check);
         },
         .runtime => |backend| blk: {
-            // Reopen both records together if a renewal invalidates the read.
-            // The supplied command fence must still match on the new cut.
+            // A command can borrow the connection past its idle TTL only
+            // with its own live fence on the same cut. Fetch both together.
+            const connection_key = try record.key(&id);
+            const source_key = @import("command_producer.zig").sourceKey(id);
+            const keys: []const []const u8 = if (check != .idle) &.{ &connection_key, &source_key } else &.{&connection_key};
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginRead();
+                var txn = try store.beginRoutingReadForKeys(backend, context, keys);
                 defer txn.abort();
-                break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence) catch |err| {
+                break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, check) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
                     return err;
                 };
@@ -244,10 +337,20 @@ fn loadTxn(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, principal: []cons
     return value;
 }
 
-fn loadCommandTxn(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence) !Owned {
-    var owned = try loadTxn(txn, alloc, id, principal, owner_node_id, if (fence != null) 0 else now_ms);
+fn loadCommandTxn(txn: anytype, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, check: CommandCheck) !Owned {
+    const commands = @import("command_producer.zig");
+    var owned = try loadTxn(txn, alloc, id, principal, owner_node_id, if (check == .idle) now_ms else 0);
     errdefer owned.deinit();
-    if (fence != null) try @import("command_producer.zig").requireCommandTxn(alloc, txn, id, fence, now_ms);
+    switch (check) {
+        .idle => {},
+        .fence => |ticket| try commands.requireCommandTxn(alloc, txn, id, ticket, now_ms),
+        .executing => |claim| {
+            var source = (try commands.readTxn(alloc, txn, id)) orelse return error.SqlConnectionNotFound;
+            defer source.deinit();
+            try claim.frame.validateExecuting(source.value, now_ms);
+            claim.registration.* = source.value.registration;
+        },
+    }
     return owned;
 }
 
@@ -280,57 +383,225 @@ pub fn wireTtlMs(session_ttl_ns: ?u64) u64 {
 /// Only the current authenticated socket can renew this process-bound record.
 /// The native source still owns its independent lease and retirement protocol.
 pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64) !void {
-    var connection = try load(store, a, id, principal, node, 0);
+    return keepWireAliveControlled(store, a, id, principal, node, epoch, now, session_ttl_ns, .{});
+}
+
+pub fn keepWireAliveControlled(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64, context: RoutingContext) !void {
+    var connection = try loadControlled(store, a, id, principal, node, 0, null, context);
     defer connection.deinit();
     if (connection.value.wire_epoch == null or !std.mem.eql(u8, &connection.value.wire_epoch.?, &epoch)) return error.SqlConnectionChanged;
     const ttl_ms = wireTtlMs(session_ttl_ns);
     if (connection.value.expires_at_ms -| now > ttl_ms / 2) return;
-    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now);
+    _ = try mutateControlled(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now, context);
 }
 
 pub fn create(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64) !void {
+    return createControlled(store, registry, value, now_ms, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64, context: RoutingContext) !void {
     const action: Action = .{ .create = value };
-    _ = mutate(store, action, value.principal, value.owner_node_id, now_ms) catch |err| {
+    _ = mutateControlled(store, action, value.principal, value.owner_node_id, now_ms, context) catch |err| {
         if (err != error.SqlWriteCapacityUnavailable) return err;
+        try context.ensureActive();
         try reconcileExpired(store, registry, store.alloc, now_ms);
-        _ = try mutate(store, action, value.principal, value.owner_node_id, now_ms);
+        _ = try mutateControlled(store, action, value.principal, value.owner_node_id, now_ms, context);
         return;
     };
 }
 
+/// A fresh socket may lose the response to the initial enrollment compare.
+/// Recover only its exact idle record, owner and directory entry from a
+/// single authoritative read. No new proposal, fallback or extension of the
+/// socket deadline is allowed. Later commands have separate receipts.
+pub fn createWire(store: *transactions.DurableSessionStore, value: record.Record, now_ms: u64, context: RoutingContext) !void {
+    if (value.wire_epoch == null or value.durable_http or value.notification_pid != null or value.notification_listen_seen) return error.InvalidSqlConnection;
+    try context.ensureActive();
+    _ = mutateControlled(store, .{ .create = value }, value.principal, value.owner_node_id, now_ms, context) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown) return err;
+        const backend = switch (store.backend) {
+            .docstore => return err,
+            .runtime => |runtime| runtime,
+        };
+        var txn = beginWireConfirmation(store, backend, value.id, context) catch return err;
+        defer txn.abort();
+        if (!(confirmWireCreation(&txn, store.alloc, value) catch false)) return err;
+        context.ensureActive() catch return err;
+        if (@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms >= value.expires_at_ms) return err;
+        return;
+    };
+}
+
+// A lost response is recoverable only from the exact command, record,
+// owner and directory at one cut. No second proposal is made here.
+fn beginWireConfirmation(store: *transactions.DurableSessionStore, backend: *erased.Store, id: [32]u8, context: RoutingContext) !erased.ReadTxn {
+    const ownership = try @import("../execution/resource_routing.zig").ownershipKey(.connection, &id);
+    return store.beginRoutingReadForKeys(backend, context, &.{
+        &@import("command_producer.zig").sourceKey(id), &(try record.key(&id)), &ownership, directory_key,
+    });
+}
+
+fn confirmWireCreation(txn: anytype, a: std.mem.Allocator, expected: record.Record) !bool {
+    try @import("command_producer.zig").requireUnusedTxn(a, txn, expected.id);
+    return confirmWireRecord(txn, a, expected);
+}
+
+/// Publish the PID under the startup command's fence. A recovered compare
+/// still requires the caller to check the current native PID reservation.
+pub fn bindWireNotification(store: *transactions.DurableSessionStore, prior: record.Record, sender_pid: i32, now_ms: u64, context: RoutingContext) !bool {
+    const fence = context.sql_command_fence orelse return error.SqlConnectionBusy;
+    if (!std.meta.eql(prior.wire_epoch, @as(?[16]u8, fence.command.executor)) or prior.durable_http or prior.notification_pid != null or prior.notification_listen_seen or
+        prior.state != .idle or prior.generation != 1 or prior.revision != 1 or sender_pid <= 0) return error.InvalidSqlConnection;
+    try context.ensureActive();
+    const action: Action = .{ .notification_identity = .{ .id = prior.id, .generation = prior.generation, .sender_pid = sender_pid } };
+    _ = mutateMode(store, action, prior.principal, prior.owner_node_id, now_ms, .{ .fence = fence, .context = context }) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown) return err;
+        const backend = switch (store.backend) {
+            .docstore => return err,
+            .runtime => |runtime| runtime,
+        };
+        var txn = beginWireConfirmation(store, backend, prior.id, context) catch return err;
+        defer txn.abort();
+        if (!(confirmWireNotification(&txn, store.alloc, prior, sender_pid, fence) catch false)) return err;
+        context.ensureActive() catch return err;
+        return true;
+    };
+    return false;
+}
+
+fn confirmWireNotification(txn: anytype, a: std.mem.Allocator, prior: record.Record, sender_pid: i32, fence: *const @import("../../../system_catalog/command_fence.zig").Fence) !bool {
+    var expected = prior;
+    expected.notification_pid = sender_pid;
+    if (!try confirmWireRecord(txn, a, expected)) return false;
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    if (now >= prior.expires_at_ms) return false;
+    try @import("command_producer.zig").requireCommandTxn(a, txn, prior.id, fence, now);
+    return true;
+}
+
+fn confirmWireRecord(txn: anytype, a: std.mem.Allocator, expected: record.Record) !bool {
+    const routing = @import("../execution/resource_routing.zig");
+    if ((try routing.recordedOwner(txn, .connection, &expected.id) orelse return false) != expected.owner_node_id) return false;
+    // Compare the same encoding written by record.putTxn. This includes
+    // principal instance, boot epoch, login settings and any future fields.
+    const canonical = try std.json.Stringify.valueAlloc(a, expected, .{});
+    defer a.free(canonical);
+    defer std.crypto.secureZero(u8, canonical);
+    const stored = try txn.get(&(try record.key(&expected.id)));
+    if (!std.mem.eql(u8, stored, canonical)) return false;
+    const raw = try txn.get(directory_key);
+    if (raw.len > 64 << 10) return false;
+    const directory = try std.json.parseFromSlice(Directory, a, raw, .{});
+    defer directory.deinit();
+    if (directory.value.entries.len > max_connections) return false;
+    var found = false;
+    for (directory.value.entries) |entry| {
+        if (!std.mem.eql(u8, &entry.id, &expected.id)) continue;
+        if (found or entry.expires_at_ms != expected.expires_at_ms) return false;
+        found = true;
+    }
+    return found;
+}
+
 pub fn mutate(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64) !usize {
-    return mutateWithCommand(store, action, principal, owner_node_id, now_ms, null);
+    return mutateControlled(store, action, principal, owner_node_id, now_ms, .{});
+}
+
+pub fn mutateControlled(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, context: RoutingContext) !usize {
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .context = context }) catch |err| {
+        // CREATE checks absence and claims a fresh server-generated ID. A
+        // refused compare exhausted the retry budget before execution. A
+        // lost acknowledgement is reported separately and must stay unknown.
+        if (action == .create and err == error.SessionLeaseLost) return error.SqlCommandAdmissionUnavailable;
+        return err;
+    };
 }
 pub fn mutateWithCommand(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence) !usize {
-    return mutateMode(store, action, principal, owner_node_id, now_ms, fence, false);
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .fence = fence });
 }
 fn mutateReconciled(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64) !usize {
     if (action != .abort_begin and action != .terminal) return error.InvalidSqlConnection;
-    return mutateMode(store, action, principal, owner_node_id, now_ms, null, true);
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .reconciliation = true });
 }
-fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence, reconciliation: bool) !usize {
+
+/// Stateless HTTP statements also allocate and retire connections. Collect
+/// their shared directory and the per-connection fences in one quorum read.
+/// Opening a writer does not stage changes or assume these keys are present.
+fn beginConnectionEdit(store: *transactions.DurableSessionStore, backend: *erased.Store, action: Action, context: RoutingContext) !erased.WriteTxn {
+    const id = switch (action) {
+        .create => |value| value.id,
+        .close => |value| value,
+        .expire => |value| value.id,
+        .wire_keepalive => |value| value.id,
+        .notification_identity => |value| value.id,
+        else => return store.beginRoutingWrite(backend, context),
+    };
+    const commands = @import("command_producer.zig");
+    const routing = @import("../execution/resource_routing.zig");
+    const connection = try record.key(&id);
+    const owner = try routing.ownershipKey(.connection, &id);
+    const source = commands.sourceKey(id);
+    if (action == .notification_identity) return store.beginRoutingWriteForKeys(backend, context, &.{ &connection, &source });
+    const common = [_][]const u8{ directory_key, &connection, &source };
+    if (action == .wire_keepalive) return store.beginRoutingWriteForKeys(backend, context, &common);
+    const with_owner = common ++ [_][]const u8{&owner};
+    if (action == .create) return store.beginRoutingWriteForKeys(backend, context, &with_owner);
+    const work = commands.workKey(id);
+    const retiring = with_owner ++ [_][]const u8{ &work, prepared.key };
+    return store.beginRoutingWriteForKeys(backend, context, &retiring);
+}
+
+const EditOptions = struct {
+    fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence = null,
+    reconciliation: bool = false,
+    context: RoutingContext = .{},
+};
+
+fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, options: EditOptions) !usize {
+    const context = try options.context.platformDeadline();
+    const fence = options.fence;
+    const reconciliation = options.reconciliation;
     const mutation = store.mutationMutex();
-    @import("antfly_platform").sync.lockYielding(mutation);
+    while (!mutation.tryLock()) {
+        try context.ensureActive();
+        @import("antfly_platform").time.yieldBriefly();
+    }
     defer mutation.unlock();
+    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginWriteTxn();
             errdefer txn.abort();
             const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
+            try context.ensureActive();
             try txn.commit();
             break :blk result;
         },
         .runtime => |backend| blk: {
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginWrite();
+                var txn = if (reconciliation) try backend.beginWrite() else try beginConnectionEdit(store, backend, action, context);
                 errdefer txn.abort();
-                const guarded = action == .begin or action == .bind or action == .terminal;
-                const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation) catch |err| {
+                // A different gateway can edit the directory without
+                // touching this connection. Only a definite rejection
+                // permits rebuilding the edit with the same ID and guards.
+                const guarded = switch (action) {
+                    .create, .close, .expire, .wire_keepalive, .begin, .bind, .terminal => true,
+                    .notification_identity => fence != null,
+                    else => false,
+                };
+                // The PID reservation and ticket stay fixed. Recheck the
+                // live source lease if a refused bind crossed its expiry.
+                const checked_at = if (action == .notification_identity and attempt != 0)
+                    @max(now_ms, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms)
+                else
+                    now_ms;
+                const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, checked_at, fence, reconciliation) catch |err| {
                     if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
                     return err;
                 };
+                try context.ensureActive();
                 if (try transactions.DurableSessionStore.commitSessionCompare(&txn, guarded, attempt)) break :blk result;
             }
         },
@@ -1071,6 +1342,68 @@ test "HTTP connection directory preserves concurrent creates and closes" {
     }
 }
 
+test "HTTP connection keeps pgwire TEMP reads bound to the live socket and enrolled generation" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const authority = @import("../../../system_catalog/lock_authority.zig");
+    const producer = @import("command_producer.zig");
+    const Fixture = struct {
+        id: [32]u8,
+        command: []const u8,
+        connection: []const u8,
+
+        pub fn get(self: *const @This(), key: []const u8) anyerror![]const u8 {
+            if (!std.mem.endsWith(u8, key, &self.id)) return error.NotFound;
+            return if (std.mem.startsWith(u8, key, record.prefix)) self.connection else self.command;
+        }
+    };
+    const connection: record.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const owner = try @import("../catalog/relation_lifetimes.zig").ownerFromConnection(connection, @splat(1), 0);
+    var command: producer.Record = .{
+        .principal = "alice",
+        .instance = @splat(1),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .registration = .{ .connection = connection.id, .nonce = @splat(2), .standalone = true, .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 0, .database = 1, .principal = try authority.principalDigest(a, .bootstrap), .expires_at_ms = 900 } },
+        .phase = .idle,
+        .temporary_owner = owner,
+    };
+    var txn: Fixture = .{ .id = connection.id, .command = try std.json.Stringify.valueAlloc(scratch, command, .{}), .connection = try std.json.Stringify.valueAlloc(scratch, connection, .{}) };
+    const current: WireTemporaryRead = .{ .id = connection.id, .principal = "alice", .node = 0, .instance = @splat(1), .database = "main", .now_ms = 100 };
+    try std.testing.expect((try current.captureTxn(a, &txn)).?.eql(owner));
+
+    var other = current;
+    other.id = @splat('b');
+    try std.testing.expect(try other.captureTxn(a, &txn) == null);
+    other = current;
+    other.principal = "mallory";
+    try std.testing.expectError(error.SqlConnectionNotFound, other.captureTxn(a, &txn));
+    other = current;
+    other.database = "foreign";
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, other.captureTxn(a, &txn));
+    other = current;
+    other.instance = @splat(2);
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, other.captureTxn(a, &txn));
+    other = current;
+    other.now_ms = 900;
+    try std.testing.expectError(error.SqlConnectionBusy, other.captureTxn(a, &txn));
+
+    command.recovery = true;
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    try std.testing.expectError(error.SqlConnectionBusy, current.captureTxn(a, &txn));
+    command.recovery = false;
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    var successor = connection;
+    successor.generation += 1;
+    txn.connection = try std.json.Stringify.valueAlloc(scratch, successor, .{});
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, current.captureTxn(a, &txn));
+    command.temporary_owner = null;
+    command.temporary_retirement = .{ .owner = owner };
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    try std.testing.expect(try current.captureTxn(a, &txn) == null);
+}
+
 test "pgwire notifications renew only the live socket epoch without changing SQL lifecycle revisions" {
     const a = std.testing.allocator;
     var backend = @import("antfly_local_sources").storage_mem_backend.Backend.init(a, .{});
@@ -1209,50 +1542,286 @@ test "HTTP connection publishes terminal detachment once across lost replies and
     }
 }
 
-test "HTTP connection recovers BEGIN count contention without replaying lost replies" {
+const ConnectionCompareHost = struct {
     const local = @import("antfly_local_sources");
     const records = @import("../../../metadata/transaction_session_record.zig");
-    const Host = struct {
-        physical: *local.storage_backend_erased.Store,
-        competitor: ?*local.storage_backend_erased.Store = null,
-        reject_next: usize = 0,
-        rejected: usize = 0,
-        proposals: usize = 0,
-        lose_reply: bool = false,
-        fn read(ptr: *anyopaque, _: std.mem.Allocator) !local.storage_backend_erased.ReadTxn {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.physical.beginRead();
+    physical: *local.storage_backend_erased.Store,
+    competitor: ?*local.storage_backend_erased.Store = null,
+    directory_race: ?struct { peer: *transactions.DurableSessionStore, action: Action } = null,
+    cancel_on_rejection: ?*std.atomic.Value(bool) = null,
+    reject_next: usize = 0,
+    refuse_next: ?anyerror = null,
+    rejected: usize = 0,
+    proposals: usize = 0,
+    lose_reply: bool = false,
+    lose_before_apply: bool = false,
+    reads: usize = 0,
+    read_deadline: ?u64 = null,
+    fn read(ptr: *anyopaque, _: std.mem.Allocator, context: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.reads += 1;
+        self.read_deadline = context.deadline_ns;
+        return self.physical.beginRead();
+    }
+    fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
+        return 1;
+    }
+    fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.proposals += 1;
+        if (self.refuse_next) |err| {
+            self.refuse_next = null;
+            return err;
         }
-        fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
-            return 1;
+        if (self.reject_next > 0) {
+            self.reject_next -= 1;
+            if (self.cancel_on_rejection) |signal| signal.store(true, .release);
+            return false;
         }
-        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+        submitted.* = true;
+        if (self.lose_before_apply) return error.TestLostReply;
+        if (self.directory_race) |race| {
+            self.directory_race = null;
+            _ = try mutate(race.peer, race.action, "bob", 8, 1);
+        }
+        if (self.competitor) |other| {
+            self.competitor = null;
+            var seed = try other.beginWrite();
+            errdefer seed.abort();
+            try seed.put(records.count_key, &(@as([8]u8, @splat(0))));
+            try seed.commit();
+        }
+        const applied = blk: {
+            var txn = try self.physical.beginWrite();
+            errdefer txn.abort();
+            const ok = try records.apply(&txn, std.testing.allocator, 7, bytes);
+            try txn.commit();
+            break :blk ok;
+        };
+        if (!applied) self.rejected += 1;
+        if (self.lose_reply) return error.TestLostReply;
+        return applied;
+    }
+};
+
+test "HTTP connection pgwire notification identity recovers only the exact PID and active command" {
+    const local = @import("antfly_local_sources");
+    const commands = @import("command_producer.zig");
+    const locks = @import("../../../system_catalog/lock_authority.zig");
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "wire-notification" });
+    defer physical.deinit();
+    var host: ConnectionCompareHost = .{ .physical = &physical };
+    var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
+        .host = .{ .ptr = &host, .controlled_read = ConnectionCompareHost.read, .term = ConnectionCompareHost.term, .propose = ConnectionCompareHost.propose },
+        .group = 7,
+    };
+    var logical = replicated.runtime(a);
+    defer logical.deinit();
+    var store = transactions.DurableSessionStore.initRuntime(a, &logical);
+    store.routing_access = .{ .ptr = &replicated, .vtable = &.{ .read = @TypeOf(replicated).readControlled, .write = @TypeOf(replicated).writeControlled } };
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    const instance: [16]u8 = @splat(2);
+    const value: record.Record = .{
+        .id = @import("../execution/resource_routing.zig").encode(7, @splat(1)),
+        .principal = "reader",
+        .principal_instance = @as([16]u8, @splat(1)),
+        .wire_epoch = instance,
+        .owner_node_id = 7,
+        .expires_at_ms = now + record.ttl_ms,
+        .database = "main",
+        .namespace = "public",
+    };
+    try createWire(&store, value, now, .{});
+    const registration: locks.scopes.Registration = .{
+        .connection = value.id,
+        .group = 7,
+        .nonce = @splat(2),
+        .standalone = false,
+        .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 7, .database = 1, .principal = try locks.principalDigest(a, .bootstrap), .expires_at_ms = now + commands.execution_lease_ms },
+    };
+    const Native = struct {
+        snapshot: locks.Snapshot,
+        fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            if (input != .sql_lock_read) return error.UnexpectedCall;
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.proposals += 1;
-            if (self.reject_next > 0) {
-                self.reject_next -= 1;
-                return false;
-            }
-            submitted.* = true;
-            if (self.competitor) |other| {
-                self.competitor = null;
-                var seed = try other.beginWrite();
-                errdefer seed.abort();
-                try seed.put(records.count_key, &(@as([8]u8, @splat(0))));
-                try seed.commit();
-            }
-            const applied = blk: {
-                var txn = try self.physical.beginWrite();
-                errdefer txn.abort();
-                const ok = try records.apply(&txn, std.testing.allocator, 7, bytes);
-                try txn.commit();
-                break :blk ok;
-            };
-            if (!applied) self.rejected += 1;
-            if (self.lose_reply) return error.TestLostReply;
-            return applied;
+            return std.json.Stringify.valueAlloc(alloc, self.snapshot, .{});
         }
     };
+    var native: Native = .{ .snapshot = .{ .group = 7, .incarnation = registration.lease.backend.incarnation, .standalone = false, .head = 0, .scope = .{ .registration = registration }, .owner = .{ .lease = registration.lease }, .next_work = null } };
+    const port: commands.Port = .{ .ptr = &native, .call = Native.read };
+    try commands.create(&store, value.principal, registration, .{ .session_user = .bootstrap, .credential = "" }, instance, 0, @splat(5), now, 0);
+    var registering = (try commands.load(&store, a, value.id)).?;
+    defer registering.deinit();
+    try commands.advance(&store, a, value.principal, registering.value, instance, now, @splat(6), port);
+    var idle = (try commands.load(&store, a, value.id)).?;
+    defer idle.deinit();
+    const ticket = try commands.begin(&store, value.principal, idle.value, instance, .{ .sequence = 1, .executor = instance, .nonce = @splat(7) }, @splat(8), 0, @splat(9), now);
+    native.snapshot.scope.?.command = ticket.command;
+    var beginning = (try commands.load(&store, a, value.id)).?;
+    defer beginning.deinit();
+    try commands.advance(&store, a, value.principal, beginning.value, instance, now, @splat(10), port);
+    var ready = (try commands.load(&store, a, value.id)).?;
+    defer ready.deinit();
+    const fence = try commands.take(&store, value.principal, ready.value, instance, ticket, now);
+    const context: RoutingContext = .{ .sql_command_fence = &fence, .deadline_ns = std.math.maxInt(u64) };
+    const frame: @import("advisory_execution.zig").Frame = .{
+        .connection = value.id,
+        .source = &store,
+        .principal = value.principal,
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .fence = fence,
+        .instance = instance,
+    };
+    const before_load = host.reads;
+    var bound = try loadExecuting(&frame, a, 7, now, context);
+    defer bound.connection.deinit();
+    try std.testing.expectEqualDeep(registration, bound.registration);
+    try std.testing.expectEqualDeep(value, bound.connection.value);
+    try std.testing.expectEqual(before_load + 1, host.reads);
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    var changed_actor = frame;
+    changed_actor.actor.credential = "different";
+    try std.testing.expectError(error.SqlConnectionChanged, loadExecuting(&changed_actor, a, 7, now, context));
+    var changed_instance = frame;
+    changed_instance.instance[0] ^= 1;
+    try std.testing.expectError(error.SqlConnectionBusy, loadExecuting(&changed_instance, a, 7, now, context));
+    var changed_ticket = frame;
+    changed_ticket.fence.command.nonce[0] ^= 1;
+    try std.testing.expectError(error.SqlConnectionChanged, loadExecuting(&changed_ticket, a, 7, now, context));
+    try std.testing.expectError(error.SqlConnectionBusy, loadExecuting(&frame, a, 7, registration.lease.expires_at_ms, context));
+    try std.testing.expectEqual(before_load + 5, host.reads);
+
+    const before = host.proposals;
+    host.lose_before_apply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, bindWireNotification(&store, value, 41, now, context));
+    try std.testing.expectEqual(before + 1, host.proposals);
+    host.lose_before_apply = false;
+    // A definite comparison rejection permits another attempt with the
+    // same ticket. Its lost reply must be reconciled without a third edit.
+    host.reject_next = 1;
+    host.lose_reply = true;
+    try std.testing.expect(try bindWireNotification(&store, value, 42, now, context));
+    try std.testing.expectEqual(before + 3, host.proposals);
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    var txn = try logical.beginRead();
+    defer txn.abort();
+    try std.testing.expect(try confirmWireNotification(&txn, a, value, 42, &fence));
+    try std.testing.expect(!try confirmWireNotification(&txn, a, value, 41, &fence));
+    var changed = value;
+    changed.principal_instance = @as([16]u8, @splat(11));
+    try std.testing.expect(!try confirmWireNotification(&txn, a, changed, 42, &fence));
+    var other = fence;
+    other.command.nonce = @splat(12);
+    try std.testing.expectError(error.SqlConnectionBusy, confirmWireNotification(&txn, a, value, 42, &other));
+
+    var verified = try loadControlled(&store, a, value.id, value.principal, 7, now, &fence, context);
+    defer verified.deinit();
+    try std.testing.expectEqual(@as(?i32, 42), verified.value.notification_pid);
+    try std.testing.expectError(error.SqlConnectionBusy, loadControlled(&store, a, value.id, value.principal, 7, now, &other, context));
+    try std.testing.expectError(error.DeadlineExceeded, loadControlled(&store, a, value.id, value.principal, 7, now, &fence, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+}
+
+test "HTTP connection recovers only an exact committed pgwire startup after a lost reply" {
+    const local = @import("antfly_local_sources");
+    const routing = @import("../execution/resource_routing.zig");
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "wire-enrollment" });
+    defer physical.deinit();
+    var host: ConnectionCompareHost = .{ .physical = &physical, .lose_reply = true };
+    var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
+        .host = .{ .ptr = &host, .controlled_read = ConnectionCompareHost.read, .term = ConnectionCompareHost.term, .propose = ConnectionCompareHost.propose },
+        .group = 7,
+    };
+    var logical = replicated.runtime(a);
+    defer logical.deinit();
+    var store = transactions.DurableSessionStore.initRuntime(a, &logical);
+    store.routing_access = .{ .ptr = &replicated, .vtable = &.{ .read = @TypeOf(replicated).readControlled, .write = @TypeOf(replicated).writeControlled } };
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    const value: record.Record = .{
+        .id = routing.encode(7, @splat(1)),
+        .principal = "reader",
+        .principal_instance = @as([16]u8, @splat(1)),
+        .wire_epoch = @as([16]u8, @splat(2)),
+        .owner_node_id = 7,
+        .expires_at_ms = now + record.ttl_ms,
+        .database = "main",
+        .namespace = "public",
+    };
+    const context: RoutingContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    try createWire(&store, value, now, context);
+    try std.testing.expectEqual(@as(usize, 1), host.proposals);
+    try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    {
+        // The replicated store prefixes physical keys with the metadata
+        // group. Exercise the same logical view used by recovery.
+        var txn = try logical.beginRead();
+        defer txn.abort();
+        try std.testing.expect(try confirmWireCreation(&txn, a, value));
+        for (0..6) |i| {
+            var changed = value;
+            switch (i) {
+                0 => changed.principal_instance = @as([16]u8, @splat(3)),
+                1 => changed.wire_epoch = @as([16]u8, @splat(3)),
+                2 => changed.database = "other",
+                3 => changed.expires_at_ms += 1,
+                4 => changed.revision += 1,
+                5 => changed.notification_pid = 23,
+                else => unreachable,
+            }
+            try std.testing.expect(!try confirmWireCreation(&txn, a, changed));
+        }
+    }
+    var absent = value;
+    absent.id = routing.encode(7, @splat(4));
+    host.lose_before_apply = true;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, createWire(&store, absent, now, context));
+    try std.testing.expectEqual(@as(usize, 2), host.proposals);
+    try std.testing.expectError(error.DeadlineExceeded, createWire(&store, absent, now, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 2), host.proposals);
+    // A rejected directory compare can be retried. If the next attempt
+    // loses its reply, only a matching record can complete that startup.
+    // Neither result permits a third submission, even with budget left.
+    for ([_]bool{ false, true }, 0..) |applied, i| {
+        var raced = value;
+        raced.id = routing.encode(7, @splat(@intCast(5 + i)));
+        host.reject_next = 1;
+        host.lose_before_apply = !applied;
+        const before = host.proposals;
+        if (applied) {
+            try createWire(&store, raced, now, context);
+        } else {
+            try std.testing.expectError(error.SessionWriteOutcomeUnknown, createWire(&store, raced, now, context));
+        }
+        try std.testing.expectEqual(before + 2, host.proposals);
+        try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    }
+    {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try std.testing.expect(try confirmWireCreation(&txn, a, value));
+        try routing.deleteOwnership(&txn, .connection, &value.id);
+        try std.testing.expect(!try confirmWireCreation(&txn, a, value));
+        try routing.putOwnership(&txn, .connection, &value.id, 8);
+        try std.testing.expect(!try confirmWireCreation(&txn, a, value));
+    }
+    {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try std.testing.expect(try confirmWireCreation(&txn, a, value));
+        try txn.put(directory_key, "{}");
+        try std.testing.expect(!try confirmWireCreation(&txn, a, value));
+    }
+}
+
+test "HTTP connection recovers BEGIN count contention without replaying lost replies" {
+    const local = @import("antfly_local_sources");
+    const Host = ConnectionCompareHost;
     const a = std.testing.allocator;
     var backend = local.storage_mem_backend.Backend.init(a, .{});
     defer backend.close();
@@ -1260,7 +1829,7 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     defer physical.deinit();
     var host: Host = .{ .physical = &physical };
     var replicated: @import("../../../metadata/transaction_session_store.zig").Store = .{
-        .host = .{ .ptr = &host, .read = Host.read, .term = Host.term, .propose = Host.propose },
+        .host = .{ .ptr = &host, .controlled_read = Host.read, .term = Host.term, .propose = Host.propose },
         .group = 7,
     };
     var logical = replicated.runtime(a);
@@ -1278,8 +1847,24 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     var remote = peer.runtime(a);
     defer remote.deinit();
     host.competitor = &remote;
+    // The first proposal cannot start, the next loses a comparison with
+    // the competitor. Both refusals must preserve the original BEGIN ID.
+    host.refuse_next = error.QuorumUnavailable;
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, id, txn_id);
     try std.testing.expectEqual(@as(usize, 1), host.rejected);
+    {
+        // Completion re-reads the durable decision through the same routing
+        // boundary. Retain its absolute deadline across the remote lookup.
+        store.routing_access = .{ .ptr = &replicated, .vtable = &.{ .read = @TypeOf(replicated).readControlled, .write = @TypeOf(replicated).writeControlled } };
+        defer store.routing_access = null;
+        const deadline = std.math.maxInt(u64);
+        var observed = (try store.loadIntoControlled(a, txn_id, .{ .deadline_ns = deadline })).?;
+        defer observed.deinit(a);
+        try std.testing.expectEqual(txn_id, observed.txn_id);
+        try std.testing.expectEqual(@as(?u64, deadline), host.read_deadline);
+        try std.testing.expectError(error.DeadlineExceeded, store.loadIntoControlled(a, txn_id, .{ .deadline_ns = 0 }));
+        try std.testing.expectEqual(@as(?u64, deadline), host.read_deadline);
+    }
     const before = host.proposals;
     host.lose_reply = true;
     try std.testing.expectError(error.SessionWriteOutcomeUnknown, mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 3));
@@ -1292,9 +1877,10 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     host.lose_reply = false;
     const guard = try registry.mutation(a, txn_id, 7);
     const staged = host.proposals;
+    host.refuse_next = error.NotLeader;
     host.reject_next = 1;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
-    try std.testing.expectEqual(staged + 2, host.proposals);
+    try std.testing.expectEqual(staged + 3, host.proposals);
 
     // A rejected compare is definitive. A lost reply from that same
     // persistence path may have published the edit and must stop immediately.
@@ -1343,4 +1929,46 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     const allocating_lost = host.proposals;
     try std.testing.expectError(error.SessionWriteOutcomeUnknown, store.createLocalPreparedRegistration(@splat(4), .{ .transaction_id = &encoded_id }, txn_id));
     try std.testing.expectEqual(allocating_lost + 1, host.proposals);
+
+    // A stateless statement registers an ephemeral connection. Two
+    // independent gateways can open or retire different connections
+    // between the directory read and its compare.
+    host.lose_reply = false;
+    var peer_store = transactions.DurableSessionStore.initRuntime(a, &remote);
+    const first: record.Record = .{ .id = @splat('f'), .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const second: record.Record = .{ .id = @splat('b'), .principal = "bob", .owner_node_id = 8, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const before_directory = host.rejected;
+    host.directory_race = .{ .peer = &peer_store, .action = .{ .create = second } };
+    try create(&store, &registry, first, 1);
+    try std.testing.expectEqual(before_directory + 1, host.rejected);
+    try std.testing.expectError(error.SqlConnectionAlreadyExists, create(&store, &registry, first, 1));
+    host.directory_race = .{ .peer = &peer_store, .action = .{ .close = second.id } };
+    _ = try mutate(&store, .{ .close = first.id }, "alice", 7, 2);
+    try std.testing.expectEqual(before_directory + 2, host.rejected);
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, first.id, "alice", 7, 3));
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, second.id, "bob", 8, 3));
+
+    const before_cancel = host.proposals;
+    var canceled = std.atomic.Value(bool).init(false);
+    host.cancel_on_rejection = &canceled;
+    host.reject_next = 1;
+    try std.testing.expectError(error.Canceled, createControlled(&store, &registry, first, 4, .{ .cancellation = .fromAtomic(&canceled) }));
+    host.cancel_on_rejection = null;
+    try std.testing.expectEqual(before_cancel + 1, host.proposals);
+    try std.testing.expectError(error.DeadlineExceeded, createControlled(&store, &registry, first, 4, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(before_cancel + 1, host.proposals);
+    host.reject_next = 4;
+    try std.testing.expectError(error.SqlCommandAdmissionUnavailable, create(&store, &registry, first, 4));
+    try std.testing.expectEqual(before_cancel + 5, host.proposals);
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, first.id, "alice", 7, 4));
+
+    // A lost reply leaves the original identity observable. Never retry
+    // this as a fresh connection or report a duplicate in its place.
+    host.lose_reply = true;
+    const lost_create = host.proposals;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, create(&store, &registry, first, 4));
+    try std.testing.expectEqual(lost_create + 1, host.proposals);
+    var observed = try load(&store, a, first.id, "alice", 7, 5);
+    defer observed.deinit();
+    try std.testing.expectEqual(first.id, observed.value.id);
 }

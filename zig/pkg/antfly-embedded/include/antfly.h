@@ -386,6 +386,13 @@ antfly_error_code antfly_db_backup_json(antfly_db *db, antfly_slice options_json
  * options_json accepts the same scope as antfly_db_backup_json or an empty
  * slice for all tables. Managed tables require encrypted export. */
 antfly_error_code antfly_db_backup_file(antfly_db *db, const char *path, antfly_slice options_json);
+/** Stream a plaintext .afb into an empty, writable database. The mounted
+ * destination keeps its storage encryption policy. Pass an empty source_sha256
+ * slice or 64 ASCII hex digits pinning the entire input, including the AFB
+ * checksum. Verify the checksum and any pin before publishing the generation.
+ * Use antfly_db_import_encrypted_file for an encrypted .afe archive. */
+antfly_error_code antfly_db_import_backup_file(antfly_db *db, const char *path,
+    antfly_slice source_sha256);
 /** Stream a database archive to a new .afe file with an independent keyring.
  * options_json may be empty or contain the same tables array as backup_json. */
 antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *path,

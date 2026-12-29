@@ -20,6 +20,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const resolution = @import("enrichment/context_resolution.zig");
+const sources = @import("enrichment/context_sources.zig");
+const dependencies = @import("enrichment/context_dependency_store.zig");
 
 pub const Op = enum(u32) {
     /// Request: command JSON. Response: empty once applied on this replica.
@@ -58,6 +60,8 @@ pub const Op = enum(u32) {
     artifact_input_row_evidence = 16,
     /// Response: "1" when the publication owner can commit inherited rows.
     inherited_rows_ready = 17,
+    /// Response: "1" when each publication replica and standby can read statement evidence.
+    statement_audience_ready = 18,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
@@ -76,10 +80,12 @@ pub const Op = enum(u32) {
 /// audience from one owner snapshot.
 /// `artifact_input_row_evidence`: the same snapshot with exact consumed rows
 /// when the owner can prove the whole inherited row scope.
+/// Statement artifact reads return the values and their publication
+/// manifests to the credential issuer from one owner transaction.
 /// `artifact_dependency_evidence`: service-only report with retained row-image evidence.
 /// `artifact_impact_evidence`: service-only reverse lineage with the exact retained manifest for each edge.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, all_artifact_publication_audiences, artifact_inputs, artifact_input_row_evidence },
+    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, all_artifact_publication_audiences, artifact_inputs, artifact_input_row_evidence, statement_artifact_inputs },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -93,6 +99,9 @@ pub const ReadRequest = struct {
     dependent_table_id: []const u8 = "",
     input_table_id: []const u8 = "",
     own_table_id: []const u8 = "",
+    /// Required for statement inputs. The owner must reproduce the issuer's
+    /// policy-checked logical image in the transaction reading the artifacts.
+    source_digest: ?dependencies.Digest = null,
     revision: []const u8 = "",
     transitive: bool = false,
     max_depth: u32 = 8,
@@ -135,7 +144,76 @@ pub const CapturedArtifactRowEvidence = struct {
     /// Null if any input in the batch requires table-wide scope.
     rows: ?[]const Row,
 
-    pub const Row = @import("enrichment/context_dependency_store.zig").BoundSourceRow.Wire;
+    pub const Row = dependencies.BoundSourceRow.Wire;
+
+    /// Statement captures require a complete audience. A missing row proof
+    /// retains table-wide requirements, never an empty set of exact rows.
+    pub fn resolved(self: CapturedArtifactRowEvidence, a: Allocator) !resolution.CapturedArtifactInputs {
+        if (!self.capture.complete) return error.InvalidDependencyState;
+        var result = self.capture.resolved();
+        const ids = result.inherited_source_table_ids;
+        for (ids, 0..) |id, i| {
+            if (i != 0 and !std.mem.lessThan(u8, ids[i - 1], id)) return error.InvalidDependencyState;
+            if (dependencies.StatementAudience.matches(id)) {
+                try dependencies.StatementAudience.validateIdentity(id);
+                if (self.rows != null) return error.InvalidDependencyState;
+            } else if (dependencies.parseServerTableIdentity(id) == null) return error.InvalidDependencyState;
+        }
+        if (self.rows) |rows| result.inherited_rows = try dependencies.decodeInheritedRows(a, rows, ids);
+        return result;
+    }
+
+    /// Validate the exact set covered by the statement grant at both ends.
+    /// The parsed values borrow the capture and the caller's row arena.
+    pub fn statementValues(self: CapturedArtifactRowEvidence, a: Allocator, names: []const []const u8) !std.json.Value {
+        if (!sources.validStatementArtifactNames(names) or !self.capture.complete) return error.InvalidDependencyState;
+        if (self.capture.values_json.len > sources.max_max_bytes) return error.ContextBudgetExceeded;
+        const values = try std.json.parseFromSliceLeaky(std.json.Value, a, self.capture.values_json, .{});
+        if (values != .object or values.object.count() != names.len) return error.InvalidDependencyState;
+        for (names, values.object.keys()) |expected, actual| {
+            if (!std.mem.eql(u8, expected, actual)) return error.InvalidDependencyState;
+        }
+        return values;
+    }
+};
+
+/// Only the credential issuer receives the retained manifests.
+pub const StatementArtifactInputs = struct {
+    capture: CapturedArtifactRowEvidence,
+    manifests: []const ?[]const u8,
+
+    /// Discard unselected fields and the manifests after authorization.
+    /// Preserve the exact audience and commit the ordered publications,
+    /// including absences, even when two generations render equal values.
+    pub fn approved(self: StatementArtifactInputs, projected_values_json: []const u8) !ApprovedStatementInputs {
+        if (!self.capture.capture.complete or self.manifests.len == 0 or self.manifests.len > sources.max_fields or
+            projected_values_json.len == 0) return error.InvalidDependencyState;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-statement-publications-v1\x00");
+        var size: usize = projected_values_json.len;
+        for (self.manifests) |item| {
+            if (item) |manifest| {
+                if (manifest.len == 0) return error.InvalidDependencyState;
+                size +|= manifest.len;
+            }
+            if (size > sources.max_max_bytes) return error.ContextBudgetExceeded;
+            const bytes = item orelse "";
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, bytes.len, .little);
+            hash.update(&length);
+            hash.update(bytes);
+        }
+        var capture = self.capture;
+        capture.capture.values_json = projected_values_json;
+        return .{ .capture = capture, .publication_digest = hash.finalResult() };
+    }
+};
+
+/// Service-authenticated statement sidecar. No unprojected payload or
+/// retained manifest crosses the issuer boundary.
+pub const ApprovedStatementInputs = struct {
+    capture: CapturedArtifactRowEvidence,
+    publication_digest: [32]u8,
 };
 
 pub const ArtifactProjectionEvidence = union(enum) {
@@ -178,16 +256,71 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     return std.mem.eql(u8, mode, "context_read") and
         (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or std.mem.eql(u8, op, "all_artifact_publication_audiences") or
             std.mem.eql(u8, op, "artifact_inputs") or std.mem.eql(u8, op, "artifact_dependency_evidence") or
-            std.mem.eql(u8, op, "artifact_impact_evidence") or std.mem.eql(u8, op, "artifact_input_row_evidence"));
+            std.mem.eql(u8, op, "artifact_impact_evidence") or std.mem.eql(u8, op, "artifact_input_row_evidence") or
+            std.mem.eql(u8, op, "statement_artifact_inputs"));
 }
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.
 pub const WirePage = struct {
-    rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false } = &.{},
+    rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false, statement_artifact_inputs_json: ?[]const u8 = null } = &.{},
     exhausted: bool = true,
     ranked_primary_table_id: ?u64 = null,
     ranked_producer_audience: ?resolution.RankedProducerAudience = null,
+    statement_audience: ?[]const u8 = null,
 };
+
+/// A statement page is bound to its request and hydration table, even when
+/// the statement produced no members. Older pages lacking the identity
+/// remain readable but carry no authority for public output.
+pub fn checkStatementPage(a: Allocator, table_id: []const u8, request: []const u8, k: u32, page: anytype) !bool {
+    if (request.len == 0) {
+        if (page.statement_audience != null) return error.InvalidDependencyState;
+        return false;
+    }
+    const shape = try sources.boundRequestShape(a, request);
+    if (!shape.sql and !shape.cypher) {
+        if (page.statement_audience != null) return error.InvalidDependencyState;
+        return false;
+    }
+    if ((shape.sql and shape.cypher) or k == 0 or k > sources.max_search_k or !page.exhausted or page.rows.len > k or
+        page.ranked_primary_table_id != null or page.ranked_producer_audience != null) return error.InvalidDependencyState;
+    const id = page.statement_audience orelse return true;
+    const source = dependencies.parseServerTableIdentity(table_id) orelse return error.InvalidDependencyState;
+    try checkStatementBinding(a, source, request, if (shape.sql) .sql else .cypher, id);
+    for (page.rows) |row| try checkStatementMember(row);
+    return true;
+}
+
+/// Both ends of the host boundary enforce the same binding, including
+/// linked execution where there is no wire frame to validate.
+pub fn checkStatementBinding(a: Allocator, source_id: u64, request: []const u8, kind: enum { sql, cypher }, id: []const u8) !void {
+    var parsed = try dependencies.StatementAudience.decode(a, id);
+    defer parsed.deinit();
+    const audience = parsed.value;
+    if (source_id != audience.source_id or
+        (kind == .sql and audience.graph != null) or (kind == .cypher and audience.sql_table_id != null)) return error.InvalidDependencyState;
+    if (audience.graph) |graph| {
+        const Spec = struct { cypher: struct { graph: []const u8 } };
+        var requested = try std.json.parseFromSlice(Spec, a, request, .{ .ignore_unknown_fields = true });
+        defer requested.deinit();
+        if (!std.mem.eql(u8, graph.name, requested.value.cypher.graph)) return error.InvalidDependencyState;
+    }
+}
+
+fn checkStatementMember(row: anytype) !void {
+    if (!row.primary_image or row.value.len == 0 or row.key.len == 0 or row.key.len > dependencies.max_inherited_row_key_bytes or
+        !std.unicode.utf8ValidateSlice(row.key)) return error.InvalidDependencyState;
+}
+
+/// Enforce the same row contract for native callbacks and wire pages.
+pub fn checkStatementRow(row: anytype, required: bool, total: *usize) !void {
+    if (required != (row.statement_artifact_inputs_json != null)) return error.StoredDestinationAuthorizationInvalid;
+    const capture = row.statement_artifact_inputs_json orelse return;
+    if (!row.primary_image or row.value.len == 0 or row.key.len == 0 or row.key.len > dependencies.max_inherited_row_key_bytes or
+        !std.unicode.utf8ValidateSlice(row.key) or capture.len == 0) return error.InvalidDependencyState;
+    total.* +|= capture.len;
+    if (total.* > sources.max_max_bytes) return error.ContextBudgetExceeded;
+}
 
 /// Encode a resolution page for the wire (hosts answering query/request).
 pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool) ![]u8 {
@@ -197,19 +330,38 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
 /// Only the routed query host can attest to a fenced ranking index.
 /// A complete table audience never implies complete ranked row evidence.
 pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64, producer: ?resolution.RankedProducerAudience) ![]u8 {
+    return encodeCheckedPageAlloc(alloc, rows, exhausted, primary_table_id, producer, null);
+}
+
+pub fn encodeStatementPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, audience: []const u8) ![]u8 {
+    try dependencies.StatementAudience.validateIdentity(audience);
+    if (!exhausted or rows.len > sources.max_search_k) return error.InvalidDependencyState;
+    for (rows) |row| try checkStatementMember(row);
+    return encodeCheckedPageAlloc(alloc, rows, exhausted, null, null, audience);
+}
+
+fn encodeCheckedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64, producer: ?resolution.RankedProducerAudience, audience: ?[]const u8) ![]u8 {
     if (primary_table_id != null and producer != null) return error.InvalidDependencyState;
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"rows\":[");
+    const evidence = rows.len != 0 and rows[0].statement_artifact_inputs_json != null;
+    if (evidence and (rows.len > sources.max_search_k or !exhausted or primary_table_id != null or producer != null))
+        return error.InvalidDependencyState;
+    var evidence_bytes: usize = 0;
     for (rows, 0..) |row, i| {
+        try checkStatementRow(row, evidence, &evidence_bytes);
         if (i != 0) try out.append(alloc, ',');
         try out.print(alloc, "{{\"key\":{f},\"value\":{f}", .{ std.json.fmt(row.key, .{}), std.json.fmt(row.value, .{}) });
         if (row.primary_image) try out.appendSlice(alloc, ",\"primary_image\":true");
+        if (row.statement_artifact_inputs_json) |capture|
+            try out.print(alloc, ",\"statement_artifact_inputs_json\":{f}", .{std.json.fmt(capture, .{})});
         try out.append(alloc, '}');
     }
     try out.print(alloc, "],\"exhausted\":{}", .{exhausted});
     if (producer) |proof| try out.print(alloc, ",\"ranked_producer_audience\":{f}", .{std.json.fmt(proof, .{})});
     if (primary_table_id) |id| try out.print(alloc, ",\"ranked_primary_table_id\":{d}", .{id});
+    if (audience) |id| try out.print(alloc, ",\"statement_audience\":{f}", .{std.json.fmt(id, .{})});
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
@@ -245,6 +397,27 @@ test "reverse lineage rejects a witness for another document or version" {
         \\{"mode":"context_read","context":{"op":"artifact_impact_evidence"}}
     ;
     try std.testing.expect(try isPrivateArtifactEvidenceRead(a, request));
+}
+
+test "statement artifact inputs reject incomplete audiences and mismatched inherited rows" {
+    const a = std.testing.allocator;
+    var capture: CapturedArtifactRowEvidence = .{
+        .capture = .{ .values_json = "{\"summary\":null}", .inherited_source_table_ids = &.{"srv:8"}, .complete = true },
+        .rows = &.{CapturedArtifactRowEvidence.Row.fromBound(.{ .table_id = "srv:8", .key = "doc", .row_digest = @splat(3) })},
+    };
+    const accepted = try capture.resolved(a);
+    defer a.free(accepted.inherited_rows.?);
+    try std.testing.expectEqualStrings("doc", accepted.inherited_rows.?[0].key);
+    capture.capture.inherited_source_table_ids = &.{"srv:9"};
+    try std.testing.expectError(error.InvalidDependencyState, capture.resolved(a));
+    capture.rows = null;
+    capture.capture.inherited_source_table_ids = &.{"srv:08"};
+    try std.testing.expectError(error.InvalidDependencyState, capture.resolved(a));
+    capture.capture.inherited_source_table_ids = &.{ "srv:8", "srv:8" };
+    try std.testing.expectError(error.InvalidDependencyState, capture.resolved(a));
+    capture.capture.inherited_source_table_ids = &.{"srv:8"};
+    capture.capture.complete = false;
+    try std.testing.expectError(error.InvalidDependencyState, capture.resolved(a));
 }
 
 test "captured inherited row evidence requires service authentication" {

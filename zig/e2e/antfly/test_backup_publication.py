@@ -16,9 +16,13 @@
 """Interrupt real conditional S3 writes at the public backup boundary."""
 
 import http.client
+import json
 import os
+import sys
 import threading
 import time
+from builtins import ExceptionGroup
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -26,6 +30,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 from helpers import wait_until
+from local_s3 import loopback_bucket
 from test_backup_restore import (
     BACKUP_CONNECTION,
     _remote_backup_location,
@@ -36,10 +41,62 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 @pytest.fixture
-def lost_publication_reply(monkeypatch, request):
+def publication_endpoint(tmp_path, monkeypatch):
+    if os.environ.get("ANTFLY_E2E_LOOPBACK_S3") == "1":
+        with loopback_bucket(tmp_path, monkeypatch) as endpoint:
+            yield endpoint
+        return
+    yield os.environ.get("AWS_ENDPOINT_URL", "")
+
+
+@contextmanager
+def publication_proxy(handler):
+    failures = []
+
+    class Server(ThreadingHTTPServer):
+        # Drain in-flight handlers before inspecting their assertions or
+        # tearing down the upstream bucket.
+        daemon_threads = False
+
+        def handle_error(self, request, client_address):
+            failures.append(sys.exception())
+
+    with Server(("127.0.0.1", 0), handler) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}"
+        finally:
+            proxy.shutdown()
+            worker.join()
+    if failures:
+        raise ExceptionGroup("S3 publication proxy failed", failures)
+
+
+def test_publication_proxy_propagates_handler_assertions():
+    class Handler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            self.send_response_only(204)
+            self.end_headers()
+            assert self.headers.get("If-Match"), "missing decision precondition"
+
+    # A successful client response must not hide an assertion on the worker.
+    with pytest.raises(ExceptionGroup) as caught:
+        with publication_proxy(Handler) as endpoint:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.put(endpoint, timeout=5)
+    assert response.status_code == 204
+    (failure,) = caught.value.exceptions
+    assert isinstance(failure, AssertionError)
+    assert "missing decision precondition" in str(failure)
+
+
+@pytest.fixture
+def lost_publication_reply(monkeypatch, request, publication_endpoint):
     target = request.param
     location = _remote_backup_location("s3")
-    endpoint = urlsplit(os.environ.get("AWS_ENDPOINT_URL", ""))
+    endpoint = urlsplit(publication_endpoint)
     if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost"):
         pytest.skip("requires a loopback HTTP S3 test endpoint")
     lost = threading.Event()
@@ -48,6 +105,8 @@ def lost_publication_reply(monkeypatch, request):
     observed = []
 
     class Proxy(BaseHTTPRequestHandler):
+        timeout = 30
+
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if (
@@ -110,15 +169,9 @@ def lost_publication_reply(monkeypatch, request):
 
         do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = forward
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
-        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
-        worker.start()
-        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{proxy.server_port}")
-        try:
-            yield location, lost, decision, observed, target, recovered
-        finally:
-            proxy.shutdown()
-            worker.join()
+    with publication_proxy(Proxy) as endpoint_url:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint_url)
+        yield location, lost, decision, observed, target, recovered
 
 
 @pytest.mark.objectstore_integration
@@ -202,7 +255,9 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
 @backups.both_replication_backends
 @pytest.mark.parametrize("backup_format", ["native", "portable"])
 @pytest.mark.parametrize(
-    "lost_publication_reply", ["decision", "aggregate", "unavailable"], indirect=True
+    "lost_publication_reply",
+    ["decision", "aggregate", "unavailable", "decision_unavailable"],
+    indirect=True,
 )
 def test_distributed_s3_publication_after_cold_catalog(
     lost_publication_reply, three_by_three_backup_cluster, backup_format
@@ -237,21 +292,27 @@ def test_distributed_s3_publication_after_cold_catalog(
 
         result = submit(cluster.backup_url(timeout_s=30), "interrupted")
         assert lost.is_set(), (result.text, cluster.debug_logs())
-        assert decision and decision[0][0]
-        if target == "unavailable":
+        authorized = target != "decision_unavailable"
+        if authorized:
+            assert decision and decision[0][0]
+        else:
+            assert decision == []
+        if target in ("unavailable", "decision_unavailable"):
             assert result.status_code >= 500, result.text
             assert observed == []
         else:
             assert backups._check_response(result)["status"] == "completed"
 
-        # Lose all in-memory catalog state before allowing a different gateway
-        # to finish the authorized aggregate and reserve a new backup.
+        # Lose all in-memory catalog state before the new gateway tries to
+        # finish the interrupted publication or reclaim its reservation.
         cluster.restart_cold_majority(metadata=True)
         recovered.set()
         gateway = cluster.data_api_urls[1]
-        # Maintenance may still hold the repository lease. Only this exact
-        # pre-execution refusal permits resubmission through the new gateway.
-        deadline = time.monotonic() + 10
+        # A failed conditional decision may still be in flight. Use the
+        # real lease and skew grace period, including after a catalog crash.
+        # Only an explicit pre-execution refusal permits resubmission.
+        deadline = time.monotonic() + (10 if authorized else 480)
+        blocked = False
         while True:
             successor = submit(gateway, "next")
             if (
@@ -259,14 +320,19 @@ def test_distributed_s3_publication_after_cold_catalog(
                 or successor.text != "backup repository is busy; retry later"
             ):
                 break
+            blocked = True
+            cluster.assert_processes_alive(offline_metadata=0)
             assert time.monotonic() < deadline, cluster.debug_logs()
-            time.sleep(0.25)
+            time.sleep(0.25 if authorized else 10)
         assert backups._check_response(successor)["status"] == "completed"
-        assert observed == [("*", decision[0][1])]
+        if authorized:
+            assert observed == [("*", decision[0][1])]
+        else:
+            assert blocked and not observed
+            assert decision and decision[0][0]
+            assert json.loads(decision[0][1])["backup_id"] == "next"
         listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
         entries = backups._check_response(listing)["backups"]
-        assert sorted(entry["backup_id"] for entry in entries) == [
-            "interrupted",
-            "next",
-        ]
+        expected = ["interrupted", "next"] if authorized else ["next"]
+        assert sorted(entry["backup_id"] for entry in entries) == expected
         assert all(entry["tables"] == [table] for entry in entries)

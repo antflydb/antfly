@@ -269,14 +269,16 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
     run_with_stack(|| {
         let dir = tmp_dir("encrypted");
         let path = dir.join("db.aflite");
-        let ring = dir.join("ring.json");
+        let ring = dir.join("ring.afb");
         let fixture = format!(
             r#"{{"active":"k","keys":[{{"id":"k","key":"{}"}}]}}"#,
             "ab".repeat(32)
         );
-        std::fs::write(&ring, fixture).unwrap();
+        std::fs::write(&ring, &fixture).unwrap();
         let keyed = OpenOptions::new().file_keyring(&ring);
         let db = Database::create(&path, &keyed).unwrap();
+        assert_eq!(db.backup_to_file(&ring), Err(Error::InvalidArgument));
+        assert_eq!(std::fs::read_to_string(&ring).unwrap(), fixture);
         assert!(Database::open(&path, &OpenOptions::new()).is_err());
         let peer = Database::open(&path, &keyed).unwrap();
         drop(peer);
@@ -313,10 +315,37 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         let reopened = Database::open(&restored, &OpenOptions::new()).unwrap();
         assert!(reopened.lookup_json("record").is_ok());
         drop(reopened);
+        use sha2::{Digest, Sha256};
+        let portable_bytes = std::fs::read(&portable).unwrap();
+        let pin = format!("{:x}", Sha256::digest(&portable_bytes));
+        let expected = db.lookup_json("record").unwrap();
+        let mounted_path = dir.join("mounted.aflite");
+        let mounted = Database::create(&mounted_path, &keyed).unwrap();
+        for bad in ["portable.afe", "portable.afb\0suffix.afb"] {
+            assert_eq!(
+                mounted.import_backup_file(dir.join(bad), None),
+                Err(Error::InvalidArgument)
+            );
+        }
+        for invalid in ["", &pin[..63], &"x".repeat(64), &"0".repeat(64)] {
+            assert_eq!(
+                mounted.import_backup_file(&portable, Some(invalid)),
+                Err(Error::InvalidArgument)
+            );
+        }
+        assert_eq!(mounted.lookup_json("record"), Err(Error::NotFound));
+        mounted.import_backup_file(&portable, Some(&pin)).unwrap();
+        drop(mounted);
+        assert!(Database::open(&mounted_path, &OpenOptions::new()).is_err());
+        let reopened = Database::open(&mounted_path, &keyed).unwrap();
+        assert_eq!(reopened.lookup_json("record").unwrap(), expected);
+        drop(reopened);
+        let unpinned = Database::create(dir.join("unpinned.aflite"), &keyed).unwrap();
+        unpinned.import_backup_file(&portable, None).unwrap();
+        assert_eq!(unpinned.lookup_json("record").unwrap(), expected);
+        drop(unpinned);
         let from_file = Database::create(dir.join("file.aflite"), &keyed).unwrap();
-        from_file
-            .import_backup(std::fs::read(portable).unwrap())
-            .unwrap();
+        from_file.import_backup(portable_bytes).unwrap();
         assert!(
             String::from_utf8(from_file.lookup_json("record").unwrap())
                 .unwrap()
@@ -345,7 +374,6 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         let archive = dir.join("logical.afe");
         db.backup_encrypted_file(&archive, &ring, []).unwrap();
 
-        use sha2::{Digest, Sha256};
         let pin = format!("{:x}", Sha256::digest(std::fs::read(&archive).unwrap()));
         let pinned_path = dir.join("pinned.aflite");
         let pinned = Database::create(&pinned_path, &keyed).unwrap();

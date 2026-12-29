@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the real-time constraints used by the hosted register fixture."""
 
+from collections import Counter
+import io
 import json
 import unittest
+import urllib.error
+from unittest.mock import patch
 
 from hosted_catalog_recovery import (
     REQUEST_DISPATCH_UNAVAILABLE,
     check_register_history,
     definite_write_rejection,
+    unknown_stateless_conflict,
+    write_identified_batch,
 )
 
 
@@ -48,6 +54,96 @@ class RegisterHistoryTest(unittest.TestCase):
     def test_read_cannot_return_a_value_no_writer_submitted(self):
         with self.assertRaises(AssertionError):
             check_register_history([write(1, 0, 1), read(2, 2, 3)])
+
+    def test_unknown_stateless_conflicts_require_explicit_nonretryable_outcome(self):
+        self.assertTrue(unknown_stateless_conflict(409, b"write outcome unknown"))
+        problem = {"code": "transaction_outcome_unknown", "retryable": False}
+        self.assertTrue(unknown_stateless_conflict(409, json.dumps(problem).encode()))
+        self.assertFalse(unknown_stateless_conflict(503, b"write outcome unknown"))
+        for body in (
+            b"batch transaction conflicted",
+            b'{"code":"transaction_outcome_unknown"}',
+            b'{"code":"transaction_outcome_unknown","retryable":true}',
+            b'{"details":{"code":"transaction_outcome_unknown"},"retryable":false}',
+            json.dumps({**problem, "status": "committed"}).encode(),
+        ):
+            self.assertFalse(unknown_stateless_conflict(409, body), body)
+
+    def test_unknown_identified_write_reconciles_original_key_and_bytes(self):
+        payload = {"inserts": {"row": {"version": 7}}}
+        encoded = json.dumps(payload).encode()
+        seen = []
+        attempts, retries = [], Counter()
+        receipt = {"status": "committed", "inserted": 1}
+
+        def respond(request, timeout):
+            self.assertLessEqual(timeout, 8)
+            seen.append((request.get_header("Idempotency-key"), request.data))
+            if len(seen) == 1:
+                payload["inserts"]["row"]["version"] += 1
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    409,
+                    "Conflict",
+                    {},
+                    io.BytesIO(
+                        b'{"code":"transaction_outcome_unknown","retryable":true}'
+                    ),
+                )
+            response = io.BytesIO(json.dumps(receipt).encode())
+            response.status, response.headers = 201, {}
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=respond):
+            result = write_identified_batch(
+                "http://localhost/batch",
+                11,
+                "snapshot-seed",
+                15,
+                payload,
+                attempts,
+                retries,
+            )
+        self.assertEqual(result, receipt)
+        self.assertEqual(seen, [("11:snapshot-seed-15", encoded)] * 2)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(retries, {"outcome_unknown": 1})
+
+    def test_identified_write_rejects_conflicting_or_unretryable_responses(self):
+        unknown = {"code": "transaction_outcome_unknown", "retryable": True}
+        for body in (
+            b"not json",
+            b"null",
+            b'{"code":"idempotency_key_conflict","retryable":true}',
+            json.dumps({**unknown, "retryable": False}).encode(),
+            json.dumps({**unknown, "retryable": 1}).encode(),
+            json.dumps({**unknown, "status": "aborted"}).encode(),
+            json.dumps({**unknown, "transaction_id": "other"}).encode(),
+        ):
+            with (
+                self.subTest(body=body),
+                patch(
+                    "hosted_catalog_recovery.json_request", side_effect=[(409, body)]
+                ) as request,
+            ):
+                with self.assertRaises(AssertionError):
+                    write_identified_batch("url", 1, "k", 2, {}, [], Counter())
+                request.assert_called_once()
+
+    def test_reconciliation_keeps_one_deadline(self):
+        response = (409, b'{"code":"transaction_outcome_unknown","retryable":true}')
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 33, 35, 35]
+            ),
+            patch(
+                "hosted_catalog_recovery.json_request", return_value=response
+            ) as request,
+        ):
+            with self.assertRaises(AssertionError):
+                write_identified_batch("url", 1, "k", 2, {}, [], Counter())
+        request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["timeout"], 2)
 
     def test_no_retry_on_ambiguous_write_errors(self):
         for body in (

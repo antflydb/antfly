@@ -184,21 +184,53 @@ fn buildArguments(b: *std.Build) ?[]const []const u8 {
     };
 }
 
+const NativeExecutable = @import("../../../build_support/embedded/shared_library.zig").NativeExecutable;
+const NativeImages = std.AutoHashMap(*std.Build.Step.Compile, NativeExecutable);
+
 /// Resolve final native links after owners have attached their metadata and
 /// runtime archives, and after ownership/inventory audits have identified the
 /// test objects. Preserve the authored run arguments and prerequisites.
 pub fn finalizeNativeLinks(b: *std.Build) void {
     if (b.graph.host.result.os.tag != .macos) return;
     var visited = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-    var images = std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable).init(b.allocator);
+    var images = NativeImages.init(b.allocator);
     for (b.top_level_steps.values()) |root| finalizeStep(b, &root.step, &visited, &images);
+}
+
+/// Both the run and install steps must consume the same linked test image.
+/// Replace only the facade dependency, preserving audit and ordering edges.
+fn nativeTestBinary(
+    b: *std.Build,
+    step: *std.Build.Step,
+    facade: *std.Build.Step.Compile,
+    images: *NativeImages,
+) ?std.Build.LazyPath {
+    if (facade.kind != .exe or facade.root_module.root_source_file != null) return null;
+    const target = facade.root_module.resolved_target.?.result;
+    if (target.os.tag != .macos or target.cpu.arch != b.graph.host.result.cpu.arch) return null;
+    const object = @import("unit_test_inventory.zig").testObject(facade) orelse return null;
+    if (object.kind != .test_obj) return null;
+    const entry = images.getOrPut(facade) catch @panic("OOM");
+    if (!entry.found_existing) {
+        const native = @import("../../../build_support/embedded/shared_library.zig");
+        entry.value_ptr.* = native.nativeExecutableLink(b, object, facade.name);
+        if (facade.stack_size) |bytes|
+            entry.value_ptr.link.addArgs(&.{ "-stack_size", b.fmt("0x{x}", .{bytes}) });
+        native.addNativeExecutableLinks(b, entry.value_ptr.*, object, facade.root_module);
+    }
+    const image = entry.value_ptr.*;
+    for (step.dependencies.items) |*dependency| {
+        if (dependency.* == &facade.step) dependency.* = &image.link.step;
+    }
+    image.binary.addStepDependencies(step);
+    return image.binary;
 }
 
 fn finalizeStep(
     b: *std.Build,
     step: *std.Build.Step,
     visited: *std.AutoHashMap(*std.Build.Step, void),
-    images: *std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable),
+    images: *NativeImages,
 ) void {
     if ((visited.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Run)) |run| {
@@ -206,28 +238,21 @@ fn finalizeStep(
             if (arg.* != .artifact) continue;
             const authored = arg.artifact;
             const facade = authored.artifact;
-            if (facade.kind != .exe or facade.root_module.root_source_file != null) continue;
-            const target = facade.root_module.resolved_target.?.result;
-            if (target.os.tag != .macos or target.cpu.arch != b.graph.host.result.cpu.arch) continue;
-            const object = @import("unit_test_inventory.zig").testObject(facade) orelse continue;
-            if (object.kind != .test_obj) continue;
-            const entry = images.getOrPut(facade) catch @panic("OOM");
-            if (!entry.found_existing) {
-                const native = @import("../../../build_support/embedded/shared_library.zig");
-                entry.value_ptr.* = native.nativeExecutableLink(b, object, facade.name);
-                if (facade.stack_size) |bytes|
-                    entry.value_ptr.link.addArgs(&.{ "-stack_size", b.fmt("0x{x}", .{bytes}) });
-                native.addNativeExecutableLinks(b, entry.value_ptr.*, object, facade.root_module);
-            }
-            const image = entry.value_ptr.*;
-            arg.* = .{ .lazy_path = .{ .prefix = authored.prefix, .suffix = authored.suffix, .make_absolute = authored.make_absolute, .lazy_path = image.binary } };
-            // addRunArtifact authored this dependency. Replace just the final
-            // linker, retaining every other ordering and audit dependency.
-            for (step.dependencies.items) |*dependency| {
-                if (dependency.* == &facade.step) dependency.* = &image.link.step;
-            }
+            const binary = nativeTestBinary(b, step, facade, images) orelse continue;
+            arg.* = .{ .lazy_path = .{ .prefix = authored.prefix, .suffix = authored.suffix, .make_absolute = authored.make_absolute, .lazy_path = binary } };
             if (run.producer == facade) run.producer = null;
-            image.binary.addStepDependencies(step);
+        }
+    } else if (step.cast(std.Build.Step.InstallFile)) |install| {
+        // InstallArtifact requires a compiler output. The macOS linker
+        // produces a generated file owned by a Run step instead.
+        if (install.source == .generated) {
+            const file = install.source.generated;
+            const producer = b.graph.generated_files.items[@backingInt(file.index)];
+            if (producer.cast(std.Build.Step.Compile)) |facade| {
+                if (file.up == 0 and file.sub_path.len == 0 and facade.generated_bin.unwrap() == file.index) {
+                    if (nativeTestBinary(b, step, facade, images)) |binary| install.source = binary;
+                }
+            }
         }
     }
     for (step.dependencies.items) |dependency| finalizeStep(b, dependency, visited, images);

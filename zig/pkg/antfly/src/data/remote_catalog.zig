@@ -38,6 +38,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             result.system_catalog = remoteSystemCatalog;
             result.table_record = remoteTableRecord;
             result.create_table = remoteCreateTable;
+            result.create_table_with_receipt = remoteCreateTableWithReceipt;
             result.privacy_mutation = remotePrivacyMutation;
             result.replace_table_definition = remoteReplaceTableDefinition;
             result.replace_table_definition_stamped = remoteReplaceTableDefinitionStamped;
@@ -351,6 +352,13 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const invalidates_catalog = systemCatalogInvalidatesCatalog(self, input);
             defer if (invalidates_catalog) self.invalidateCache();
             const direct_owner = input.policy().route == .assigned_worker;
+            // An enclosing SQL statement can already have submitted another
+            // operation. Track this delivery separately across discovery and
+            // forwarding, then monotonically propagate its witness.
+            var possible_submission = false;
+            var tracked = request;
+            tracked.sql_completion_submission = &possible_submission;
+            defer if (possible_submission) request.markSQLSubmission();
             return self.withMetadataMutationApiClientControlled([]u8, struct {
                 fn call(
                     remote: *RemoteMetadataSource,
@@ -387,35 +395,38 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     }
                     return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
                 }
-            }.call, .{ .alloc = alloc, .request = request, .input = input }, request, .{
+            }.call, .{ .alloc = alloc, .request = tracked, .input = input }, tracked, .{
                 .routing = if (direct_owner) .assigned_worker else .forwardable,
                 .invalidation = .caller_managed,
                 .retry = input.policy().retry,
-            }) catch |err| return input.routedMutationError(err);
+            }) catch |err| return input.routedMutationError(err, possible_submission);
         }
 
         fn remoteCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {
+            _ = try remoteCreateTableWithReceipt(ptr, alloc, table_name, req);
+        }
+
+        fn remoteCreateTableWithReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !?antfly.metadata.topology_protocol.CreateReceipt {
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             const body = try antfly.public_api.table_contract.encodeCreateTableRequest(alloc, req);
             defer alloc.free(body);
-            try self.withMetadataMutationApiClient(void, struct {
+            defer self.invalidateCache();
+            return self.withMetadataMutationApiClient(?antfly.metadata.topology_protocol.CreateReceipt, struct {
                 fn call(
                     _: *RemoteMetadataSource,
                     client: *antfly.metadata_http_client.MetadataHttpClient,
                     base_uri: []const u8,
                     forwarding: antfly.public_api.raft_mutation_forwarding.Context,
                     ctx: anytype,
-                ) !void {
-                    try client.forwardTableMutation(
+                ) !?antfly.metadata.topology_protocol.CreateReceipt {
+                    return client.forwardTableCreateWithReceipt(
                         base_uri,
-                        .create_table,
                         ctx.table_name,
                         ctx.body,
                         forwarding,
                     );
                 }
             }.call, .{ .table_name = table_name, .body = body });
-            self.invalidateCache();
         }
 
         fn remotePrivacyMutation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, body: []const u8, if_match: ?[]const u8, scan: bool, request: antfly.public_api.operation.RequestContext) !@import("../api/privacy.zig").Response {

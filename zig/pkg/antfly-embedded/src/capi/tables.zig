@@ -506,15 +506,18 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
             };
             if (candidate) |stat| {
                 if (stat.kind != .file) return error.SourceFileChanged;
-                _ = try protected.verifyMigration(handle, a, pending.value);
+                const verified = try protected.verifyMigration(handle, a, pending.value);
                 if (!job.cancelling) {
                     job.cancelling = true;
                     try copy.update(job);
                 }
+                // Keep the authenticated inode available until its private
+                // lock region has been checked and durably removed.
+                try protected.migrationLocks(a, io, dir, locations.stage_dir, verified.path, .remove);
+                try fs.syncDirPortable(io, locations.stage_dir);
                 try dir.deleteFile(io, "table.aflite");
             }
             try @import("../storage/lite/protected_documents.zig").Table.removePortableImport(io, dir);
-            try removeMigrationLocks(io, dir);
             try fs.syncDirPortable(io, locations.stage_dir);
         }
         // Unknown entries prevent completion and are never removed recursively.
@@ -522,15 +525,6 @@ pub fn cancelPlaintextCopy(handle: *h.Handle, name: []const u8, secret: []const 
     }
     try fs.syncDirPortable(io, std.fs.path.dirname(locations.stage_dir).?);
     try MigrationCopy.discard(&copy);
-}
-
-fn removeMigrationLocks(io: std.Io, dir: std.Io.Dir) !void {
-    for ([_][]const u8{ "table.aflite.lock", "table.aflite.aflite-lock", ".aflite-lease-publication.lock" }) |lock| {
-        dir.deleteFile(io, lock) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-    }
 }
 
 pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8, schema: []const u8, source: []const u8, digest: [32]u8, stage_only: bool) !@import("../storage/lite/protected_documents.zig").Table.MigrationReceipt {
@@ -571,6 +565,9 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
         const cfg = if (pending) |entry| blk: {
             const confirmed = try protected.authenticateMigration(handle, a, entry.value);
             session.resume_stage = entry.value.migration.?.stage;
+            const locations = try protected.migrationLocations(handle, a, confirmed, session.resume_stage.?);
+            if (locations.installed) return error.SourceFileChanged;
+            _ = try protected.stagedMigrationPath(a, io, locations.stage_dir);
             break :blk try authority.config(confirmed);
         } else blk: {
             var initial = try authority.config(desc);
@@ -596,13 +593,22 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
     if (!verified.installed) try std.Io.Dir.cwd().renamePreserve(verified.path, .cwd(), path, io);
     const fs = @import("antfly_runtime_fs").fs_paths;
     try fs.syncDirPortable(io, std.fs.path.dirname(path).?);
-    // Only discard the private lock sidecars. A recovery after rename
-    // must never recursively remove unexpected entries left at that path.
-    if (std.Io.Dir.cwd().openDir(io, verified.stage_dir, .{ .follow_symlinks = false })) |dir| {
-        removeMigrationLocks(io, dir) catch {};
-        dir.close(io);
-        std.Io.Dir.cwd().deleteDir(io, verified.stage_dir) catch {};
-    } else |_| {}
+    // The signed reservation still owns this directory after rename. A
+    // cleanup failure must remain retryable without the plaintext source.
+    const cwd = std.Io.Dir.cwd();
+    const stage = cwd.openDir(io, verified.stage_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => if (verified.installed) null else return error.SourceFileChanged,
+        else => return err,
+    };
+    if (stage) |dir| {
+        {
+            defer dir.close(io);
+            try protected.migrationLocks(a, io, dir, verified.stage_dir, path, .remove);
+            try fs.syncDirPortable(io, verified.stage_dir);
+        }
+        try cwd.deleteDir(io, verified.stage_dir);
+        try fs.syncDirPortable(io, std.fs.path.dirname(path).?);
+    }
     try publishProtected(handle, verified.confirmed, null);
     return result;
 }

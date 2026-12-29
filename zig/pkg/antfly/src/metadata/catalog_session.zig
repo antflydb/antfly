@@ -18,12 +18,48 @@
 //! Keep the same backend through validation, submission and observation.
 //! Acquiring work belongs to the scheduler. Only the destination can
 //! validate that authority atomically with accepting a transition.
+const std = @import("std");
 const service = @import("service.zig");
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
+const Transition = @import("storage/mod.zig").TransitionCommand;
 
 pub const ensureDecoderActivation = service.ensureDurableDecoderActivation;
 pub const commitConditional = service.proposeCatalogWithContext;
 pub const awaitEffect = @import("transition_commit.zig").awaitEffect;
+
+/// The command carries its own compare, checked again at the actual log
+/// position before the first write. Stale commands must be durable no-ops,
+/// and callers must verify the exact application receipt after commit.
+/// Keep this a closed set. An arbitrary Transition cannot opt out of the
+/// original read position, even if it happens to have a request ID.
+pub const ApplyCompare = union(enum) {
+    checkpoint_publication: []const u8,
+
+    /// Check the nested command kind at the boundary that relaxes the
+    /// read position. A label on arbitrary bytes is insufficient.
+    pub fn validateKind(self: ApplyCompare, a: std.mem.Allocator) !void {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        switch (self) {
+            .checkpoint_publication => |bytes| _ = try @import("managed_checkpoint_change.zig").decodePublication(arena.allocator(), bytes),
+        }
+    }
+
+    pub fn command(self: ApplyCompare) Transition {
+        return switch (self) {
+            .checkpoint_publication => |bytes| .{ .apply_managed_checkpoint_successor = bytes },
+        };
+    }
+};
+
+pub fn commitComparedAtApply(backend: anytype, request: Request, comparison: ApplyCompare) @TypeOf(commitConditional(backend, request, comparison.command())) {
+    if (comptime @hasDecl(@TypeOf(backend.*), "proposeComparedAtApply")) {
+        try request.ensureActive();
+        if (request.metadata_work == null)
+            return backend.proposeComparedAtApply(comparison, request.sql_completion_submission);
+    }
+    return commitConditional(backend, request, comparison.command());
+}
 
 /// Capture the position which commitConditional must validate. Refreshing
 /// between preflight and proposal would detach the check from the mutation.

@@ -43,6 +43,8 @@ fn diagnoseNativeStatus(stage: NativeStatusStage, err: anyerror, table: u64, boo
 /// before remote forwarding. Permanent lookups retain their ordinary path.
 fn lookupOwner(alloc: std.mem.Allocator, reader: reads.TableReadSource, snapshot: @import("../metadata/api.zig").AdminSnapshot, table: metadata.TableRecord, name: []const u8, key: []const u8, opts: types.LookupOptions, request: operation.RequestContext) !?reads.LookupResponse {
     const descriptor = table.sql_persistence orelse return reader.lookup(alloc, name, key, opts, .read_index);
+    if (reader.route_fence != null) return error.InvalidCatalogRouteFence;
+    try request.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
     const normalized = try request.platformDeadline();
     try descriptor.requireConnectionOwner(request.sql_relation_owner);
     const catalog = @import("table_catalog.zig");
@@ -51,34 +53,54 @@ fn lookupOwner(alloc: std.mem.Allocator, reader: reads.TableReadSource, snapshot
     defer plan.deinit(alloc);
     if (plan.table_id != table.table_id or plan.groups.len != 1 or plan.groups[0].execution != .native_local or !plan.groups[0].execution.native_local.eql(descriptor)) return error.SqlRelationOwnerChanged;
     var fence: @import("../metadata/api.zig").CatalogRouteFence = .{ .metadata_group_id = plan.metadata_group_id, .metadata_incarnation = plan.metadata_incarnation, .catalog_revision = plan.catalog_revision, .table_id = plan.table_id, .topology_epoch = plan.topology_epoch, .route = plan.groups[0] };
-    fence.admission_sql_relation_owner = request.sql_relation_owner;
-    fence.admission_relation_minter = request.sql_relation_owner_minter;
     if (descriptor.kind == .temporary) {
         const minter = request.sql_relation_owner_minter orelse return error.SqlTemporaryRelationNotOwned;
         try descriptor.requireConnectionOwner(minter.owner);
+        fence.admission_sql_relation_owner = request.sql_relation_owner;
+        fence.admission_relation_minter = minter;
     }
     fence.admission_deadline_ns = normalized.deadline_ns;
     fence.admission_deadline_io = normalized.deadline_io;
     fence.admission_cancellation = request.cancellation;
-    var routed = reader;
-    routed.route_fence = fence;
-    var scoped_opts = opts;
-    scoped_opts.execution_deadline_ns = normalized.deadline_ns;
-    scoped_opts.execution_io = normalized.deadline_io;
-    scoped_opts.cancellation = normalized.cancellation;
-    return routed.lookupGroupLocal(alloc, plan.groups[0].group_id, name, key, scoped_opts, .read_index);
+    // The coordinator can be a different data gateway. Resolve the pinned
+    // native owner exactly once. Never fall back to an unfenced local read.
+    if (reader.vtable.lookup_group_local_routed == null) return error.CatalogRouteFenceUnsupported;
+    return reader.lookupCapturedGroup(alloc, fence, name, key, opts, .read_index);
+}
+
+/// Index readiness uses the same catalog cut and owner grant as constraint
+/// status. Expose only the status control, never a general owner read.
+pub fn lookupIndexStatus(alloc: std.mem.Allocator, reader: reads.TableReadSource, snapshot: @import("../metadata/api.zig").AdminSnapshot, table: metadata.TableRecord, key: []const u8, status_json: []const u8, request: operation.RequestContext) !?reads.LookupResponse {
+    if (status_json.len == 0) return error.InvalidArgument;
+    return lookupOwner(alloc, reader, snapshot, table, table.name, key, .{
+        .relational_index_status_json = status_json,
+        .execution_deadline_ns = request.deadline_ns,
+        .execution_io = request.deadline_io,
+        .cancellation = request.cancellation,
+    }, request) catch |err| switch (err) {
+        error.ConstraintActivationPending => error.Unavailable,
+        else => err,
+    };
 }
 
 const NativeStatusDiagnostic = struct { stage: NativeStatusStage = .snapshot, table: u64 = 0, native: bool = false, boot: u64 = 0, registered: bool = false, initialized: bool = false };
 pub fn collect(alloc: std.mem.Allocator, source: anytype, reader: reads.TableReadSource, name: []const u8, request: operation.RequestContext) ![]u8 {
+    return collectForTable(alloc, source, reader, name, null, request);
+}
+
+/// DDL waits carry a committed table ID. A replacement at the same name
+/// and version cannot complete the original receipt, even on a later poll.
+pub fn collectForTable(alloc: std.mem.Allocator, source: anytype, reader: reads.TableReadSource, name: []const u8, expected_id: ?u64, request: operation.RequestContext) ![]u8 {
     var diagnostic: NativeStatusDiagnostic = .{};
-    return collectObserved(alloc, source, reader, name, request, &diagnostic) catch |err| {
+    return collectObserved(alloc, source, reader, name, expected_id, request, &diagnostic) catch |err| {
         diagnoseNativeStatus(diagnostic.stage, err, diagnostic.table, diagnostic.boot, diagnostic.registered, diagnostic.initialized);
         return err;
     };
 }
 
-fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.TableReadSource, name: []const u8, request: operation.RequestContext, diagnostic: *NativeStatusDiagnostic) ![]u8 {
+const Owners = std.AutoHashMapUnmanaged(u64, *const metadata.RangeRecord);
+
+fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.TableReadSource, name: []const u8, expected_id: ?u64, request: operation.RequestContext, diagnostic: *NativeStatusDiagnostic) ![]u8 {
     try request.ensureActive();
     var snapshot = (try source.adminSnapshot()) orelse return error.ConstraintActivationPending;
     defer source.freeAdminSnapshot(&snapshot);
@@ -86,6 +108,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
     diagnostic.table = table.table_id;
     diagnostic.native = table.sql_persistence != null;
     diagnostic.stage = .definition;
+    if (expected_id) |id| if (id == 0 or id != table.table_id) return error.SchemaVersionChanged;
     var validator = try schema.CompiledTableValidator.init(alloc, table.schema_json);
     defer validator.deinit(alloc);
     const parsed = validator.schema;
@@ -179,6 +202,13 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
             const expected_schema = try schema.deriveRuntimeTableSchema(temporary, parsed);
             const expected_bytes = try native_schema.serializeSchema(temporary, expected_schema);
             if (actual.schema_version != parsed.version or !std.mem.eql(u8, &actual.schema_digest, &@import("antfly_local_sources").storage_db_restore_staging_contract.digest(expected_bytes))) return error.PreparedGenerationChanged;
+            // Retiring the final UNIQUE skips the constraint fanout. The
+            // native binding read still raced a possible owner replacement.
+            if (!has_constraints) {
+                var verified: Owners = .empty;
+                try verified.put(temporary, range.group_id, &range);
+                try requireCurrent(source, &snapshot, table, &verified, request);
+            }
         } else return error.ConstraintActivationPending;
     }
     if (!has_constraints) return std.json.Stringify.valueAlloc(alloc, result, .{});
@@ -199,7 +229,7 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
     if (catalog.schema_version != parsed.version or !std.mem.eql(u8, &catalog.incarnation, &(try catalog_mod.incarnationFromTableId(table.table_id))) or
         !std.mem.eql(u8, &catalog.checks_digest, &checks_digest)) return error.PreparedGenerationChanged;
     var owners: std.ArrayList(*const metadata.RangeRecord) = .empty;
-    var owner_by_group: std.AutoHashMapUnmanaged(u64, *const metadata.RangeRecord) = .empty;
+    var owner_by_group: Owners = .empty;
     for (snapshot.ranges) |*owner| if (owner.table_id == table.table_id) {
         const entry = try owner_by_group.getOrPut(temporary, owner.group_id);
         if (entry.found_existing) return error.TopologyChanged;
@@ -261,21 +291,26 @@ fn collectObserved(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
         if (value.state == .invalid) result.state = .invalid else if (value.state == .validating and result.state != .invalid) result.state = .validating;
         expected_start = owner.end_key orelse "";
     }
-    // Reject a topology/DDL change that raced the fanout, even if every old
-    // owner individually reported internally consistent coverage.
-    var current = (try source.adminSnapshot()) orelse return error.ConstraintActivationPending;
-    defer source.freeAdminSnapshot(&current);
-    const current_table = tables.findTableByName(&current, name) orelse return error.TopologyChanged;
-    if (!metadata.tableDefinitionsEqual(table.*, current_table.*)) return error.TopologyChanged;
-    var found: usize = 0;
-    for (current.ranges) |owner| if (owner.table_id == table.table_id) {
-        found += 1;
-        const prior = owner_by_group.fetchRemove(owner.group_id) orelse return error.TopologyChanged;
-        if (!metadata.rangeRecordsEqual(prior.value.*, owner)) return error.TopologyChanged;
-    };
-    if (found != owners.items.len) return error.TopologyChanged;
+    try requireCurrent(source, &snapshot, table, &owner_by_group, request);
     result.ranges = ranges;
     return std.json.Stringify.valueAlloc(alloc, result, .{});
+}
+
+/// Consume the exact set of owners that provided this observation.
+fn requireCurrent(source: anytype, snapshot: *const @import("../metadata/api.zig").AdminSnapshot, table: *const metadata.TableRecord, verified: *Owners, request: operation.RequestContext) !void {
+    try request.ensureActive();
+    var current = (try source.adminSnapshot()) orelse return error.ConstraintActivationPending;
+    defer source.freeAdminSnapshot(&current);
+    if (current.status.metadata_group_id != snapshot.status.metadata_group_id or
+        !std.meta.eql(current.status.metadata_incarnation, snapshot.status.metadata_incarnation)) return error.TopologyChanged;
+    const current_table = tables.findTableByName(&current, table.name) orelse return error.TopologyChanged;
+    if (!metadata.tableDefinitionsEqual(table.*, current_table.*)) return error.TopologyChanged;
+    for (current.ranges) |owner| if (owner.table_id == table.table_id) {
+        const prior = verified.fetchRemove(owner.group_id) orelse return error.TopologyChanged;
+        if (!metadata.rangeRecordsEqual(prior.value.*, owner)) return error.TopologyChanged;
+    };
+    if (verified.count() != 0) return error.TopologyChanged;
+    try request.ensureActive();
 }
 
 test "relational declarations status requires complete matching owner coverage" {
@@ -398,6 +433,9 @@ test "SQL relation lifetime unconstrained readiness requires actual initialized 
         descriptor: persistence.Descriptor,
         observed: boots.Observation,
         actual_reads: usize = 0,
+        after_lookup: Change = .stable,
+        lookup_completed: bool = false,
+        const Change = enum { stable, incarnation, owner, range };
         const initial =
             \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
         ;
@@ -407,7 +445,14 @@ test "SQL relation lifetime unconstrained readiness requires actual initialized 
         pub fn adminSnapshot(self: *@This()) !?@import("../metadata/api.zig").AdminSnapshot {
             const table = try a.create(metadata.TableRecord);
             table.* = .{ .table_id = 7, .name = "rows", .schema_json = self.declaration, .sql_persistence = self.descriptor };
-            return .{ .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a'), .metrics = .{} }, .tables = @as([*]metadata.TableRecord, @ptrCast(table))[0..1], .ranges = @constCast(&[_]metadata.RangeRecord{.{ .table_id = 7, .group_id = 11, .range_id = 11, .start_key = "", .end_key = null }}), .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+            var cut: @import("../metadata/api.zig").AdminSnapshot = .{ .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a'), .metrics = .{} }, .tables = @as([*]metadata.TableRecord, @ptrCast(table))[0..1], .ranges = @constCast(&[_]metadata.RangeRecord{.{ .table_id = 7, .group_id = 11, .range_id = 11, .start_key = "", .end_key = null }}), .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+            if (self.lookup_completed) switch (self.after_lookup) {
+                .stable => {},
+                .incarnation => cut.status.metadata_incarnation = @splat('b'),
+                .owner => table.sql_persistence.?.data_generation += 1,
+                .range => cut.ranges = @constCast(&[_]metadata.RangeRecord{.{ .table_id = 7, .group_id = 11, .range_id = 12, .start_key = "", .end_key = null }}),
+            };
+            return cut;
         }
         pub fn freeAdminSnapshot(_: *@This(), snapshot: *@import("../metadata/api.zig").AdminSnapshot) void {
             a.destroy(&snapshot.tables[0]);
@@ -436,6 +481,7 @@ test "SQL relation lifetime unconstrained readiness requires actual initialized 
             defer allocator.free(body);
             var actual = try self.db.lookupJson("rows", body);
             defer actual.deinit();
+            self.lookup_completed = true;
             return .{ .version = actual.version(), .json = try allocator.dupe(u8, actual.bytes()) };
         }
     };
@@ -481,10 +527,19 @@ test "SQL relation lifetime unconstrained readiness requires actual initialized 
     try db.configure("rows", Fixture.evolved, "{}");
     // The initialized receipt still pins schema1. Real current schema2 on the
     // same actual primary image must become ready without replacing it.
-    const evolved = try collect(a, &fixture, reader, "rows", .{});
+    const evolved = try collectForTable(a, &fixture, reader, "rows", 7, .{});
     defer a.free(evolved);
     var status = try std.json.parseFromSlice(wire.RelationalConstraintStatus, a, evolved, .{});
     defer status.deinit();
     try std.testing.expectEqual(@as(u32, 2), status.value.schema_version);
     try std.testing.expect(status.value.state == .enforced);
+    const reads_before = fixture.actual_reads;
+    try std.testing.expectError(error.SchemaVersionChanged, collectForTable(a, &fixture, reader, "rows", 8, .{}));
+    try std.testing.expectEqual(reads_before, fixture.actual_reads);
+    for ([_]Fixture.Change{ .incarnation, .owner, .range }) |change| {
+        fixture.lookup_completed = false;
+        fixture.after_lookup = change;
+        try std.testing.expectError(error.TopologyChanged, collectForTable(a, &fixture, reader, "rows", 7, .{}));
+        try std.testing.expect(fixture.lookup_completed);
+    }
 }

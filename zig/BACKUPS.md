@@ -887,6 +887,8 @@ existing job and checks alternate coordinators if needed. It records the job's
 phase and recovery counts before stopping that fixture and running the
 remaining trials on fresh clusters. Each verified sample is also written to
 standard error. A timed-out sample still fails qualification.
+When a wait fails, the diagnostic server RSS includes follow-up status
+requests. These samples are excluded from the paired performance report.
 
 With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
 engine-level storage encryption on the source and destination voters. The
@@ -901,8 +903,10 @@ use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
 material. The totals include WALs. The `source_verified_store_counts`
 and `verified_store_counts_after_restart` fields separate consensus WALs
-from other directories. The audit requires one WAL per voter and shard,
-three root projections and three additional directories per replica.
+from other directories. With three shards on three voters the audit
+checks 42 stores per cluster. Each voter has a session store and a root
+projection. Each of the nine replicas has a group projection, primary,
+change journal and consensus WAL.
 These checks establish store identity and successful key unwrap.
 They do not compare raw data keys. The audits run outside the timers.
 For larger snapshots, `--backup-deadline-seconds` passes an explicit
@@ -910,6 +914,14 @@ deadline to the backup CLI and server. The CLI allows the usual socket
 read window for delivery after that deadline.
 
 Use a stripped ReleaseFast package for the 768-document qualification.
+For an encryption-only build, run this command in `zig/`.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
+  -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true \
+  -Dmetal=false -Dcuda=false -j1
+```
+
 Each trial restores one AFB and one AFE archive and alternates the order.
 Source seeding and snapshot capture run once per invocation. For a
 volume-only comparison, run the same command with a separate output
@@ -938,6 +950,15 @@ restored topology is present again. Document validation runs outside both
 timers. The CLI peak RSS comes from the operating system. The
 server RSS figure sums samples from all six server processes every 250 ms
 and can miss shorter spikes. It may count shared pages in multiple processes.
+`server_rss_by_process` records each server's starting RSS, its own sampled
+peak and its RSS at the highest simultaneous total. Use the simultaneous
+total for the cluster peak. Individual peaks can occur at different times.
+
+The runner generates deterministic batches on demand and records the
+SHA-256 of the ordered fixture. It regenerates the expected values in
+bounded batches for source and cold reads. This keeps the Python driver
+from holding all base64 values during restore. Source seeding wall time
+includes generation and hashing. Individual write timings exclude both.
 
 Source seeding reports the median, nearest-rank 95th percentile and maximum
 batch completion time per shard. These times include any reads needed to
@@ -1386,6 +1407,49 @@ store IDs were distinct across clusters. The AFB and AFE restores each
 retried once after an intentional owner rejection and passed 108 local
 replica reads with recovery inputs removed and scratch unavailable.
 
+#### QuePaxa paired recovery on December 29 UTC
+
+Two new runs completed the 3,072-document comparison on an Apple M4
+with 16 GiB RAM and FileVault. Both used CLI `adc9a347dd90` (SHA-256
+prefix), Zig 0.17.0 and the stripped ReleaseFast configuration above.
+The source diff over `9db1f584e8` had SHA-256 prefix `f919619c2618`.
+The Python benchmark diff had prefix `f1181807505b`. This package
+predates the later changes to the polling deadline and native checkpoint
+receiver. These trials measure portable restore.
+
+Each run used a fresh three-shard, three-voter source and two independent
+restore clusters. Use the following arguments in addition to the CLI and
+work directory paths, reversing the last argument for the second run.
+
+```sh
+--backend quepaxa --protect-quepaxa-replicas --identified-seed \
+  --scratchless-plaintext --rows 3072 --value-bytes 65536 --trials 1 \
+  --backup-deadline-seconds 600 --restore-wait-seconds 2400 --first-archive afe
+```
+
+The source data digest began with `00d452768a07` in both runs. The AFE
+and AFB payload digests matched within each pair. Each source and each
+cold restore passed all 9,216 replica reads and the identity audit of
+nine consensus WALs and 33 other protected stores. The input archive,
+archive key and staging repository were gone before each cold reopen.
+No large trial retried admission. A separate 12-document run forced
+owner handoff. Each format reselected the owner exactly once and
+passed 36 cold replica reads.
+
+| Order | Archive | Export MiB/s | Inspect s | Restore s | Peak restore CLI MiB | Sampled server peak MiB | Cold reopen s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First pair, first | AFE | 937.9 | 2.67 | 82.27 | 27.52 | 5,721 | 1.57 |
+| First pair, second | AFB | 1,531.6 | 2.09 | 90.73 | 26.89 | 5,792 | 1.49 |
+| Second pair, first | AFB | 1,614.8 | 2.02 | 95.23 | 26.95 | 5,405 | 1.37 |
+| Second pair, second | AFE | 957.9 | 2.61 | 93.60 | 27.50 | 5,400 | 1.41 |
+
+Export rates use 269,182,108 AFE bytes or 269,159,932 AFB bytes.
+Snapshot capture took 3.64 and 2.51 seconds separately. The server
+peak is the highest simultaneous sum of RSS on the three metadata and
+three data processes sampled at 250 ms intervals. It excludes the CLI.
+Shared pages can appear in more than one process. The four trials do
+not establish a restore speed advantage for either format.
+
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem
 I/O across larger repeated runs.
@@ -1427,8 +1491,18 @@ verification.
 
 ### Durable Restore Jobs
 
-- Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
-  string so every SDK can round-trip it without numeric precision loss.
+- Restore creation returns a durable `RestoreJob`. Its `job_id` is an opaque
+  decimal string so every SDK can round-trip it without numeric precision loss.
+- `antfly restore --wait-timeout SECONDS` starts the observation budget
+  after admission. With `--job-id`, it starts before the first lookup.
+  Polls share one deadline, including HTTP time and pauses. A zero budget
+  issues no polls. A terminal admission response needs no poll. If a wait
+  times out after admission, retain the printed receipt and continue with
+  `antfly restore --job-id ID --wait`. A timeout does not cancel the job.
+  After a worker change, each observation must still match the admitted
+  job ID, backup ID, scope, table and idempotency key. For a protected
+  native restore the destination policy and signed manifest pins must also
+  match.
 - Restore status uses one authoritative job record for both authorization and
   the response. If the replicated job store is temporarily unavailable,
   status returns `503` with `Retry-After`. Continue observing the same job ID

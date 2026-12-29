@@ -44677,6 +44677,7 @@ pub fn owns(cb: *const ops.ComputeBackend) bool {
 }
 
 pub fn acceptsPhysicalImplementation(table: *const anyopaque) bool {
+    if (comptime !cuda_enabled and !@import("builtin").is_test) return false;
     // Both constructors return the same CudaCompute context and all numerical
     // callbacks are identical. Only scoped budget unbinding differs at deinit.
     return table == @as(*const anyopaque, @ptrCast(&vtable)) or table == @as(*const anyopaque, @ptrCast(&scoped_run_budget_vtable));

@@ -65,6 +65,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const ctx = @import("context_sources.zig");
 
 pub const Digest = ctx.Digest;
+pub const StatementAudience = @import("statement_audience.zig").StatementAudience;
 
 /// Mirrors `internal_keys` layout. Document-scoped kinds follow the encoded
 /// document key; global hint families live in the replay namespace under
@@ -758,7 +759,8 @@ fn validateInheritedRows(rows: []const BoundSourceRow, identities: []const []con
     if (rows.len == 0) return;
     if (rows.len > max_inherited_rows or identities.len == 0) return error.InvalidDependencyState;
     // Each inherited table must be represented, in the same canonical order,
-    // and each table/key pair must identify one image.
+    // and each table/key pair must identify one image. A statement corpus
+    // can never be certified by a subset of rows, even in a mixed manifest.
     var table: usize = 0;
     var size: usize = 0;
     for (rows, 0..) |row, i| {
@@ -1668,8 +1670,18 @@ pub fn publicationAudienceQualified(alloc: Allocator, reader: Reader, artifact: 
     try reader.scanPrefix(alloc, unqualified_prefix, .{ .ptr = &unqualified, .visit_fn = Check.visit });
     if (unqualified) return false;
     for (ids) |identity| {
+        try validatePublicationAudienceIdentity(identity);
         const key = try std.mem.concat(alloc, u8, &.{ prefix, identity });
         defer alloc.free(key);
+        if (identity.len == 0 or parseServerTableIdentity(identity) != null) {
+            const tagged = try std.mem.concat(alloc, u8, &.{ prefix, covered_publication_prefix, identity });
+            defer alloc.free(tagged);
+            if (try reader.get(alloc, tagged)) |value| {
+                defer alloc.free(value);
+                if (value.len != 0) return error.InvalidDependencyState;
+                continue;
+            }
+        }
         const value = (try reader.get(alloc, key)) orelse return false;
         defer alloc.free(value);
         if (value.len != 0) return error.InvalidDependencyState;
@@ -1996,6 +2008,7 @@ pub const PublishInput = struct {
     producer_recipe: []const u8 = "",
     output_digest: ?Digest = null,
     record_publication_audience: bool = false,
+    statement_coverage: bool = false,
     published_at_ms: i64 = 0,
     inputs: []const ManifestInput = &.{},
     queries: []const ManifestQuery = &.{},
@@ -2042,6 +2055,14 @@ pub const IntentEvidence = struct {
     inherited_audience: bool = false,
     row_digests: bool = false,
     inherited_rows: bool = false,
+    statement_audience: bool = false,
+
+    pub fn include(self: *IntentEvidence, current: IntentEvidence) void {
+        self.inherited_audience = self.inherited_audience or current.inherited_audience;
+        self.row_digests = self.row_digests or current.row_digests;
+        self.inherited_rows = self.inherited_rows or current.inherited_rows;
+        self.statement_audience = self.statement_audience or current.statement_audience;
+    }
 };
 
 pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !IntentEvidence {
@@ -2050,13 +2071,19 @@ pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !Int
         const Input = struct { row_digest: ?[]const u8 = null };
         inherited_source_table_ids: ?[]const []const u8 = null,
         inherited_rows: ?[]const BoundSourceRow.Wire = null,
+        statement_coverage: ?bool = null,
         inputs: []const Input = &.{},
         absent: []const Input = &.{},
     };
     var parsed = try std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const ids = parsed.value.inherited_source_table_ids orelse &.{};
-    var result: IntentEvidence = .{ .inherited_audience = ids.len != 0 };
+    if (parsed.value.statement_coverage == false) return error.InvalidContextIntent;
+    var result: IntentEvidence = .{ .inherited_audience = ids.len != 0, .statement_audience = parsed.value.statement_coverage == true };
+    for (ids) |identity| {
+        try validateInheritedAudienceIdentity(identity);
+        if (statementAudienceIdentity(identity)) result.statement_audience = true;
+    }
     if (parsed.value.inherited_rows) |rows| {
         const decoded = try decodeInheritedRows(alloc, rows, ids);
         alloc.free(decoded);
@@ -2103,6 +2130,7 @@ const WireInput = struct { source: []const u8, table_id: []const u8, key: []cons
 const WireQuery = struct { source: []const u8, table_id: []const u8, query_identity: []const u8, member_count: u32, membership: []const u8, complete: bool };
 const WireTuple = struct { spec: []const u8, tuple: []const u8, residual: []const u8 };
 const WireIntent = struct {
+    statement_coverage: ?bool = null,
     output_digest: []const u8,
     generation: u64,
     config_digest: []const u8,
@@ -2135,6 +2163,7 @@ fn digestOf(hex: []const u8) !Digest {
 /// Plan the intent for `output_digest` (pivot carriers expanded against the
 /// leader's pivots, so replicas promote plain tuples).
 pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, input: PublishInput) !void {
+    if (input.statement_coverage and !input.record_publication_audience) return error.InvalidContextIntent;
     if (hasRowDigests(input.absent) or (hasRowDigests(input.inputs) and !input.record_publication_audience)) return error.InvalidContextIntent;
     if (input.inherited_source_table_ids.len != 0) {
         if (!input.record_publication_audience) return error.InvalidDependencyState;
@@ -2173,6 +2202,7 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         .frontier = input.frontier,
         .inherited_source_table_ids = if (input.inherited_source_table_ids.len != 0) input.inherited_source_table_ids else null,
         .inherited_rows = if (wire_rows.len != 0) wire_rows else null,
+        .statement_coverage = if (input.statement_coverage) true else null,
         .producer_recipe = input.producer_recipe,
         .published_at_ms = input.published_at_ms,
         .inputs = try Conv.inputs(a, input.inputs),
@@ -2231,7 +2261,10 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         break;
     };
     if ((row_digests or inherited_rows.len != 0) and (!bind_output or !record_audience)) return error.InvalidContextIntent;
-    const requires_exact_replay = inherited.len != 0 or row_digests;
+    if (intent.statement_coverage) |covered| {
+        if (!covered or !bind_output or !record_audience) return error.InvalidContextIntent;
+    }
+    const requires_exact_replay = inherited.len != 0 or row_digests or intent.statement_coverage != null;
     if (requires_exact_replay) {
         // A newer resolution may generate the very same output bytes while
         // using a different set of sources. Only its own token can consume it.
@@ -2271,6 +2304,7 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         .retain_versions = intent.retain_versions,
         .output_digest = if (bind_output) output_digest else null,
         .record_publication_audience = record_audience,
+        .statement_coverage = intent.statement_coverage orelse false,
         .snapshot = intent.snapshot,
         .refresh_due_ms = intent.refresh_due_ms,
     }) catch |err| switch (err) {
@@ -2314,7 +2348,7 @@ pub fn planPublish(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
             return error.InvalidDependencyState;
         if (input.record_publication_audience) {
             if (input.output_digest == null) return error.InvalidDependencyState;
-            try planPublicationAudience(alloc, reader, plan, artifact, input.frontier, input.inherited_source_table_ids);
+            try planPublicationAudience(alloc, reader, plan, artifact, input.frontier, input.inherited_source_table_ids, input.statement_coverage);
         }
         version += 1;
         {
@@ -2470,6 +2504,41 @@ pub fn manifestEvidence(a: Allocator, manifest: std.json.ObjectMap) !ManifestEvi
         _ = try manifestInheritedRowsAlloc(arena.allocator(), manifest);
     }
     return .{ .direct_rows = direct_rows, .inherited_rows = rows != null };
+}
+
+/// A legacy search could execute SQL or Cypher and record just the
+/// hydration table. A current declaration is evidence about that output
+/// only if it is the one committed by the manifest. The selector markers
+/// themselves are checked by each consumer, independently of this test.
+pub fn requiresUnqualifiedStatementRead(a: Allocator, manifest: std.json.ObjectMap, declaration: ?*const ctx.Config) !bool {
+    const queries = manifest.get("queries") orelse return error.InvalidDependencyState;
+    if (queries != .array) return error.InvalidDependencyState;
+    if (queries.array.items.len == 0) return false;
+    if (manifest.get("inherited_source_table_ids")) |ids| {
+        if (ids != .array) return error.InvalidDependencyState;
+        for (ids.array.items) |id| {
+            if (id != .string) return error.InvalidDependencyState;
+            if (StatementAudience.matches(id.string)) {
+                try StatementAudience.validateIdentity(id.string);
+                return false;
+            }
+        }
+    }
+    for (queries.array.items) |query| {
+        if (query != .object) return error.InvalidDependencyState;
+        const complete = query.object.get("complete") orelse break;
+        if (complete != .bool) return error.InvalidDependencyState;
+        if (!complete.bool) break;
+    } else return false; // Statement searches never attest exhaustiveness.
+    const cfg = declaration orelse return true;
+    const recorded = parseRevision(try proofString(manifest, "config_digest")) orelse return error.InvalidDependencyState;
+    if (!std.mem.eql(u8, &recorded, &cfg.digest())) return true;
+    for (cfg.sources) |source| {
+        if (source.kind != .search or source.search.request.len == 0) continue;
+        const shape = try ctx.boundRequestShape(a, source.search.request);
+        if (shape.sql or shape.cypher) return true;
+    }
+    return false;
 }
 
 /// Read exactly the canonical inherited scope. Strings borrow the parsed
@@ -3129,19 +3198,23 @@ pub fn publicationAudienceIdentityOffset(key: []const u8) !usize {
     var i = start;
     while (i + 1 < key.len) : (i += 1) {
         if (key[i] != 0) continue;
-        if (key[i + 1] == 0 and i != start) return i + 2;
+        if (key[i + 1] == 0 and i != start) {
+            try validatePublicationAudienceIdentity(key[i + 2 ..]);
+            return i + 2;
+        }
         if (key[i + 1] != 0xff) break;
         i += 1;
     }
     return error.InvalidDependencyState;
 }
 
-/// Server table IDs have authority only within their metadata incarnation.
+/// Server table IDs and statement bindings have authority only within
+/// their metadata incarnation. Neither can survive a raw database import.
 pub fn unbindRestoredServerAudienceKeyAlloc(alloc: Allocator, key: []const u8, value: []const u8) !?[]const u8 {
     const offset = try publicationAudienceIdentityOffset(key);
     if (value.len != 0) return error.InvalidDependencyState;
     const identity = key[offset..];
-    if (parseServerTableIdentity(identity) == null) return null;
+    if (parseServerTableIdentity(identity) == null and !isCoveredPublicationIdentity(identity) and !StatementAudience.matches(identity)) return null;
     const unbound = restored_audience_identity_prefix ++ "unbound:";
     if (key.len + unbound.len > 1024 * 1024) return error.TransactionTooLarge;
     return try std.mem.concat(alloc, u8, &.{ key[0..offset], unbound, identity });
@@ -3170,9 +3243,79 @@ pub fn parseServerTableIdentity(identity: []const u8) ?u64 {
     return if (table != 0 and std.mem.eql(u8, identity, formatServerTableIdentity(&canonical, table))) table else null;
 }
 
+// A later publication with complete selector evidence cannot attest
+// earlier contributions to the same index. Keep their keys distinct,
+// including through prefix copies, merges and backup rebinding.
+const covered_publication_prefix = "covered:v1:";
+
+pub fn isCoveredPublicationIdentity(identity: []const u8) bool {
+    return std.mem.startsWith(u8, identity, covered_publication_prefix);
+}
+
+pub fn publicationTableIdentity(identity: []const u8) ![]const u8 {
+    if (!std.mem.startsWith(u8, identity, "covered:")) return identity;
+    if (!isCoveredPublicationIdentity(identity)) return error.InvalidDependencyState;
+    const raw = identity[covered_publication_prefix.len..];
+    if (raw.len != 0 and parseServerTableIdentity(raw) == null) return error.InvalidDependencyState;
+    return raw;
+}
+
+pub fn coveredPublicationIdentityAlloc(alloc: Allocator, raw: []const u8) ![]u8 {
+    if (raw.len != 0 and parseServerTableIdentity(raw) == null) return error.InvalidDependencyState;
+    return std.mem.concat(alloc, u8, &.{ covered_publication_prefix, raw });
+}
+
+// Local source IDs, including Lite identities, otherwise remain opaque.
+fn validatePublicationAudienceIdentity(identity: []const u8) !void {
+    _ = try publicationTableIdentity(identity);
+    if (StatementAudience.matches(identity)) try StatementAudience.validateIdentity(identity);
+}
+
 fn validateInheritedAudienceIdentity(identity: []const u8) !void {
+    if (StatementAudience.matches(identity)) return StatementAudience.validateIdentity(identity);
     if (parseServerTableIdentity(identity) == null and !isUnqualifiedRestoredAudience(identity))
         return error.InvalidDependencyState;
+}
+
+pub fn statementAudienceIdentity(id: []const u8) bool {
+    if (StatementAudience.matches(id) or std.mem.startsWith(u8, id, "covered:")) return true;
+    return isUnqualifiedRestoredAudience(id) and
+        (std.mem.indexOf(u8, id, ":statement:") != null or std.mem.indexOf(u8, id, ":covered:") != null);
+}
+
+pub fn statementAudienceKey(key: []const u8) !bool {
+    if (!std.mem.startsWith(u8, key, &publication_audience_prefix)) return false;
+    const offset = try publicationAudienceIdentityOffset(key);
+    return statementAudienceIdentity(key[offset..]);
+}
+
+/// The cumulative key may be present only on the first publication. Check
+/// each subsequent history write independently, including a transferred
+/// manifest. Ordinary history and deletion of old history keep their format.
+pub fn statementPublicationEffect(a: Allocator, key: []const u8, value: ?[]const u8) !bool {
+    if (std.mem.startsWith(u8, key, &publication_audience_prefix)) {
+        if (value) |bytes| if (bytes.len != 0) return error.InvalidDependencyState;
+        return statementAudienceKey(key);
+    }
+    const bytes = value orelse return false;
+    if (docScopedKind(key) != history_kind and !std.mem.startsWith(u8, key, &archived_lineage_prefix)) return false;
+    const Header = struct {
+        format: ?u32 = null,
+        inherited_source_table_ids: ?[]const []const u8 = null,
+        inherited_rows: ?[]const struct {} = null,
+    };
+    var parsed = try std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const ids = parsed.value.inherited_source_table_ids orelse return false;
+    var required = false;
+    for (ids) |id| {
+        try validateInheritedAudienceIdentity(id);
+        if (statementAudienceIdentity(id)) required = true;
+    }
+    if (required and (parsed.value.inherited_rows != null or
+        (parsed.value.format != manifest_format_with_inherited_audience and parsed.value.format != manifest_format_with_row_digests)))
+        return error.InvalidDependencyState;
+    return required;
 }
 
 /// A proven owner and other selected tables from its common cut may follow
@@ -3188,18 +3331,23 @@ pub fn rebindRestoredAudience(alloc: Allocator, key: []const u8, scope: @import(
             !std.mem.eql(u8, identity[start..end], &hex)) return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
         break :local identity[end + 1 ..];
     } else identity;
-    const source_table = if (local_identity.len == 0) scope.source_namespace.table_id else parseServerTableIdentity(local_identity) orelse
+    // A physical table mapping proves neither SQL scope nor a graph binding.
+    // Retain archive evidence until the producer is rebuilt and requalified.
+    if (StatementAudience.matches(local_identity)) return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
+    const raw = try publicationTableIdentity(local_identity);
+    const source_table = if (raw.len == 0) scope.source_namespace.table_id else parseServerTableIdentity(raw) orelse
         return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
     const target_table = if (source_table == scope.source_namespace.table_id) scope.target_namespace.table_id else @import("../restore_staging_contract.zig").AudienceBinding.lookup(scope.audience_bindings, source_table) orelse
         return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
     var to_buf: [max_server_table_identity_len]u8 = undefined;
-    return std.mem.concat(alloc, u8, &.{ key[0..offset], formatServerTableIdentity(&to_buf, target_table) });
+    const covered = if (isCoveredPublicationIdentity(local_identity)) covered_publication_prefix else "";
+    return std.mem.concat(alloc, u8, &.{ key[0..offset], covered, formatServerTableIdentity(&to_buf, target_table) });
 }
 
 /// The frontier includes every declared source, even an empty result.
 /// Keep one row per source table and artifact across replacements. Old
 /// index entries can still contain effects of earlier publications.
-fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifact: []const u8, frontier: []const u8, inherited: []const []const u8) !void {
+fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifact: []const u8, frontier: []const u8, inherited: []const []const u8, coverage: bool) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frontier, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDependencyState;
@@ -3207,15 +3355,24 @@ fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifa
     defer alloc.free(prefix);
     for (parsed.value.object.keys(), parsed.value.object.values()) |table_id, position| {
         if (position != .string) return error.InvalidDependencyState;
-        try planAudienceIdentity(alloc, reader, plan, prefix, table_id);
+        if (StatementAudience.matches(table_id) or std.mem.startsWith(u8, table_id, "covered:")) return error.InvalidDependencyState;
+        try planPublicationSource(alloc, reader, plan, prefix, table_id, coverage);
     }
     for (inherited) |identity| {
         try validateInheritedAudienceIdentity(identity);
-        if (!parsed.value.object.contains(identity)) try planAudienceIdentity(alloc, reader, plan, prefix, identity);
+        if (!parsed.value.object.contains(identity)) try planPublicationSource(alloc, reader, plan, prefix, identity, coverage);
     }
 }
 
+fn planPublicationSource(alloc: Allocator, reader: Reader, plan: *Plan, prefix: []const u8, id: []const u8, coverage: bool) !void {
+    if (!coverage or (id.len != 0 and parseServerTableIdentity(id) == null)) return planAudienceIdentity(alloc, reader, plan, prefix, id);
+    const tagged = try coveredPublicationIdentityAlloc(alloc, id);
+    defer alloc.free(tagged);
+    return planAudienceIdentity(alloc, reader, plan, prefix, tagged);
+}
+
 fn planAudienceIdentity(alloc: Allocator, reader: Reader, plan: *Plan, prefix: []const u8, table_id: []const u8) !void {
+    try validatePublicationAudienceIdentity(table_id);
     const key = try std.mem.concat(alloc, u8, &.{ prefix, table_id });
     defer alloc.free(key);
     if (try reader.get(alloc, key)) |existing| {
@@ -3290,6 +3447,7 @@ fn visitPublicationAudience(
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
             const offset = if (self.prefix_len == 0) try publicationAudienceIdentityOffset(key) else self.prefix_len;
+            if (self.prefix_len != 0) try validatePublicationAudienceIdentity(key[offset..]);
             try self.visit_fn(self.ctx_ptr, key[offset..]);
             return true;
         }
@@ -3338,6 +3496,7 @@ pub fn copyHintsForRange(alloc: Allocator, source: Reader, destination: anytype,
                     // in its own range, so each destination needs them all.
                     // Historical audiences also follow every child because
                     // index effects may outlive the original document.
+                    if (key[3] == publication_audience_family) try validatePublicationAudienceEntry(key, value);
                     try self.plan.put(key, value);
                     self.copied += 1;
                     return true;
@@ -4171,8 +4330,8 @@ test "publication audience survives replacement and split without recording reje
     defer alloc.free(pruned);
     try testing.expect((try source.reader().get(alloc, pruned)) == null);
 
-    try planPublicationAudience(alloc, source.reader(), &plan, "second", "{\"t:3\":\"43\",\"t:4\":\"44\"}", &.{});
-    try planPublicationAudience(alloc, source.reader(), &plan, "unselected", "{\"t:5\":\"45\"}", &.{});
+    try planPublicationAudience(alloc, source.reader(), &plan, "second", "{\"t:3\":\"43\",\"t:4\":\"44\"}", &.{}, false);
+    try planPublicationAudience(alloc, source.reader(), &plan, "unselected", "{\"t:5\":\"45\"}", &.{}, false);
     try commit(&source, &plan);
     var child = MemoryStore{ .alloc = alloc };
     defer child.deinit();
@@ -4327,6 +4486,181 @@ test "inherited publication audience binds to the output without changing the so
     try planAudienceIdentity(alloc, source.reader(), &plan, prefix, missing_restored_audience);
     try commit(&source, &plan);
     try testing.expect((try loadBoundManifest(alloc, source.reader(), "doc", "summary", output)) == null);
+}
+
+test "statement audience does not borrow a later grant for an earlier query" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sql = try ctx.parsePublicJson(a,
+        \\{"s":{"query":{"table":"hydration","sql":{"statement":"SELECT _id FROM membership"},"limit":2},"fields":["title"]}}
+    , "");
+    defer sql.deinit();
+    var graph = try ctx.parsePublicJson(a,
+        \\{"s":{"query":{"table":"hydration","cypher":{"graph":"refs","query":"MATCH (n) RETURN n"},"limit":2},"fields":["title"]}}
+    , "");
+    defer graph.deinit();
+    var direct = try ctx.parsePublicJson(a,
+        \\{"s":{"document":{"table":"hydration","key_from":"/membership"},"fields":["title"]}}
+    , "");
+    defer direct.deinit();
+    var manifest = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"queries":[{"source":"s","complete":false,"member_count":0}],"inherited_source_table_ids":["srv:20"]}
+    , .{});
+    for ([_]*const ctx.Config{ &sql, &graph }) |decl| {
+        const digest = try std.fmt.allocPrint(a, "{x}", .{&decl.digest()});
+        try manifest.object.put(a, "config_digest", .{ .string = digest });
+        try testing.expect(try requiresUnqualifiedStatementRead(a, manifest.object, decl));
+        try testing.expect(try requiresUnqualifiedStatementRead(a, manifest.object, &direct));
+        try testing.expect(try requiresUnqualifiedStatementRead(a, manifest.object, null));
+    }
+    const marker = try (StatementAudience{ .source_id = 20, .sql_table_id = 10 }).encode(a);
+    manifest.object.getPtr("inherited_source_table_ids").?.array.items[0] = .{ .string = marker };
+    try testing.expect(!try requiresUnqualifiedStatementRead(a, manifest.object, null));
+    manifest.object.getPtr("inherited_source_table_ids").?.array.items[0] = .{ .string = "statement:v1:?" };
+    try testing.expectError(error.InvalidDependencyState, requiresUnqualifiedStatementRead(a, manifest.object, null));
+}
+
+test "statement audience survives publication and split but never certifies row-only access" {
+    const a = testing.allocator;
+    var source = MemoryStore{ .alloc = a };
+    defer source.deinit();
+    var plan = Plan.init(a);
+    defer plan.deinit();
+    const capture = try planRegister(a, source.reader(), &plan, "doc", "summary", &.{}, @splat(1));
+    try commit(&source, &plan);
+    const id = try (StatementAudience{ .source_id = 20, .sql_table_id = 10 }).encode(a);
+    defer a.free(id);
+    const ids = [_][]const u8{ "srv:20", id };
+    const output = "statement result";
+    var digest: Digest = undefined;
+    Sha256.hash(output, &digest, .{});
+    var input: PublishInput = .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = @splat(2),
+        .frontier = "{\"srv:20\":\"43\"}",
+        .inherited_source_table_ids = &ids,
+        .inherited_rows = &.{.{ .table_id = "srv:20", .key = "ordinary", .row_digest = sourceRowDigest("{}") }},
+        .record_publication_audience = true,
+        .statement_coverage = true,
+    };
+    try testing.expectError(error.InvalidDependencyState, planPublishIntent(a, source.reader(), &plan, "doc", "summary", digest, input));
+    input.inherited_rows = &.{};
+    try planPublishIntent(a, source.reader(), &plan, "doc", "summary", digest, input);
+    try commit(&source, &plan);
+    try testing.expectEqual(Promotion.inherited, try planPromoteIntent(a, source.reader(), &plan, "doc", "summary", digest, true, true, contextExecutionIdentity(&input.input_fingerprint)));
+    try commit(&source, &plan);
+    const bound = (try loadBoundManifestEvidence(a, source.reader(), "doc", "summary", output)).?;
+    defer a.free(bound.encoded);
+    try testing.expect(!bound.evidence.hasRows());
+    var manifest = try decodeManifestAlloc(a, bound.encoded);
+    defer manifest.deinit();
+    try testing.expectEqualStrings(id, manifest.value().object.get("inherited_source_table_ids").?.array.items[1].string);
+    try testing.expect(try publicationAudienceQualified(a, source.reader(), "summary", &ids));
+    var child = MemoryStore{ .alloc = a };
+    defer child.deinit();
+    _ = try copyHintsForRange(a, source.reader(), &plan, "m", "z");
+    try commit(&child, &plan);
+    const covered = try coveredPublicationIdentityAlloc(a, "srv:20");
+    defer a.free(covered);
+    try requirePublicationAudience(a, child.reader(), &.{"summary"}, &.{ covered, id });
+    try testing.expectError(error.Forbidden, requirePublicationAudience(a, child.reader(), &.{"summary"}, &ids));
+    // A range merge or retained publication introduces an earlier
+    // contribution from the same hydration table. The covered grant
+    // must no longer authorize the entire index.
+    try planPublicationAudience(a, child.reader(), &plan, "summary", input.frontier, &.{}, false);
+    try commit(&child, &plan);
+    try testing.expectError(error.Forbidden, requirePublicationAudience(a, child.reader(), null, &.{ covered, id }));
+    try requirePublicationAudience(a, child.reader(), null, &.{ covered, "srv:20", id });
+    try testing.expectError(error.Forbidden, requirePublicationAudience(a, child.reader(), null, &.{ "srv:10", "srv:20" }));
+}
+
+test "statement audience stays unqualified on raw restore and common-cut rebinding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope: @import("../restore_staging_contract.zig").Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(3),
+        .source_namespace = .{ .table_id = 20, .shard_id = 21, .range_id = 22 },
+        .target_namespace = .{ .table_id = 300, .shard_id = 301, .range_id = 302 },
+        .target_schema_digest = @splat(6),
+        .preserve_artifacts = true,
+        .audience_bindings = &.{ .{ .source_table = 10, .target_table = 200 }, .{ .source_table = 20, .target_table = 300 } },
+    };
+    const prefix = try publicationAudiencePrefixAlloc(a, "summary");
+    for ([_][]const u8{ "covered:", "covered:v2:srv:5", "covered:v1:srv:01", "covered:v1:covered:v1:", "covered:v1:restore:inherited" }) |invalid| {
+        try testing.expectError(error.InvalidDependencyState, publicationTableIdentity(invalid));
+    }
+    for ([_][]const u8{ "", "srv:20", "srv:10" }, [_][]const u8{ "srv:300", "srv:300", "srv:200" }) |from, to| {
+        const covered = try coveredPublicationIdentityAlloc(a, from);
+        const key = try std.mem.concat(a, u8, &.{ prefix, covered });
+        try validatePublicationAudienceEntry(key, "");
+        const raw = (try unbindRestoredServerAudienceKeyAlloc(a, key, "")).?;
+        try testing.expect(isUnqualifiedRestoredAudience(raw[prefix.len..]));
+        const rebound = try rebindRestoredAudience(a, key, scope, null);
+        const expected = try coveredPublicationIdentityAlloc(a, to);
+        try testing.expectEqualStrings(expected, rebound[prefix.len..]);
+        const archived = try rebindPublicationAudienceToArchive(a, key, scope.source_artifact_digest);
+        try testing.expectEqualStrings(rebound, try rebindRestoredAudience(a, archived, scope, scope.source_artifact_digest));
+    }
+    for ([_]StatementAudience{
+        .{ .source_id = 20 },
+        .{ .source_id = 20, .sql_table_id = 10 },
+        .{ .source_id = 20, .graph = .{ .name = "graph", .graph_id = 8, .graph_revision = 9, .sources = &.{ 10, 20 }, .binding_digest = @splat(2) } },
+    }) |statement| {
+        const id = try statement.encode(a);
+        const key = try std.mem.concat(a, u8, &.{ prefix, id });
+        try validatePublicationAudienceEntry(key, "");
+        const raw = (try unbindRestoredServerAudienceKeyAlloc(a, key, "")).?;
+        const archived = try rebindPublicationAudienceToArchive(a, key, scope.source_artifact_digest);
+        const remapped = try rebindRestoredAudience(a, key, scope, null);
+        try testing.expectEqualStrings(archived, remapped);
+        try testing.expectEqualStrings(archived, try rebindRestoredAudience(a, archived, scope, scope.source_artifact_digest));
+        for ([_][]const u8{ raw, archived }) |denied| {
+            const restored = denied[prefix.len..];
+            try testing.expect(isUnqualifiedRestoredAudience(restored));
+            var store = MemoryStore{ .alloc = a };
+            defer store.deinit();
+            var plan = Plan.init(a);
+            defer plan.deinit();
+            try plan.put(denied, "");
+            try commit(&store, &plan);
+            try testing.expectError(error.Forbidden, requirePublicationAudience(a, store.reader(), &.{"summary"}, &.{restored}));
+            try testing.expect(!try publicationAudienceQualified(a, store.reader(), "summary", &.{restored}));
+        }
+    }
+    const ordinary = try std.mem.concat(a, u8, &.{ prefix, "srv:10" });
+    try testing.expectEqualStrings("srv:200", (try rebindRestoredAudience(a, ordinary, scope, null))[prefix.len..]);
+}
+
+test "statement audience rejects malformed inherited intents and cumulative records" {
+    const a = testing.allocator;
+    var store = MemoryStore{ .alloc = a };
+    defer store.deinit();
+    var plan = Plan.init(a);
+    defer plan.deinit();
+    const prefix = try publicationAudiencePrefixAlloc(a, "summary");
+    defer a.free(prefix);
+    const malformed = "statement:v2:AAAAAAAAABEA";
+    try testing.expectError(error.InvalidDependencyState, validateInheritedAudienceIdentity(malformed));
+    try testing.expectError(error.InvalidDependencyState, validateInheritedAudienceIdentity("unknown:20"));
+    const intent = try intentKeyAlloc(a, "doc", "summary");
+    defer a.free(intent);
+    try testing.expectError(error.InvalidDependencyState, intentEvidence(a, intent, "{\"inherited_source_table_ids\":[\"statement:v1:?\"]}"));
+    try testing.expectError(error.InvalidDependencyState, planAudienceIdentity(a, store.reader(), &plan, prefix, malformed));
+    const key = try std.mem.concat(a, u8, &.{ prefix, malformed });
+    defer a.free(key);
+    try testing.expectError(error.InvalidDependencyState, validatePublicationAudienceEntry(key, ""));
+    try testing.expectError(error.InvalidDependencyState, unbindRestoredServerAudienceKeyAlloc(a, key, ""));
+    try plan.put(key, "");
+    try commit(&store, &plan);
+    try testing.expectError(error.InvalidDependencyState, publicationAudienceAlloc(a, store.reader(), null));
+    try testing.expectError(error.InvalidDependencyState, requirePublicationAudience(a, store.reader(), &.{"summary"}, &.{malformed}));
+    try testing.expectError(error.InvalidDependencyState, publicationAudienceQualified(a, store.reader(), "summary", &.{malformed}));
+    try testing.expectError(error.InvalidDependencyState, copyHintsForRange(a, store.reader(), &plan, "", ""));
 }
 
 test "inherited row manifest binds sorted exact rows to an accepted publication" {

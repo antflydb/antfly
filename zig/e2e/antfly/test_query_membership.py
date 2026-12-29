@@ -18,7 +18,6 @@
 import time
 
 import pytest
-
 from conftest import finish_create_table
 from helpers import wait_until
 
@@ -129,11 +128,14 @@ def test_nested_indexed_bound_limits_original_value_reads(stateful_api, num_shar
         sync_level="full_index",
     )
     metadata = {"equals": "doc", "field": "kind"}
-    content = {"contains": "needle", "field": "text"}
     indexed = {"term": "selected", "field": "certificate"}
-    for nested in (False, True):
-        inner = {"conjuncts": [content, {"conjuncts": [indexed]}]}
-        for reverse in (False, True):
+    # Retained shards can reuse verified predicates across requests, even
+    # when their order or nesting changes. Use a fresh substring in each
+    # case so the profile must account for a real original-value read.
+    for nested, terms in ((False, ("needle", "need")), (True, ("eedle", "eedl"))):
+        for reverse, term in zip((False, True), terms, strict=True):
+            content = {"contains": term, "field": "text"}
+            inner = {"conjuncts": [content, {"conjuncts": [indexed]}]}
             parts = [metadata, inner] if nested else [metadata, content, indexed]
             request = {
                 "query": {"conjuncts": parts[::-1] if reverse else parts},
@@ -286,31 +288,25 @@ def test_similar_membership_predicate(stateful_api, num_shards):
         == set()
     )
 
-    # `similar.text` against an index with no configured embedder fails
-    # closed instead of matching nothing.
-    response = stateful_api._request(
-        "POST",
-        f"/tables/{name}/query",
-        {
-            "fields": [],
-            "limit": 10,
-            "query": {
-                "bool": {
-                    "filter": [
-                        {
-                            "similar": {
-                                "index": "emb",
-                                "text": "irrelevant",
-                                "max_distance": 0.5,
-                            }
-                        }
-                    ]
-                }
+    # A declared, vector-only index has no query embedder. The public
+    # planner distinguishes that dependency from a missing catalog entry.
+    for index, status, code in (
+        ("emb", 422, "embedding_index_not_found"),
+        ("absent", 404, "index_not_found"),
+    ):
+        spec = {"index": index, "text": "irrelevant", "max_distance": 0.5}
+        response = stateful_api._request(
+            "POST",
+            f"/tables/{name}/query",
+            {
+                "fields": [],
+                "limit": 10,
+                "query": {"bool": {"filter": [{"similar": spec}]}},
             },
-        },
-    )
-    if response.status_code >= 400:
-        assert response.status_code == 400, response.text
-    else:
-        result = response.json()["responses"][0]
-        assert result["status"] >= 400, result
+        )
+        assert response.status_code == status, response.text
+        error = response.json()
+        assert error["code"] == code, error
+        assert error["retryable"] is False, error
+        if status == 404:
+            assert error["index"] == index, error

@@ -241,18 +241,30 @@ fn exportLimited(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []c
 
 /// The SDK's explicit plaintext file operation replaces an existing .afb.
 /// Never pass a staging path as encrypted_output for this writer.
-pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const []const u8) !void {
+pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const []const u8, connection: ?*const @import("lite_connection.zig").Connection) !void {
     const io = handle.db.backend_runtime.filesystemIo() orelse return error.MissingBackendRuntimeIo;
-    var parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
-    defer parent.close(io);
-    var staged = try Publication.stageReplacement(io, parent, std.fs.path.basename(path));
-    defer staged.deinit(io);
+    var inputs: std.ArrayList(?[]const u8) = .empty;
+    defer inputs.deinit(handle.alloc);
+    if (handle.embedded_path) |file| try inputs.append(handle.alloc, file);
+    if (handle.directory_keys) |keys| try inputs.append(handle.alloc, keys.keyring.path);
+    // The maintenance guard holds the path gate through publication. Protect
+    // every connection's keyring, including those using another profile.
+    if (connection) |link| {
+        try inputs.append(handle.alloc, link.path);
+        for (link.gate.owners.items) |owner| {
+            for (owner.connections.items) |peer| {
+                if (peer.file_keyring_path) |ring| try inputs.append(handle.alloc, ring);
+            }
+        }
+    }
+    var staged = try @import("../common/backup_files.zig").StagedOutput.createReplacement(handle.alloc, io, path, inputs.items, .{});
+    defer staged.deinit(handle.alloc, io);
     var buffer: [8192]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     var writer = staged.file.writer(io, &buffer);
     try exportLimited(handle, &writer.interface, selected, null);
     try writer.end();
-    try Publication.commitReplacement(io, &staged);
+    try staged.replaceVerified(io, try staged.file.stat(io));
 }
 
 pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
@@ -358,12 +370,56 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     return .{ .arena = arena, .next_id = next_id, .images = images, .declarations = declarations.items };
 }
 
+/// A shared lock protects the open inode but cannot prevent a directory
+/// or projected keyring from being replaced while an import is running.
+/// Borrow both names through publication. Rechecking them never loads keys.
+const LockedInput = struct {
+    const generation = @import("../common/backup_generation.zig");
+
+    io: std.Io,
+    file: std.Io.File,
+    initial: std.Io.File.Stat,
+    selection: union(enum) {
+        plain: []const u8,
+        encrypted: generation.Binding,
+    },
+
+    fn open(io: std.Io, path: []const u8, keyring: ?[]const u8) !LockedInput {
+        // A mounted import holds the catalog lock. Never wait on another
+        // process's archive writer while other users wait for that catalog.
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true });
+        errdefer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.InvalidBackupRequest;
+        if (keyring != null) {
+            if (stat.size > @import("../common/backup_files.zig").default_input_limit) return error.BackupInputLimitExceeded;
+        } else if (stat.size == 0 or stat.size > lite_restore.max_afb_file_bytes) return error.InvalidBackupRequest;
+        return .{
+            .io = io,
+            .file = file,
+            .initial = stat,
+            .selection = if (keyring) |keys|
+                .{ .encrypted = try generation.Binding.capture(io, path, keys) }
+            else
+                .{ .plain = path },
+        };
+    }
+
+    fn checkUnchanged(self: *const LockedInput) !void {
+        if (!generation.localArtifactStatsEqual(self.initial, try self.file.stat(self.io))) return error.SourceFileChanged;
+        switch (self.selection) {
+            .plain => |path| try generation.verifySourcePath(self.io, path, self.initial),
+            .encrypted => |binding| try binding.check(self.io, self.initial),
+        }
+    }
+};
+
 /// Owns a locked AFE input and its streaming reader chain. Initialize at its
 /// final address and keep it alive until the archive is no longer in use.
 pub const EncryptedInput = struct {
     const codec = @import("../storage/encrypted_backup.zig");
 
-    file: std.Io.File,
+    locked: LockedInput,
     file_buffer: [8192]u8,
     reader: std.Io.File.Reader,
     limit_buffer: [8192]u8,
@@ -375,12 +431,10 @@ pub const EncryptedInput = struct {
 
     pub fn init(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8, expected: ?[32]u8) !void {
         if (!std.mem.endsWith(u8, path, ".afe") or keyring.len == 0) return error.InvalidArgument;
-        self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
-        errdefer self.file.close(io);
-        const stat = try self.file.stat(io);
-        if (stat.kind != .file) return error.InvalidBackupRequest;
-        if (stat.size > @import("../common/backup_files.zig").default_input_limit) return error.BackupInputLimitExceeded;
-        self.reader = self.file.reader(io, &self.file_buffer);
+        self.locked = try LockedInput.open(io, path, keyring);
+        errdefer self.locked.file.close(io);
+        const stat = self.locked.initial;
+        self.reader = self.locked.file.reader(io, &self.file_buffer);
         self.limited = self.reader.interface.limited(.limited64(stat.size), &self.limit_buffer);
         var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
         const max_bytes = lite_restore.max_afb_file_bytes;
@@ -392,14 +446,14 @@ pub const EncryptedInput = struct {
         } else &self.limited.interface;
         self.source = try codec.Opener.init(alloc, ring.provider(), stream, max_bytes);
         errdefer self.source.deinit(alloc);
-        self.archive = try StreamArchive.init(alloc, &self.source, &self.limited, @min(stat.size, max_bytes));
-        if (expected) |digest| self.archive.pin = .{ .expected = digest, .hash = &self.hashed.hasher };
+        self.archive = try StreamArchive.init(alloc, &self.source, &self.limited, @min(stat.size, max_bytes), &self.locked);
+        if (expected) |digest| self.archive.pin = .{ .encrypted = .{ .expected = digest, .hash = &self.hashed.hasher } };
     }
 
     pub fn deinit(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io) void {
         self.archive.deinit();
         self.source.deinit(alloc);
-        self.file.close(io);
+        self.locked.file.close(io);
     }
 };
 
@@ -408,7 +462,11 @@ pub const EncryptedInput = struct {
 /// generation can be published. No archive-sized payload spans are retained.
 pub const StreamArchive = struct {
     source: ?*@import("../storage/encrypted_backup.zig").Opener,
-    pin: ?struct { expected: [32]u8, hash: *std.crypto.hash.sha2.Sha256 } = null,
+    locked: ?*const LockedInput,
+    pin: ?union(enum) {
+        plain: [32]u8,
+        encrypted: struct { expected: [32]u8, hash: *std.crypto.hash.sha2.Sha256 },
+    } = null,
     verified: bool = false,
     plain_buffer: []u8 = &.{},
     has_managed: bool = false,
@@ -423,8 +481,8 @@ pub const StreamArchive = struct {
     remaining: u64,
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
 
-    pub fn init(a: std.mem.Allocator, source: ?*@import("../storage/encrypted_backup.zig").Opener, input: *std.Io.Reader.Limited, max_payload: u64) !StreamArchive {
-        var self: StreamArchive = .{ .source = source, .input = input, .arena = .init(a), .remaining = max_payload };
+    fn init(a: std.mem.Allocator, source: ?*@import("../storage/encrypted_backup.zig").Opener, input: *std.Io.Reader.Limited, max_payload: u64, locked: ?*const LockedInput) !StreamArchive {
+        var self: StreamArchive = .{ .source = source, .locked = locked, .input = input, .arena = .init(a), .remaining = max_payload };
         errdefer self.deinit();
         if (source == null) self.plain_buffer = try self.arena.allocator().alloc(u8, 256 * 1024);
         var signature: [magic.len]u8 = undefined;
@@ -443,6 +501,11 @@ pub const StreamArchive = struct {
     pub fn deinit(self: *StreamArchive) void {
         std.crypto.secureZero(u8, self.plain_buffer);
         self.arena.deinit();
+    }
+
+    /// Check again after staging work, just before publishing the result.
+    pub fn checkUnchanged(self: *const StreamArchive) !void {
+        if (self.locked) |locked| try locked.checkUnchanged();
     }
 
     pub fn authorizeProtected(self: *StreamArchive, authority: ?*protected.Mount) !void {
@@ -550,7 +613,11 @@ pub const StreamArchive = struct {
     }
 
     fn finish(self: *StreamArchive) !void {
-        const expected = self.hash.finalResult();
+        // AFB ends with the checksum of all preceding bytes. Finalize a
+        // copy here so a whole-file pin can include the trailer without a
+        // second read, a second hash of the payload, or a path reopen.
+        var payload = self.hash;
+        const expected = payload.finalResult();
         var digest: [32]u8 = undefined;
         try self.readAll(&digest, false);
         if (!std.mem.eql(u8, &expected, &digest)) return error.InvalidBackupRequest;
@@ -563,9 +630,18 @@ pub const StreamArchive = struct {
         if (self.chunk.len != 0 or try self.nextFrame() != null) return error.InvalidBackupRequest;
         var extra: [1]u8 = undefined;
         if (self.input.remaining != .nothing or try self.input.unlimited.readSliceShort(&extra) != 0) return error.SourceFileChanged;
-        if (self.pin) |pin| {
-            if (!std.mem.eql(u8, &pin.expected, &pin.hash.finalResult())) return error.BackupArtifactIntegrityMismatch;
-        }
+        if (self.pin) |pin| switch (pin) {
+            .plain => |identity| {
+                if (self.source != null or self.has_managed) return error.InvalidBackupRequest;
+                self.hash.update(&digest);
+                if (!std.mem.eql(u8, &identity, &self.hash.finalResult())) return error.BackupArtifactIntegrityMismatch;
+            },
+            .encrypted => |ciphertext| {
+                if (self.source == null) return error.InvalidBackupRequest;
+                if (!std.mem.eql(u8, &ciphertext.expected, &ciphertext.hash.finalResult())) return error.BackupArtifactIntegrityMismatch;
+            },
+        };
+        try self.checkUnchanged();
         self.verified = true;
     }
 };
@@ -942,6 +1018,7 @@ pub fn importLite(handle: *h.Handle, archive: anytype) !void {
 
         fn run(backup: @TypeOf(archive), alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
             try populate(alloc, &prepared.db, &prepared.backend, prepared.db.core.path, backup, null);
+            if (@TypeOf(backup) == *StreamArchive) try backup.checkUnchanged();
         }
     };
     const backend = if (handle.owned_lite_backend) |*selected| selected else return error.InvalidArgument;
@@ -952,7 +1029,7 @@ pub fn importLite(handle: *h.Handle, archive: anytype) !void {
 /// Stable storage for the self-referential reader chain. Keep the shared
 /// lock through publication and consume exactly the observed file length.
 pub const PlainInput = struct {
-    file: std.Io.File,
+    locked: LockedInput,
     file_buffer: [8192]u8,
     reader: std.Io.File.Reader,
     limit_buffer: [8192]u8,
@@ -960,18 +1037,24 @@ pub const PlainInput = struct {
     archive: StreamArchive,
 
     pub fn init(self: *PlainInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-        self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
-        errdefer self.file.close(io);
-        const stat = try self.file.stat(io);
-        if (stat.kind != .file or stat.size == 0 or stat.size > lite_restore.max_afb_file_bytes) return error.InvalidBackupRequest;
-        self.reader = self.file.reader(io, &self.file_buffer);
+        self.locked = try LockedInput.open(io, path, null);
+        errdefer self.locked.file.close(io);
+        errdefer self.wipeBuffers();
+        const stat = self.locked.initial;
+        self.reader = self.locked.file.reader(io, &self.file_buffer);
         self.limited = self.reader.interface.limited(.limited64(stat.size), &self.limit_buffer);
-        self.archive = try StreamArchive.init(alloc, null, &self.limited, stat.size);
+        self.archive = try StreamArchive.init(alloc, null, &self.limited, stat.size, &self.locked);
     }
 
     pub fn deinit(self: *PlainInput, io: std.Io) void {
         self.archive.deinit();
-        self.file.close(io);
+        self.locked.file.close(io);
+        self.wipeBuffers();
+    }
+
+    fn wipeBuffers(self: *PlainInput) void {
+        std.crypto.secureZero(u8, &self.file_buffer);
+        std.crypto.secureZero(u8, &self.limit_buffer);
     }
 };
 
@@ -1050,6 +1133,83 @@ test "embedded archive staging cannot grant a server table ID from another metad
     try std.testing.expectError(error.Forbidden, audiences.requirePublicationAudience(a, adapter.reader(), &.{"summary"}, &.{"srv:3"}));
 }
 
+fn writeTestArchiveHeader(w: *std.Io.Writer) !void {
+    try w.writeAll(magic);
+    try w.writeInt(u32, 1, .little);
+    try w.writeInt(u64, 2, .little);
+    try w.writeInt(u32, 7, .little);
+    try w.writeAll("default");
+    for (0..3) |_| try w.writeInt(u64, 1, .little);
+}
+
+test "streamed embedded archive requires the selected file and keyring through publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var inner: std.Io.Writer.Allocating = .init(a);
+    defer inner.deinit();
+    try writeTestArchiveHeader(&inner.writer);
+    try inner.writer.writeInt(u32, 0, .little);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(inner.written(), &digest, .{});
+    try inner.writer.writeAll(&digest);
+    try tmp.dir.createDir(io, "current", .default_dir);
+    const input = "current/source.afb";
+    try tmp.dir.writeFile(io, .{ .sub_path = input, .data = inner.written() });
+    const path = try tmp.dir.realPathFileAlloc(io, input, a);
+    defer a.free(path);
+    {
+        const writer = try tmp.dir.openFile(io, input, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+        defer writer.close(io);
+        var blocked: PlainInput = undefined;
+        try std.testing.expectError(error.WouldBlock, blocked.init(a, io, path));
+    }
+    {
+        var plain: PlainInput = undefined;
+        try plain.init(a, io, path);
+        defer plain.deinit(io);
+        try std.testing.expectEqual(@as(u32, 0), try plain.archive.int(u32));
+        // Replacing the containing directory leaves the open file unchanged.
+        try tmp.dir.rename("current", tmp.dir, "retained", io);
+        try tmp.dir.createDir(io, "current", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = input, .data = inner.written() });
+        try std.testing.expect(LockedInput.generation.localArtifactStatsEqual(plain.locked.initial, try plain.locked.file.stat(io)));
+        try std.testing.expectError(error.SourceFileChanged, plain.archive.finish());
+        try std.testing.expect(!plain.archive.verified);
+    }
+
+    const keys =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = keys });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keyring", a);
+    defer a.free(key_path);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    var raw: std.Io.Reader = .fixed(inner.written());
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    try archive_codec.seal(a, io, ring.provider(), "", &raw, &wire.writer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.afe", .data = wire.written() });
+    const encrypted_path = try tmp.dir.realPathFileAlloc(io, "source.afe", a);
+    defer a.free(encrypted_path);
+    // Even a valid pin cannot establish that a projected keyring remained
+    // selected while indexes were being rebuilt. Both replacements below
+    // keep the original bytes and change only the file generation.
+    std.crypto.hash.sha2.Sha256.hash(wire.written(), &digest, .{});
+    for ([_]bool{ false, true }) |replace_keys| {
+        var encrypted: EncryptedInput = undefined;
+        try encrypted.init(a, io, encrypted_path, key_path, if (replace_keys) digest else null);
+        defer encrypted.deinit(a, io);
+        try std.testing.expectEqual(@as(u32, 0), try encrypted.archive.int(u32));
+        try encrypted.archive.finish();
+        try encrypted.archive.checkUnchanged();
+        try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = if (replace_keys) keys else wire.written() });
+        try tmp.dir.rename("replacement", tmp.dir, if (replace_keys) "keyring" else "source.afe", io);
+        try std.testing.expectError(error.SourceFileChanged, encrypted.archive.checkUnchanged());
+    }
+}
+
 test "streamed embedded archive verifies both footers and key ordering across released batches" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1069,12 +1229,7 @@ test "streamed embedded archive verifies both footers and key ordering across re
         var inner: std.Io.Writer.Allocating = .init(a);
         defer inner.deinit();
         const w = &inner.writer;
-        try w.writeAll(magic);
-        try w.writeInt(u32, 1, .little);
-        try w.writeInt(u64, 2, .little);
-        try w.writeInt(u32, 7, .little);
-        try w.writeAll("default");
-        for (0..3) |_| try w.writeInt(u64, 1, .little);
+        try writeTestArchiveHeader(w);
         for (0..2) |index| {
             try w.writeInt(u32, 2, .little);
             try w.writeInt(u64, if (case == .truncated_value) 1 << 30 else value_len, .little);
@@ -1099,7 +1254,7 @@ test "streamed embedded archive verifies both footers and key ordering across re
         var input = raw.limited(.limited(size), &buf);
         var source = try codec.Opener.init(a, ring.provider(), &input.interface, inner.written().len);
         defer source.deinit(a);
-        var archive = try StreamArchive.init(a, &source, &input, if (case == .truncated_value) 2 << 30 else size);
+        var archive = try StreamArchive.init(a, &source, &input, if (case == .truncated_value) 2 << 30 else size, null);
         defer archive.deinit();
         // A split value fits with only its final allocation plus keys and
         // batch bookkeeping. A second full-size buffer would exhaust this.

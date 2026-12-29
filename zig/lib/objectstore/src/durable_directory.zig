@@ -53,18 +53,24 @@ pub const Cache = struct {
     }
 
     pub fn ensure(self: *Cache, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        return self.ensureAt(alloc, io, .cwd(), path, path);
+    }
+
+    /// Keep the caller's full invalidation key when working relative to a
+    /// pinned directory. The handle must remain stable for the cache lifetime.
+    pub fn ensureAt(self: *Cache, alloc: std.mem.Allocator, io: std.Io, base: std.Io.Dir, path: []const u8, key: []const u8) !void {
         const generation = lookup: {
             try self.mutex.lock(io);
             defer self.mutex.unlock(io);
-            if (self.containsLocked(path)) return;
+            if (self.containsLocked(key)) return;
             break :lookup self.invalidations;
         };
-        try createPath(io, path);
+        try createPath(io, base, path);
         var current = if (path.len == 0) "." else path;
         while (true) {
-            try sync(io, current);
+            try syncAt(io, base, current);
             const parent = std.fs.path.dirname(current) orelse {
-                if (!std.mem.eql(u8, current, ".")) try sync(io, ".");
+                if (!std.mem.eql(u8, current, ".")) try syncAt(io, base, ".");
                 break;
             };
             if (std.mem.eql(u8, parent, current)) break;
@@ -74,17 +80,17 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         // An invalidation during the proof may have removed an ancestor.
         // Leave this miss uncached so the next use must prove it again.
-        if (self.invalidations != generation or self.containsLocked(path)) return;
-        const owned = try alloc.dupe(u8, path);
+        if (self.invalidations != generation or self.containsLocked(key)) return;
+        const owned = try alloc.dupe(u8, key);
         if (self.entries[self.next]) |old| alloc.free(old);
         self.entries[self.next] = owned;
         self.next = (self.next + 1) % self.entries.len;
     }
 };
 
-fn createPath(io: std.Io, path: []const u8) anyerror!void {
+fn createPath(io: std.Io, base: std.Io.Dir, path: []const u8) anyerror!void {
     if (path.len == 0 or std.mem.eql(u8, path, ".")) return;
-    if (std.Io.Dir.cwd().openDir(io, path, .{})) |opened| {
+    if (base.openDir(io, path, .{})) |opened| {
         var dir = opened;
         dir.close(io);
         return;
@@ -93,11 +99,11 @@ fn createPath(io: std.Io, path: []const u8) anyerror!void {
         else => return err,
     }
     if (std.fs.path.dirname(path)) |parent| {
-        if (!std.mem.eql(u8, parent, path)) try createPath(io, parent);
+        if (!std.mem.eql(u8, parent, path)) try createPath(io, base, parent);
     }
-    std.Io.Dir.cwd().createDir(io, path, .default_dir) catch |err| switch (err) {
+    base.createDir(io, path, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {
-            var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+            var dir = try base.openDir(io, path, .{});
             dir.close(io);
         },
         else => return err,
@@ -105,9 +111,13 @@ fn createPath(io: std.Io, path: []const u8) anyerror!void {
 }
 
 pub fn sync(io: std.Io, path: []const u8) anyerror!void {
+    return syncAt(io, .cwd(), path);
+}
+
+fn syncAt(io: std.Io, base: std.Io.Dir, path: []const u8) anyerror!void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding)
         return error.DurableDirectorySyncUnsupported;
-    var dir = try std.Io.Dir.cwd().openDir(io, if (path.len == 0) "." else path, .{ .iterate = true });
+    var dir = try base.openDir(io, if (path.len == 0) "." else path, .{ .iterate = true });
     defer dir.close(io);
     const file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
     try file.sync(io);

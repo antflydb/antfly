@@ -621,49 +621,46 @@ pub fn fuseNamedSets(
     named_sets: []const NamedResultSet,
     executor: FusedResultExecutor,
 ) !types.SearchResult {
-    var ranked_results = try alloc.alloc(fusion_mod.RankedResult, named_sets.len);
-    defer alloc.free(ranked_results);
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var ranked_results = try scratch.alloc(fusion_mod.RankedResult, named_sets.len);
+    defer scratch.free(ranked_results);
     var ranked_initialized: usize = 0;
-    defer for (ranked_results[0..ranked_initialized]) |result| alloc.free(result.hits);
+    defer for (ranked_results[0..ranked_initialized]) |result| scratch.free(result.hits);
 
     // Member identities include the complete artifact provenance and table.
     // Intern every member into a private fusion key: public ids and parent
     // ordinals can both be shared by distinct direct embedding members.
     const member_mode = req.return_mode == .member or req.return_mode == .chunk;
-    const ordinal_complete = !member_mode and try namedSetsHaveCompleteOrdinals(alloc, named_sets);
+    const ordinal_complete = !member_mode and try namedSetsHaveCompleteOrdinals(scratch, named_sets);
     var member_entries: MemberFusionMap = .empty;
     defer {
         var it = member_entries.valueIterator();
-        while (it.next()) |entry| alloc.free(entry.key);
-        member_entries.deinit(alloc);
+        while (it.next()) |entry| scratch.free(entry.key);
+        member_entries.deinit(scratch);
     }
-    var members_by_key = std.StringHashMapUnmanaged(types.SearchHit).empty;
-    defer members_by_key.deinit(alloc);
     var ordinal_fusion_keys = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, OrdinalFusionEntry).empty;
-    defer ordinal_fusion_keys.deinit(alloc);
+    defer ordinal_fusion_keys.deinit(scratch);
     var fusion_key_entries = std.StringHashMapUnmanaged(OrdinalFusionEntry).empty;
-    defer fusion_key_entries.deinit(alloc);
+    defer fusion_key_entries.deinit(scratch);
     var ordinal_by_id = std.StringHashMapUnmanaged(?doc_set.DocOrdinal).empty;
-    defer ordinal_by_id.deinit(alloc);
-    // Ancestor payloads hydrated per-arm (single-arm postprocessing) before
-    // fusion rebuilds hits from scratch; carried forward by fusion key so the
-    // materialized fused hit doesn't silently drop them (issue #930). Values
-    // borrow named_sets' hit memory, which outlives this call.
-    var ancestor_payloads = std.StringHashMapUnmanaged(AncestorPayload).empty;
-    defer ancestor_payloads.deinit(alloc);
+    defer ordinal_by_id.deinit(scratch);
+    // Borrow component data until the winning page is known. A member
+    // key needs just one payload entry, even when several lists return it.
+    var payloads = std.StringHashMapUnmanaged(FusionPayload).empty;
+    defer payloads.deinit(scratch);
 
     for (named_sets, 0..) |set, i| {
-        var ranked_hits = try alloc.alloc(fusion_mod.RankedHit, set.hits.len);
-        errdefer alloc.free(ranked_hits);
-        for (set.hits, 0..) |hit, j| {
+        var ranked_hits = try scratch.alloc(fusion_mod.RankedHit, set.hits.len);
+        errdefer scratch.free(ranked_hits);
+        for (set.hits, 0..) |*hit, j| {
             const ranked_doc_id = if (member_mode)
-                try memberFusionKeyForHit(alloc, &member_entries, &members_by_key, hit)
+                try memberFusionKeyForHit(scratch, &member_entries, hit)
             else if (ordinal_complete) blk: {
-                const entry = try ordinalFusionEntryForHit(alloc, &ordinal_fusion_keys, &fusion_key_entries, hit);
+                const entry = try ordinalFusionEntryForHit(scratch, &ordinal_fusion_keys, &fusion_key_entries, hit.*);
                 break :blk entry.key;
             } else blk: {
                 if (hit.doc_ordinal) |ordinal| {
-                    const gop = try ordinal_by_id.getOrPut(alloc, hit.id);
+                    const gop = try ordinal_by_id.getOrPut(scratch, hit.id);
                     if (!gop.found_existing) {
                         gop.value_ptr.* = ordinal;
                     } else if (gop.value_ptr.*) |existing| {
@@ -672,7 +669,7 @@ pub fn fuseNamedSets(
                 }
                 break :blk hit.id;
             };
-            try recordAncestorPayload(alloc, &ancestor_payloads, ranked_doc_id, hit);
+            try FusionPayload.record(scratch, &payloads, ranked_doc_id, hit, member_mode);
             const raw_score = if (hit.score) |score| score else 0.0;
             ranked_hits[j] = .{
                 .doc_id = ranked_doc_id,
@@ -698,8 +695,8 @@ pub fn fuseNamedSets(
     else
         fusion_mod.FusionConfig{};
 
-    const fused = try fusion_mod.fuse(alloc, ranked_results, merge_config);
-    defer fusion_mod.freeHits(alloc, fused);
+    const fused = try fusion_mod.fuse(scratch, ranked_results, merge_config);
+    defer fusion_mod.freeHits(scratch, fused);
     const pruned = if (req.pruner) |pruner| pruner.prune(fused) else fused;
 
     const start = @min(@as(usize, req.offset), pruned.len);
@@ -716,12 +713,10 @@ pub fn fuseNamedSets(
             fusion_key_entries.get(hit.doc_id) orelse return error.UnsupportedQueryRequest
         else
             null;
-        const member: ?types.SearchHit = if (member_mode)
-            members_by_key.get(hit.doc_id) orelse return error.UnsupportedQueryRequest
-        else
-            null;
+        const payload = payloads.get(hit.doc_id) orelse FusionPayload{};
+        const member = payload.member;
+        if (member_mode and member == null) return error.UnsupportedQueryRequest;
         const output_doc_id = if (member) |original| original.id else if (representative) |entry| entry.representative_doc_id else hit.doc_id;
-        const ancestors = ancestor_payloads.get(hit.doc_id);
         const materialized = blk: {
             const owned_id = try alloc.dupe(u8, output_doc_id);
             errdefer alloc.free(owned_id);
@@ -729,16 +724,16 @@ pub fn fuseNamedSets(
             errdefer if (source_table) |table| alloc.free(table);
             const owned_index_scores = try types.cloneIndexScores(alloc, hit.index_scores);
             errdefer types.freeIndexScores(alloc, owned_index_scores);
-            const stored_data = if (req.include_stored and executor.load_projected_documents == null)
-                try executor.load_projected_document(executor.ctx, alloc, req, output_doc_id)
-            else
-                null;
+            // Member arms have read and projected the physical row. A
+            // missing member cannot be fetched by its public ID, which can
+            // also be the key of an unrelated primary document.
+            const stored_data = if (req.include_stored and payload.stored != null) try alloc.dupe(u8, payload.stored.?) else null;
             errdefer if (stored_data) |value| alloc.free(value);
-            const ancestor_source_data = if (ancestors) |a| (if (a.source) |s| try alloc.dupe(u8, s) else null) else null;
+            const ancestor_source_data = if (payload.source) |s| try alloc.dupe(u8, s) else null;
             errdefer if (ancestor_source_data) |value| alloc.free(value);
-            const ancestor_unit_data = if (ancestors) |a| (if (a.unit) |u| try alloc.dupe(u8, u) else null) else null;
+            const ancestor_unit_data = if (payload.unit) |u| try alloc.dupe(u8, u) else null;
             errdefer if (ancestor_unit_data) |value| alloc.free(value);
-            var owned_artifact_ref: ?types.ArtifactRef = if (ancestors) |a| (if (a.artifact_ref) |ref| try ref.clone(alloc) else null) else null;
+            var owned_artifact_ref = if (payload.artifact_ref) |ref| try ref.clone(alloc) else null;
             errdefer if (owned_artifact_ref) |*ref| ref.deinit(alloc);
             break :blk types.SearchHit{
                 .id = owned_id,
@@ -749,6 +744,8 @@ pub fn fuseNamedSets(
                 .stored_data = stored_data,
                 .ancestor_source_data = ancestor_source_data,
                 .ancestor_unit_data = ancestor_unit_data,
+                .unit_metadata_json = try alloc.dupe(u8, payload.unit_metadata_json),
+                .projected_ancestors = payload.projected,
                 .artifact_ref = owned_artifact_ref,
             };
         };
@@ -756,21 +753,8 @@ pub fn fuseNamedSets(
         initialized += 1;
     }
 
-    if (req.include_stored and hits.len != 0) if (executor.load_projected_documents) |load_many| {
-        const keys = try alloc.alloc([]const u8, hits.len);
-        defer alloc.free(keys);
-        for (hits, keys) |hit, *key| key.* = hit.id;
-        const documents = try load_many(executor.ctx, alloc, req, keys);
-        defer {
-            for (documents) |document| if (document) |bytes| alloc.free(bytes);
-            alloc.free(documents);
-        }
-        if (documents.len != hits.len) return error.InvalidQueryRequest;
-        for (hits, documents) |*hit, *document| {
-            hit.stored_data = document.*;
-            document.* = null;
-        }
-    };
+    if (req.include_stored and hits.len != 0)
+        try @import("search_exec.zig").loadMissingFusedDocuments(alloc, req, executor, hits);
 
     return .{
         .alloc = alloc,
@@ -792,38 +776,35 @@ fn fusedTotalHitsRelation(named_sets: []const NamedResultSet) types.TotalHitsRel
 }
 
 const MemberFusionMap = std.HashMapUnmanaged(
-    member_identity.Identity,
+    *const types.SearchHit,
     struct { key: []u8 },
-    member_identity.Context,
+    member_identity.HitContext,
     std.hash_map.default_max_load_percentage,
 );
 
 fn memberFusionKeyForHit(
     alloc: Allocator,
     entries: *MemberFusionMap,
-    by_key: *std.StringHashMapUnmanaged(types.SearchHit),
-    hit: types.SearchHit,
+    hit: *const types.SearchHit,
 ) ![]const u8 {
-    const identity = member_identity.Identity.fromHit(hit);
-    if (entries.get(identity)) |entry| return entry.key;
+    const slot = try entries.getOrPut(alloc, hit);
+    if (slot.found_existing) return slot.value_ptr.key;
+    errdefer _ = entries.remove(hit);
     // The fusion key also breaks score ties. Encode the public id first, then
     // disambiguate equal ids by table and canonical artifact identity.
     var buffer: std.ArrayList(u8) = .empty;
     defer buffer.deinit(alloc);
     const append = @import("../../internal_keys.zig").appendEncodedComponent;
-    try append(&buffer, alloc, hit.id);
+    const ref = member_identity.Identity.fromHit(hit.*).artifact_ref;
+    const public_id = if (ref) |artifact| try @import("../artifact_ids.zig").artifactPublicIdAlloc(alloc, artifact) else null;
+    defer if (public_id) |id| alloc.free(id);
+    const physical = ref != null and ref.?.kind != .embedding and @import("../../internal_keys.zig").isInternalUserKey(hit.id);
+    try append(&buffer, alloc, if (physical) public_id.? else hit.id);
     try buffer.append(alloc, @intFromBool(hit.source_table != null));
     if (hit.source_table) |table| try append(&buffer, alloc, table);
-    if (hit.artifact_ref) |ref| {
-        const public_id = try @import("../artifact_ids.zig").artifactPublicIdAlloc(alloc, ref);
-        defer alloc.free(public_id);
-        try buffer.appendSlice(alloc, public_id);
-    }
+    if (public_id) |id| try buffer.appendSlice(alloc, id);
     const key = try buffer.toOwnedSlice(alloc);
-    errdefer alloc.free(key);
-    try entries.put(alloc, identity, .{ .key = key });
-    errdefer _ = entries.remove(identity);
-    try by_key.put(alloc, key, hit);
+    slot.value_ptr.* = .{ .key = key };
     return key;
 }
 
@@ -833,41 +814,47 @@ const OrdinalFusionEntry = struct {
     ordinal: doc_set.DocOrdinal,
 };
 
-/// Ancestor payloads hydrated by single-arm postprocessing
-/// (hydrateDirectChunkAncestors) before fusion runs. Borrowed byte slices
-/// from the source named_sets' hits; fuseNamedSets dupes them into the
-/// materialized fused hit rather than taking ownership here.
-const AncestorPayload = struct {
+/// Payloads borrow named_sets, including the selected representative. Only
+/// the final page needs owned bodies, ancestors and artifact provenance.
+const FusionPayload = struct {
+    member: ?*const types.SearchHit = null,
+    stored: ?[]const u8 = null,
+    projected: types.ProjectedAncestors = .{},
+    unit_metadata_json: []const u8 = "",
     source: ?[]const u8 = null,
     unit: ?[]const u8 = null,
-    // Borrowed from the source named_sets' hit, same lifetime guarantee as
-    // source/unit above; fuseNamedSets clones it into the materialized fused
-    // hit rather than taking ownership here.
-    artifact_ref: ?types.ArtifactRef = null,
-};
+    artifact_ref: ?*const types.ArtifactRef = null,
 
-/// Records the ancestor payload and artifact_ref (if any) carried by a
-/// pre-fusion hit under its fusion key, preferring any arm's hit that
-/// actually populated one for this member (issue #930: fusion previously
-/// rebuilt hits from scratch and silently dropped ancestor_source_data/
-/// ancestor_unit_data; artifact_ref -- a chunk/asset member's provenance --
-/// is lost by the same rebuild and needs the same carry-forward).
-fn recordAncestorPayload(
-    alloc: Allocator,
-    map: *std.StringHashMapUnmanaged(AncestorPayload),
-    key: []const u8,
-    hit: types.SearchHit,
-) !void {
-    if (hit.ancestor_source_data == null and hit.ancestor_unit_data == null and hit.artifact_ref == null) return;
-    const gop = try map.getOrPut(alloc, key);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{ .source = hit.ancestor_source_data, .unit = hit.ancestor_unit_data, .artifact_ref = hit.artifact_ref };
-        return;
+    fn record(
+        alloc: Allocator,
+        map: *std.StringHashMapUnmanaged(FusionPayload),
+        key: []const u8,
+        hit: *const types.SearchHit,
+        member_mode: bool,
+    ) !void {
+        if (!member_mode and hit.ancestor_source_data == null and hit.ancestor_unit_data == null and
+            hit.artifact_ref == null and hit.unit_metadata_json.len == 0) return;
+        const entry = try map.getOrPut(alloc, key);
+        const payload = entry.value_ptr;
+        if (!entry.found_existing) payload.* = .{};
+        if (member_mode) {
+            if (payload.member == null) payload.member = hit;
+            if (payload.stored == null) payload.stored = hit.stored_data;
+        }
+        if (payload.source == null) {
+            payload.source = hit.ancestor_source_data;
+            payload.projected.source = hit.projected_ancestors.source;
+        }
+        if (payload.unit == null) {
+            payload.unit = hit.ancestor_unit_data;
+            payload.projected.unit = hit.projected_ancestors.unit;
+        }
+        if (payload.unit_metadata_json.len == 0) payload.unit_metadata_json = hit.unit_metadata_json;
+        if (payload.artifact_ref == null) {
+            if (hit.artifact_ref) |*ref| payload.artifact_ref = ref;
+        }
     }
-    if (gop.value_ptr.source == null) gop.value_ptr.source = hit.ancestor_source_data;
-    if (gop.value_ptr.unit == null) gop.value_ptr.unit = hit.ancestor_unit_data;
-    if (gop.value_ptr.artifact_ref == null) gop.value_ptr.artifact_ref = hit.artifact_ref;
-}
+};
 
 fn namedSetsHaveCompleteOrdinals(alloc: Allocator, named_sets: []const NamedResultSet) !bool {
     var ordinals: std.StringHashMapUnmanaged(doc_set.DocOrdinal) = .empty;
@@ -6645,6 +6632,101 @@ test "fuseNamedSets preserves source hit ordinals" {
     try std.testing.expectEqualStrings("doc:b", result.hits[1].id);
     try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 12), result.hits[1].doc_ordinal);
     try std.testing.expectEqual(types.TotalHitsRelation.exact, result.total_hits_relation);
+}
+
+test "fuseNamedSets carries projected member bodies and loads only missing primaries" {
+    const Harness = struct {
+        calls: usize = 0,
+
+        fn load(raw: ?*anyopaque, alloc: Allocator, _: types.SearchRequest, key: []const u8) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expectEqualStrings("primary", key);
+            self.calls += 1;
+            return try alloc.dupe(u8, "primary body");
+        }
+
+        fn many(raw: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+            try std.testing.expectEqual(@as(usize, 1), keys.len);
+            const values = try alloc.alloc(?[]u8, 1);
+            errdefer alloc.free(values);
+            values[0] = try load(raw, alloc, req, keys[0]);
+            return values;
+        }
+
+        fn run(alloc: Allocator, batch: bool, include: bool) !void {
+            var loader: @This() = .{};
+            const id = @constCast("af1:chunk:ZG9j:cGFydHM:0");
+            const ref: types.ArtifactRef = .{ .document_id = @constCast("doc"), .name = @constCast("parts"), .kind = .chunk, .chunk_id = 0 };
+            const first = [_]types.SearchHit{
+                .{ .id = id, .artifact_ref = ref, .score = 3, .ancestor_source_data = @constCast("source"), .projected_ancestors = .{ .source = true } },
+                .{ .id = id, .score = 2, .stored_data = @constCast("literal") },
+                .{ .id = @constCast("primary"), .score = 1 },
+            };
+            var absent = ref;
+            absent.chunk_id = 1;
+            const second = [_]types.SearchHit{
+                .{ .id = @constCast("alias"), .artifact_ref = ref, .score = 2, .stored_data = @constCast("chunk body"), .unit_metadata_json = "metadata" },
+                .{ .id = @constCast("missing"), .artifact_ref = absent, .score = 1 },
+            };
+            var result = try fuseNamedSets(alloc, .{ .return_mode = if (batch) .member else .chunk, .limit = 10, .include_stored = include }, &.{
+                .{ .name = "first", .hits = &first, .total_hits = first.len },
+                .{ .name = "second", .hits = &second, .total_hits = second.len },
+            }, .{ .ctx = &loader, .load_projected_document = load, .load_projected_documents = if (batch) many else null });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, @intFromBool(include)), loader.calls);
+            try std.testing.expectEqual(@as(usize, 4), result.hits.len);
+            for (result.hits) |hit| {
+                if (!include) try std.testing.expect(hit.stored_data == null);
+                if (hit.artifact_ref) |artifact| {
+                    if (artifact.chunk_id == 1) {
+                        try std.testing.expect(hit.stored_data == null);
+                        continue;
+                    }
+                    try std.testing.expectEqualStrings(id, hit.id);
+                    try std.testing.expectEqual(@as(usize, 2), hit.index_scores.len);
+                    try std.testing.expectEqualStrings("source", hit.ancestor_source_data.?);
+                    try std.testing.expect(hit.projected_ancestors.source);
+                    try std.testing.expectEqualStrings("metadata", hit.unit_metadata_json);
+                    if (include) {
+                        try std.testing.expectEqualStrings("chunk body", hit.stored_data.?);
+                        try std.testing.expect(hit.stored_data.?.ptr != second[0].stored_data.?.ptr);
+                    }
+                } else if (include) {
+                    try std.testing.expectEqualStrings(if (std.mem.eql(u8, id, hit.id)) "literal" else "primary body", hit.stored_data.?);
+                }
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ true, true });
+    try Harness.run(std.testing.allocator, false, true);
+    try Harness.run(std.testing.allocator, true, false);
+}
+
+test "fuseNamedSets combines a derived vector with its physical source chunk" {
+    const alloc = std.testing.allocator;
+    const keys = @import("../../internal_keys.zig");
+    const ids = @import("../artifact_ids.zig");
+    const chunk = try keys.chunkArtifactKeyAlloc(alloc, "doc", "parts", 0);
+    defer alloc.free(chunk);
+    const embedding = try keys.derivedEmbeddingArtifactKeyAlloc(alloc, chunk, "vectors");
+    defer alloc.free(embedding);
+    var text = try ids.resolvePublicArtifactIdentityAlloc(alloc, chunk);
+    defer text.deinit(alloc);
+    var vector = (try ids.decodeArtifactRefAlloc(alloc, embedding)).?;
+    defer vector.deinit(alloc);
+    const Harness = struct {
+        fn unexpected(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: []const u8) anyerror!?[]u8 {
+            return error.UnexpectedDocumentRead;
+        }
+    };
+    const lexical = NamedResultSet{ .name = "text", .hits = &.{.{ .id = text.id, .score = 2, .artifact_ref = text.artifact_ref }}, .total_hits = 1 };
+    const dense = NamedResultSet{ .name = "vectors", .hits = &.{.{ .id = chunk, .score = 1, .artifact_ref = vector }}, .total_hits = 1 };
+    for ([_][2]NamedResultSet{ .{ lexical, dense }, .{ dense, lexical } }) |sets| {
+        var result = try fuseNamedSets(alloc, .{ .return_mode = .member, .include_stored = false, .limit = 10 }, &sets, .{ .ctx = null, .load_projected_document = Harness.unexpected });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqual(@as(usize, 2), result.hits[0].index_scores.len);
+    }
 }
 
 test "fuseNamedSets applies offset after fusion and pruning" {

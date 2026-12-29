@@ -207,6 +207,7 @@ def audit_rotation(
     for path, owner, ring in retained:
         retained_keys[include(path, owner, ring)] = key_id(ring)
 
+    # Collect each standalone WAL once, after both rosters are complete.
     extend_standalone_controls(copies)
     rings = directory / "profiles.json"
     rings.write_text(json.dumps(profiles))

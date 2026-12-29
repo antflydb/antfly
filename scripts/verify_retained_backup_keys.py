@@ -58,6 +58,7 @@ from recovery.authority import (
 from recovery.evidence import (
     VerificationError,
     audit_timestamp,
+    canonical_json_sha256,
     enrollment_envelopes,
     file_generation,
     inherited_journal_marker,
@@ -1499,6 +1500,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
+            # Both commands emit the same native directory inventory. Compare
+            # the entire receipt before reducing it to the audit fields.
+            if "managed_checkpoint_journal" in copy and canonical_json_sha256(
+                report
+            ) != canonical_json_sha256(copy["managed_checkpoint_journal"]):
+                return {"status": "unverified", "reason": "checkpoint_journal_mismatch"}
             directory_policy = EnvelopeDependency.check_directory_policy(
                 report,
                 path=Path(os.path.abspath(source_path)).parent,
@@ -1631,6 +1638,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
     }
     if fmt == "directory_key":
         result.update(directory_policy)
+        if "managed_checkpoint_verification" in copy:
+            result["managed_checkpoint_verification"] = copy[
+                "managed_checkpoint_verification"
+            ]
     if fmt in ("afe", "aflite", "managed_afe", *SEEDS):
         result["size_bytes"] = initial.st_size
     if fmt == "aflite":

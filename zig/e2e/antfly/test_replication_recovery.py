@@ -343,9 +343,19 @@ def test_extension_lifecycle_survives_cold_catalog_quorum(
     cluster.assert_processes_alive()
 
 
-@backups._replication_backends(auth_enabled=True)
+@backups._replication_backends(auth_enabled=True, shared_bootstrap_admin=True)
 def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cluster):
-    cluster = three_by_three_backup_cluster
+    _agent_job_handoff(three_by_three_backup_cluster, same_principal=True)
+
+
+@backups._replication_backends(auth_enabled=True, shared_bootstrap_admin=False)
+def test_catalog_agent_job_rejects_distinct_admin_after_handoff(
+    three_by_three_backup_cluster,
+):
+    _agent_job_handoff(three_by_three_backup_cluster, same_principal=False)
+
+
+def _agent_job_handoff(cluster, *, same_principal):
     jobs = "/db/v1/agents/research/jobs"
     missing = f"{jobs}/rsj_0123456789abcdef0123456789abcdef"
 
@@ -397,12 +407,22 @@ def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cl
         original = accepted.json()
         location = accepted.headers["Location"]
         assert location == f"{jobs}/{original['job_id']}"
+        assert ready_owner(location, 200) == first
 
         survivors = tuple(voter for voter in range(3) if voter != first)
         cluster.restart_cold_majority(metadata=True, voters=survivors)
-        second = ready_owner(location, 200)
+        second = ready_owner(location, 200 if same_principal else 404)
         assert second in survivors
         origin = cluster.metadata_admin_urls[second]
+        if not same_principal:
+            # The new worker has the job, but an independently created admin
+            # with the same name and password cannot read or mutate it.
+            for action, payload in (("cancel", None), ("advance", {"max_phases": 1})):
+                denied = session.post(
+                    f"{origin}{location}/{action}", json=payload, timeout=15
+                )
+                assert denied.status_code == 404, denied.text
+            return
         recovered = session.get(origin + location, timeout=10)
         assert recovered.status_code == 200, recovered.text
         recovered_row = recovered.json()
@@ -806,9 +826,8 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
         assert_recovery_sql_rows(session, cluster.data_api_urls[0], table, INITIAL_ROWS)
-        # The ordinary Raft fixture has no identified document write capability.
         identified_reply = None
-        if cluster.backend == "quepaxa":
+        if cluster.supports_identified_document_batches:
             identified_reply = _withhold_identified_reply(
                 session, cluster, table, table_id
             )
@@ -946,7 +965,7 @@ def _rolling_restarts(cluster, record_property, *, backlog):
         )
         identified_reply = (
             _withhold_identified_reply(session, cluster, table, table_id)
-            if cluster.backend == "quepaxa"
+            if cluster.supports_identified_document_batches
             else None
         )
 
@@ -1134,7 +1153,7 @@ def _rolling_restarts(cluster, record_property, *, backlog):
 
 @backups._replication_backends(auth_enabled=True)
 def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_cluster):
-    """A lost page reply must survive owner restart without resubmitting SQL."""
+    """Move the catalog during a savepoint, then recover a lost page reply."""
     cluster = three_by_three_backup_cluster
     listener, sender = cluster.data_api_urls[1:]
     with requests.Session() as session:
@@ -1168,7 +1187,17 @@ def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_clu
             "NOTIFY usage_events, 'first'",
             "SAVEPOINT child",
             "NOTIFY usage_events, 'removed'",
-            "ROLLBACK TO child",
+        ):
+            execute(sender, writer, statement)
+        # Keep the SQL issuer running while the current catalog owner
+        # disappears. Reopen only its two peers. The rollback through a
+        # different gateway has to use the original transaction and savepoint.
+        owner = cluster.wait_for_metadata_work_owner()
+        survivors = tuple(index for index in range(3) if index != owner)
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        assert cluster.wait_for_metadata_work_owner() in survivors
+        execute(listener, writer, "ROLLBACK TO child")
+        for statement in (
             "NOTIFY usage_events, 'first'",
             "NOTIFY usage_events, 'second'",
             "RELEASE child",

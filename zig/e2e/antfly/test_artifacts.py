@@ -143,20 +143,38 @@ def _artifact_poll_get(api, cluster, path, observation):
         return None
 
 
+def _read_manifest(api, table_name: str, doc_key: str) -> dict:
+    path = _document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)
+    return api.get(f"{path}?detail=raw")
+
+
+def _converged(manifest: dict) -> bool:
+    return (
+        manifest.get("artifact_name") == DOCUMENT_UNITS_ARTIFACT
+        and manifest.get("unit_count", 0) >= 1
+        and manifest.get("merge_status") == "converged"
+    )
+
+
 def _manifest_ready(api, table_name: str, doc_key: str) -> dict | None:
     try:
-        manifest = api.get(
-            f"{_document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
-        )
+        manifest = _read_manifest(api, table_name, doc_key)
     except requests.RequestException:
         return None
-    if manifest.get("artifact_name") != DOCUMENT_UNITS_ARTIFACT:
-        return None
-    if manifest.get("unit_count", 0) < 1:
-        return None
-    if manifest.get("merge_status") != "converged":
-        return None
-    return manifest
+    return manifest if _converged(manifest) else None
+
+
+def _published_manifest(api, table_name: str, doc_key: str) -> dict:
+    # Once published, the first observation must still be converged.
+    # wait_until retries a transient 503 but propagates a missing row.
+    def read():
+        manifest = _read_manifest(api, table_name, doc_key)
+        assert _converged(manifest), manifest
+        return manifest
+
+    observed = wait_until(read, timeout_s=30)
+    assert observed is not None, f"manifest read unavailable for {table_name}/{doc_key}"
+    return observed
 
 
 def _table_has_artifact_enrichment(
@@ -237,6 +255,120 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     return detail
 
 
+@pytest.mark.fresh_antfly_process
+def test_default_text_index_tracks_chunks_without_a_named_consumer(stateful_api):
+    api = stateful_api
+    if not api.supports_restart:
+        pytest.skip("requires an owned restartable server")
+    table = f"default_chunks_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    name = "body_chunks"
+    path = _table_artifact_path(table, name) + "/enrichment"
+    config = {
+        "kind": "chunk",
+        "field": "body",
+        "chunk_size": 64,
+        "full_text_index": True,
+    }
+    assert api.put(path, config) == {}
+    assert wait_until(
+        lambda: _table_has_artifact_enrichment(api, table, name, "chunk"),
+        timeout_s=30,
+        interval_s=0.1,
+    )
+    # Physical names need not be valid alias names. Wait for the writer's
+    # backfill before testing full-index writes on the Raft fixture.
+    index = "_implicit"
+    api.create_index(table, index, {"type": "full_text"})
+    assert wait_until(
+        lambda: ready_index_status(api.get_index(table, index), until="complete"),
+        timeout_s=30,
+        interval_s=0.1,
+        retry_not_found=True,
+    )
+
+    def write(term):
+        api.batch_write(table, inserts={"doc": {"body": term}}, sync_level="full_index")
+
+    def hits(term):
+        result = api.query_table(
+            table,
+            {
+                "full_text_index": index,
+                "full_text_search": {"field": "body", "match": term},
+                "hierarchy": {"ancestors": {"source": {"fields": ["body"]}}},
+                "limit": 10,
+            },
+        )
+        return result["responses"][0]["hits"].get("hits", [])
+
+    def check(term):
+        assert wait_until(
+            lambda: (
+                api.get_index(table, index)["status"]["doc_count"] == 2
+                and len(hits(term)) == 2
+            ),
+            timeout_s=30,
+            interval_s=0.25,
+        )
+        primary, member = sorted(hits(term), key=lambda hit: hit["_id"] != "doc")
+        assert primary["_id"] == "doc"
+        assert member["hierarchy"]["artifact"]["name"] == name
+        assert member["hierarchy"]["parent_doc_key"] == "doc"
+        assert member["hierarchy"]["ancestors"]["source"]["document"]["body"] == term
+
+    write("firstterm")
+    check("firstterm")
+
+    # This index mixes primary documents with chunks. The primary rows
+    # have no unit identity, so unit grouping must fail at the query boundary.
+    grouped = api._request(
+        "POST",
+        f"/tables/{table}/query",
+        {
+            "full_text_index": index,
+            "full_text_search": {"field": "body", "match": "firstterm"},
+            "fields": [],
+            "hierarchy": {"group_by": {"level": "unit"}},
+        },
+    )
+    assert grouped.status_code == 422, grouped.text
+    assert grouped.json()["error"] == "unsupported_hierarchy_grouping"
+    api.restart_server()
+    check("firstterm")
+
+    # Neither source withdrawal may leave old postings that would outlive
+    # the next primary update. Retaining the route still permits rechunking.
+    assert api.put(path, {**config, "chunk_size": 96}) == {}
+    disabled = api._request("PUT", path, {**config, "full_text_index": False})
+    assert disabled.status_code == 409, disabled.text
+    assert disabled.json()["error"] == "artifact_producer_in_use"
+    assert disabled.json()["retryable"] is False
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    check("firstterm")
+    write("secondterm")
+    check("secondterm")
+    assert not hits("firstterm")
+    api.batch_write(table, deletes=["doc"], sync_level="full_index")
+    assert wait_until(
+        lambda: (
+            api.get_index(table, index)["status"]["doc_count"] == 0
+            and not hits("secondterm")
+        ),
+        timeout_s=30,
+        interval_s=0.25,
+    )
+
+    api.delete_index(table, DEFAULT_FULL_TEXT_INDEX)
+    # The second consumer still owns the route.
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    api.delete_index(table, index)
+    removed = api._request("DELETE", path)
+    assert removed.status_code == 201, removed.text
+
+
 def _pdf_from_objects(objects):
     pdf = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -297,6 +429,22 @@ def test_failed_extraction_retains_published_units(stateful_api):
     _assert_terminal_pdf(stateful_api, (), "MissingRoot", retain=True)
 
 
+def _write_artifact_inputs(api, cluster, table, *, inserts, sync_level):
+    if cluster is None:
+        return api.batch_write(table, inserts=inserts, sync_level=sync_level)
+
+    # A quorum read establishes visibility, but the writer can still change
+    # before prepare. Retry only confirmed refusals. Artifact assertions
+    # require the write receipt even if an uncertain write becomes visible.
+    from test_backup_restore import _batch_cluster_docs_when_writable
+
+    written = _batch_cluster_docs_when_writable(
+        cluster, api.s, table, inserts=inserts, sync_level=sync_level
+    )
+    assert written is not None, "artifact input batch outcome was unknown"
+    return written
+
+
 def _assert_terminal_pdf(
     stateful_api,
     objects,
@@ -316,7 +464,9 @@ def _assert_terminal_pdf(
         )
     prior = None
     if retain:
-        stateful_api.batch_write(
+        _write_artifact_inputs(
+            stateful_api,
+            cluster,
             table_name,
             inserts={
                 "doc": {
@@ -336,7 +486,9 @@ def _assert_terminal_pdf(
         assert prior is not None and prior["unit_count"] == 1
         assert prior["state_json"]
     pdf = _pdf_from_objects(objects)
-    stateful_api.batch_write(
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table_name,
         inserts={
             "doc": {
@@ -432,7 +584,9 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
         )
     first_doc = "doc:a/with/slash"
     second_doc = "doc:b"
-    batch = stateful_api.batch_write(
+    batch = _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table_name,
         inserts={
             first_doc: {
@@ -775,6 +929,7 @@ def test_generator_repairs_only_corroborated_completed_crops(
         (True, True, None),
         (False, False, "corrected"),
         (False, False, "obscured"),
+        (False, False, "complete"),
         (False, False, "redacted"),
     ],
 )
@@ -996,11 +1151,37 @@ def test_pdf_transcript_edit_republishes_without_reader(
         )
         assert published()["generation"] == generation and page() == old
         other_edit["text_sha256"] = saved_hash
-    committed = commit_edit("event")
-    assert committed.ok and committed.json()["status"] == "committed", committed.text[
-        :300
-    ]
-    assert stateful_api.get(f"/tables/{journal}/documents/event")["id"] == edit["event"]
+
+    def check_decision(response, decision, proposal):
+        # A 202 can be a durable decision awaiting propagation. Never replay
+        # the write. Require the exact journal event and, below, its page
+        # generation and both search projections. Repair-required is a failure.
+        pending = response.status_code == 202
+        if pending:
+            assert response.json()["status"] in {
+                "committed_visibility_pending",
+                "committed_recovery_pending",
+            }, response.text[:300]
+        else:
+            assert (
+                response.status_code == 200 and response.json()["status"] == "committed"
+            ), response.text[:300]
+
+        def visible():
+            row = stateful_api._request(
+                "GET", f"/tables/{journal}/documents/{decision}"
+            )
+            if pending and row.status_code in (404, 503):
+                return False
+            assert row.status_code == 200, row.text[:300]
+            assert row.json()["id"] == proposal["event"]
+            return True
+
+        assert wait_until(visible, timeout_s=40, interval_s=0.25), (
+            stateful_api.debug_logs()[-4000:]
+        )
+
+    check_decision(commit_edit("event"), "event", edit)
     transform["expected_version"] = version
     rejected()
     assert wait_until(
@@ -1178,18 +1359,15 @@ def test_pdf_transcript_edit_republishes_without_reader(
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(submit, ("c", "d")))
-    winners = [
-        (key, proposal)
-        for key, proposal, response in results
-        if response.ok and response.json().get("status") == "committed"
-    ]
+    winners = [r for r in results if r[2].status_code in (200, 202)]
     assert len(winners) == 1, [response.text[:300] for _, _, response in results]
-    winner, accepted = winners[0]
+    winner, accepted, reply = winners[0]
+    check_decision(reply, winner, accepted)
     for key, _, response in results:
-        decision = stateful_api._request("GET", f"/tables/{journal}/documents/{key}")
-        if key == winner:
-            assert decision.json()["id"] == accepted["event"]
-        else:
+        if key != winner:
+            decision = stateful_api._request(
+                "GET", f"/tables/{journal}/documents/{key}"
+            )
             assert decision.status_code == 404
             assert (
                 response.status_code == 409 and response.json()["status"] == "aborted"
@@ -1313,9 +1491,24 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     server.whole_page_text = f"![text](10,10,990,990) {stamp}"
     server.recovery_model = alternate
     # One successful primary, then two interrupted attempts at the same slot.
-    server.read_failures = [None] + [
+    # A capacity refusal can resume automatically. An execution timeout
+    # is ambiguous and must still require an explicit review selection.
+    automatic = alternate_result in ("matching", "compare")
+    refusal = (
         (503, {"error": "INFERENCE_STARTING", "retryable": True})
-    ] * 2
+        if automatic
+        else (
+            504,
+            {"error": "INFERENCE_TIMEOUT", "phase": "executing", "retryable": True},
+        )
+    )
+    server.read_failures = [None, refusal, refusal]
+    server.alternate_text = {
+        "compare": "Office schedule AB12345679",
+        "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
+        "stamp": "Office schedule AB12345679",
+        "transcript": "Open weekends from noon until six\n" + stamp,
+    }[alternate_result]
     install(
         candidate,
         content_aware=True,
@@ -1344,16 +1537,8 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         return None
 
     previous = 0
-    for attempt in range(3):
-        if attempt == 2:
-            # The primary and frozen transcript agree on the stamp in every
-            # case. The alternate may contradict only the body of the page.
-            server.whole_page_text = {
-                "compare": "Office schedule AB12345679",
-                "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
-                "stamp": "Office schedule AB12345679",
-                "transcript": "Open weekends from noon until six\n" + stamp,
-            }[alternate_result]
+    attempts = 1 if automatic else 3
+    for attempt in range(attempts):
         # The ordered baseline scan dispatches the first pass itself.
         if attempt or not ordered:
             result = api.post(endpoint, selection)
@@ -1362,7 +1547,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         assert current, api.debug_logs()[-2000:]
         previous = current["generation"]
         quality = json.loads(current["manifest_json"])["quality_counts"]
-        assert quality["retryable_pages"] == int(attempt < 2)
+        assert quality["retryable_pages"] == int(attempt + 1 < attempts)
         selection.update(selection="needs_review", reasons=["footer_only"])
     response = api.post(
         f"/tables/{table}/query",
@@ -1409,7 +1594,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     else:
         assert provenance["ocr_recovery"]["outcome"] == "review"
         suggestions = json.loads(provenance["grounded_page_json"])["candidates"]
-        assert [item["text"] for item in suggestions] == [server.whole_page_text]
+        assert [item["text"] for item in suggestions] == [server.alternate_text]
     if alternate_result != "matching":
         assert provenance["quality"]["status"] == "needs_review"
         assert provenance["quality"]["reasons"] == ["literal_disagreement"]
@@ -1419,9 +1604,10 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert not provenance["quality"]["human_verified"]
     assert provenance["ocr_recovery"]["calls"] == 1
     assert api.post(endpoint, selection)["skipped"] == 1
-    assert _manifest_ready(api, table, "pdf")["generation"] == before["generation"]
+    assert _published_manifest(api, table, "pdf")["generation"] == before["generation"]
     calls = server.stats()["requests"][initial_calls:]
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
+    assert len({call["images"][0]["sha256"] for call in calls[1:]}) == 1
 
 
 def _advance_generator_job(api, endpoint):
@@ -2874,7 +3060,9 @@ def _rotation_reader(stateful_api, pdf_ocr_e2e_server, *, cluster=None):
     data = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
 
     def insert(key, **fields):
-        api.batch_write(
+        _write_artifact_inputs(
+            api,
+            cluster,
             table,
             inserts={
                 key: {
@@ -2924,7 +3112,7 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
         )
         assert job["reprocessed"] == 1, job
         assert wait_until(lambda: server.stats()["png_requests"] == 2, timeout_s=60)
-        accepted = _manifest_ready(api, table, "first")["reprocess"]
+        accepted = _published_manifest(api, table, "first")["reprocess"]
         assert accepted["status"] == "pending"
         # Even a metadata-only write can retire the selected source without
         # producing a new extraction. A new PDF must run under the active model.
@@ -3060,7 +3248,8 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     second = insert("second")
     assert (
         second
-        and _manifest_ready(api, table, "first")["generation"] == first["generation"]
+        and _published_manifest(api, table, "first")["generation"]
+        == first["generation"]
     )
     assert [r["model"] for r in server.stats()["requests"]] == [
         model + "@" + letter * 40 for letter in "ab"
@@ -3082,10 +3271,12 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
 
     def finished():
         current = _manifest_ready(api, table, "second")
-        return current and current["generation"] > second["generation"]
+        if current and current["generation"] > second["generation"]:
+            return current
 
-    assert wait_until(finished, timeout_s=60)
-    assert _manifest_ready(api, table, "first")["generation"] == first["generation"]
+    replayed = wait_until(finished, timeout_s=60)
+    assert replayed
+    assert _published_manifest(api, table, "first")["generation"] == first["generation"]
     assert [r["model"] for r in server.stats()["requests"]] == [
         model + "@" + letter * 40 for letter in "abc"
     ]
@@ -3102,7 +3293,8 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     assert len(server.stats()["requests"]) == 3
 
     # The same ticket was already fulfilled before these later changes.
-    before = _manifest_ready(api, table, "second")
+    before = _published_manifest(api, table, "second")
+    assert before["generation"] == replayed["generation"]
     published = before["reprocess"]
     assert published["status"] == "published"
     pdf = _region_window_pdf(1, footer="AB87654321")
@@ -3195,7 +3387,9 @@ def _assert_pdf_review_preview_and_preserve(
     data = base64.b64encode(
         _region_window_pdf(1, footer=server.whole_page_text)
     ).decode()
-    stateful_api.batch_write(
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table,
         inserts={
             "pdf": {
@@ -3522,7 +3716,9 @@ def _write_region_pdf(
     )
     if before_write:
         before_write(table)
-    result = stateful_api.batch_write(
+    result = _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table,
         inserts={
             "pdf": {
@@ -3800,6 +3996,21 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "url": inline_jpeg,
         },
     }
+    if stateful_api.uses_stateful_raft:
+        # Registration can precede the shard's catalog refresh. Wait for
+        # the index and a quorum read, then issue the write only once.
+        assert wait_until(
+            lambda: ready_index_status(
+                stateful_api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX),
+                until="complete",
+            ),
+            timeout_s=60,
+            interval_s=0.25,
+            retry_not_found=True,
+        )
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/pdf-inline", 404
+        )
     batch = stateful_api.batch_write(
         table_name,
         inserts=docs,
@@ -4212,7 +4423,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
 
         assert wait_until(replayed, timeout_s=60), stateful_api.debug_logs()[-2000:]
     if migrate:
-        generation = _manifest_ready(stateful_api, table, "parent")["generation"]
+        generation = _published_manifest(stateful_api, table, "parent")["generation"]
         assert generation == (2 if scenario == "after-replay" else 1)
         before = query({"match": "PAGE", "field": "text"})
         original = sorted(
@@ -4239,7 +4450,8 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             path + "/indexes/pages"
         )["status"]
         assert (
-            _manifest_ready(stateful_api, table, "parent")["generation"] == generation
+            _published_manifest(stateful_api, table, "parent")["generation"]
+            == generation
         )
         after = query({"match": "PAGE", "field": "text"})
         assert (
@@ -4304,6 +4516,17 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             h for h in canonical if literal in h["text"]
         ]
     assert members("MISSING") == []
+    # Filters qualify the parent. A matching parent must retain both pages
+    # on the same cursor, even when the literal hint also restricts members.
+    visible = {"equals": "two.pdf", "field": "filename"}
+    hidden = {"equals": "other.pdf", "field": "filename"}
+    assert members(predicate=visible) == canonical
+    assert members(predicate=hidden) == []
+    assert members("PAGE", visible) == members("PAGE")
+    assert members("PAGE", hidden) == []
+    assert (
+        members(predicate={"equals": canonical[0]["unit_id"], "field": "unit_id"}) == []
+    )
     assert members("PAGE", {"equals": "hidden", "field": "source_id"}) == []
     for predicate in [
         {"contains": "IRS", "field": "text"},
@@ -4362,21 +4585,10 @@ def _assert_artifact_full_text_three_shards(stateful_api, cluster=None):
         }
 
     def write(rows):
-        if cluster is None:
-            written = stateful_api.batch_write(
-                table_name, inserts=rows, sync_level="full_index"
-            )
-            assert written["inserted"] == len(rows)
-        else:
-            from test_backup_restore import _batch_cluster_docs_when_writable
-
-            _batch_cluster_docs_when_writable(
-                cluster,
-                stateful_api.s,
-                table_name,
-                inserts=rows,
-                sync_level="full_index",
-            )
+        written = _write_artifact_inputs(
+            stateful_api, cluster, table_name, inserts=rows, sync_level="full_index"
+        )
+        assert written["inserted"] == len(rows)
 
     write(inserts)
     manifests = {}
@@ -5014,7 +5226,8 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
 
     wait_for_indexes((pages, new, old), 90)
     assert (
-        _manifest_ready(api, table, "original")["generation"] == baseline["generation"]
+        _published_manifest(api, table, "original")["generation"]
+        == baseline["generation"]
     )
     # Standalone consumer scans isolate their dependency graph. An
     # ordered catalog also establishes historical work for every sibling.
@@ -5865,18 +6078,9 @@ def _assert_artifact_chunk_embeddings(
     def write_rows():
         # Ordinary asynchronous ingestion is essential: full_index or an idle
         # drain can perform the final publication that the background path owes.
-        if cluster is None:
-            written = stateful_api.batch_write(
-                table_name, inserts=rows, sync_level="write"
-            )
-        else:
-            from test_backup_restore import _batch_cluster_docs_when_writable
-
-            written = _batch_cluster_docs_when_writable(
-                cluster, stateful_api.s, table_name, inserts=rows, sync_level="write"
-            )
-            # This test requires a write receipt, even if the rows later appear.
-            assert written is not None, "embedding input batch outcome was unknown"
+        written = _write_artifact_inputs(
+            stateful_api, cluster, table_name, inserts=rows, sync_level="write"
+        )
         assert written["inserted"] == len(rows)
 
     observed_counts = {}
@@ -6042,6 +6246,191 @@ def _assert_artifact_chunk_embeddings(
     assert set(_query_source_ids(result)) == set(rows)
 
 
+def test_grouped_unit_ancestor_selects_array_positions_once(stateful_api):
+    api = stateful_api
+    table = f"source_array_{time.time_ns()}"
+    # With three ranges, "doc" and its binary unit key route to different
+    # groups. Deferred unit hydration must follow the publishing source.
+    api.create_table(table, num_shards=3 if api.uses_stateful_raft else 1)
+    _provision_artifact_full_text(api, table, chunk_size=16)
+    api.create_index(
+        table,
+        "passages",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "document_chunks_v1", "field": "text"}],
+        },
+    )
+    assert wait_until(
+        lambda: ready_index_status(api.get_index(table, "passages"), until="complete"),
+        timeout_s=30,
+        retry_not_found=True,
+    )
+    text = b"leftmark common " * 8
+    tags = [{"name": "first"}, {"name": "second", "rank": 2}]
+    doc = {
+        "filename": "source.txt",
+        "mime_type": "text/plain",
+        "version": "1",
+        "tags": tags,
+        "url": "data:text/plain;base64," + base64.b64encode(text).decode(),
+    }
+    api.batch_write(table, inserts={"doc": doc}, sync_level="full_index")
+    manifest = wait_until(lambda: _manifest_ready(api, table, "doc"), timeout_s=45)
+    assert manifest and manifest["chunk_count"] > 1
+    # The manifest can be visible before the consuming index has applied
+    # its postings. Wait for all passages before checking the grouped hit.
+    assert wait_until(
+        lambda: (
+            (
+                ready_index_status(api.get_index(table, "passages"), until="complete")
+                or {}
+            ).get("doc_count")
+            == manifest["chunk_count"]
+        ),
+        timeout_s=45,
+    )
+    for fields, expected in (
+        (["tags.1.name"], [{"name": "second"}]),
+        (["tags", "-tags.0"], [tags[1]]),
+    ):
+        response = api.query_table(
+            table,
+            {
+                "full_text_index": "passages",
+                "full_text_search": {"match": "leftmark", "field": "text"},
+                "hierarchy": {
+                    "group_by": {"level": "unit"},
+                    "ancestors": {"source": {"fields": fields}},
+                },
+                "fields": ["text"],
+                "limit": 2,
+            },
+        )["responses"][0]
+        (hit,) = response["hits"]["hits"]
+        assert "leftmark" in hit["_source"]["text"]
+        ancestor = hit["hierarchy"]["ancestors"]["source"]
+        assert ancestor == {"id": "doc", "document": {"tags": expected}}
+
+    # A source predicate and a selected unit constrain different records.
+    # In particular the source document has no private parent-unit key.
+    for filename in (None, "source.txt", "missing.txt"):
+        query = {
+            "full_text_index": "passages",
+            "full_text_search": {"match": "leftmark", "field": "text"},
+            "hierarchy": {
+                "group_by": {
+                    "level": "unit",
+                    "matches": {"limit": 3, "fields": ["text"]},
+                }
+            },
+            "fields": [],
+            "limit": 2,
+        }
+        if filename is not None:
+            query["filter_query"] = {"term": {"path": "/filename", "value": filename}}
+        hits = api.query_table(table, query)["responses"][0]["hits"]["hits"]
+        if filename == "missing.txt":
+            assert not hits
+            continue
+        (unit,) = hits
+        assert "_source" not in unit
+        matches = unit["hierarchy"]["matches"]
+        assert len(matches) == 3
+        assert len({match["_id"] for match in matches}) == 3
+        for match in matches:
+            assert "leftmark" in match["_source"]["text"]
+            assert (
+                match["hierarchy"]["parent_unit_id"]
+                == unit["hierarchy"]["parent_unit_id"]
+            )
+
+
+def test_embedding_source_projection_is_independent_of_hit_fields(
+    stateful_api, openai_embedder
+):
+    api = stateful_api
+    table = f"embedding_source_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+
+    def declare(name, **config):
+        api.put(_table_artifact_path(table, name) + "/enrichment", config)
+        assert wait_until(
+            lambda: _table_has_artifact_enrichment(api, table, name, config["kind"]),
+            timeout_s=30,
+        )
+
+    declare("chunks", kind="chunk", field="body", chunk_size=128, chunk_overlap=0)
+    base = {
+        "kind": "embedding",
+        "expected_dims": 3,
+        "producer": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    declare("direct", field="title", **base)
+    declare("derived", field="text", source_artifact_name="chunks", **base)
+    indexes = {"titles": ["direct"], "mixed": ["direct", "derived"]}
+    for index, sources in indexes.items():
+        api.create_index(
+            table,
+            index,
+            {
+                "type": "embeddings",
+                "dimension": 3,
+                "sources": [{"artifact": name} for name in sources],
+            },
+        )
+        assert wait_until(
+            lambda name=index: ready_index_status(
+                api.get_index(table, name), until="complete"
+            ),
+            timeout_s=30,
+            retry_not_found=True,
+        )
+    api.batch_write(
+        table,
+        inserts={"doc": {"body": "garden", "title": "harbor", "tags": ["a", "b"]}},
+        sync_level="full_index",
+    )
+    for index, sources in indexes.items():
+        assert wait_until(
+            lambda name=index, expected=sources: (
+                api.get_index(table, name)["status"].get("searchable_vectors")
+                == len(expected)
+            ),
+            timeout_s=60,
+        )
+        chunks = api.get(f"/tables/{table}/documents/doc?fields=_chunks.chunks")[
+            "_chunks"
+        ]
+        assert chunks["chunks"]
+        for fields in ([], ["title"]):
+            source_fields = ["body", "tags.1", "_chunks.chunks"] if fields else ["body"]
+            expected = (
+                {"body": "garden", "tags": ["b"], "_chunks": chunks}
+                if fields
+                else {"body": "garden"}
+            )
+            query = {
+                "indexes": [index],
+                "semantic_search": "harbor",
+                "hierarchy": {"ancestors": {"source": {"fields": source_fields}}},
+                "fields": fields,
+                "limit": 5,
+            }
+            result = api.query_table(table, query)
+            hits = result["responses"][0]["hits"]["hits"]
+            assert len(hits) == len(sources)
+            direct = next(hit for hit in hits if hit["_id"] == "doc")
+            assert direct.get("_source", {}) == ({"title": "harbor"} if fields else {})
+            for hit in hits:
+                source = hit["hierarchy"]["ancestors"]["source"]
+                assert source == {"id": "doc", "document": expected}
+
+
 def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     stateful_api, openai_embedder
 ):
@@ -6054,7 +6443,8 @@ def _assert_artifact_chunk_vector_replacement(
     table_name = f"artifact_backed_chunk_embeddings_{time.time_ns()}"
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
-    if provider is not None:
+    ordered = provider is not None or stateful_api.uses_stateful_raft
+    if ordered:
         read_committed_document(
             stateful_api, f"/tables/{table_name}/documents/doc-a", 404
         )
@@ -6159,13 +6549,15 @@ def _assert_artifact_chunk_vector_replacement(
     assert index_detail["config"]["name"] == "document_vectors"
     assert index_detail["config"]["type"] == "embeddings"
 
-    if provider is not None:
-        # The hosted catalog exposes the definition before the empty index
+    if ordered:
+        # The catalog can expose the definition before the empty index
         # has finished mounting. Exercise replacement on a ready index and
         # send each full-index mutation exactly once.
         def ready_for_insert():
             nonlocal index_detail
             index_detail = stateful_api.get_index(table_name, "document_vectors")
+            if provider is None:
+                return ready_index_status(index_detail, until="complete")
             status = index_detail.get("status", {})
             return (
                 status.get("backfill_state") == "ready"
@@ -6256,6 +6648,71 @@ def _assert_artifact_chunk_vector_replacement(
         ),
     }
 
+    # Both indexes report the same chunk. Fusion must preserve the member
+    # projection and its unit provenance even if a primary shares the ID.
+    def hybrid_member(fields):
+        hybrid = stateful_api.query_table(
+            table_name,
+            {
+                "full_text_search": {"field": "text", "match": "gamma"},
+                "semantic_search": "alpha concept",
+                "indexes": ["document_vectors"],
+                "limit": 5,
+                "fields": fields,
+                "hierarchy": {"ancestors": {"source": {"fields": ["filename"]}}},
+            },
+        )["responses"][0]["hits"]
+        assert hybrid["total"]["value"] == 1, hybrid
+        (member,) = hybrid["hits"]
+        assert set(member["_index_scores"]) == {"full_text", "document_vectors"}
+        ancestors = member["hierarchy"]["ancestors"]
+        assert ancestors["source"]["document"] == {"filename": "alpha.txt"}
+        return member
+
+    identity = hybrid_member([])
+    assert "_source" not in identity
+    alias = identity["_id"]
+    assert alias.startswith("af1:chunk:")
+    stateful_api.batch_write(
+        table_name,
+        inserts={alias: {"text": "unrelated primary", "filename": "other.txt"}},
+        sync_level="full_index",
+    )
+    projected = hybrid_member(["text"])
+    assert projected["_id"] == alias
+    assert projected["_source"] == {"text": "alpha body gamma retrieval"}
+    unit_metadata = projected["hierarchy"]["ancestors"]["unit"]
+    assert unit_metadata["artifact_name"] == "document_units_v1"
+
+    # A vector's physical presence row is the embedding. Its owning unit
+    # comes from the corresponding chunk, including for identity-only hits.
+    for fields in (["text"], []):
+        response = stateful_api.query_table(
+            table_name,
+            {
+                "semantic_search": "alpha concept",
+                "indexes": ["document_vectors"],
+                "hierarchy": {
+                    "group_by": {
+                        "level": "unit",
+                        "matches": {"limit": 3, "fields": fields},
+                    }
+                },
+                "limit": 3,
+                "fields": [],
+            },
+        )
+        (unit,) = response["responses"][0]["hits"]["hits"]
+        (match,) = unit["hierarchy"]["matches"]
+        assert match["hierarchy"]["parent_doc_key"] == doc_key
+        assert (
+            match["hierarchy"]["parent_unit_id"] == unit["hierarchy"]["parent_unit_id"]
+        )
+        if fields:
+            assert match["_source"] == {"text": "alpha body gamma retrieval"}
+        else:
+            assert "_source" not in match
+
     # A hosted gateway may serve a replica that never ran the provider.
     # Observe the shared provider between semantic queries so a query's
     # own embedding request cannot satisfy the replacement assertion.
@@ -6264,6 +6721,7 @@ def _assert_artifact_chunk_vector_replacement(
         assert completed_before_update > 0
     updated = stateful_api.batch_write(
         table_name,
+        deletes=[alias],
         inserts={
             doc_key: {
                 "filename": "beta.txt",
@@ -6512,7 +6970,9 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
         "version": "1",
         "url": f"http://127.0.0.1:{closed_port}/sources/unreachable.pdf",
     }
-    stateful_api.batch_write(table, inserts={"broken": document}, sync_level="write")
+    _write_artifact_inputs(
+        stateful_api, cluster, table, inserts={"broken": document}, sync_level="write"
+    )
     artifact_path = _document_artifact_path(table, "broken", DOCUMENT_UNITS_ARTIFACT)
 
     last_manifest = {}
@@ -6590,8 +7050,12 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
         version="2",
         url="data:text/plain;base64,YWxwaGEgYmV0YQ==",
     )
-    stateful_api.batch_write(
-        table, inserts={"broken": document}, sync_level="full_index"
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
+        table,
+        inserts={"broken": document},
+        sync_level="full_index",
     )
     recovered = wait_until(
         lambda: _manifest_ready(stateful_api, table, "broken"),
@@ -6651,7 +7115,9 @@ def _assert_extraction_changed_units(api, cluster=None):
         source = "data:application/pdf;base64," + base64.b64encode(
             _region_window_pdf(pages)
         ).decode("ascii")
-        api.batch_write(
+        _write_artifact_inputs(
+            api,
+            cluster,
             table,
             inserts={
                 "doc": {
@@ -6887,7 +7353,10 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                 "hierarchy": {
                     "group_by": {
                         "level": "source",
-                        "matches": {"limit": 3, "fields": ["text"]},
+                        "matches": {
+                            "limit": 3,
+                            "fields": ["text", "provenance.page_bbox.2"],
+                        },
                     },
                     "ancestors": {
                         "unit": {
@@ -6896,6 +7365,7 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                                 "provenance.page_number",
                                 "provenance.reader_model",
                                 "provenance.reader_revision",
+                                "provenance.text_regions.0.span.1",
                             ]
                         }
                     },
@@ -6915,6 +7385,9 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         assert ancestor["artifact_name"] == name, ancestor
         page = ancestor.get("document", ancestor)["provenance"]
         assert page["method"] == method, ancestor
+        if term == "rectangle":
+            assert hit["_source"]["provenance"]["page_bbox"] == [201]
+            assert page["text_regions"] == [{"span": [15]}]
         return page
 
     assert matched_page("rectangle")["reader_revision"] == provenance["reader_revision"]

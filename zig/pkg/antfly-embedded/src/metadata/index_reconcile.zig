@@ -356,27 +356,10 @@ fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: [
     defer db_mod.types.freeIndexConfigs(alloc, current);
 
     var summary: IndexEnsureSummary = .{};
-    if (object.get("indexes")) |indexes_value| {
-        const items = switch (indexes_value) {
-            .array => |array| array.items,
-            else => return error.InvalidTableIndexMetadata,
-        };
-        for (items) |item| {
-            const name = try indexDefinitionName(item);
-            const kind = try parseIndexKind(item);
-            const config_value = indexDefinitionConfigValue(item);
-            try ensureIndexDefinitionScoped(alloc, db, current, &summary, name, kind, config_value, true, replica_local_only);
-        }
-        return summary;
-    }
-
-    var it = object.iterator();
-    while (it.next()) |entry| {
-        // Reserved top-level sections are handled by their own reconcilers, not
-        // by the index reconciler.
-        if (indexes_api.isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
-        const kind = try parseIndexKind(entry.value_ptr.*);
-        try ensureIndexDefinitionScoped(alloc, db, current, &summary, entry.key_ptr.*, kind, entry.value_ptr.*, false, replica_local_only);
+    var indexes = try indexes_api.index_metadata.PhysicalIndexes.init(object);
+    while (try indexes.next()) |entry| {
+        const kind = try parseIndexKind(entry.definition);
+        try ensureIndexDefinitionScoped(alloc, db, current, &summary, entry.name, kind, entry.config, entry.stored, replica_local_only);
     }
     return summary;
 }
@@ -466,7 +449,8 @@ fn ensureIndexDefinitionScoped(
     else
         try extractIndexConfigJsonForKind(alloc, name, kind, config_value);
     defer alloc.free(config_json);
-    const configured_coverage_generation = coverage_policy.incarnation(config_value) orelse
+    const incarnation = coverage_policy.incarnation(config_value);
+    const configured_coverage_generation = incarnation orelse
         internal_keys.derivedCoverageGeneration(config_json);
     const desired = db_mod.types.IndexConfig{
         .name = name,
@@ -518,7 +502,13 @@ fn ensureIndexDefinitionScoped(
         // Raw storage configs may use the same field as a direct vector input.
         const public_external = !storage_config and config_value == .object and
             if (config_value.object.get("external")) |marker| marker == .bool and marker.bool else false;
-        if (try indexConfigsEqualWithLegacySparse(alloc, existing_cfg, desired, public_external)) {
+        // A drop and recreation can coalesce between two reconciliations.
+        // Public full-text config strips the incarnation and implicit sources,
+        // so equal JSON alone cannot authorize reuse of the old postings.
+        // Preserve semantic matching for catalogs without an explicit marker.
+        const replaces_text = kind == .full_text and incarnation != null and
+            existing_cfg.coverage_generation != desired.coverage_generation;
+        if (!replaces_text and try indexConfigsEqualWithLegacySparse(alloc, existing_cfg, desired, public_external)) {
             if (indexKindConfigReconcileDeferred(kind)) return;
             if (db_mod.DB.indexKindSupportsManagedGenerationRepair(desired.kind)) {
                 if (try db.materializeManagedIndexAdmission(alloc, desired.name) != null) {
@@ -577,25 +567,9 @@ pub fn desiredIndexContains(object: std.json.ObjectMap, name: []const u8) !bool 
     return object.contains(name);
 }
 
-pub fn indexDefinitionName(value: std.json.Value) ![]const u8 {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return error.InvalidTableIndexMetadata,
-    };
-    const name_value = object.get("name") orelse return error.InvalidTableIndexMetadata;
-    return switch (name_value) {
-        .string => |name| if (name.len > 0) name else error.InvalidTableIndexMetadata,
-        else => error.InvalidTableIndexMetadata,
-    };
-}
+pub const indexDefinitionName = indexes_api.index_metadata.indexDefinitionName;
 
-pub fn indexDefinitionConfigValue(value: std.json.Value) std.json.Value {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return value,
-    };
-    return object.get("config") orelse value;
-}
+pub const indexDefinitionConfigValue = indexes_api.index_metadata.indexDefinitionConfigValue;
 
 pub fn findIndexConfig(configs: []const db_mod.types.IndexConfig, name: []const u8) ?db_mod.types.IndexConfig {
     for (configs) |cfg| {
@@ -993,15 +967,7 @@ pub fn embeddingIndexSparseFlag(value: std.json.Value) !bool {
     };
 }
 
-pub fn looksLikeStoredAlgebraicIndexConfig(value: std.json.Value) bool {
-    if (value != .object) return false;
-    if (value.object.get("schema_version") == null and
-        (value.object.get("version") == null or value.object.get("table") == null)) return false;
-    return value.object.get("group_fields") != null or
-        value.object.get("measure_fields") != null or
-        value.object.get("time_fields") != null or
-        value.object.get("materializations") != null;
-}
+pub const looksLikeStoredAlgebraicIndexConfig = indexes_api.index_metadata.looksLikeStoredAlgebraicIndexConfig;
 
 pub fn extractIndexConfigJsonForKind(
     alloc: std.mem.Allocator,

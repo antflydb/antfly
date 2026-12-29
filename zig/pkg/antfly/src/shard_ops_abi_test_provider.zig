@@ -65,6 +65,35 @@ export fn shard_adapter_test_error_ordinal(failure: errors.Status) callconv(.c) 
     return @intFromError(errors.errorFromStatus(failure));
 }
 
+const database = @import("metadata/shard_db_adapter.zig");
+export fn shard_database_test_provider(out: *database.ShardDbAdapter, failure: *errors.Status) callconv(.c) void {
+    const Provider = struct {
+        fn median(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64) !?[]u8 {
+            try check(ptr, group);
+            return try alloc.dupe(u8, "middle");
+        }
+        fn ready(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, group: u64, schema: u32, version: u32) !bool {
+            try check(ptr, group);
+            return std.mem.eql(u8, table, "rows") and schema == 3 and version == 2;
+        }
+        fn restore(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64) !?@import("storage/restore_state_contract.zig").State {
+            try check(ptr, group);
+            return null;
+        }
+        fn activate(ptr: *anyopaque, _: std.mem.Allocator, target: database.IndexActivationTarget) !database.IndexActivationProgress {
+            try check(ptr, target.group_id);
+            if (target.table_id != 7 or !std.mem.eql(u8, target.index_name, "search")) return error.InvalidIndexActivationTarget;
+            return .{ .state = .observed, .serviceable = true };
+        }
+    };
+    out.* = .{ .ptr = failure, .vtable = &.{
+        .fetch_median_key = Provider.median,
+        .schema_index_ready = Provider.ready,
+        .restore_state = Provider.restore,
+        .activate_index = Provider.activate,
+    } };
+}
+
 export fn routed_batch_test_provider(out: *@import("api/internal_group_operations.zig").RoutedRaftBatchWriter, failure: *errors.Status) callconv(.c) void {
     const Fixture = struct {
         fn write(ptr: *anyopaque, _: std.mem.Allocator, authority: @import("api/internal_group_operations.zig").RoutedBatchAuthority, group_id: u64, table: []const u8, request: @import("antfly_source_root").antfly_sources.selected_db.types.BatchRequest, forwarding: @import("api/internal_batch_forwarding.zig").Context, context: @import("antfly_local_sources").api_operation.RequestContext) !?void {

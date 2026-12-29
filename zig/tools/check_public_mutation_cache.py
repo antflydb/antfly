@@ -50,7 +50,8 @@ EDITS = {
 BUILD = """const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const root = b.createModule(.{ .root_source_file = b.path("ROOT"), .target = target, .optimize = .Debug });
+    const strip = b.option(bool, "strip", "Strip debug information") orelse true;
+    const root = b.createModule(.{ .root_source_file = b.path("ROOT"), .target = target, .optimize = .Debug, .strip = strip });
     root.addImport("antfly-json", b.createModule(.{ .root_source_file = b.path("lib/json/src/mod.zig"), .target = target, .optimize = .Debug }));
     root.addImport("antfly_public_limits", b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/api/public_limits.zig"), .target = target, .optimize = .Debug }));
     const unit = b.addTest(.{ .name = "public-mutation-tests", .root_module = root });
@@ -147,7 +148,15 @@ def main():
             )
             with log.open("w") as stream:
                 result = subprocess.run(
-                    [args.zig, "build", "test", "--summary", "all"],
+                    [
+                        args.zig,
+                        "build",
+                        "test",
+                        "-Dstrip=true",
+                        "-j1",
+                        "--summary",
+                        "all",
+                    ],
                     cwd=root,
                     env=env,
                     stdout=stream,

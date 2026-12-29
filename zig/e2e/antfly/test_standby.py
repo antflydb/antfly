@@ -931,6 +931,8 @@ def _standby_storage(request):
         "test_released_plaintext_standby_verifier_upgrade",
         "test_standby_promotion_preserves_artifact_source_access",
         "test_standby_promotion_preserves_ranked_graph_grants",
+        "test_standby_promotion_preserves_statement_grants",
+        "test_standby_promotion_preserves_cypher_statement_grants",
         "test_standby_metadata_seed_activation_and_retirement",
     ):
         yield None, None
@@ -957,8 +959,8 @@ def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    # Other modules import this fixture directly. Keep its storage lifetime
-    # here so each import gets the same setup and teardown automatically.
+    # Other suites import this fixture directly. Keep storage lifetime with
+    # the cluster so those suites need no additional fixture registration.
     with _standby_storage(request) as (workspace, volume):
         cluster = HACluster(binary, workspace=workspace)
         try:
@@ -2892,9 +2894,9 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     """Run the retirement verifier against the actual repaired standby pair."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-        from recovery.standby import validate_pin, verify_standby
         from recovery.authority import pin_file
         from recovery.generations import current_generations
+        from recovery.standby import validate_pin, verify_standby
 
     row = dict(
         ref="captured",
@@ -3248,13 +3250,19 @@ def _revoke_during_rerank(
 
 
 def _seed_context_standby(
-    cluster, monkeypatch, api, projection, *, sources=(), revoke_during=None
+    cluster,
+    monkeypatch,
+    api,
+    projection,
+    *,
+    sources=(),
+    extra_grants=(),
+    revoke_during=None,
 ):
     # Revoke after a successful read. Both the seed and subsequent replay
     # must respect loss of the inputs grant while outputs remains readable.
-    _create_user(
-        api, "revoked", [(table, "read") for table in ("inputs", "outputs", *sources)]
-    )
+    grants = [(table, "read") for table in ("inputs", "outputs", *sources)]
+    _create_user(api, "revoked", [*grants, *extra_grants])
     inherited = api.post("/auth/v1/users/revoked/api-keys", {"name": "inherited"})
     keys = "/auth/v1/users/both_tables/api-keys"
     retired = api.post(keys, {"name": "retired"})
@@ -3317,7 +3325,10 @@ def _seed_context_standby(
         {"slot_name": "standby-a", "generation": generation, **binding},
     )
     content = Path(capture["content_root"])
-    artifact = json.loads((content / "TOPOLOGY.json").read_text())["auth_artifact"]
+    topology = json.loads((content / "TOPOLOGY.json").read_text())
+    assert topology["format_version"] == 5
+    assert topology["minimum_artifact_journal_reader"] == 65
+    artifact = topology["auth_artifact"]
     assert artifact["path"] == "auth/auth-seed.afe"
     seed = content / artifact["path"]
     assert artifact["size_bytes"] == seed.stat().st_size
@@ -4179,6 +4190,352 @@ def test_standby_promotion_preserves_context_vectors(
     check_summary(promoted, restricted, denied=403)
     check_summary(promoted, unrestricted, stream=True)
     _record_revocation(request, "summary-key", summary, primary_retry, promoted_retry)
+
+
+def test_standby_promotion_preserves_statement_grants(
+    request, ha_cluster, monkeypatch, echo_generator
+):
+    """A SQL selector and the different table it hydrates both gate replay."""
+    _check_standby_statement_grants(
+        request, ha_cluster, monkeypatch, echo_generator, cypher=False
+    )
+
+
+def test_standby_promotion_preserves_cypher_statement_grants(
+    request, ha_cluster, monkeypatch, echo_generator
+):
+    """A revoked graph grant with both tables readable still fences the index."""
+    _check_standby_statement_grants(
+        request, ha_cluster, monkeypatch, echo_generator, cypher=True
+    )
+
+
+def _check_statement_index(client, documents, *, allowed, downstream=False):
+    from test_context_sources_auth import _artifact_identity, _setup_unavailable
+
+    if downstream:
+        table, index, artifact = "reports", "digest_search", "digest"
+    else:
+        table, index, artifact = "outputs", "lookup", "brief"
+    path = f"/tables/{table}/query"
+    search = {
+        "full_text_index": index,
+        "full_text_search": {"field": "statement", "match": "protected"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 8,
+    }
+    count = {**search, "count": True, "limit": 0}
+    expected = {f"af1:asset:{_artifact_identity(key, artifact)}" for key in documents}
+    if not allowed:
+        denied = []
+        for query in (search, count):
+            response = client.request_raw("POST", path, json=query)
+            _assert_query_withheld(response, ("protected", "af1:asset:", *expected))
+            denied.append(response)
+        return denied
+
+    def ready():
+        response = client.request_raw("POST", path, json=search)
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if len(hits) < len(expected):
+            return None
+        assert len(hits) == len(expected)
+        assert {hit["_id"] for hit in hits} == expected
+        for hit in hits:
+            assert any(
+                "protected" in part["text"].lower()
+                for part in hit["_highlights"]["statement"]
+            )
+        return response
+
+    found = _wait_until(ready)
+    assert found is not None, (table, index, documents)
+    counted = client.request_raw("POST", path, json=count)
+    assert counted.status_code == 200, counted.status_code
+    hits = counted.json()["responses"][0]["hits"]
+    assert hits["hits"] == []
+    assert hits["total"] == {"relation": "exact", "value": len(expected)}
+    return found, counted
+
+
+def _check_standby_statement_grants(
+    request, cluster, monkeypatch, echo_generator, *, cypher
+):
+    from test_context_sources import _statement_from_row
+    from test_context_sources_auth import _statement_projection
+
+    sources = ("reports",) if cypher else ("reports", "memberships")
+    api = _start_context_primary(cluster, monkeypatch, sources=sources)
+    selected = "org:member"
+    title = "protected member title"
+    rows = {selected: {"title": title}}
+    if not cypher:
+        rows["org:another"] = {"title": "not a member"}
+    api.batch_write("inputs", {"inserts": rows, "sync_level": "full_index"})
+    inputs = int(api.get("/tables/inputs")["table_id"])
+    permissions = "/auth/v1/users/both_tables/permissions"
+    extra_grants = []
+    if cypher:
+        resource, kind = "org_graph", "graph"
+        api.post(
+            f"/graphs/{resource}",
+            {"labels": [{"name": "Org", "table": "inputs"}], "relationships": []},
+        )
+        graph = api.post(f"/graphs/{resource}/query", {"query": "RETURN 1"})
+        statement = {"cypher": {"graph": resource, "query": "MATCH (o:Org) RETURN o"}}
+        extra_grants.append((resource, "read", kind))
+    else:
+        resource, kind = "memberships", "table"
+        api.batch_write(
+            resource,
+            {"inserts": {selected: {"active": True}}, "sync_level": "full_index"},
+        )
+        selector = int(api.get(f"/tables/{resource}")["table_id"])
+        assert inputs != selector
+        statement = {"sql": {"statement": "SELECT _id FROM memberships ORDER BY _id"}}
+    permission = {"resource": resource, "resource_type": kind, "type": "read"}
+    withdraw = f"?resource={resource}&resourceType={kind}"
+    source = {"query": {"table": "inputs", **statement}, "fields": ["title"]}
+    registered = api.put(
+        "/tables/outputs/artifacts/brief/enrichment",
+        _enrichment(echo_generator, {"orgs": source}),
+    )
+    language = "cypher" if cypher else "sql"
+    assert registered["context_sources"]["orgs"]["reason"] == language
+    if cypher:
+        api.post(permissions, permission)
+        api.post(
+            "/tables/outputs/indexes/lookup",
+            {
+                "type": "full_text",
+                "sources": [{"artifact": "brief", "field": "statement"}],
+            },
+        )
+    # The report references only the published brief. Its grant on the
+    # selector must survive both a base backup and a later journal replay.
+    api.put(
+        "/tables/reports/artifacts/digest/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "brief": {
+                    "document": {"table": "outputs", "key_from": "/note"},
+                    "fields": ["_artifacts.brief"],
+                    "required": True,
+                }
+            },
+        ),
+    )
+    api.post(
+        "/tables/reports/indexes/digest_search",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "digest", "field": "statement"}],
+        },
+    )
+    _create_user(
+        api,
+        "no_selector",
+        [("outputs", "read"), ("inputs", "read"), ("reports", "read"), *extra_grants],
+    )
+    keys = "/auth/v1/users/both_tables/api-keys"
+    reader = api.post(keys, {"name": "regranted"})
+    retired = api.post(keys, {"name": "withdraw-after-stream"})
+    retained = {}
+    digests = {}
+
+    def projection(client, key):
+        return client.get(f"/tables/outputs/documents/{key}?fields=body,_artifacts")
+
+    def check_digest(client, key, marker):
+        path = f"/tables/reports/documents/{key}"
+        row = client.get(path + "?fields=body,_artifacts")
+        assert row["body"] == f"report {key}"
+        response = client.request_raw("GET", path + "/artifacts/digest/dependencies")
+        if marker is None:
+            assert row == {"body": f"report {key}"}
+            assert response.status_code == 403, response.status_code
+            for value in ("versions", "statement:v1:", title):
+                assert value not in response.text
+            return
+        assert response.status_code == 200, response.status_code
+        assert title in (_statement_from_row(row, "digest") or "")
+        current = response.json()["versions"][0]
+        inherited = current["inherited_source_table_ids"]
+        assert [item for item in inherited if item.startswith("statement:v1:")] == [
+            marker
+        ]
+        assert "inherited_rows" not in current
+        if key in digests:
+            assert current == digests[key], key
+        else:
+            digests[key] = current
+
+    def check(client, key, *, allowed):
+        row = projection(client, key)
+        response = client.request_raw(
+            "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+        )
+        if not allowed:
+            assert row == {"body": key}
+            assert response.status_code == 403, response.status_code
+            for value in ("versions", "statement:v1:", title):
+                assert value not in response.text
+            check_digest(client, key, None)
+            return response
+        assert response.status_code == 200, response.status_code
+        value = _statement_from_row(row, "brief")
+        assert isinstance(value, str), key
+        assert row["body"] == value.partition("\n")[0] == key
+        assert _statement_projection(value, selected) == {"title": title}
+        report = response.json()
+        current = report["versions"][0]
+        fresh = report["freshness"]
+        assert current["version"] == fresh["version"] > 0
+        assert current["generation"] == fresh["published_generation"] > 0
+        assert current["input_fingerprint"] == fresh["input_fingerprint"]
+        assert current["output_digest"].startswith("sha256:")
+        hydrated, marker = sorted(current["inherited_source_table_ids"])
+        assert hydrated == f"srv:{inputs}"
+        assert "inherited_rows" not in current
+        assert marker.startswith("statement:v1:")
+        encoded = marker.removeprefix("statement:v1:")
+        frame = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        assert base64.urlsafe_b64encode(frame).rstrip(b"=").decode() == encoded
+        if cypher:
+            assert frame[:25] == struct.pack(
+                ">QBQQ",
+                inputs,
+                2,
+                int(graph["graph_incarnation"]),
+                int(graph["graph_revision"]),
+            )
+            assert any(frame[25:57]), "missing graph binding digest"
+            assert frame[57:] == struct.pack(">BQ", 1, inputs) + resource.encode()
+            if "seeded" in retained:
+                assert marker in retained["seeded"]["inherited_source_table_ids"]
+        else:
+            assert frame == struct.pack(">QBQ", inputs, 1, selector)
+        if key in retained:
+            assert current == retained[key], key
+        check_digest(client, key, marker)
+        return response
+
+    def write(table, key, row, *, replicated):
+        batch = {"inserts": {key: row}, "sync_level": "enrichments"}
+        if replicated:
+            before = _primary_lsn(cluster)
+            result = api.request_raw(
+                "POST", f"/tables/{table}/batch", json=batch, timeout=60
+            )
+            lsn, _ = _wait_for_batch_durability(cluster, result)
+            assert lsn > before
+        else:
+            api.batch_write(table, batch)
+
+    def publish(key, *, replicated):
+        write("outputs", key, {"body": key}, replicated=replicated)
+        assert _wait_until(
+            lambda: title in (_statement(api, "outputs", key, "brief") or "")
+        )
+        assert echo_generator.calls_for(key) > 0 and not echo_generator.errors
+        body = f"report {key}"
+        write("reports", key, {"body": body, "note": key}, replicated=replicated)
+        assert _wait_until(
+            lambda: title in (_statement(api, "reports", key, "digest") or "")
+        )
+        assert echo_generator.calls_for(body) > 0 and not echo_generator.errors
+        retained[key] = check(api, key, allowed=True).json()["versions"][0]
+
+    def use(client, credential):
+        client.s.headers["Authorization"] = f"Bearer {credential['encoded']}"
+
+    # HA rejects unreplicated permission edits. Exercise the same warmed
+    # bearer across a selector-only withdrawal and regrant before capture.
+    publish("seeded", replicated=False)
+    use(api, reader)
+    initial = check(api, "seeded", allowed=True)
+    _check_statement_index(api, ("seeded",), allowed=True, downstream=True)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    removed = api.request_raw("DELETE", permissions + withdraw)
+    assert removed.status_code == 204
+    use(api, reader)
+    denied = check(api, "seeded", allowed=False)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.post(permissions, permission)
+    use(api, reader)
+    restored = check(api, "seeded", allowed=True)
+    step = "graph-regrant" if cypher else "selector-regrant"
+    _record_revocation(request, step, initial, denied, restored)
+    if cypher:
+        # Persist a second reader's graph-only withdrawal in the seed.
+        _as(api, "no_selector", "no_selector")
+        admitted = check(api, "seeded", allowed=True)
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.delete("/auth/v1/users/no_selector/permissions" + withdraw)
+        _as(api, "no_selector", "no_selector")
+        withheld = check(api, "seeded", allowed=False)
+        _record_revocation(request, "graph-withdrawal", admitted, withheld)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    identity, check_revoked = _seed_context_standby(
+        cluster,
+        monkeypatch,
+        api,
+        projection,
+        sources=sources,
+        extra_grants=extra_grants,
+    )
+    publish("streamed", replicated=True)
+    echo_generator.stop()
+    # Order the credential withdrawal after the streamed publication and
+    # wait for its replay before restarting the receiver with no generator.
+    use(api, retired)
+    check(api, "streamed", allowed=True)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    before = _primary_lsn(cluster)
+    response = api.request_raw("DELETE", f"{keys}/{retired['key_id']}", timeout=60)
+    _confirm_answer_withdrawal(cluster, api, keys, retired["key_id"], before, response)
+    lsn = _primary_lsn(cluster)
+    documents = ("seeded", "streamed")
+
+    def no_access(client):
+        return [check(client, key, allowed=False) for key in documents]
+
+    def verify(client):
+        role = "primary" if client is api else "promoted"
+        use(client, reader)
+        reports = [check(client, key, allowed=True) for key in documents]
+        results = _check_statement_index(
+            client, documents, allowed=True, downstream=True
+        )
+        if cypher:
+            hits = _check_statement_index(client, documents, allowed=True)
+        _as(client, "no_selector", "no_selector")
+        refused = no_access(client)
+        withheld = _check_statement_index(
+            client, documents, allowed=False, downstream=True
+        )
+        _record_revocation(request, f"{role}-digest-index", *results, *withheld)
+        if cypher:
+            assert client.get(f"/tables/inputs/documents/{selected}")["title"] == title
+            denied = _check_statement_index(client, documents, allowed=False)
+            _record_revocation(request, f"{role}-cypher-index", *hits, *denied)
+        use(client, retired)
+        rejected = client.request_raw(
+            "GET", "/tables/outputs/documents/streamed?fields=body,_artifacts"
+        )
+        assert rejected.status_code == 401, rejected.status_code
+        assert title not in rejected.text and '"body"' not in rejected.text
+        step = "cypher" if cypher else "statement"
+        _record_revocation(request, f"{role}-{step}", *reports, *refused, rejected)
+
+    verify(api)
+    check_revoked(api, no_access)
+    promoted = _promote_context_standby(cluster, lsn, identity)
+    _check_promoted_source_revocation(promoted, verify, no_access, check_revoked)
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(

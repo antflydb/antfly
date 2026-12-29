@@ -37,6 +37,16 @@ pub const LeaseExecutor = struct {
         ca_path: []const u8,
         max_response_bytes: usize,
     ) !LeaseExecutor {
+        return initWithExchange(alloc, io, ca_path, max_response_bytes, .hybrid_on_tls);
+    }
+
+    fn initWithExchange(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        ca_path: []const u8,
+        max_response_bytes: usize,
+        exchange: @FieldType(httpx.ClientConfig, "tls_key_exchange"),
+    ) !LeaseExecutor {
         if (!std.fs.path.isAbsolute(ca_path) or max_response_bytes == 0 or max_response_bytes > 16 * 1024 * 1024) {
             return error.InvalidLeaseTlsConfig;
         }
@@ -56,6 +66,7 @@ pub const LeaseExecutor = struct {
                 .redirect_policy = .{ .follow_redirects = false },
                 .max_response_size = max_response_bytes,
                 .verify_ssl = true,
+                .tls_key_exchange = exchange,
                 .tls_ca_file = owned_ca_path,
                 .keep_alive = false,
                 .cache_resolved_addresses = true,
@@ -226,7 +237,10 @@ test "Lease executor accepts optional CertificateRequest with projected CA and v
     }
     const uri = try std.fmt.allocPrint(alloc, "https://localhost:{d}/lease", .{server.port});
     defer alloc.free(uri);
-    var executor = try LeaseExecutor.init(alloc, io, server.cert_path, 4096);
+    // Exercise optional client authentication with the host Python TLS
+    // fixture even on systems whose ssl module lacks hybrid key exchange.
+    // The unmodified deployment policy is exercised separately below.
+    var executor = try LeaseExecutor.initWithExchange(alloc, io, server.cert_path, 4096, .compatible);
     defer executor.deinit();
     var response = try executor.executor().execute(alloc, .{
         .method = .GET,
@@ -239,7 +253,7 @@ test "Lease executor accepts optional CertificateRequest with projected CA and v
     try std.testing.expectEqualStrings("{\"ok\":true}", response.body);
 }
 
-test "Lease executor accepts TLS 1.2 optional CertificateRequest" {
+test "Lease executor requires hybrid key exchange even with optional CertificateRequest" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -252,6 +266,28 @@ test "Lease executor accepts TLS 1.2 optional CertificateRequest" {
     const uri = try std.fmt.allocPrint(alloc, "https://localhost:{d}/lease", .{server.port});
     defer alloc.free(uri);
     var executor = try LeaseExecutor.init(alloc, io, server.cert_path, 4096);
+    defer executor.deinit();
+    try std.testing.expectError(error.TlsAlert, executor.executor().execute(alloc, .{
+        .method = .GET,
+        .uri = uri,
+        .authorization = "Bearer test-token",
+        .timeout_ms = 3000,
+    }));
+}
+
+test "Lease executor accepts TLS 1.2 optional CertificateRequest with an explicit compatibility policy" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server = try spawnOptionalClientAuthServer(alloc, io, &tmp, true);
+    defer {
+        server.child.kill(io);
+        alloc.free(server.cert_path);
+    }
+    const uri = try std.fmt.allocPrint(alloc, "https://localhost:{d}/lease", .{server.port});
+    defer alloc.free(uri);
+    var executor = try LeaseExecutor.initWithExchange(alloc, io, server.cert_path, 4096, .compatible);
     defer executor.deinit();
     var response = try executor.executor().execute(alloc, .{
         .method = .GET,
@@ -276,7 +312,7 @@ test "Lease executor rejects optional CertificateRequest hostname mismatch" {
     }
     const uri = try std.fmt.allocPrint(alloc, "https://127.0.0.1:{d}/lease", .{server.port});
     defer alloc.free(uri);
-    var executor = try LeaseExecutor.init(alloc, io, server.cert_path, 4096);
+    var executor = try LeaseExecutor.initWithExchange(alloc, io, server.cert_path, 4096, .compatible);
     defer executor.deinit();
     try std.testing.expectError(error.CertificateHostMismatch, executor.executor().execute(alloc, .{
         .method = .GET,

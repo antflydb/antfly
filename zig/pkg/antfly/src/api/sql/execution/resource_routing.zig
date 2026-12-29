@@ -31,7 +31,7 @@ pub fn owner(id: []const u8) !u64 {
 }
 const ownership_prefix = "\x00sql-resource-owner-v1/";
 
-fn ownershipKey(kind: Kind, id: []const u8) ![ownership_prefix.len + 1 + 32]u8 {
+pub fn ownershipKey(kind: Kind, id: []const u8) ![ownership_prefix.len + 1 + 32]u8 {
     if (id.len != 32) return error.InvalidArgument;
     var key: [ownership_prefix.len + 1 + 32]u8 = undefined;
     @memcpy(key[0..ownership_prefix.len], ownership_prefix);
@@ -47,6 +47,18 @@ pub fn putOwnership(txn: anytype, kind: Kind, id: []const u8, node: u64) !void {
     var bytes: [8]u8 = undefined;
     std.mem.writeInt(u64, &bytes, node, .big);
     try txn.put(&(try ownershipKey(kind, id)), &bytes);
+}
+
+/// Read the explicit owner entry within the caller's transaction. A
+/// recovered enrollment requires this entry and cannot use legacy routing.
+pub fn recordedOwner(txn: anytype, kind: Kind, id: []const u8) !?u64 {
+    const key = try ownershipKey(kind, id);
+    const bytes = txn.get(&key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    if (bytes.len != 8) return error.InvalidSqlConnection;
+    return std.mem.readInt(u64, bytes[0..8], .big);
 }
 
 pub fn deleteOwnership(txn: anytype, kind: Kind, id: []const u8) !void {
@@ -117,17 +129,15 @@ pub fn ownsLocal(store: *transactions.DurableSessionStore, id: []const u8, kind:
     };
 }
 fn ownsAdmitted(txn: anytype, alloc: std.mem.Allocator, id: []const u8, kind: Kind, node: u64, admission: ?*RequestAdmission) !bool {
-    const key = try ownershipKey(kind, id);
-    if (txn.get(&key)) |owner_bytes| {
-        if (owner_bytes.len != 8) return error.InvalidSqlConnection;
-        if (std.mem.readInt(u64, owner_bytes[0..8], .big) != node) return false;
+    if (try recordedOwner(txn, kind, id)) |issuer| {
+        if (issuer != node) return false;
         // A reader after a downgrade can see an index row left behind by an
         // older delete. Never override the encoded route without a live key.
         return switch (kind) {
             .prepared => containsKey(txn, &(try @import("../session/prepared.zig").resourceKey(id))),
             .connection => containsKey(txn, &(try @import("../session/connection_record.zig").key(id))),
         };
-    } else |err| if (err != error.NotFound) return err;
+    }
     if (admission) |capacity| {
         return owns(txn, alloc, id, kind, node, true) catch |err| switch (err) {
             error.Unsupported => fallback: {

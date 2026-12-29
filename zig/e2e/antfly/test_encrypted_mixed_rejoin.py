@@ -20,7 +20,7 @@ import os
 import secrets
 import struct
 import time
-from collections import Counter, deque
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,6 +31,7 @@ from conftest import internal_service_headers
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, file_sha256, vector_markers
+from replication_recovery_workload import assert_generated_coverage
 from test_encrypted_volume_recovery import keyring
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 
@@ -57,98 +58,6 @@ def _interrupt_journal_publication(primary):
     assert any(str(error.value).endswith(str(path)) for path in staged)
     assert all(path.read_bytes() == payload for path, payload in staged.items())
     return staged
-
-
-def _check_generated_coverage(
-    session, api, table, skipped, produced, *, expected_by_shard=None
-):
-    # An external-only insert can already rank while the generated producer
-    # is still publishing its skip. Retry only the status read.
-    observed = deque(maxlen=3)
-
-    def replay(row):
-        fields = (
-            "dense_replay_applied_sequence",
-            "dense_replay_target_sequence",
-            "replay_applied_sequence",
-            "replay_target_sequence",
-            "replay_catch_up_required",
-            "catch_up_active",
-            "catch_up_applied_sequence",
-            "catch_up_target_sequence",
-            "dense_publish_pending",
-            "dense_vector_projection_pending",
-            "runtime_fresh",
-            "serving_snapshot_ready",
-            "published_doc_count",
-            "query_visible_doc_count",
-        )
-        summary = {k: row[k] for k in fields if type(row.get(k)) in (int, bool)}
-        phase = row.get("catch_up_phase")
-        if phase in (
-            "idle",
-            "replay",
-            "bulk_finish",
-            "bulk_split",
-            "bulk_publish",
-            "applied_sequence_flush",
-        ):
-            summary["catch_up_phase"] = phase
-        return summary
-
-    def snapshot(row):
-        # A node can have all terminal counts at a stale or incomplete cut.
-        # Record the health decision without retaining source documents.
-        coverage = row.get("coverage") or {}
-        fields = ("source_total", "covered", "skipped", "produced")
-        return {
-            "counts": tuple(coverage.get(field) for field in fields),
-            "healthy": coverage.get("healthy"),
-            "summary": coverage.get("summary_ready"),
-            "complete": coverage.get("observation_complete"),
-            "reasons": coverage.get("observation_incomplete_reasons"),
-            "mismatched": coverage.get("config_mismatch_group_count"),
-            "failed": coverage.get("terminal_failed"),
-            "replay": replay(row),
-        }
-
-    def matches(row, skipped, produced):
-        total = skipped + produced
-        return (
-            row["counts"] == (total, total, skipped, produced)
-            and row["healthy"] is True
-        )
-
-    def healthy():
-        try:
-            response = session.get(f"{api}/tables/{table}/indexes/generated", timeout=5)
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            observed.append(type(exc).__name__)
-            return False
-        if response.status_code in (404, 409, 503):
-            observed.append(response.status_code)
-            return False
-        body = backups._check_response(response)
-        status = snapshot(body["status"])
-        shards = {
-            group: snapshot(shard)
-            for group, shard in (body.get("shard_status") or {}).items()
-        }
-        observed.append({**status, "shards": shards})
-        if not matches(status, skipped, produced):
-            return False
-        # Require both owners in this same response. A surplus on the parent
-        # can exactly mask a missing generated receipt on the new child.
-        return expected_by_shard is None or (
-            shards.keys() == expected_by_shard.keys()
-            and all(
-                matches(shards[group], **expected)
-                for group, expected in expected_by_shard.items()
-            )
-        )
-
-    if not wait_until(healthy, timeout_s=45):
-        raise AssertionError(f"generated coverage did not settle {list(observed)!r}")
 
 
 @e2e_resource("antfly_process")
@@ -461,7 +370,7 @@ def _recover_mixed_indexes(cluster, session, provider):
             backups._wait_for_active_leann(
                 cluster, group, cluster.data_node_ids[i], "profiles"
             )
-            _check_generated_coverage(
+            assert_generated_coverage(
                 session, cluster.data_api_urls[i], table, len(rows), len(generated)
             )
         return postings

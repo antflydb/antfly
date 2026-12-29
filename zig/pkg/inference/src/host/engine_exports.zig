@@ -146,6 +146,7 @@ fn command(kind: engine.Command, init: *const std.process.Init, allocator: memor
         .rerank => try inference.native_rerank.main(alloc, io, args),
         .decisions => try inference.native_decide.main(alloc, io, args, false),
         .extract_v2 => try inference.native_decide.main(alloc, io, args, true),
+        .a4b_pack => try inference.native_a4b_pack.main(alloc, io, args),
     }
 }
 fn pullPredictor(allocator: memory.Allocator, executor: io_abi.Borrow, args: []const []const u8, ml_dir: []const u8) !void {

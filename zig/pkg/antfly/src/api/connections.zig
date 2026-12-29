@@ -455,21 +455,22 @@ pub fn invokeInferenceConnectionWithRequest(
     if (durable_remote) {
         var transport = try protocol.Owner.init(request.document_allocator orelse alloc, provider_http.io, request.document_store, body);
         defer transport.deinit();
-        var response = try provider_http.requestToWriter(.POST, url, .{
+        const failures = @import("antfly_readers").document_failure;
+        var response = provider_http.requestToWriter(.POST, url, .{
             .headers = headers,
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
             .response_reserve_ms = if (std.mem.eql(u8, operation, "read")) 2000 else 0,
             .attempt_observer = request.attempt_observer,
             .attempt_result_observer = attempt_results,
-            .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
+            .body_stream = transport.upload.stream(),
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
             .max_retries = 0,
             .follow_redirects = false,
             .cookies_enabled = false,
-        }, &transport, null, null);
+        }, &transport, null, null) catch |err| return failures.readTransportError(err);
         defer response.deinit();
-        if (transport.status == 504 or transport.status == 408 or transport.capacityRefused(null)) {
+        if (failures.isRequestTimeoutStatus(transport.status) or transport.capacityRefused(null)) {
             const response_body = try alloc.dupe(u8, transport.refusal_body.items);
             errdefer alloc.free(response_body);
             return .{ .status = transport.status, .body = response_body, .retry_after = if (response.header("Retry-After")) |value| try alloc.dupe(u8, value) else null };

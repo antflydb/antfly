@@ -98,6 +98,8 @@ pub const dag_receipt_release_journal_reader = replication_effects.dag_receipt_r
 pub const graph_upload_begin_journal_reader = replication_effects.graph_upload_begin_journal_version;
 pub const context_row_evidence_reader = replication_effects.context_row_evidence_intent_version;
 pub const context_inherited_rows_reader = replication_effects.context_inherited_rows_intent_version;
+pub const context_statement_audience_reader = replication_effects.context_statement_audience_intent_version;
+pub const statement_audience_page_reader = replication_effects.statement_audience_page_reader;
 pub const ordered_restore_artifact_page_reader = replication_effects.ordered_restore_artifact_page_version;
 
 pub const restore_query_lineage_reader = replication_effects.ordered_restore_query_lineage_version;
@@ -277,9 +279,7 @@ pub fn startReplication(
             frames.items.len > 0 and
             next_encoded_bytes > request.max_encoded_bytes) break;
 
-        if (request.artifact_journal_format < artifact_journal_format and
-            entry.record.kind == .batch_mutation and entry.record.payload_codec == .json)
-        {
+        if (request.artifact_journal_format < artifact_journal_format) {
             if (try replication_log.journalVersion(alloc, entry.record) > request.artifact_journal_format) {
                 if (frames.items.len == 0) return error.ArtifactJournalFormatUpgradeRequired;
                 break;

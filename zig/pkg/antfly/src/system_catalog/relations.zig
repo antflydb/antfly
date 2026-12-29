@@ -23,7 +23,54 @@ const contract = @import("../metadata/storage/raft_apply_contract.zig");
 const tables = @import("../metadata/table_manager.zig");
 const A = std.mem.Allocator;
 
+/// Only the retirement reservation is journaled. The caller cannot supply
+/// a replacement record or pre-advance the job. The owning worker publishes
+/// the new schema only after retiring the exact physical generations.
+pub const IndexRetirement = struct {
+    guard: domain.RelationMutationGuard,
+    expected: [32]u8,
+    job_json: []const u8,
+
+    pub fn validate(self: @This()) !void {
+        try self.guard.validate();
+        switch (self.guard.owner.kind) {
+            .table, .index, .constraint_index => {},
+            else => return error.InvalidCatalogMutation,
+        }
+        if (self.guard.hasDefinitionIntent() or std.mem.allEqual(u8, &self.expected, 0) or
+            self.job_json.len == 0 or self.job_json.len > 2 * 1024 * 1024) return error.InvalidCatalogMutation;
+    }
+
+    pub fn reserve(self: @This(), a: A, current: tables.TableRecord) !tables.TableRecord {
+        try self.validate();
+        if (current.table_id != self.guard.owner.table_id or !std.mem.eql(u8, &self.expected, &try tableDigest(current)) or
+            current.read_schema_json.len != 0 or current.relational_retirement_json.len != 0 or current.restore_backup_id.len != 0)
+            return error.CatalogGenerationChanged;
+        const lifecycle = @import("../metadata/relational_retirement.zig");
+        var job = lifecycle.parse(a, self.job_json) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+        defer job.deinit();
+        if (job.value.drop or job.value.phase != .fencing or job.value.retry_generation != 0 or job.value.verified_owners != 0 or job.value.failure.len != 0 or
+            !std.mem.eql(u8, &job.value.source_schema_digest, &lifecycle.digest(current.schema_json))) return error.InvalidCatalogMutation;
+        const version = @import("../api/tables.zig").schemaVersionAlloc(a, job.value.target_schema_json) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+        if (version != std.math.add(u32, self.guard.owner.schema_version, 1) catch return error.InvalidCatalogMutation)
+            return error.InvalidCatalogMutation;
+        // This reservation owns UNIQUE removals only. An FK change must
+        // coordinate the affected parents through FK publication.
+        const same_fk = @import("../api/tables.zig").foreignKeyDefinitionsUnchanged(a, current.schema_json, job.value.target_schema_json) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+        if (!same_fk) return error.InvalidCatalogMutation;
+        const target_digest = @import("../metadata/restore_staging.zig").runtimeSchemaDigestForTable(a, job.value.target_schema_json) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+        if (!std.mem.eql(u8, &job.value.target_schema_digest, &target_digest) or
+            !std.mem.eql(u8, &job.value.id, &lifecycle.jobIdentity(job.value.generation_set, target_digest)) or
+            !try @import("../api/relational_retirement_worker.zig").retainedSchemaEqual(a, current.schema_json, job.value.target_schema_json))
+            return error.InvalidCatalogMutation;
+        var next = current;
+        next.relational_retirement_json = self.job_json;
+        return next;
+    }
+};
+
 pub const Intent = union(enum) {
+    sql_index_retirement: IndexRetirement,
     schema: calls.RelationSchemaMutation,
     /// Private SQL attachment intent; native publication validates routine refs.
     trigger: calls.RelationTriggerMutation,
@@ -34,7 +81,7 @@ pub const Intent = union(enum) {
         };
     }
     pub fn action(self: @This()) domain.Action {
-        return if (self == .schema or self == .trigger) .alter else .comment;
+        return if (self == .description) .comment else .alter;
     }
     pub fn digest(self: @This()) ![32]u8 {
         return catalog.canonicalDigest("antfly:sql-relation-intent:v1", self);
@@ -65,6 +112,7 @@ pub const Prepared = struct {
     intent_digest: [32]u8,
     change: union(enum) {
         definition: Definition,
+        sql_index_retirement: IndexRetirement,
         description: struct { guard: domain.RelationMutationGuard, expected: [32]u8, value: []const u8 },
         column: contract.ColumnDescriptionCommand,
         object: contract.ObjectDescriptionCommand,
@@ -76,12 +124,18 @@ pub const Prepared = struct {
         };
     }
     pub fn action(self: @This()) domain.Action {
-        return if (self.change == .definition) .alter else .comment;
+        return if (self.change == .definition or self.change == .sql_index_retirement) .alter else .comment;
     }
     pub fn matches(self: @This(), intent: Intent) !bool {
         if (!std.mem.eql(u8, &self.intent_digest, &try intent.digest()) or
             !std.mem.eql(u8, &try catalog.canonicalDigest("antfly:sql-relation-guard:v1", self.guard()), &try catalog.canonicalDigest("antfly:sql-relation-guard:v1", intent.guard()))) return false;
         if (intent == .schema or intent == .trigger) return self.change == .definition;
+        if (intent == .sql_index_retirement) {
+            if (self.change != .sql_index_retirement) return false;
+            const requested = intent.sql_index_retirement;
+            const actual = self.change.sql_index_retirement;
+            return std.mem.eql(u8, &requested.expected, &actual.expected) and std.mem.eql(u8, requested.job_json, actual.job_json);
+        }
         const request = intent.description;
         if (request.object) |key| return self.change == .object and self.change.object.request.key.eql(key) and std.mem.eql(u8, self.change.object.description orelse "", request.description);
         if (request.column) |name| return self.change == .column and std.mem.eql(u8, self.change.column.column.name, name) and std.mem.eql(u8, self.change.column.column.value orelse "", request.description);
@@ -91,6 +145,11 @@ pub const Prepared = struct {
         try self.guard().validate();
         if (std.mem.allEqual(u8, &self.intent_digest, 0)) return error.InvalidCatalogMutation;
         switch (self.change) {
+            .sql_index_retirement => |value| {
+                try value.validate();
+                const intent: Intent = .{ .sql_index_retirement = value };
+                if (!std.mem.eql(u8, &self.intent_digest, &try intent.digest())) return error.InvalidCatalogMutation;
+            },
             .definition => |value| {
                 switch (value.guard.owner.kind) {
                     .table, .index, .constraint_index => {},
@@ -148,6 +207,11 @@ pub fn prepare(a: A, store: anytype, group: u64, input: catalog.Preparation) ![]
         const before = (try store.getTable(scratch, group, guard.owner.table_id)) orelse return error.CatalogGenerationChanged;
         if (try @import("../api/tables.zig").schemaVersion(before.schema_json) != guard.owner.schema_version) return error.CatalogGenerationChanged;
         if (intent == .description) break :change .{ .description = .{ .guard = guard, .expected = try tableDigest(before), .value = intent.description.description } };
+        if (intent == .sql_index_retirement) {
+            if (input.command_fence == null) return error.InvalidCatalogMutation;
+            _ = try intent.sql_index_retirement.reserve(scratch, before);
+            break :change .{ .sql_index_retirement = intent.sql_index_retirement };
+        }
         var after = if (intent == .trigger)
             try @import("../metadata/trigger_ddl.zig").prepare(scratch, store, group, intent.trigger, before)
         else

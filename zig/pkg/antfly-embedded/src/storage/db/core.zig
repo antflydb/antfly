@@ -2133,6 +2133,7 @@ pub const DBCore = struct {
                 if (participants.prepared.relational_indexes) |*indexes| _ = try indexes.metadata.stage(txn);
                 if (participants.prepared.integrity_catalog) |*catalog| {
                     const retirement_mod = @import("relational/integrity/retirement.zig");
+                    var temporary_retirement = false;
                     // Reopening the exact durable catalog is not DDL. Keep
                     // the retirement proof intact so its worker can resume;
                     // only a changed catalog may consume a ready target proof.
@@ -2143,6 +2144,20 @@ pub const DBCore = struct {
                             const binding = catalog.catalog.findGeneration(generation) orelse return error.IntegrityCatalogChanged;
                             if (!binding.retired) return error.ConstraintRetirementRequired;
                         }
+                        if (participants.core.table_catalog.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
+                            if (participants.prepared.reserved_index != null or participants.prepared.validated_nullability != null or
+                                participants.child_fence != null) return error.ConstraintRetirementInProgress;
+                            // The proof borrows the retirement record. Rebind
+                            // before consuming it, in the same catalog CAS.
+                            try @import("relational/integrity/activation.zig").stageTemporaryRetirement(
+                                participants.prepared.alloc,
+                                txn,
+                                catalog.expected orelse return error.IntegrityCatalogChanged,
+                                catalog.catalog,
+                                retirement,
+                            );
+                            temporary_retirement = true;
+                        };
                         // Consume only inside the atomic schema/catalog/outbox
                         // transaction. Failed publication leaves admission shut.
                         try txn.delete(retirement_mod.key);
@@ -2153,6 +2168,7 @@ pub const DBCore = struct {
                         try doc_identity.writeNamespaceTxn(txn, participants.namespace);
                     }
                     try catalog.stage(txn);
+                    if (temporary_retirement) return;
                     if (participants.prepared.reserved_index != null) {
                         const activation = if (participants.prepared.reserved_activation) |*value| value else return error.PrivateIndexTargetValidationRequired;
                         try activation.stage(txn);

@@ -198,6 +198,53 @@ pub const CallBudget = struct {
     }
 };
 
+/// Status and file replication share a store with the periodic provisioning
+/// sweep. Wait only for admission. Once admitted, invoke the owner action
+/// exactly once. The caller must release the flag on every exit.
+pub fn acquireFiles(running: *std.atomic.Value(bool), context: Context, io: std.Io) !void {
+    while (true) {
+        const remaining = try context.remainingTimeoutMs();
+        if (running.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) return;
+        const ms = remaining orelse return error.ReadUnavailable;
+        try io.sleep(.fromMilliseconds(@min(5, ms)), .awake);
+    }
+}
+
+test "managed checkpoint activation owner waits only before file admission and preserves the original budget" {
+    const t = std.testing;
+    const Probe = struct {
+        running: std.atomic.Value(bool) = .init(true),
+        checks: usize = 0,
+        cancel: bool = false,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.checks == 2) {
+                if (self.cancel) return error.Canceled;
+                // The background sweep releases between two admission checks.
+                self.running.store(false, .release);
+            }
+        }
+    };
+    var probe = Probe{};
+    const context: Context = .{
+        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s,
+        .cancellation = .{ .ptr = &probe, .check_fn = Probe.check },
+    };
+    try acquireFiles(&probe.running, context, t.io);
+    try t.expectEqual(@as(usize, 2), probe.checks);
+    try t.expect(probe.running.load(.acquire));
+
+    probe = .{ .cancel = true };
+    try t.expectError(error.Canceled, acquireFiles(&probe.running, context, t.io));
+    try t.expect(probe.running.load(.acquire));
+    try t.expectError(error.ReadUnavailable, acquireFiles(&probe.running, .{}, t.io));
+    probe.running.store(false, .release);
+    try t.expectError(error.DeadlineExceeded, acquireFiles(&probe.running, .{ .deadline_ns = 0 }, t.io));
+    try t.expect(!probe.running.load(.acquire));
+}
+
 test "managed checkpoint activation owner preserves one request budget through approval" {
     const t = std.testing;
     var shutdown = std.atomic.Value(bool).init(false);

@@ -196,7 +196,7 @@ pub const ForcedScan = struct { cut: ReadCut, request_id: u128 };
 /// request live. Only a conclusive scan at that same cut allows removal.
 pub fn planRanges(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler, forced: ?ForcedScan) !bool {
     var cut: ?ReadCut = null;
-    var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
+    var snapshot = try catalog_http.captureWorkSnapshot(group, work, .{}, &cut);
     defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
     if (forced) |scan| {
         if (!std.meta.eql(scan.cut, cut.?)) return error.PrefixChanged;

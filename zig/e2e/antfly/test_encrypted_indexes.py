@@ -15,6 +15,8 @@
 
 """Authenticate physical index files on stopped encrypted replicas."""
 
+import hashlib
+import shutil
 from pathlib import Path
 
 import pytest
@@ -153,6 +155,8 @@ def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_ar
     }
     with pytest.raises(ValueError, match="incomplete vector checkpoint"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense", "absent")
+    with pytest.raises(ValueError, match="missing dense data at canonical"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense", "other")
     (stores["other"] / "CURRENT").unlink()
     with pytest.raises(ValueError, match="incomplete vector checkpoint"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense", "other")
@@ -221,6 +225,108 @@ def test_text_audit_covers_direct_and_repaired_generations(
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
     encrypted_indexes.verify_text_segments(*probe_args)
     assert sorted(segments) == seen
+
+
+@pytest.mark.parametrize("index", ["text", "dense"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_selected_payload",
+        "stale_pointer",
+        "missing_manifest",
+        "wrong_format",
+        "wrong_generation",
+        "retained_only",
+    ],
+)
+def test_serving_payload_is_selected_by_the_authenticated_generation(
+    tmp_path, monkeypatch, probe_args, index, fault
+):
+    canonical = tmp_path / "indexes" / index
+    canonical.mkdir(parents=True)
+    pointer = canonical / encrypted_indexes.ROOT_POINTER
+    shadow = tmp_path / ".repair-shadow-5" / "indexes" / index
+    shadow.mkdir(parents=True)
+    manifest = shadow / encrypted_indexes.GENERATION
+    if fault != "retained_only":
+        pointer.touch()
+    if fault != "missing_manifest":
+        manifest.touch()
+    digest = hashlib.sha256(
+        shadow.relative_to(tmp_path).as_posix().encode()
+    ).hexdigest()
+    dense = index == "dense"
+    if dense:
+        lane = shadow / "posting-segments"
+        lane.mkdir()
+        (lane / "CURRENT").touch()
+        (lane / "segment-1.afps").touch()
+        (lane / "AUTHORITY").write_bytes(bytes(32))
+    else:
+        lane = shadow / "segments"
+        lane.mkdir()
+        (lane / "1.seg").touch()
+    if fault != "retained_only":
+        shutil.copytree(lane, canonical / lane.name)
+    if fault == "missing_selected_payload":
+        shutil.rmtree(lane)
+
+    seen = set()
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        assert name == index
+        seen.add(path)
+        if path == pointer or path == manifest:
+            kind = "active_index_root" if path == pointer else "index_generation"
+            assert command == "index-artifact" and args == (kind, "0", name)
+            wrong = fault == (
+                "stale_pointer" if path == pointer else "wrong_generation"
+            )
+            return dict(
+                format="directory_index_artifact",
+                kind=kind,
+                artifact_id=0,
+                native_v2=not dense if fault == "wrong_format" else dense,
+                index_cipher="aes256-gcm",
+                target_sha256="f" * 64 if wrong else digest,
+            )
+        if command == "index-control":
+            return dict(
+                kind="hbc_posting",
+                control_cipher="aes256-gcm",
+                authority_sha256=hashlib.sha256(bytes(32)).hexdigest(),
+                segments=[dict(generation=1, admission_checksum=7)],
+                sealed_extents=[],
+                active_extent=dict(generation=2, committed_bytes=0),
+            )
+        return dict(
+            kind="hbc_posting_segment" if dense else "text_segment",
+            artifact_id=1,
+            index_cipher="aes256-gcm",
+            admission_checksum=7,
+        )
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    probe = (
+        encrypted_indexes.verify_dense_postings
+        if dense
+        else encrypted_indexes.verify_text_segments
+    )
+    if fault is not None:
+        with pytest.raises(ValueError):
+            probe(*probe_args, index)
+        return
+    probe(*probe_args, index)
+    member = "segment-1.afps" if dense else "1.seg"
+    assert {pointer, manifest, canonical / lane.name / member, lane / member} <= seen
+    if dense:
+        (lane / "AUTHORITY").write_bytes(b"x" * 32)
+        with pytest.raises(ValueError, match="posting authority differs"):
+            probe(*probe_args, index)
+        (lane / "AUTHORITY").unlink()
+        with pytest.raises(ValueError, match="missing posting authority"):
+            probe(*probe_args, index)
 
 
 def _inventory_keys(rows):
@@ -332,22 +438,8 @@ def test_cleared_field_requires_empty_forward_and_reverse_probes():
         edge.documents()
 
 
-@pytest.mark.parametrize(
-    "field,other",
-    [
-        ("aes256_gcm_records", True),
-        ("aes256_gcm_records", -1),
-        ("lane", "change_journal"),
-        ("segment", 3),
-        ("kind", "text_segment"),
-        ("artifact_id", 5),
-        ("lsm_scope", "graph_reverse"),
-        ("format", "directory_index_control"),
-    ],
-)
-def test_index_lsm_matches_receipt_to_physical_file(
-    tmp_path, monkeypatch, field, other, probe_args
-):
+@pytest.fixture
+def sparse_probe(tmp_path, monkeypatch):
     store = tmp_path / "retained/indexes/terms"
     (store / "wal").mkdir(parents=True)
     (store / "runs").mkdir()
@@ -388,6 +480,27 @@ def test_index_lsm_matches_receipt_to_physical_file(
         return reports[command]
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    return store, reports, verify
+
+
+@pytest.mark.parametrize(
+    "field,other",
+    [
+        ("aes256_gcm_records", True),
+        ("aes256_gcm_records", -1),
+        ("lane", "change_journal"),
+        ("segment", 3),
+        ("kind", "text_segment"),
+        ("artifact_id", 5),
+        ("lsm_scope", "graph_reverse"),
+        ("format", "directory_index_control"),
+    ],
+)
+def test_index_lsm_matches_receipt_to_physical_file(
+    sparse_probe, field, other, probe_args
+):
+    retained, reports, _ = sparse_probe
+    shutil.copytree(retained, probe_args[1] / "indexes/terms")
     args = (*probe_args, "terms", "sparse")
     encrypted_indexes.verify_index_lsm(*args)
     for receipt in reports.values():
@@ -395,6 +508,79 @@ def test_index_lsm_matches_receipt_to_physical_file(
             receipt[field] = other
     with pytest.raises(ValueError):
         encrypted_indexes.verify_index_lsm(*args)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "wrong_pointer",
+        "wrong_generation",
+        "missing_generation",
+        "wrong_kind",
+        "wrong_format",
+        "unprotected_payload",
+        "missing_active_payload",
+        "missing_pointer",
+        "missing_locator",
+        "empty_direct",
+    ],
+)
+def test_index_lsm_follows_authenticated_active_generation(
+    tmp_path, monkeypatch, probe_args, sparse_probe, fault
+):
+    retained, _, verify = sparse_probe
+    canonical = tmp_path / "indexes/terms"
+    if fault == "empty_direct":
+        shutil.copytree(retained, canonical)
+        (canonical / "runs/0004.tbl").unlink()
+    elif fault != "missing_locator":
+        (canonical / "wal").mkdir(parents=True)
+        (canonical / "runs").mkdir()
+    active = tmp_path / ".repair-shadow-5/indexes/terms"
+    # An unrelated, completely authenticated retained store must never
+    # supply missing evidence for the selected generation.
+    shutil.copytree(retained, active)
+    pointer = canonical / encrypted_indexes.ROOT_POINTER
+    generation = active / encrypted_indexes.GENERATION
+    if fault not in ("missing_pointer", "missing_locator", "empty_direct"):
+        pointer.touch()
+    if fault != "missing_generation":
+        generation.touch()
+    if fault == "unprotected_payload":
+        (canonical / "wal/00000000000000000001.log").write_bytes(b"data")
+    if fault == "missing_active_payload":
+        (active / "runs/0004.tbl").unlink()
+    verified = set()
+
+    def verify_with_controls(binary, primary, owner, ring, name, command, path, *args):
+        if path not in (pointer, generation):
+            return verify(binary, primary, owner, ring, name, command, path, *args)
+        kind = "active_index_root" if path == pointer else "index_generation"
+        assert command == "index-artifact" and args == (kind, "0", "terms")
+        verified.add(path)
+        digest = hashlib.sha256(b".repair-shadow-5/indexes/terms").hexdigest()
+        if (fault == "wrong_pointer" and path == pointer) or (
+            fault == "wrong_generation" and path == generation
+        ):
+            digest = "f" * 64
+        return {
+            "format": "directory_index_artifact",
+            "kind": "lsm_run" if fault == "wrong_kind" else kind,
+            "artifact_id": 0,
+            "native_v2": fault == "wrong_format",
+            "target_sha256": digest,
+            "index_cipher": "aes256-gcm",
+        }
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify_with_controls)
+    args = (*probe_args, "terms", "sparse")
+    if fault is None:
+        encrypted_indexes.verify_index_lsm(*args)
+        assert verified == {pointer, generation}
+    else:
+        with pytest.raises(ValueError):
+            encrypted_indexes.verify_index_lsm(*args)
 
 
 @pytest.mark.parametrize(

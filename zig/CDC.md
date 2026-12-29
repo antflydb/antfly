@@ -145,6 +145,15 @@ key. Back up the whole root including `artifact.key`, `artifact.key.lock`
 and the hidden upload inventory. Object names, sizes and fencing metadata
 remain visible. Keep volume encryption enabled.
 
+Each owner holds open the root, upload inventory and fencing directories.
+Before using them, it checks that the configured paths still point to the
+same directories and that the spool identity and key envelope still match
+the bytes it opened. This check does not contact the key provider. Losing
+the mount, substituting a copy or rewrapping the envelope under a running
+owner can return `PgSpoolStorageUnsupported`. Restore the correct volume
+and restart the owners with the current keyring. Do not provision the
+empty directory left behind by a lost mount.
+
 To rotate the wrapping key, stop the owners, keep both keyrings available,
 and run the following command once with the configured namespace.
 

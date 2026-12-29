@@ -119,7 +119,7 @@ pub const Policy = struct {
         schema_validation,
         memory,
         publication,
-        cursors,
+        resolution_policy,
         enable_policy,
         lock_discovery,
         sequence_retirement,
@@ -300,7 +300,7 @@ pub fn definition(tag: Tag) Policy {
         .graph_authority => .{ .access = .read, .grant = .service },
         .snapshot => .{ .access = .read, .grant = .service },
         .resolve => .{ .access = .read, .grant = .service },
-        .resolve_many => .{ .access = .read, .grant = .principal, .authority = .cursors },
+        .resolve_many => .{ .access = .read, .grant = .principal, .authority = .resolution_policy },
         .sql_view_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .view },
         .sql_prepared_read => .{ .access = .read, .grant = .admin },
         .transaction_session_read => .{ .access = .read, .grant = .admin, .protocol = .replicated_session_journal },
@@ -422,11 +422,13 @@ pub fn readFailure(call: Call, err: anyerror, require_snapshot: bool) ReadDispos
     return .ordinary;
 }
 
-/// Use this only after the transport has proved rejection or non-delivery.
-/// Neither timeouts nor ambiguous acknowledgements grant retry authority.
-pub fn routedMutationError(call: Call, err: anyerror) anyerror {
-    if (call.policy().pre_admission == .not_applied and (err == error.ConcurrencyUnavailable or err == error.NotLeader))
-        return error.MetadataMutationNotApplied;
+/// Only the transport's per-call witness distinguishes a discovery deadline
+/// or a proved rejection from an interruption after possible submission.
+pub fn routedMutationError(call: Call, err: anyerror, possible_submission: bool) anyerror {
+    if (call.policy().pre_admission == .not_applied) switch (err) {
+        error.ConcurrencyUnavailable, error.NotLeader, error.DeadlineExceeded, error.Timeout => return if (possible_submission) error.MetadataMutationOutcomeUnknown else error.MetadataMutationNotApplied,
+        else => {},
+    };
     return err;
 }
 
@@ -439,7 +441,11 @@ pub fn authorityFor(call: Call) Authority {
         .schema_validation => .schema_validation,
         .memory => .memory,
         .publication => .publication,
-        .cursors => if (call.resolve_many.cursor_bindings.len != 0) .row_policy else .none,
+        // Even an untagged definition selection is private. Reject an
+        // unauthorized caller before interpreting the rest of its shape.
+        .resolution_policy => if (call.resolve_many.cursor_bindings.len != 0 or
+            call.resolve_many.include_storage_policy_status or
+            call.resolve_many.storage_definition_ids.len != 0) .row_policy else .none,
         .enable_policy => if (call.policy_definition_mutate.enable_on_put) .row_policy else .none,
         .lock_discovery => if (call.sql_lock_read.database_work != null or call.sql_lock_read.abandoned_private != null) .schema_validation else .none,
         .sequence_retirement => if (call.sql_sequence_snapshot.prepare_retirement) .schema_validation else .none,
@@ -448,7 +454,7 @@ pub fn authorityFor(call: Call) Authority {
 
 pub fn serviceToken(call: Call) ServiceToken {
     const contract = definition(std.meta.activeTag(call));
-    if (contract.authority == .cursors and authorityFor(call) == .row_policy) return .policy_status;
+    if (contract.authority == .resolution_policy and authorityFor(call) == .row_policy) return .policy_status;
     return contract.token;
 }
 
@@ -492,6 +498,9 @@ pub fn authorizeDelegation(call: Call, context: Context) !void {
         },
         .memory, .publication => if (!context.setting_admin) return error.Forbidden,
     }
+    // Run this before service forwarding or a consensus read. In particular,
+    // unrelated resolver fields must never become a different wire request.
+    if (call == .resolve_many) try call.resolve_many.validateStoragePolicyRequest();
 }
 
 /// Bind only after authenticating the service and verifying any body-bound
@@ -639,25 +648,71 @@ test "catalog delegation binds only the authority of the verified command" {
     try std.testing.expectEqual(.linearizable_receipt, receipt.policy().consistency);
 }
 
+test "catalog delegation gates storage policy status before a replicated read" {
+    const reads = @import("replicated_reads.zig");
+    const bindings: Call = .{ .resolve_many = .{
+        .storage_names = &.{"rows"},
+        .include_storage_bindings = true,
+        .include_source_epoch = true,
+    } };
+    try reads.authorize(.{}, bindings);
+    try std.testing.expectEqual(ServiceToken.inherited, bindings.serviceToken());
+    var unprivileged: Context = .{};
+    bindings.bindVerifiedAuthority(&unprivileged);
+    try std.testing.expect(!unprivileged.row_policy_install_authority);
+
+    var scoped = bindings;
+    scoped.resolve_many.include_storage_policy_status = true;
+    scoped.resolve_many.expected_revision = 42;
+    for ([_][]const u64{ &.{}, &.{7} }) |ids| {
+        scoped.resolve_many.storage_definition_ids = ids;
+        try std.testing.expectEqual(ServiceToken.policy_status, scoped.serviceToken());
+        try std.testing.expect(!scoped.requiresAdministrativeGrant());
+        try std.testing.expectError(error.Forbidden, scoped.authorizeDelegation(.{}));
+        try std.testing.expectError(error.Forbidden, reads.authorize(.{ .setting_admin = true, .index_publication_authority = true }, scoped));
+        var verified: Context = .{};
+        scoped.bindVerifiedAuthority(&verified);
+        try std.testing.expect(verified.row_policy_install_authority and !verified.setting_admin);
+        try reads.authorize(verified, scoped);
+    }
+
+    const grant: Context = .{ .row_policy_install_authority = true };
+    var untagged = bindings;
+    untagged.resolve_many.storage_definition_ids = &.{7};
+    try std.testing.expectEqual(ServiceToken.policy_status, untagged.serviceToken());
+    try std.testing.expectError(error.Forbidden, reads.authorize(.{}, untagged));
+    try std.testing.expectError(error.InvalidCatalogMutation, reads.authorize(grant, untagged));
+    scoped.resolve_many.name_allocation = true;
+    try std.testing.expectError(error.InvalidCatalogMutation, scoped.authorizeDelegation(grant));
+    try std.testing.expectError(error.InvalidCatalogMutation, reads.authorize(grant, scoped));
+}
+
 test "catalog routing preserves admission certainty and capability floors" {
     const call: Call = .{ .sql_sequence_mutate = undefined };
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown));
-    try std.testing.expectEqual(error.DeadlineExceeded, call.routedMutationError(error.DeadlineExceeded));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader, false));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable, false));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const enroll: Call = .{ .store_root_enroll = undefined };
     try std.testing.expect(enroll.tracksSQLSubmission());
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, enroll.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader, false));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, enroll.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const status: Call = .{ .store_root_enrollment_status = undefined };
     try std.testing.expectEqual(.propagate, status.readFailure(error.MetadataMutationOutcomeUnknown, false));
     try std.testing.expectEqual(.ordinary, status.readFailure(error.NotLeader, false));
     const ordinary: Call = .{ .shuffle_join_lease_remove = 5 };
-    try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader));
+    try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader, false));
     const raw: Call = .{ .schema_validation_submit = "" };
     try std.testing.expectEqual(.schema_validation, raw.wire());
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, raw.routedMutationError(error.NotLeader));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, raw.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    for ([_]Call{ raw, call, enroll }) |operation| {
+        for ([_]anyerror{ error.NotLeader, error.ConcurrencyUnavailable, error.DeadlineExceeded, error.Timeout }) |err| {
+            try std.testing.expectEqual(error.MetadataMutationNotApplied, operation.routedMutationError(err, false));
+            try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(err, true));
+        }
+        for ([_]bool{ false, true }) |possible| {
+            try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(error.MetadataMutationOutcomeUnknown, possible));
+            try std.testing.expectEqual(error.Timeout, ordinary.routedMutationError(error.Timeout, possible));
+        }
+    }
     for ([_]Call{ .{ .schema_validation_receipt_read = undefined }, .{ .schema_validation_status = undefined } }) |read| {
         try std.testing.expectEqual(.linearizable_receipt, read.policy().consistency);
     }

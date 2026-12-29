@@ -20,6 +20,7 @@ from hosted_catalog_recovery import (
     CrashRead,
     UnconfirmedIncrement,
     assert_mixed_document,
+    assert_storage_error_transport,
     catalog_sequence_identities,
     check_counter_history,
     crash_payload,
@@ -36,6 +37,8 @@ from hosted_catalog_recovery import (
     recovery_snapshot,
     restart_catalog_majority,
     request,
+    submit_relocation_transaction,
+    verify_relocated_transactions,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
@@ -46,6 +49,7 @@ from hosted_failover_comparison import (
     trial_medians,
     trial_metrics,
     verify,
+    verify_append_sync,
     verify_voter_counts,
 )
 
@@ -157,7 +161,61 @@ class RecoverySnapshotTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
 
+class RelocationOutcomeTests(unittest.TestCase):
+    def test_pending_decisions_require_recovery_on_every_shard(self):
+        tables = ("left", "right")
+        doc = {"count": 4}
+        found = (200, json.dumps(doc).encode())
+        missing = (404, b"")
+        for status in (
+            "committed_recovery_pending",
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            with self.subTest(status=status):
+                reply = {
+                    "status": status,
+                    "tables": {table: {"inserted": 1} for table in tables},
+                }
+                with patch(
+                    "hosted_catalog_recovery.json_response",
+                    return_value=(202, json.dumps(reply), {}),
+                ) as post:
+                    result = submit_relocation_transaction("api", tables, [], "k", doc)
+                post.assert_called_once()
+                self.assertEqual(result, status)
+                attempts = [("k", doc, result, None)]
+                for pair in ((found, missing), (missing, missing)):
+                    with (
+                        patch("hosted_catalog_recovery.json_request", side_effect=pair),
+                        self.assertRaises(AssertionError),
+                    ):
+                        verify_relocated_transactions("api", tables, attempts)
+                with patch("hosted_catalog_recovery.json_request", return_value=found):
+                    self.assertEqual(
+                        verify_relocated_transactions("api", tables, attempts), {"k"}
+                    )
+
+
 class ComparisonTests(unittest.TestCase):
+    def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "voter.log"
+            before = b"runtime boundary unclassified error=Earlier\n"
+            log.write_bytes(before + b"apply deferred err=ApplyStorageFull\n")
+            assert_storage_error_transport(log, len(before))
+            for marker in (
+                b"runtime boundary unclassified error=ApplyStorageFull",
+                b"untransportable error method=replicated_work err=RecoveryRequired",
+                b"RuntimeBoundaryFailure",
+            ):
+                with self.subTest(marker=marker), self.assertRaises(AssertionError):
+                    log.write_bytes(before + marker + b"\n" + b"other\n" * 1024)
+                    assert_storage_error_transport(log, len(before))
+            log.write_bytes(b"")
+            with self.assertRaisesRegex(AssertionError, "truncated"):
+                assert_storage_error_transport(log, len(before))
+
     def test_catalog_totals_keep_rare_retries_and_unknowns_separate(self):
         clean = {
             "count": 64,
@@ -291,6 +349,24 @@ class ComparisonTests(unittest.TestCase):
         completions = (t for t in [14_000_000, 1_750_000, 19_000_000, 1_000_000])
         self.assertEqual(longest_ack_gap_ms(completions), 12.25)
 
+    def test_append_sync_requires_each_active_role_and_balanced_totals(self):
+        samples = {
+            "data": {"append_sync_calls": 4, "append_sync_ns": 100},
+            "metadata": {"append_sync_calls": 0, "append_sync_ns": 0},
+            "cluster": {"append_sync_calls": 4, "append_sync_ns": 100},
+        }
+        verify_append_sync(samples, "public_voter_crash")
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            verify_append_sync(samples, "metadata_crash")
+        samples["metadata"].update(append_sync_calls=1, append_sync_ns=10)
+        with self.assertRaisesRegex(ValueError, "cluster"):
+            verify_append_sync(samples, "steady")
+        samples["cluster"].update(append_sync_calls=5, append_sync_ns=110)
+        verify_append_sync(samples, "steady")
+        del samples["data"]["append_sync_ns"]
+        with self.assertRaisesRegex(ValueError, "data"):
+            verify_append_sync(samples, "steady")
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
@@ -302,6 +378,8 @@ class ComparisonTests(unittest.TestCase):
             "metadata": {"sampled_cpu_s": 0.5, "sampled_peak_rss_bytes": 20},
             "cluster": {
                 "sampled_disk_write_bytes": 1024,
+                "append_sync_calls": 6,
+                "append_sync_ns": 160,
                 "sampled_cpu_s": 2,
                 "sampled_peak_rss_bytes": 50,
                 "sampled_peak_threads": 20,
@@ -320,6 +398,8 @@ class ComparisonTests(unittest.TestCase):
         row["updates"]["longest_ack_gap_ms"] = 0
         row["catalog_creates"]["longest_ack_gap_ms"] = 250
         first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["append_sync_calls"], 6)
+        self.assertEqual(first["append_sync_ns"], 160)
         self.assertEqual(first["longest_catalog_ack_gap_ms"], 250)
         self.assertEqual(first["longest_update_ack_gap_ms"], 0)
         self.assertEqual(first["retained_allocated_bytes"], 48)
@@ -617,6 +697,7 @@ class ComparisonTests(unittest.TestCase):
             if method == "GET":
                 reads.append(url)
                 return 200, json.dumps({"count": len(reads)}), {}
+            self.assertEqual(payload["sync_level"], "write")
             endpoints.append(url.split("/")[0])
             if len(endpoints) == 3:
                 self.assertTrue(killed.wait(5))
@@ -629,6 +710,9 @@ class ComparisonTests(unittest.TestCase):
             )
         process.kill.assert_called_once()
         self.assertEqual(endpoints, ["writer", "writer", "writer", "survivor"])
+        self.assertEqual(timing["write_sync_level"], "write")
+        self.assertEqual(timing["read_consistency"], "read_index")
+        self.assertTrue(all(url.endswith("?consistency=read_index") for url in reads))
         self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
         self.assertEqual(timing["pre_crash_acknowledged"], 2)
         self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
@@ -886,6 +970,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "raft",
             "metadata_backend": "raft",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 150,
@@ -924,6 +1010,8 @@ class ComparisonTests(unittest.TestCase):
             (measured, "updates", {"count": 400}),
             (measured, "strong_reads", {"count": 2399}),
             (measured, "counter_history_verified", False),
+            (measured, "write_sync_level", "propose"),
+            (measured, "read_consistency", "local"),
         ):
             with patch.dict(record, {field: short}), self.assertRaises(ValueError):
                 verify([measured, data, catalog], "raft", "contended", 150)
@@ -970,6 +1058,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "quepaxa",
             "metadata_backend": "quepaxa",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 25,
@@ -1150,6 +1240,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "raft",
             "metadata_backend": "raft",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "writes_per_client": 25,
@@ -1175,6 +1267,11 @@ class ComparisonTests(unittest.TestCase):
         }
         report = verify([measured, cold], "raft", measured["phase"])
         self.assertEqual(report["unacknowledged_absent_cold"], 1)
+        for field in ("write_sync_level", "read_consistency"):
+            incomplete = measured.copy()
+            del incomplete[field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                verify([incomplete, cold], "raft", measured["phase"])
         retried = measured | {
             "in_flight_definite_rejections": 1,
             "post_crash_dispatched_unacknowledged": 1,

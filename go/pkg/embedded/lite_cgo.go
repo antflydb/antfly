@@ -22,6 +22,25 @@ package embedded
 #cgo pkg-config: libantfly
 #include "antfly.h"
 #include <stdlib.h>
+
+// Streaming AFB import is optional on earlier ABI v3 libraries.
+typedef antfly_error_code (*antfly_go_import_fn)(antfly_db *, const char *, antfly_slice);
+#if defined(__APPLE__)
+#include <dlfcn.h>
+// A weak import still requires the symbol in the library at link time
+// on Darwin. Resolve against this image and its linked dependencies.
+static antfly_go_import_fn antfly_go_lookup_import(void) {
+    return (antfly_go_import_fn)dlsym(RTLD_SELF, "antfly_db_import_backup_file");
+}
+#else
+extern antfly_error_code antfly_db_import_backup_file(antfly_db *, const char *, antfly_slice) __attribute__((weak));
+static antfly_go_import_fn antfly_go_lookup_import(void) {
+    return antfly_db_import_backup_file;
+}
+#endif
+static antfly_error_code antfly_go_db_import_backup_file(antfly_go_import_fn fn, antfly_db *db, const char *path, antfly_slice digest) {
+    return fn(db, path, digest);
+}
 */
 import "C"
 
@@ -668,13 +687,21 @@ func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
 // including its key envelope, as 64 hex digits from a trusted inventory.
 // A digest mismatch prevents publication into the empty destination.
 func (db *DB) ImportEncryptedFilePinned(path, keyring, stagingDir, sourceSHA256 string) error {
+	pin, err := archivePin(sourceSHA256)
+	if err != nil {
+		return err
+	}
+	return db.importEncryptedFile(path, keyring, stagingDir, pin)
+}
+
+func archivePin(sourceSHA256 string) ([]byte, error) {
 	if len(sourceSHA256) != 64 {
-		return InvalidArgument
+		return nil, InvalidArgument
 	}
 	if _, err := hex.DecodeString(sourceSHA256); err != nil {
-		return InvalidArgument
+		return nil, InvalidArgument
 	}
-	return db.importEncryptedFile(path, keyring, stagingDir, []byte(sourceSHA256))
+	return []byte(sourceSHA256), nil
 }
 
 func (db *DB) importEncryptedFile(path, keyring, stagingDir string, pin []byte) error {
@@ -700,6 +727,39 @@ func (db *DB) importEncryptedFile(path, keyring, stagingDir string, pin []byte) 
 func (db *DB) ImportBackup(backup []byte) error {
 	return db.withInput(backup, func(handle unsafe.Pointer, input C.antfly_slice) C.antfly_error_code {
 		return C.antfly_db_import_backup((*C.antfly_db)(handle), input)
+	})
+}
+
+// ImportBackupFile streams a plaintext .afb into this empty, writable database
+// under its current storage policy. Older libraries return Unsupported.
+// As with ImportBackup, inspect the handle after OutcomeUnknown before retrying.
+func (db *DB) ImportBackupFile(path string) error {
+	return db.importBackupFile(path, nil)
+}
+
+// ImportBackupFilePinned additionally checks a trusted SHA-256 of the entire
+// .afb file, including its checksum, as 64 hex digits before publication.
+func (db *DB) ImportBackupFilePinned(path, sourceSHA256 string) error {
+	pin, err := archivePin(sourceSHA256)
+	if err != nil {
+		return err
+	}
+	return db.importBackupFile(path, pin)
+}
+
+func (db *DB) importBackupFile(path string, pin []byte) error {
+	if !strings.HasSuffix(path, ".afb") || strings.IndexByte(path, 0) >= 0 {
+		return InvalidArgument
+	}
+	// No native call means no current error detail on the calling thread.
+	importFile := C.antfly_go_lookup_import()
+	if importFile == nil {
+		return Unsupported
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	return db.withInput(pin, func(handle unsafe.Pointer, digest C.antfly_slice) C.antfly_error_code {
+		return C.antfly_go_db_import_backup_file(importFile, (*C.antfly_db)(handle), cPath, digest)
 	})
 }
 

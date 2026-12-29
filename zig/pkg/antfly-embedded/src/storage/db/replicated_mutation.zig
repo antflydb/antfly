@@ -22,6 +22,7 @@ pub const ContextDependencyEffects = struct {
     effects: []const @import("enrichment/context_dependency_command.zig").CommittedEffect,
     row_digests: ?bool = null,
     inherited_rows: ?bool = null,
+    statement_audience: ?bool = null,
 
     pub fn jsonStringify(self: ContextDependencyEffects, writer: anytype) !void {
         try writer.beginObject();
@@ -39,6 +40,10 @@ pub const ContextDependencyEffects = struct {
             try writer.objectField("inherited_rows");
             try writer.write(marked);
         }
+        if (self.statement_audience) |marked| {
+            try writer.objectField("statement_audience");
+            try writer.write(marked);
+        }
         try writer.endObject();
     }
 
@@ -46,7 +51,8 @@ pub const ContextDependencyEffects = struct {
         const max_effects = @import("enrichment/context_dependency_command.zig").max_effects;
         // Plan writes and deletes, rebuilds, two keys per outbox
         // acknowledgement, and the applied-plan receipt ring.
-        if (self.entry.term == 0 or self.entry.index == 0 or self.effects.len > 4 * max_effects + 1 or self.row_digests == false or self.inherited_rows == false)
+        if (self.entry.term == 0 or self.entry.index == 0 or self.effects.len > 4 * max_effects + 1 or
+            self.row_digests == false or self.inherited_rows == false or self.statement_audience == false)
             return error.InvalidContextDependencyCommand;
     }
 };
