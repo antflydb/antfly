@@ -28502,7 +28502,7 @@ pub const DB = struct {
                 defer scratch.deinit();
                 var plan = try self.core.index_manager.acquireWritePlanSnapshot();
                 defer plan.release();
-                _ = self.advanceArtifactProducerReadiness(scratch.allocator(), plan.plan()) catch |err| switch (err) {
+                _ = self.advanceArtifactProducerReadiness(scratch.allocator(), plan.plan(), null) catch |err| switch (err) {
                     error.ArtifactCatalogDrift, error.EnrichmentSourceChanged => return error.CypherSnapshotNotReady,
                     else => return err,
                 };
@@ -49582,10 +49582,26 @@ pub const DB = struct {
         return true;
     }
 
-    fn advanceArtifactProducerReadiness(self: *DB, scratch: Allocator, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !bool {
+    // Native verification is local evidence. Only accepted commands and
+    // validated receipts discharge work, including on a targeted unit turn.
+    fn advanceArtifactProducerDocument(self: *DB, scratch: Allocator, document: []const u8, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !bool {
+        const native = try @import("artifact_native_stream.zig").advance(scratch, self.core.store, self.root_incarnation, document, plan);
+        if (native == .closed) {
+            _ = try self.advanceArtifactUnitReceiptPage(scratch, document, plan);
+            self.enqueueArtifactCompletion(scratch, document, plan) catch |err| switch (err) {
+                // Busy admission retains the obligation. Other documents
+                // can still dispatch while this one awaits another turn.
+                error.ArtifactPublicationPending => {},
+                else => return err,
+            };
+        }
+        return native == .progress;
+    }
+
+    fn advanceArtifactProducerReadiness(self: *DB, scratch: Allocator, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, unit_turn: ?*@import("artifact_producer_scheduler.zig").Scheduler.UnitTurn) !bool {
         const revision = self.core.store.query_generation_revision.load(.acquire);
         var readiness_store: ProducerReadinessStore = .{ .db = self };
-        const progress = try @import("artifact_producer_readiness.zig").advance(scratch, &readiness_store, self.root_incarnation, plan);
+        const progress = try @import("artifact_producer_readiness.zig").advanceWithUnitTurn(scratch, &readiness_store, self.root_incarnation, plan, unit_turn);
         // This is receiver-local completion bookkeeping, not authoritative
         // producer execution. It is safe before a retained read fence, also
         // when optional producer workers are unavailable on this replica.
@@ -49672,7 +49688,9 @@ pub const DB = struct {
         }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan()) catch |err| {
+        var unit_turn = if (mode == .full and self.local_execution.artifact_publication_dispatcher != null) self.artifact_producer_scheduler.beginUnitTurn() else null;
+        defer if (unit_turn) |*turn| turn.deinit(scratch);
+        const readiness_progress = self.advanceArtifactProducerReadiness(scratch, plan.plan(), if (unit_turn) |*turn| turn else null) catch |err| {
             if (err == error.WriterLocked) self.artifact_producer_scheduler.interruptedReadiness(mode);
             return err;
         };
@@ -49682,7 +49700,8 @@ pub const DB = struct {
         errdefer if (readiness_progress) self.artifact_producer_scheduler.resumeReadiness();
         var durable_round: ?u64 = null;
         const obligations = @import("artifact_producer_obligations.zig");
-        var page = blk: {
+        const Selection = union(enum) { unit: []const u8, sweep: obligations.WorkPage };
+        const selection: Selection = blk: {
             var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer read.abort();
             const authority = (try @import("artifact_publication.zig").authority(&read)) orelse return false;
@@ -49703,7 +49722,25 @@ pub const DB = struct {
                 if (try obligations.retryRoundState(&read, authority)) |round| durable_round = round.number;
             }
             const cursor = self.artifact_producer_scheduler.cursorForAuthority(self.alloc, authority);
-            break :blk try obligations.scanWork(scratch, &read, authority, cursor);
+            if (unit_turn) |*turn| {
+                if (try self.artifact_producer_scheduler.selectUnit(&read, authority, state, turn.*)) |document|
+                    break :blk .{ .unit = document };
+                // A stale or undelivered row must not consume any budget
+                // while scanning the ordinary dispatch page.
+                turn.deinit(scratch);
+                unit_turn = null;
+            }
+            break :blk .{ .sweep = try obligations.scanWork(scratch, &read, authority, cursor) };
+        };
+        var page = switch (selection) {
+            .unit => |document| {
+                // Run the same receipt and completion fences outside the read.
+                // This tick never advances initial dispatch or a retry round.
+                _ = try self.advanceArtifactProducerDocument(scratch, document, plan.plan());
+                self.artifact_producer_scheduler.completePage(self.alloc, false, false, self.independentMaintenanceNowNs());
+                return true;
+            },
+            .sweep => |value| value,
         };
         defer page.deinit();
         const dispatch = @import("artifact_producer_dispatch.zig");
@@ -49739,20 +49776,8 @@ pub const DB = struct {
             // failure cannot strand an admitted request behind a stale cursor.
             const next = try self.alloc.dupe(u8, item.document);
             errdefer self.alloc.free(next);
-            // Native verification is local, resumable evidence, not discharge.
-            // It also runs for catalogs with no generated provider templates.
-            const native_progress = try @import("artifact_native_stream.zig").advance(scratch, self.core.store, self.root_incarnation, item.document, plan.plan());
-            more_dispatch = more_dispatch or native_progress == .progress;
-            if (native_progress == .closed) {
-                _ = try self.advanceArtifactUnitReceiptPage(scratch, item.document, plan.plan());
-                // A busy publication queue cannot discharge this obligation.
-                // Keep dispatching the local requests that make its producer
-                // proofs possible, including later documents on this page.
-                self.enqueueArtifactCompletion(scratch, item.document, plan.plan()) catch |err| switch (err) {
-                    error.ArtifactPublicationPending => {},
-                    else => return err,
-                };
-            }
+            const native_progress = try self.advanceArtifactProducerDocument(scratch, item.document, plan.plan());
+            more_dispatch = more_dispatch or native_progress;
             if (!item.dispatch_complete and plan.plan().generated_templates.len != 0) {
                 const requests = try dispatch.prepare(plan.plan().generated_templates, item.next_template, item.document, &refs);
                 var ctx = self.batchContext();
