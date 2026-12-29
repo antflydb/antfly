@@ -444,26 +444,28 @@ TLA instrumentation and other storage configurations retain their prior
 reservations.
 
 Each measured compiler reserves 120% of its peak rounded up to 256 bytes.
-This is scheduler accounting. It does not change generated code or impose
-a memory limit. The bounded wrapper still controls the total budget.
+Zig schedules steps against the wrapper's total budget and reports an error
+when its measured peak exceeds the declared reservation. Reservations
+do not change generated code.
 See `build_support/compile_memory.zig` for the byte inputs. A missing
 measurement leaves the existing reservation in place.
 
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
 | API kernel | 13.29 | 16.76 | 22.75 | — |
-| Storage adapter | 11.59 | 14.53 | 18.21 | — |
-| Storage engine | 12.29 | 14.53 | 20.12 | 8.94 |
-| Distributed | 9.21 | 11.18 | 16.19 | — |
-| Serverless | 4.86 | 6.71 | 8.62 | — |
+| Storage adapter | 11.59 | 14.53 | 20.12 | — |
+| Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
+| Distributed | 9.21 | 11.18 | 17.99 | — |
+| Serverless | 4.86 | 6.71 | 8.63 | — |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
 | Enrichment | 1.19 | 2.24 | 1.63 | 0.79 |
-| Storage ordinals | 0.16 | 0.18 | 0.13 | 0.15 |
+| Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
 | PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
 | Build info | 0.11 | 0.11 | 0.12 | 0.14 |
 | Debug entry | 0.49 | — | — | — |
-| Native compiler runtime | 0.19 | — | — | — |
+| Mapped Fast entry | — | — | 0.53 | — |
+| Native compiler runtime | 0.19 | — | 0.19 | — |
 | Zig executable link | — | 4.47 | 1.14 | — |
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
@@ -481,7 +483,13 @@ The Apple Silicon measurements used a 36 GiB Mac on `d62a26821d` with
 intervals and checked the maxima against Zig summaries and whole-run
 maximum RSS. A summary above a sampled value takes precedence. Short
 compilers can fall entirely between samples. The Fast run was paused,
-so it provides memory evidence only.
+so it provides memory evidence only. A subsequent stripped Fast build
+with `-Dserver-link-map=true` on the same Mac reported a storage engine
+peak of 22,377,906,176 bytes. Zig reported the overrun of the previous
+21.60 GB reservation even though its final summary reported 86 successful
+steps. The table includes the higher measured peaks from this run and
+the compiler steps specific to the external link. The upper bound for
+the storage adapter uses the reported 17G bucket.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
