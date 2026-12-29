@@ -1957,6 +1957,15 @@ both references to its adopted single-output proof with the deletion
 itself, after verifying the current authority, both revision stamps,
 receipt and reference keys. Keep the primary and artifact tombstones.
 Each ordered page commits its last key with the rows.
+
+A hidden page cannot reserve or consume a replay position. Date the
+receiver's new ordinals from the committed journal head in its storage
+transaction. The receiver's old bounds exclude those ordinals from
+public reads. A speculative reservation can disappear on restart. Even
+the first unreserved position could belong to the next ordinary delete
+if the successor has no index to feed. Both delete paths reject an
+ordinal whose tombstone predates its creation before encoding it.
+
 Reacquiring the same attempt resumes at that durable key. Before sealing
 the receiver, the storage owner checks the complete copy with one pinned
 read. The signed proof binds the source cut and receiver progress. Both
@@ -2005,7 +2014,15 @@ durable progress. On streamed snapshot install, copy the bounded route,
 lineage and original split bounds before replaying another control block.
 Verify the primary against that route before sealing the generation.
 
-A transient failure leaves the attempt resumable. Unsupported auxiliary
+A transient failure leaves the attempt resumable. During a freeze, the
+selected signer can lose the expected prefix to a concurrent close or
+be waiting for its local catalog. Both the direct call and authenticated
+RPC preserve those deferrals. Reinspect from the durable cursor on the
+next recovery turn. The same rule applies if the first reply was lost
+and the selected voter replies busy to the subsequent inspection. A
+faster follower cannot establish that the original signer was lost.
+
+Unsupported auxiliary
 rows cannot be dropped to make a copy fit. A verified incompatible-image
 reply from a selected parent can start rollback before the decision.
 Rollback releases the receiver seal and invalidates its staged attempt

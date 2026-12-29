@@ -53,6 +53,8 @@ six disjoint QuePaxa cases and Raft coordinator replacement. The
 cover split, restart, leader partition, remote median selection and merge.
 The [follow-up runs](published-search-reads-evidence.md#main-run-2127m73)
 cover two-table Raft recovery and expose a cold QuePaxa admission failure.
+[Retry and cleanup evidence](published-search-reads-evidence.md#main-run-2127m75)
+tracks the follow-up storage checks and the live cases still due.
 The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
 require a correctly labelled frozen packet and a follower with inference
 disabled. Recheck both live delivery and the complete public simulation
@@ -64,7 +66,7 @@ Require the following on the complete candidate on both branches.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.
 - [ ] Admit a donor image only if it fits the receiver’s replay capacity. Publish both parent cuts and every donor key together. Recover the same receipt after owner loss and before publication, then verify the old donor retires. Require zero stranded charges, mixed reads or timeouts.
 - [ ] For a batch spanning tables, bind each participant to its own catalog identity, validate the complete roster, and commit at a common logical instant. A failed producer must abort all changes. Replacing the coordinator must preserve the outcome and permit retirement.
-- [ ] Copy direct and generated vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication. A cold index must prove readiness before the receiver advances its cursor.
+- [ ] Copy direct and generated vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication. Leave a reservation gap on one voter and verify rollback, cold scrubbing and recopy. Check the first deletion after a late index build. A concurrent close or busy signer must preserve the copy attempt. A cold index must prove readiness before the receiver advances its cursor.
 - [ ] Verify clock ownership, replay, split, membership and WAL recovery. Require an unmerged single-shard profile and HTTP 404 for proven absence. Re-elect the source, destination and metadata leaders and replay after coordinator replacement. Lose an acknowledged two-parent install, move both leaders and require the new owner to return the original decision and log position. Include a restart after CREATE and before a table has installed its timeline.
 
 Earlier [recovery experiments](published-search-reads-evidence.md#main-run-2127k4)

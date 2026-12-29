@@ -12159,12 +12159,7 @@ pub const MetadataHttpService = struct {
                 break;
             } else {
                 if (retire or route.quepaxa == null) return failure;
-                // A reply from the original signer proves it was present.
-                // A concurrent append can change the cut again during the
-                // reprobe. Picking a faster follower then needlessly unwinds
-                // a valid freeze. Retry on the next bounded recovery turn.
-                if (failure == error.PrefixChanged or failure == error.StorageBusy or
-                    failure == error.RaftApplyWriterUnavailable) return failure;
+                if (parentSignerDeferred(failure)) return failure;
                 // SSF2 pins the original signer. Reinspect it first, then
                 // try the other enrolled voters. A missing reply alone
                 // cannot replace a freeze or certify an ordered release.
@@ -12432,6 +12427,13 @@ pub const MetadataHttpService = struct {
         try self.waitForTransitionAppliedWithContext(receipt, request);
     }
 
+    // A busy signer is still present. A concurrent append can change the
+    // prefix during either delivery or reinspection. In both cases keep
+    // the freeze and try again on the next bounded recovery turn.
+    fn parentSignerDeferred(cause: anyerror) bool {
+        return @import("../api/http_client.zig").ApiHttpClient.statementInstallDeferral(cause) != null;
+    }
+
     const StatementActivationDriver = ActivationDriverFor(MetadataHttpService);
 
     // Both consensus engines drive one state machine. Only authority,
@@ -12602,6 +12604,11 @@ pub const MetadataHttpService = struct {
                             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                                 std.log.warn("statement discovery failed group={d} voter={d} drain={} err={s}", .{ group_id, candidate.node_id, drain, @errorName(err) });
                             if (err == error.OutOfMemory) return err;
+                            // A lost freeze reply followed by a busy inspection
+                            // cannot be turned into a vote for rollback. Only
+                            // this probe is tied to a previously chosen signer.
+                            if (!copying and probe == null and !drain and candidate.node_id == preferred and
+                                parentSignerDeferred(err)) return err;
                             continue;
                         };
                         const proof = if (copying) result.owner else result;
@@ -24009,6 +24016,14 @@ test "statement recovery skips a departing serving replica before successor deli
 }
 
 test "statement recovery preserves later split ranges after slow nonleaders" {
+    // The local owner and the HTTP client return different typed errors
+    // for the same contention. Neither proves loss of the signer.
+    for ([_]anyerror{ error.InvalidTimelinePosition, error.PrefixChanged, error.CatalogRoutingSnapshotTimeout, error.StorageBusy, error.RaftApplyWriterUnavailable }) |cause| {
+        try std.testing.expect(MetadataHttpService.parentSignerDeferred(cause));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.ConnectionRefused, error.NotLeader }) |cause| {
+        try std.testing.expect(!MetadataHttpService.parentSignerDeferred(cause));
+    }
     var request: api_operation.RequestContext = .{ .deadline_ns = 37 * std.time.ns_per_s };
     var now: u64 = 0;
     for (0..16) |_| {

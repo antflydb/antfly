@@ -7,6 +7,20 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m75
+
+On b2d337ceb8 all 270 storage, 167 ranked and 28 writer cases passed
+without skips or leaks. The server linked with `-Dstrip=true -j1` on
+Stinkbug. These include a deliberate replay reservation gap followed
+by rollback, restart, cleanup, validation and recopy. A slow voter now
+uses the ordered coverage generation and reconciles its complete
+producer plan after a partial no-op update. The routing test uses the
+current catalog for all tables before dispatch. Validate the real
+three-voter paths independently. The next candidate must also cover
+an index created after a merge that had no consumers and the first
+subsequent deletion. This build used the first possible replay
+generation for hidden rows. That generation can be taken by the delete.
+
 ## Main run 2127m73
 
 On b2feec4f7f, with origin/main at a41203f0dc, 28 writer, 167 ranked
@@ -42,6 +56,31 @@ two-table test below.
   Even two serving timelines do not prove a cached graph definition is
   current. Require a deterministic regression on both catalog transports
   and repeat the cold test without retrying its initial write.
+
+The original local cluster sequence executed 40 cases. Of these, 37
+passed, including all 12 cold, interrupted, refused-page and lost-receipt
+cases from `test_statement_merge.py`. The cold cross-table case above
+and two additional cases failed.
+
+- In `test_encrypted_mixed_merge_retries_after_generated_page_refusal`
+  Raft follower data-5 returned `InvalidDocIdentity` at entry 60 during
+  the second copy. A hidden page could persist a speculative generation.
+  After restart its scrub could write an older tombstone. The stripped
+  trace identifies the failure and ordered entry. It cannot establish
+  which ordinal triggered it.
+- In `test_encrypted_mixed_merge_rejoin[quepaxa-atomic]` the signer
+  reported `InvalidTimelinePosition` after a close. HTTP reduced this
+  to `GroupLeaderUnavailable`. Its inspection then timed out and the
+  coordinator started an alternate-parent rollback. The same projection
+  at slot 57 took 5.32 seconds on one voter and 0.30 seconds on the other
+  two. This timing alone does not establish the source of contention.
+
+An independent two-case `test_distributed_sql_scope_retirement` run
+also failed. After 90 seconds the DROP SCHEMA receipt was still pending
+on each engine. Raft reported 86 `MembershipChangeFenced` deferrals
+and QuePaxa reported 82 `TopologyChanged` deferrals. Retest both DROP
+SCHEMA CASCADE and DROP DATABASE WITH (FORCE), including surviving row
+access and durable receipts, with the ordinary installed timeline.
 
 ## Main runs 2127m71 and 2127m72
 

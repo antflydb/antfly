@@ -5622,8 +5622,19 @@ pub const ApiHttpClient = struct {
     }
 
     pub const statement_participant_busy = "statement participant busy";
-    pub const statement_install_busy = "statement install busy";
-    pub const statement_prefix_changed = "statement prefix changed";
+    const statement_install_busy = "statement install busy";
+    const statement_prefix_changed = "statement prefix changed";
+
+    /// A live signer could not certify this prefix. Use the same small
+    /// deferral vocabulary locally and over the internal HTTP boundary.
+    /// None of these replies is authority to select an alternate voter.
+    pub fn statementInstallDeferral(cause: anyerror) ?[]const u8 {
+        return switch (cause) {
+            error.PrefixChanged, error.InvalidTimelinePosition => statement_prefix_changed,
+            error.StorageBusy, error.RaftApplyWriterUnavailable, error.CatalogRoutingSnapshotTimeout => statement_install_busy,
+            else => null,
+        };
+    }
     pub const statement_participant_header = "X-Antfly-Statement-Participant";
 
     pub fn fetchGroupStatementParticipant(
@@ -7107,6 +7118,17 @@ pub fn expectStatementParticipantBusyForTest() !void {
     try std.testing.expectError(error.PrefixChanged, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
     try std.testing.expectError(error.PrefixChanged, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
     try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    for ([_]anyerror{ error.InvalidTimelinePosition, error.CatalogRoutingSnapshotTimeout, error.RaftApplyWriterUnavailable }) |cause| {
+        busy.body = ApiHttpClient.statementInstallDeferral(cause).?;
+        const expected = if (cause == error.InvalidTimelinePosition) error.PrefixChanged else error.StorageBusy;
+        try std.testing.expectError(expected, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+        try std.testing.expectError(expected, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
+        try std.testing.expectEqualStrings(busy.body, ApiHttpClient.statementInstallDeferral(expected).?);
+        try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.InvalidMergePage, error.NotLeader, error.ConnectionRefused, error.InvalidTimelineOwner }) |cause| {
+        try std.testing.expect(ApiHttpClient.statementInstallDeferral(cause) == null);
+    }
     busy.body = "statement participant unavailable";
     try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
 }
