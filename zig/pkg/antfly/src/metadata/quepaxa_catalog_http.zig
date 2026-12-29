@@ -106,6 +106,7 @@ fn retryAtCut(
 }
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
+    pub const CheckpointCommand = @import("managed_checkpoint_change.zig").Command;
     pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
@@ -1042,6 +1043,18 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn proposeTransitionCommandWithReceiptObserved(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
+                return self.submitCatalog(command, submitted);
+            }
+
+            const ApplyCompare = @import("catalog_session.zig").ApplyCompare;
+
+            pub fn proposeComparedAtApply(self: *@This(), comparison: ApplyCompare, submitted: ?*bool) !Catalog.CommittedReceipt {
+                return self.submitCatalog(comparison, submitted);
+            }
+
+            fn submitCatalog(self: *@This(), input: anytype, submitted: ?*bool) !Catalog.CommittedReceipt {
+                const compared = @TypeOf(input) == ApplyCompare;
+                const command = if (compared) input.command() else input;
                 const cut = try self.admittedCut(command);
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -1051,7 +1064,11 @@ fn AdapterFor(comptime Group: type) type {
                 defer if (dispatched) {
                     if (submitted) |observed| observed.* = true;
                 };
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfterObserved, .{ self.group, self.catalog_worker, cut, id, command, &dispatched }) catch |err| {
+                const propose = if (compared) Group.proposeComparedAtApply else Group.proposeAfterObserved;
+                return runRequest(Catalog.CommittedReceipt, self.group, self.request, propose, .{ self.group, self.catalog_worker, cut, id, input, &dispatched }) catch |err| {
+                    // A proposal allowed to follow other commands cannot
+                    // infer non-admission from a competing slot after send.
+                    if (compared and dispatched) return error.MetadataMutationOutcomeUnknown;
                     // An unreachable voter can prevent the all-member decoder
                     // check during encoding. Only a pre-dispatch failure proves
                     // this activation was not proposed. A later quorum loss

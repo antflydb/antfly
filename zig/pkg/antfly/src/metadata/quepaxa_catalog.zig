@@ -1151,6 +1151,23 @@ pub fn Group(comptime Peer: type) type {
             return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
         }
 
+        /// A state-machine compare is allowed to follow unrelated decisions.
+        /// Verify the original certified prefix and incarnation. A worker's
+        /// ownership proof still authorizes only its immediate successor.
+        pub fn proposeComparedAtApply(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, comparison: @import("catalog_session.zig").ApplyCompare, submitted: ?*bool) !CommittedReceipt {
+            const command = comparison.command();
+            if (owner != null) return self.proposeAfterObserved(owner, cut, request_id, command, submitted);
+            try self.requireReadCut(cut, .historical);
+            try comparison.validateKind(self.peer.alloc);
+            // Admission and decoder activation still require the certified
+            // read position. Only the choice of proposal slot is relaxed.
+            if (request_id == activation_request) return error.ReservedCatalogActivation;
+            try self.validateUserProposal(cut.index, command, false);
+            const encoded = try self.encodeProposalAt(cut.index, command);
+            defer self.peer.alloc.free(encoded);
+            return self.submitEncoded(null, request_id, encoded, submitted, .{});
+        }
+
         fn requireReadCut(self: *Self, cut: ReadCut, mode: enum { historical, current }) !void {
             const cfg = self.peer.log.config;
             if (cut.group != cfg.group or cut.index == 0 or
@@ -1864,6 +1881,10 @@ pub fn Group(comptime Peer: type) type {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
+            return self.submitEncoded(prefix, request_id, encoded, submitted, context);
+        }
+
+        fn submitEncoded(self: *Self, prefix: ?u64, request_id: u128, encoded: []const u8, submitted: ?*bool, context: RequestContext) !CommittedReceipt {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             try context.ensureActive();

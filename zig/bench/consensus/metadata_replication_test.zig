@@ -1405,9 +1405,27 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     const next_key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdee";
     next.compare_and_set_job_state.key = next_key;
     try std.testing.expectError(error.NotLeader, first.proposeAfterObserved(owner, current, 81, next, &submitted));
+    // A logical compare may follow unrelated slots, never a worker
+    // handoff. Reject the assignment or cut before decoding the payload.
+    try std.testing.expectError(error.NotLeader, first.proposeComparedAtApply(owner, current, 81, .{ .checkpoint_publication = "" }, &submitted));
     var forged = current;
     forged.prefix[0] ^= 1;
     try std.testing.expectError(error.WrongCatalogCut, first.proposeAfterObserved(returned, forged, 81, next, &submitted));
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeComparedAtApply(null, forged, 81, .{ .checkpoint_publication = "" }, &submitted));
+    var foreign = current;
+    foreign.incarnation[0] ^= 1;
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeComparedAtApply(null, foreign, 81, .{ .checkpoint_publication = "" }, &submitted));
+    const Command = antfly.metadata.quepaxa_catalog_http.TestDriver.CheckpointCommand;
+    const probe: Command = .{ .inspect = .{ .ref = .{ .data_group = 2, .operation = @splat(1) } } };
+    const inspection = try std.json.Stringify.valueAlloc(tmp, probe, .{});
+    try std.testing.expectError(error.CheckpointActivationChanged, first.proposeComparedAtApply(null, current, 81, .{ .checkpoint_publication = inspection }, &submitted));
+    // This group has no checkpoint decoder activation. Admission must
+    // validate the historic prefix before reaching that decoder check.
+    // No decision contents are authoritative before activation.
+    var publish = std.mem.zeroes(@FieldType(Command, "publish"));
+    publish.ref = probe.inspect.ref;
+    const unactivated = try std.json.Stringify.valueAlloc(tmp, Command{ .publish = publish }, .{});
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeComparedAtApply(null, paused, 81, .{ .checkpoint_publication = unactivated }, &submitted));
     try std.testing.expect(!submitted);
     try std.testing.expectEqual(null, try first_store.getJobState(tmp, group, next_key));
     const receipt = try first.proposeAfterObserved(returned, current, 81, next, &submitted);

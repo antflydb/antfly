@@ -25,9 +25,11 @@ import secrets
 import signal
 import struct
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import requests
@@ -524,15 +526,20 @@ def _listeners(cluster, route, *, offset=0, status=b"200"):
 
 
 def _operator_responses(log, offset, worker):
-    """Only statuses for the exact admin route on this TLS listener."""
-    peer = f"peer{worker - 1}~".encode()
+    return _checkpoint_responses(log, offset, worker - 1, _OPERATOR)
+
+
+def _checkpoint_responses(log, offset, listener, route):
+    """Only completed HTTP statuses for this request, listener and route."""
+    peer = f"peer{listener}~".encode()
     with log.open("rb") as stream:
         stream.seek(offset)
         return tuple(
             parts[5]
             for line in stream
-            if line.endswith(b"\n") and _OPERATOR in line
+            if line.endswith(b"\n") and route in line
             if len(parts := line.split()) > 5 and parts[2] == peer
+            if re.fullmatch(rb"[1-5][0-9][0-9]", parts[5])
         )
 
 
@@ -543,10 +550,12 @@ def test_checkpoint_operator_responses_exclude_previous_and_unrelated_calls(tmp_
     with log.open("ab") as stream:
         stream.write(b"addr time peer0~ svc elapsed 409 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 403 " + _OWNER + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed hidden " + _OWNER + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 200 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 503 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 409 " + _OPERATOR)
     assert _operator_responses(log, offset, 2) == (b"200", b"503")
+    assert _checkpoint_responses(log, offset, 1, _OWNER) == (b"403",)
 
 
 def _prepare(cluster, psycopg):
@@ -1424,16 +1433,26 @@ class _Change:
         # errors and lost responses under the same unknown outcome.
         cluster = self.case.cluster
         offset = cluster.cohort_tls_log.stat().st_size
-        peer = len(cluster.data_raft_ports) + cluster.data_node_ids.index(node)
+        index = cluster.data_node_ids.index(node)
+        peer = len(cluster.data_raft_ports) + index
+        log = cluster.data_log_paths[index]
+        start = log.stat().st_size
         with pytest.raises(
             pytest.fail.Exception, match=f"{action} on node {node} failed"
         ):
             self.step(node, action, value)
-        assert wait_until(
+        rejected_by = wait_until(
             lambda: _listeners(cluster, _OWNER, offset=offset, status=status),
             timeout_s=10,
             interval_s=0.1,
-        ) == {f"peer{peer}~".encode()}
+        )
+        assert rejected_by == {f"peer{peer}~".encode()}, (
+            node,
+            action,
+            status,
+            _checkpoint_responses(cluster.cohort_tls_log, offset, peer, _OWNER),
+            _owner_failure(log, action, start),
+        )
 
     def status(self, node, action="status", value=None):
         result = self.step(node, action, value)["status"]
@@ -1753,6 +1772,40 @@ class _Change:
         require_ballot()
         return decision, approvals
 
+    def publish_during_sql(self):
+        """Admit unrelated session updates during the signed publication."""
+        import psycopg
+
+        cluster = self.case.cluster
+        start = Barrier(2, timeout=15)
+
+        def publish():
+            start.wait()
+            return self.operator.run("publish", "verify")
+
+        # Use the same gateway as the operator. Native command admission
+        # and completion advance the catalog even for a read-only statement.
+        with (
+            psycopg.connect(
+                host=cluster.host,
+                port=cluster.pgwire_ports[cluster.wait_for_metadata_work_owner()],
+                dbname="default",
+                user=_ADMIN[0],
+                password=_ADMIN[1],
+                autocommit=True,
+                connect_timeout=10,
+            ) as session,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(publish)
+            start.wait()
+            for count in range(1, 33):
+                assert session.execute("SELECT 1", prepare=False).fetchone() == (1,)
+                if result.done():
+                    break
+            self.publication_queries = count
+            return result.result()
+
     def publish(self, *, supersede=False):
         positions, converted, installed = self.prepare_files()
         decision, approvals = self.approve(positions, converted, installed)
@@ -1771,7 +1824,8 @@ class _Change:
             )
         seal = converted["seal"]
         op = self.operator
-        published = op.run("publish", "verify")["confirmed"]
+        report = op.run("publish", "verify") if supersede else self.publish_during_sql()
+        published = report["confirmed"]
         floor = published["published"]
         assert floor["scope"] == decision["predecessor"]["scope"]
         assert floor["scope"]["data_group"] == self.case.group
@@ -2029,6 +2083,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
                 "successors": change.successors,
                 "source": case.donor,
                 "alternate": alternate,
+                "publication_queries": change.publication_queries,
                 "sealed": int(change.source["seal"]["cut"]["index"]),
                 "cold_applied": [applied, confirmed],
                 "previous_revision": int(case.policy["policy_revision"]),
