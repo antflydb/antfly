@@ -885,6 +885,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 # Run both native consensus engines, including single-range CREATE.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_snapshot_rechecks_reader_grant sorted-reader-grant test_distributed_query_finalization 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
@@ -902,7 +903,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             run_case test_default_text_rechecks_generated_chunk_source_grants mixed-member-access test_context_sources_auth 2
             run_case test_distributed_member_sort_cursor_keeps_both_identities sorted-members test_distributed_query_finalization 2
             run_case test_encrypted_direct_merge_cold_restart direct-vector-merge test_encrypted_direct_merge 2
-            run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 3
+            run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 5
             run_case test_encrypted_guarded_merge_adoption_restarts generated-vector-seal test_encrypted_mixed_merge
             ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_encrypted_mixed_merge_retries_after_generated_page_refusal generated-vector-rollback test_encrypted_mixed_merge 2
         )

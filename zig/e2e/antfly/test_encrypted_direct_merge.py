@@ -18,6 +18,7 @@
 import os
 import secrets
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,11 @@ import test_backup_restore as backups
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, embedded_markers
-from test_encrypted_mixed_rejoin import _recover_and_audit
+from test_encrypted_mixed_rejoin import (
+    _check_local_postings,
+    _ranges,
+    _recover_and_audit,
+)
 
 
 @e2e_resource("antfly_process")
@@ -107,6 +112,7 @@ def _merge_and_recover(cluster, session):
 
     merged = wait_until(topology, timeout_s=90)
     assert merged, cluster.debug_logs()
+    ranges = _ranges(cluster, merged)
     floor = backups._restored_split_statement(
         session, cluster.data_api_urls[0], table, merged[1], documents
     )
@@ -115,6 +121,19 @@ def _merge_and_recover(cluster, session):
         assert wait_until(topology, timeout_s=90) == merged, cluster.debug_logs()
         backups._assert_group_local_rows(cluster, merged, documents, voters=active)
         rankings(table, active)
+        # Routed top-k alone can conceal stale or duplicate postings.
+        assert _ranges(cluster, merged) == ranges
+        _check_local_postings(
+            cluster,
+            session,
+            merged,
+            ranges,
+            active,
+            {"dense": ([1.0] * 8, documents)},
+            set(),
+            time.monotonic() + 45,
+            phase="merge",
+        )
         for voter in active:
             backups._restored_split_statement(
                 session,

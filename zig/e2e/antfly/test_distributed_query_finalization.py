@@ -25,6 +25,7 @@ import time
 
 import pytest
 import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD
 from helpers import wait_until
 from test_hourly_statement import statement_read_time
 from test_backup_restore import (
@@ -47,10 +48,12 @@ def _query(
     *,
     retain: bool = False,
     allow_rebuilding: bool = False,
+    auth: tuple[str, str] | None = None,
 ) -> dict:
     response = requests.post(
         f"{api_url}/tables/{table}/query",
         json=body,
+        auth=auth,
         headers={"Prefer": "retained-snapshot"} if retain else {},
         timeout=30,
     )
@@ -779,3 +782,102 @@ def test_distributed_sorted_first_page_uses_typed_statement_window(
     assert rows(tail) == original[3:]
     assert rows(replay(search_after=tail["hits"]["hits"][0]["_sort"])) == []
     assert rows(replay(limit=4)) == original
+
+
+@_replication_backends(auth_enabled=True, shared_document_artifacts=True)
+def test_distributed_sorted_snapshot_rechecks_reader_grant(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    api, peer = cluster.data_api_urls[:2]
+    table = f"sorted_scope_{time.time_ns()}"
+    reader = ("sorted_reader", "reader")
+    user = f"{cluster.data_urls[0]}/auth/v1/users/{reader[0]}"
+    query = {**QUERY, "order_by": [{"field": "_id"}], "profile": True}
+
+    def ids(page):
+        return [hit["_id"] for hit in page["hits"]["hits"]]
+
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, admin, table, {"num_shards": 2})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _batch_cluster_docs_when_writable(
+            cluster,
+            admin,
+            table,
+            inserts={
+                "a": {"text": "first Lovelace", "tier": "gold"},
+                "b": {"text": "hidden Lovelace", "tier": "silver"},
+                "Ö": {"text": "old Lovelace", "tier": "gold"},
+            },
+            sync_level="full_index",
+        )
+        permission = {"resource": table, "resource_type": "table", "type": "read"}
+        admin.post(
+            user,
+            json={"password": reader[1], "initial_policies": [permission]},
+            timeout=30,
+        ).raise_for_status()
+        admin.put(
+            f"{user}/row-filters/{table}", json={"term": {"tier": "gold"}}, timeout=30
+        ).raise_for_status()
+
+        live = _query(api, table, query, auth=reader)
+        statement_read_time(live, 2, "published")
+        assert live["live_read"] and not live.get("remote_snapshot")
+        assert ids(live) == ["a", "Ö"]
+        first = _query(api, table, {**query, "limit": 1}, retain=True, auth=reader)
+        token = first["remote_snapshot"]
+        assert token.startswith("native2:") and not first.get("live_read")
+        assert ids(first) == ["a"] and first["hits"]["total"]["value"] == 2
+        replay = {
+            **query,
+            "remote_snapshot": token,
+            "consistency": {"mode": "snapshot"},
+            "search_after": first["hits"]["hits"][0]["_sort"],
+        }
+
+        # A newly visible row sorts between the captured rows. The peer
+        # must use the old values and apply the same reader's current grant.
+        _batch_cluster_docs_when_writable(
+            cluster,
+            admin,
+            table,
+            inserts={"b": {"text": "new Lovelace", "tier": "gold"}},
+            deletes=("Ö",),
+            sync_level="full_index",
+        )
+
+        def current():
+            page = _query(peer, table, query, auth=reader)
+            statement_read_time(page, 2, "published")
+            assert page["live_read"] and not page.get("remote_snapshot")
+            assert page["hits"]["total"]["value"] == 2
+            if ids(page) == ["a", "Ö"]:
+                return False
+            assert ids(page) == ["a", "b"]
+            assert page["hits"]["hits"][1]["_source"] == {"text": "new Lovelace"}
+            return True
+
+        assert wait_until(current, timeout_s=30), cluster.debug_logs()
+        pinned = _query(peer, table, replay, auth=reader)
+        assert pinned["remote_snapshot"] == token and not pinned.get("live_read")
+        assert ids(pinned) == ["Ö"] and pinned["hits"]["total"]["value"] == 2
+        assert pinned["hits"]["hits"][0]["_source"] == {"text": "old Lovelace"}
+
+        removed = admin.delete(
+            f"{user}/permissions",
+            params={"resource": table, "resourceType": "table"},
+            timeout=30,
+        )
+        assert removed.status_code == 204, removed.status_code
+        for body in (query, replay):
+            denied = requests.post(
+                f"{peer}/tables/{table}/query", json=body, auth=reader, timeout=30
+            )
+            assert denied.status_code == 403, denied.status_code
+            assert "Lovelace" not in denied.text and token not in denied.text

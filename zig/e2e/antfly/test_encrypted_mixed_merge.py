@@ -51,18 +51,20 @@ owner_link_fault = _owner_link_fault
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "backend, owner_link_fault",
+    "backend, owner_link_fault, sparse",
     [
         pytest.param(
             backend,
             "statement_merge",
-            id=backend,
+            sparse,
+            id=f"{backend}-sparse" if sparse else backend,
             marks=pytest.mark.skipif(
                 backend != "raft" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
                 reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
             ),
         )
         for backend in ("quepaxa-atomic", "raft", "quepaxa")
+        for sparse in ((False, True) if backend != "quepaxa" else (False,))
     ],
     indirect=["owner_link_fault"],
 )
@@ -72,6 +74,7 @@ def test_encrypted_mixed_merge_rejoin(
     rate_limited_openai_embedder,
     backend,
     owner_link_fault,
+    sparse,
 ):
     _run_mixed_merge(
         monkeypatch,
@@ -79,6 +82,7 @@ def test_encrypted_mixed_merge_rejoin(
         rate_limited_openai_embedder,
         backend,
         fault=owner_link_fault,
+        sparse=sparse,
     )
 
 
@@ -427,6 +431,7 @@ def _run_mixed_merge(
     interrupt=False,
     row_access=None,
     refuse_page=None,
+    sparse=False,
 ):
     guarded = backend == "quepaxa-atomic"
     if guarded:
@@ -455,6 +460,7 @@ def _run_mixed_merge(
                 interrupt=interrupt,
                 row_access=row_access,
                 refuse_page=refuse_page,
+                sparse=sparse,
             )
     assert provider.stats() == cut
 
@@ -469,10 +475,17 @@ def _merge_and_rejoin(
     interrupt,
     row_access=None,
     refuse_page=None,
+    sparse=False,
 ):
     # Seed a unique winner in the donor, receiver and untouched range for
     # each index. The merge may remap internal row IDs on the receiver.
     generated = {"0:small": "alpha", "8:base": "beta", "z:untouched": "gamma"}
+    winners = tuple(generated)
+    discarded = "0:gone"
+    if refuse_page is not None:
+        # Its proof is on page one, before the witnessed 0:small cursor.
+        # It must survive rollback but never be adopted by the next attempt.
+        generated[discarded] = "retrieval"
     documents = {
         key: {"content": f"{word} {secrets.token_hex(24)}"}
         for key, word in generated.items()
@@ -492,6 +505,27 @@ def _merge_and_rejoin(
     new = f"0:{secrets.token_hex(24)}"
     retired = set()
     all_voters = (0, 1, 2)
+
+    # Give each stripped primary a dense and an independently addressable
+    # sparse posting. The replacement deliberately changes only its terms.
+    markers = backups._retained_row_markers(dict(enumerate([*profiles, new])))
+
+    retired_terms = set()
+
+    def term_ids(key):
+        base = 100 * (41 if key == new else profiles[key])
+        return [base + j for j in (1, 4, 9, 16)]
+
+    def profile_doc(key):
+        doc = _leann_doc("profiles", profiles[key])
+        if sparse:
+            terms = term_ids(key)
+            weights = [profiles[key] + j / 8 for j in (1, 3, 5, 7)]
+            doc["_embeddings"]["terms"] = {
+                str(t): w for t, w in zip(terms, weights, strict=True)
+            }
+            markers.extend(vector_markers(struct.pack("<4I4f", *terms, *weights)))
+        return doc
 
     def coverage(api, ranges):
         skipped = {*profiles, large}
@@ -516,11 +550,17 @@ def _merge_and_rejoin(
         probes.extend(
             ("generated", vector, key)
             for key, vector in zip(
-                generated,
+                winners,
                 ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
                 strict=True,
             )
         )
+        if sparse:
+            for key in profiles:
+                for term in term_ids(key):
+                    probes.append(("terms", {"indices": [term], "values": [1.0]}, key))
+            for term in sorted(retired_terms):
+                probes.append(("terms", {"indices": [term], "values": [1.0]}, None))
         apis = [cluster.data_api_urls[i] for i in voters]
         backups._check_vector_probes(
             cluster, session, table, probes, apis=apis, retired_sources=retired
@@ -545,6 +585,11 @@ def _merge_and_rejoin(
             "num_shards": 3,
             "indexes": {
                 "profiles": _leann_index_definition(),
+                **(
+                    {"terms": {"type": "embeddings", "external": True, "sparse": True}}
+                    if sparse
+                    else {}
+                ),
                 "generated": {
                     **backups._generated_index_definition(provider, chunked=False),
                     "publication_policy": "atomic" if guarded else "progressive",
@@ -570,8 +615,8 @@ def _merge_and_rejoin(
     floor = backups._restored_split_statement(
         session, endpoint, table, original[1], expected, floor=floor, previous=first
     )
-    for key, i in profiles.items():
-        profile = _leann_doc("profiles", i)
+    for key in profiles:
+        profile = profile_doc(key)
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {key: profile}
         )
@@ -608,7 +653,6 @@ def _merge_and_rejoin(
     provider.deny_requests()
     cut = provider.stats()
     assert cut["successful_requests"] > 0
-    markers = backups._retained_row_markers(dict(enumerate([*profiles, new])))
     for key in generated:
         markers.extend(backups._retained_row_markers(documents[key]))
     for i in profiles.values():
@@ -659,16 +703,39 @@ def _merge_and_rejoin(
         rankings(table, all_voters, before)
         assert provider.stats() == cut
 
-        # Change a previously copied vector to move the donor cut. The retry
-        # must scrub the abandoned generated proof and serve the new cut.
+        # A stale private copy could still rank both original winners. First
+        # prove all four generated postings survived on the original owners.
+        _check_local_postings(
+            cluster,
+            session,
+            original,
+            before,
+            all_voters,
+            {"generated": ([1.0, 1.0, 1.0], generated)},
+            retired,
+            time.monotonic() + 45,
+            phase="rollback",
+        )
+        # Move the cut by deleting the staged generated row and changing an
+        # authored vector in the same batch, without re-enabling the provider.
+        if sparse:
+            retired_terms.update(term_ids(old))
         profiles[old] = 23
-        changed = _leann_doc("profiles", profiles[old])
+        changed = profile_doc(old)
         markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(23))))
         backups._batch_cluster_docs_when_writable(
-            cluster, session, table, inserts={old: changed}, sync_level="full_index"
+            cluster,
+            session,
+            table,
+            inserts={old: changed},
+            deletes=(discarded,),
+            sync_level="full_index",
         )
+        retired.add(discarded)
+        del generated[discarded]
         previous = expected
         expected = {**previous, old: {"body": changed["body"]}}
+        del expected[discarded]
         floor = backups._restored_split_statement(
             session,
             endpoint,
@@ -710,18 +777,26 @@ def _merge_and_rejoin(
         assert {
             i for i, proc in enumerate(cluster.data_procs) if proc.poll() is None
         } == set(voters)
-        backups._assert_group_local_rows(cluster, topology, expected, voters=voters)
+        snapshots = expected | dict.fromkeys(retired)
+        backups._assert_group_local_rows(cluster, topology, snapshots, voters=voters)
         rankings(table, voters, ranges)
+        indexes = {
+            "profiles": (_leann_vector(7), profiles),
+            "generated": ([1.0, 1.0, 1.0], generated),
+        }
+        if sparse:
+            terms = sorted(retired_terms | {term_ids(key)[0] for key in profiles})
+            indexes["terms"] = (
+                {"indices": terms, "values": [1.0] * len(terms)},
+                profiles,
+            )
         postings = _check_local_postings(
             cluster,
             session,
             topology,
             ranges,
             voters,
-            {
-                "profiles": (_leann_vector(7), profiles),
-                "generated": ([1.0, 1.0, 1.0], generated),
-            },
+            indexes,
             retired,
             time.monotonic() + 45,
             phase="rollback" if rollback else "merge",
@@ -745,13 +820,15 @@ def _merge_and_rejoin(
     primary = replica / f"group-{profile_group}/table-db"
     staged = _interrupt_journal_publication(primary)
     assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+    if sparse:
+        retired_terms.update(term_ids(old))
     profiles[new] = profiles.pop(old)
     retired.add(old)
     batch = backups._batch_cluster_docs_when_writable(
         cluster,
         session,
         table,
-        inserts={new: _leann_doc("profiles", profiles[new])},
+        inserts={new: profile_doc(new)},
         deletes=(old,),
         offline_data=(2,),
         sync_level="full_index",
@@ -774,7 +851,9 @@ def _merge_and_rejoin(
         previous=previous,
     )
     assert all(not path.exists() for path in staged)
-    recovery = _recover_placement_indexes(cluster, groups, markers, check)
+    recovery = _recover_placement_indexes(
+        cluster, groups, markers, check, sparse=sparse
+    )
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
         timeout_s=90,

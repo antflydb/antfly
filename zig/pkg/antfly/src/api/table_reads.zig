@@ -3923,7 +3923,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             errdefer if (graph) |read| read.deinit();
             const f = self.catalog_fence;
-            const native = try self.held.?.captureRanked(a, .{
+            const native = self.held.?.captureRanked(a, .{
                 .table = self.table,
                 .table_id = f.table_id,
                 .schema_version = null,

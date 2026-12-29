@@ -513,7 +513,7 @@ def secondary_members(generations, primaries, independent=()):
         if (len(parts) == 1 or path.name in WAL_CONTROLS) and path.is_dir():
             continue  # A text catalog directory is also called index.
         if ".tmp-" in path.name or path.name.endswith(".tmp"):
-            raise ValueError("unfinished secondary index publication")
+            raise ValueError(f"unfinished secondary index publication: {path}")
         if path.name.startswith(REBUILD) and len(parts) > 1:
             if path.is_dir():
                 raise ValueError("invalid index rebuild cursor file")
