@@ -86,6 +86,13 @@ static int run_inference_smoke(void) {
     }
     antfly_inference *inference = NULL;
     antfly_error_code code = antfly_inference_open(&options, &inference);
+#ifdef ANTFLY_EXPECT_NO_LOCAL_INFERENCE
+    if (code != ANTFLY_UNSUPPORTED || inference != NULL) {
+        fprintf(stderr, "expected unsupported inference open with a null handle\n");
+        return 1;
+    }
+    return 0;
+#endif
     if (code == ANTFLY_UNSUPPORTED) {
         fprintf(stderr, "inference smoke skipped: %s\n", antfly_error_code_name(code));
         return 0;

@@ -216,8 +216,13 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.assertRegex(output, rf"compile lib {name} debug \S+ {status}")
 
-    def assert_archives(self, output, rebuilt=()):
+    def assert_archives(self, output, rebuilt=(), *, local_inference=True):
         for unit in UNITS:
+            if unit == "inference" and not local_inference:
+                self.assertNotRegex(
+                    output, r"compile lib antfly-(runtime-inference|inference-core) "
+                )
+                continue
             self.assert_compile(
                 output, unit, "success" if unit in rebuilt else "cached"
             )
@@ -589,15 +594,21 @@ class RuntimeCacheTest(unittest.TestCase):
     def test_lite_capability_options(self):
         # Set both values explicitly so this cache contract remains valid if
         # the production default changes.
-        enabled = ("-Dlite-local-inference-runtime=true",)
-        disabled = ("-Dlite-local-inference-runtime=false",)
+        enabled = ("-Dlocal-inference=true",)
+        disabled = ("-Dlocal-inference=false",)
         baseline = self.build("cache-probe", settings=enabled)
         self.assert_archives(self.build("cache-probe", settings=enabled))
         changed = self.build("cache-probe", settings=disabled)
-        self.assert_archives(changed, rebuilt=("distributed", "storage_kernel"))
+        self.assert_archives(
+            changed, rebuilt=("distributed", "storage_kernel"), local_inference=False
+        )
         # The actual capability implementation must still report the new value.
-        self.assertNotEqual(self.probe(baseline), self.probe(changed))
-        self.assert_archives(self.build("cache-probe", settings=disabled))
+        self.assertNotEqual(
+            self.probe(baseline).split()[2], self.probe(changed).split()[2]
+        )
+        self.assert_archives(
+            self.build("cache-probe", settings=disabled), local_inference=False
+        )
         restored = self.build("cache-probe", settings=enabled)
         self.assert_archives(restored)
         self.assertEqual(self.probe(baseline), self.probe(restored))
@@ -1552,7 +1563,7 @@ class RuntimeCacheTest(unittest.TestCase):
         for settings in (
             (),
             ("-Doptimize=fast",),
-            ("-Dlite-local-inference-runtime=true",),
+            ("-Dlocal-inference=true",),
             (
                 "-Dtarget=x86_64-linux-musl",
                 "-Doptimize=fast",

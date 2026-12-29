@@ -138,8 +138,9 @@ application binaries according to the distribution's loader policy.
 
 ### Embedded inference
 
-`libantfly` always links the standalone inference runtime in-process, the
-same as the `antfly` executable. Setting `local_runtime_configured` on
+The default `libantfly` build includes the local inference runtime.
+Build with `-Dlocal-inference=false` to use only remote providers or
+caller-supplied vectors. In the default build, setting `local_runtime_configured` on
 [`OpenOptions`] yields `local_embedded` behavior: an embedded model runtime
 that runs chunker, embedder, and extractor producers configured with
 `"provider": "antfly"` and no `api_url` locally instead of failing or
