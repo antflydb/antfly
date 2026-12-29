@@ -20,7 +20,7 @@
 #include "../kernels/quantize_bf16_mxfp8.cuh"
 #include "../kernels/routed_swiglu.cuh"
 
-namespace antfly_routed_block_scaled_matvec_sm120 {
+namespace antfly_routed_block_scaled_matvec {
 constexpr unsigned warp_size = 32;
 constexpr unsigned output_tile = 16;
 constexpr unsigned k_partitions = 4;
@@ -452,11 +452,11 @@ __device__ void project_bf16(
         }
     }
 }
-} // namespace antfly_routed_block_scaled_matvec_sm120
+} // namespace antfly_routed_block_scaled_matvec
 
-using namespace antfly_routed_block_scaled_matvec_sm120;
+using namespace antfly_routed_block_scaled_matvec;
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_m16n8k64_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as,
     const uint8_t* w, const uint8_t* ws, const uint32_t* ids,
     const float* scale, uint32_t k, uint32_t n, uint32_t expert_count
@@ -464,7 +464,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120(
     project<true>(out, a, as, w, ws, ids, scale, k, n, expert_count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_m16n8k32_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as,
     const uint8_t* w, const uint8_t* ws, const uint32_t* ids,
     const float* scale, uint32_t k, uint32_t n, uint32_t expert_count
@@ -472,7 +472,7 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120(
     project<false>(out, a, as, w, ws, ids, scale, k, n, expert_count);
 }
 
-extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3_sm120(
+extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3_native(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
     uint32_t width, uint32_t repeat, uint32_t expert_count
@@ -483,7 +483,7 @@ extern "C" __global__ void antfly_quantize_bf16_rows_e2m1_e4m3_sm120(
 
 // All routes of a source token reuse its encoded values and block scales.
 // Only the final outer multiplier depends on the selected expert.
-extern "C" __global__ void antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120(
+extern "C" __global__ void antfly_quantize_bf16_tokens_e2m1_e4m3_routes(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
     uint32_t width, uint32_t repeat, uint32_t expert_count
@@ -522,7 +522,7 @@ extern "C" __global__ void antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120(
     }
 }
 
-namespace antfly_routed_block_scaled_matvec_sm120 {
+namespace antfly_routed_block_scaled_matvec {
 
 // Four lanes encode a 16-element block. The tree matches the scalar candidate.
 constexpr unsigned quant_lanes = 4;
@@ -613,10 +613,10 @@ __device__ void quantize_nvfp4_compact(
     }
 }
 
-} // namespace antfly_routed_block_scaled_matvec_sm120
+} // namespace antfly_routed_block_scaled_matvec
 
 extern "C" __global__ __launch_bounds__(128)
-void antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120(
+void antfly_quantize_bf16_w2304_e2m1_e4m3_compact8(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator, unsigned experts
 ) {
@@ -624,14 +624,14 @@ void antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(128)
-void antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120(
+void antfly_quantize_bf16_w1152_e2m1_e4m3_quad(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator, unsigned experts
 ) {
     quantize_nvfp4_compact<1152, 1>(values, scales, outer, input, ids, weight_amax, weight_denominator, experts);
 }
 
-extern "C" __global__ void antfly_weighted_swiglu_1152_e2m1_e4m3_sm120(
+extern "C" __global__ void antfly_weighted_swiglu_1152_e2m1_e4m3(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* gate_up,
     const float* route_weights, const uint32_t* ids, const float* weight_amax,
     const float* weight_denominator, uint32_t expert_count, float gate_cap, float up_cap
@@ -668,7 +668,7 @@ extern "C" __global__ void antfly_weighted_swiglu_1152_e2m1_e4m3_sm120(
     }
 }
 
-namespace antfly_routed_block_scaled_matvec_sm120 {
+namespace antfly_routed_block_scaled_matvec {
 
 // Eight lanes share a 32-element MXFP8 scale. Each lane writes four
 // consecutive bytes, using the native packed conversion for each pair.
@@ -720,16 +720,16 @@ __device__ void quantize_mxfp8(
     }
 }
 
-} // namespace antfly_routed_block_scaled_matvec_sm120
+} // namespace antfly_routed_block_scaled_matvec
 
-extern "C" __global__ void antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120(
+extern "C" __global__ void antfly_quantize_bf16_tokens_e4m3_e8m0_routes(
     uint32_t* values, uint8_t* scales, float*, const __nv_bfloat16* input,
     const uint32_t*, const float*, const float*, uint32_t width, uint32_t repeat, uint32_t
 ) {
     quantize_mxfp8<false>(values, scales, input, nullptr, width, repeat, 0.0f, 0.0f);
 }
 
-extern "C" __global__ void antfly_weighted_swiglu_1152_e4m3_e8m0_sm120(
+extern "C" __global__ void antfly_weighted_swiglu_1152_e4m3_e8m0(
     uint32_t* values, uint8_t* scales, float*, const __nv_bfloat16* gate_up,
     const float* route_weights, const uint32_t*, const float*, const float*, uint32_t,
     float gate_cap, float up_cap
@@ -739,7 +739,7 @@ extern "C" __global__ void antfly_weighted_swiglu_1152_e4m3_e8m0_sm120(
 
 // One CTA owns all K tiles for the expert's 16 output rows. Preserve every
 // native packed nibble/byte and scale in the fragment order used by MMA.
-extern "C" __global__ void antfly_pack_m16n8_routed_weights_sm120(
+extern "C" __global__ void antfly_pack_m16n8_routed_weights(
     uint4* out, uint8_t* scales_out, const uint32_t* source, const uint8_t* scales,
     uint32_t tiles, uint32_t scale_width
 ) {
@@ -762,21 +762,21 @@ extern "C" __global__ void antfly_pack_m16n8_routed_weights_sm120(
     }
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
 ) {
     project_bf16<true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
 ) {
     project_bf16<false>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const float* route_weights, float gate_cap, float up_cap
@@ -785,7 +785,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm
                                nullptr, nullptr, route_weights, gate_cap, up_cap);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const float* route_weights, float gate_cap, float up_cap
@@ -794,21 +794,21 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm
                                nullptr, nullptr, route_weights, gate_cap, up_cap);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
 ) {
     project_bf16<true, 0, false, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
 ) {
     project_bf16<false, 0, false, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const float* route_weights, float gate_cap, float up_cap
@@ -817,7 +817,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n
                                      nullptr, nullptr, route_weights, gate_cap, up_cap);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const float* route_weights, float gate_cap, float up_cap
@@ -959,7 +959,7 @@ extern "C" __global__ void antfly_group_routed_rows64_scatter(
     scatter_route_groups(groups, prefixes, cursors, ids, rows, experts);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const RouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -967,7 +967,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_s
     project_bf16<true, routes_per_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const RouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -975,7 +975,7 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16_s
     project_bf16<false, routes_per_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const WideRouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -983,7 +983,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16_
     project_bf16<true, routes_per_wide_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const WideRouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -991,35 +991,35 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16_
     project_bf16<false, routes_per_wide_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const RouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<true>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_routes8_m16n8k32_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes8_m16n8k32_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const RouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<false>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_routes32_m16n8k64_bf16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_routes32_m16n8k64_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const WideRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<true>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_routes32_m16n8k32_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes32_m16n8k32_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const WideRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<false>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const LargeRouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -1027,7 +1027,7 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16_
     project_bf16<true, routes_per_large_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16(
     __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const LargeRouteGroup* groups,
     const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
     const uint32_t* count
@@ -1035,35 +1035,35 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16_
     project_bf16<false, routes_per_large_group>(out, a, w, ws, nullptr, amax, denominator, k, n, experts, repeat, groups, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const LargeRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<true>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const LargeRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<false>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120(
+extern "C" __global__ void antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const LargeRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<true, routes_per_large_group, 2>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16(
     __nv_bfloat16* out, const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8_t* ws,
     const LargeRouteGroup* groups, const float* row_outer, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
 ) {
     project_quantized_group<false, routes_per_large_group, 2>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
-extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120(
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint8_t* as,
     const uint8_t* weights, const uint8_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
@@ -1073,7 +1073,7 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swig
         output, act, as, weights, ws, groups, scale, k, n, experts, count, route_weights, gate_cap, up_cap);
 }
 
-namespace antfly_routed_block_scaled_matvec_sm120 {
+namespace antfly_routed_block_scaled_matvec {
 
 struct Nvfp4ExpertTile {
     uint4 weights[4][32];
@@ -1376,10 +1376,10 @@ __device__ __forceinline__ void project_nvfp4_wide_expert_tile(
         }
     }
 }
-} // namespace antfly_routed_block_scaled_matvec_sm120
+} // namespace antfly_routed_block_scaled_matvec
 
 extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
+void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
@@ -1388,7 +1388,7 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120(
+void antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
@@ -1397,7 +1397,7 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120(
+void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
@@ -1408,7 +1408,7 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120(
+void antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
@@ -1417,7 +1417,7 @@ void antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120(
+void antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
     const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,

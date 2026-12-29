@@ -104,6 +104,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/residual.zig",
     "../../lib/tile/src/rms_q8_1.zig",
     "../../lib/tile/src/route_select.zig",
+    "../../lib/tile/src/routed_block_scaled_matvec.zig",
     "../../lib/tile/src/routed_gemv.zig",
     "../../lib/tile/src/row_gemv.zig",
     "../../lib/tile/src/row_rms_bf16.zig",

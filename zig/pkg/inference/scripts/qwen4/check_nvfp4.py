@@ -107,7 +107,7 @@ def check(cuda, module, model, projection, k, n, repeat):
 
     tw, ts = cuda.alloc(w.numel()), cuda.alloc(ws.numel())
     run(
-        "antfly_pack_m16n8_routed_weights_sm120",
+        "antfly_pack_m16n8_routed_weights",
         (2 * n // 16, 1),
         256,
         [tw, ts, upload(w), upload(ws)],
@@ -151,7 +151,7 @@ def check(cuda, module, model, projection, k, n, repeat):
 
     dst = cuda.alloc(routes * n * 2)
     run(
-        "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
+        "antfly_routed_e2m1_e4m3_m16n8k64_bf16",
         (n // 16, routes),
         128,
         [dst, a, sf, tw, ts, route_ptr, outer],
@@ -186,7 +186,7 @@ def check(cuda, module, model, projection, k, n, repeat):
             (int((ids == e).sum()) + width - 1) // width for e in range(3)
         )
         grouped = upload(~expected_bits)  # An unwritten row must fail the comparison.
-        fn = cuda.function(module, f"antfly_routed_e2m1_e4m3_{schedule}_bf16_sm120")
+        fn = cuda.function(module, f"antfly_routed_e2m1_e4m3_{schedule}_bf16")
         ptrs = [grouped, a, sf, tw, ts, groups, outer]
         args = [ctypes.c_uint64(ptr) for ptr in ptrs] + [
             ctypes.c_uint32(k),
@@ -424,7 +424,7 @@ def main():
     try:
         check_packed_head(cuda)
         check_shared_expert(cuda)
-        module = cuda.load_module(CUDA / "routed_block_scaled_matvec_sm120.ptx")
+        module = cuda.load_module(CUDA / "routed_block_scaled_matvec.ptx")
         for proj, k, n, repeat in (
             ("gate", 2048, 512, 8),
             ("up", 2048, 512, 8),
