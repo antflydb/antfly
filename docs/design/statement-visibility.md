@@ -2041,6 +2041,12 @@ permutation of the same recipes under the current source authority and
 transfer fences. A different generation or definition stays fenced.
 An observer cannot synthesize producer evidence by running inference.
 
+Treat a caller-supplied output on a generated field as authored only if
+the pinned inventory attests a self-owned output. Validate the raw field,
+its primary revision and the acceptance record together. Preserve the
+authored value even on a replica without the inference provider. An
+absent or damaged generated receipt never qualifies as an override.
+
 Each row carries the exact authored vector bytes and, for a generated
 base vector, a producer proof bound to that source revision, definition,
 generation and output. Vector bytes contribute to the same ordered image
@@ -2260,6 +2266,13 @@ and active transition before acting. Requests cannot supply a seal,
 signing key or purported applied position. The owner checks authority
 again before replying. A lost response can be reconstructed from the
 exact seal under the same plan.
+
+On Raft, ask the enrolled signer for the exact seal first. After an
+election a follower can return the existing committed receipt under
+the same grant, placement and copy sequence. It cannot append a seal.
+A receiver must still prove the donor's sealed image. Seal the receiver
+last, retire it first on rollback and keep the certificate in range
+order. A dropped reply or a busy signer leaves the attempt pending.
 
 A data election can replace the physical signer before SSD2. The new
 leader may attest the change against the request digest, table and group.

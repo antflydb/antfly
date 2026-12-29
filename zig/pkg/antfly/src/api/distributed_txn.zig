@@ -5427,28 +5427,7 @@ fn executeMultiTableCommitOnce(
                     // Preserve terminal policy and constraint errors unchanged.
                     if (err == error.TopologyChanged or err == error.CatalogGenerationChanged)
                         try requireStatementAbortDelivery(participants.items, fanout_slots);
-                    // The durable abort proves this prepare cannot commit.
-                    // Preserve a typed retryable result without claiming
-                    // not-proposed for the individual participant RPC. An
-                    // uncertain abort above retains AbortDecisionNotDurable.
-                    // A participant can lose its consistent routing view
-                    // during prepare, including after another group voted.
-                    // Only the coordinator abort above makes this retryable.
-                    return switch (err) {
-                        error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
-                        error.StorageReadTemporarilyUnavailable,
-                        error.ConstraintActivationInProgress,
-                        error.IntegrityTopologyBusy,
-                        error.CatalogRoutingSnapshotTimeout,
-                        error.CatalogRoutingUnavailable,
-                        error.CatalogProjectionRefreshRequired,
-                        error.ReadUnavailable,
-                        error.GroupLeaderUnavailable,
-                        error.LeaderUnavailable,
-                        error.NotLeader,
-                        => error.TransactionPrepareAbortedUnavailable,
-                        else => err,
-                    };
+                    return prepareFailureAfterAbort(err);
                 },
             }
         }
@@ -6877,6 +6856,40 @@ fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const [
     if (revision != view.catalog_revision) return null;
     accepted = true;
     return candidate;
+}
+
+/// Only call after the decision authority confirmed the abort. A participant
+/// may have voted before losing its routing view, even on a read error.
+pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
+    return switch (err) {
+        error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
+        error.StorageReadTemporarilyUnavailable,
+        error.ConstraintActivationInProgress,
+        error.IntegrityTopologyBusy,
+        error.CatalogRoutingSnapshotTimeout,
+        error.CatalogRoutingUnavailable,
+        error.CatalogProjectionRefreshRequired,
+        error.ReadUnavailable,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.NotLeader,
+        => error.TransactionPrepareAbortedUnavailable,
+        else => err,
+    };
+}
+
+test "distributed txn routing failures need pre-dispatch or durable abort evidence" {
+    for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable }) |err| {
+        try std.testing.expect(!write_outcome.batchFailure(err).mayResubmit());
+        try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, preDispatchRoutingError(err, .{}));
+        try std.testing.expect(!write_outcome.batchFailure(preDispatchRoutingError(err, .{ .retain_terminal = true })).mayResubmit());
+        try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, prepareFailureAfterAbort(err));
+    }
+    try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, prepareFailureAfterAbort(error.RowPolicyDenied));
+    for ([_]anyerror{ error.GraphCycle, error.InvalidParticipant, error.AbortDecisionNotDurable, error.CommitDecisionUnknown }) |err| {
+        try std.testing.expectEqual(err, preDispatchRoutingError(err, .{}));
+        try std.testing.expectEqual(err, prepareFailureAfterAbort(err));
+    }
 }
 
 pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror {

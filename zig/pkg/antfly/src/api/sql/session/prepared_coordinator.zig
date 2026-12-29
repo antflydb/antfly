@@ -1622,7 +1622,8 @@ pub fn commitGraphMutation(
         break :unident null;
     };
     var cohort = distributed.ExternalPreparation.initWithDagDiscovery(scratch, catalog, tables, dagDiscovery(server, id, context)) catch |err| {
-        if (identified) |request| if (try rejectUnadmittedGraph(&source, scratch, tables[0].table_name, claimed_table, request)) |outcome| return outcome;
+        const request = identified orelse return distributed.preDispatchRoutingError(err, .{});
+        if (try rejectUnadmittedGraph(&source, scratch, tables[0].table_name, claimed_table, request)) |outcome| return outcome;
         return err;
     };
     defer cohort.deinit(scratch);
@@ -1706,14 +1707,17 @@ fn commitStateless(
 ) !?distributed.CommitOutcome {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
     const lookup: registry.Read = if (identified != null) .{ .graph_request = id } else .{ .operation = id };
-    const cut = try source.snapshot(scratch, lookup);
+    // Discovery, registry lookup and plan binding precede the first BEGIN.
+    // A stable graph key may already have a vote from a previous attempt.
+    const routing: distributed.ExecuteOptions = .{ .retain_terminal = identified != null };
+    const cut = source.snapshot(scratch, lookup) catch |err| return distributed.preDispatchRoutingError(err, routing);
     if (identified) |request| if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
     if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
     const time = @import("antfly_platform").time;
     const now = time.realtimeNs();
     if (kind == .graph_commit) {
-        try source.bindHistory(scratch, cut, id, now, cohort);
-        try source.bindPublication(scratch, cut, id, cohort);
+        source.bindHistory(scratch, cut, id, now, cohort) catch |err| return distributed.preDispatchRoutingError(err, routing);
+        source.bindPublication(scratch, cut, id, cohort) catch |err| return distributed.preDispatchRoutingError(err, routing);
     }
     for (cohort.manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
     const encoded = try transactions.encodeExecutionPlan(scratch, tables);
@@ -1778,7 +1782,7 @@ fn commitStateless(
             // The participant may have durably prepared, but the catalog
             // abort makes it impossible for this transaction to commit.
             error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => error.TransactionPrepareAbortedUnavailable,
-            else => err,
+            else => distributed.prepareFailureAfterAbort(err),
         };
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {

@@ -27630,7 +27630,6 @@ pub const DB = struct {
         const deadline_ns: ?u64 = if (phase == .activation) phase.activation.deadline_ns else null;
         const cooperative = phase != .activation and options.yield_check != null;
         var batch_ctx = local_mutation.batchContextForRows(self, shadow_manager.relational_base_rows);
-        batch_ctx.apply_exclusive_held = phase == .activation;
         batch_ctx.index_manager = shadow_manager;
         batch_ctx.async_context = null;
         batch_ctx.dense_bulk_session_scope = .external;
@@ -27722,7 +27721,14 @@ pub const DB = struct {
                     break :blk catch_up_stats.targetAdvanceFromSequence(applied, target_sequence);
                 }
                 if (catch_up_stats.shouldTryTargetAdvance(applied, target_sequence) and
-                    try canAdvanceDerivedReplayTargetContext(&batch_ctx, index_ref, applied, target_sequence, catch_up_stats.targetAdvanceFromSequence(applied, target_sequence)))
+                    try canAdvanceDerivedReplayTargetContext(
+                        &batch_ctx,
+                        index_ref,
+                        applied,
+                        target_sequence,
+                        catch_up_stats.targetAdvanceFromSequence(applied, target_sequence),
+                        if (phase == .activation) .activation else .acquire,
+                    ))
                 {
                     break :blk target_sequence;
                 }
@@ -85914,7 +85920,7 @@ fn replayPublicationSequence(
         .blocked
     else if (comptime @TypeOf(owner) == *DB)
         try replayTargetCoverage(owner.async_context, ref, applied, target, through)
-    else if (try canAdvanceDerivedReplayTargetContext(owner, ref, applied, target, through))
+    else if (try canAdvanceDerivedReplayTargetContext(owner, ref, applied, target, through, .acquire))
         .ready
     else
         .blocked;
@@ -86025,20 +86031,26 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
 
 const loadManagedAppliedSequenceContext = local_mutation.loadManagedAppliedSequenceContext;
 
+/// The final private generation check runs synchronously inside the
+/// activation write barrier. Never put that capability on a batch or
+/// asynchronous worker that could outlive the barrier.
+const ReplayCoverageFence = enum { acquire, activation };
+
 fn canAdvanceDerivedReplayTargetContext(
     ctx: *const BatchExecutionContext,
     index_ref: index_manager_mod.ManagedIndexRef,
     from_sequence: u64,
     target_sequence: u64,
     replayed_through_sequence: u64,
+    fence: ReplayCoverageFence,
 ) !bool {
     if (target_sequence <= from_sequence) return true;
     if (ctx.async_context) |async_ctx| {
+        std.debug.assert(fence == .acquire);
         return try canAdvanceDerivedToTargetAfterReplayAsync(async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
     }
 
     var async_ctx = AsyncContext{
-        .apply_exclusive_held = ctx.apply_exclusive_held,
         .alloc = ctx.alloc,
         .io = ctx.io,
         .store = ctx.store,
@@ -86053,7 +86065,7 @@ fn canAdvanceDerivedReplayTargetContext(
     defer async_ctx.deinit(ctx.alloc);
     // A private replay context has no authority to borrow the serving
     // generation's fast path through its name-scoped applied checkpoint.
-    return (try replayCoverage(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence)) == .ready;
+    return (try replayCoverage(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence, fence)) == .ready;
 }
 
 fn applyDerivedBatchToIndexReplayContext(
@@ -86064,7 +86076,6 @@ fn applyDerivedBatchToIndexReplayContext(
     const replay_ctx: *ReplayApplyContextBatch = @ptrCast(@alignCast(ctx_ptr));
     const ctx = replay_ctx.batch;
     const async_ctx = AsyncContext{
-        .apply_exclusive_held = ctx.apply_exclusive_held,
         .shared_artifact_repair_issue_mutex = if (ctx.async_context) |owner| owner.artifactRepairIssueMutex() else null,
         .alloc = ctx.alloc,
         .io = ctx.io,
@@ -92008,10 +92019,10 @@ fn replayTargetCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.Managed
         return .ready;
     }
 
-    return replayCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
+    return replayCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence, .acquire);
 }
 
-fn replayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !ReplayCoverage {
+fn replayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64, fence: ReplayCoverageFence) !ReplayCoverage {
     // A visited metadata-only window is not an applied native generation.
     // Skip only its applicability rescan; all completeness/cardinality checks
     // below still run against the real persisted checkpoint and source state.
@@ -92022,12 +92033,12 @@ fn replayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexR
 
     // Final shadow replay already fences writers. Keep the same durable
     // coverage proof without recursively acquiring the non-reentrant lock.
-    if (ctx.apply_exclusive_held) {
+    if (fence == .activation) {
         try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
     } else {
         try lockApplyForPortableRuntimeAsync(ctx);
     }
-    defer if (!ctx.apply_exclusive_held) ctx.apply_mutex.unlockExclusive();
+    defer if (fence == .acquire) ctx.apply_mutex.unlockExclusive();
 
     const entry = ctx.index_manager.denseIndex(index_ref.name) orelse return .ready;
     if (!denseIndexIsArtifactBacked(entry)) return .ready;
@@ -151264,7 +151275,7 @@ fn testProgressiveDenseSplitSurplus(
             try t.expectEqual(@as(?u64, 1), try db.orderedGeneratedRangeTarget(a, cfg));
         } else {
             const tip = db.core.nextDerivedSequence();
-            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, .{ .name = cfg.name, .kind = cfg.kind }, tip, tip, tip));
+            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, .{ .name = cfg.name, .kind = cfg.kind }, tip, tip, tip, .acquire));
             const debt = db.async_context.target_advance.generatedRangeSurplusForRepair(cfg.name) orelse return error.TestUnexpectedResult;
             try t.expectEqual(ordered_replica, debt.range_cut);
         }
@@ -151345,10 +151356,10 @@ fn testProgressiveDenseSplitSurplus(
             try t.expect(!tracker.generatedRangeSurplusPending());
             const index: index_manager_mod.ManagedIndexRef = .{ .name = cfg.name, .kind = cfg.kind };
             const tip = db.core.nextDerivedSequence();
-            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, index, tip, tip, tip));
+            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, index, tip, tip, tip, .acquire));
             try t.expect(tracker.generatedRangeSurplusPending());
             const observed = tracker.generatedRangeSurplusForRepair(cfg.name).?;
-            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, index, tip, tip, tip));
+            try t.expectEqual(ReplayCoverage.blocked, try replayCoverage(db.async_context, index, tip, tip, tip, .acquire));
             const applied = try loadManagedAppliedSequenceContext(a, manager, db.core.store, index);
             try t.expect(try canAdvanceDerivedToTargetAfterReplayAsync(db.async_context, index, 0, applied, applied));
             try t.expect((try tracker.oldestStuck(a, 0, monotonicTimeNs())) == null);

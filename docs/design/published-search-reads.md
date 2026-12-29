@@ -46,6 +46,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
+[Main run 2127m80](published-search-reads-evidence.md#main-run-2127m80)
+passed the storage suite and 44 of 45 public simulations. Retest the
+median transfer, recovery of the original Raft receipt, generated sparse
+vectors, graph cycle rejection, and join accounting on the merged code.
+Only a pre-dispatch rejection or a confirmed abort permits a stateless
+graph retry.
+
 [Main recovery evidence](published-search-reads-evidence.md#main-run-2127m69)
 covers the 12 cold, interrupted, refused-page and lost-receipt cases,
 six disjoint QuePaxa cases and Raft coordinator replacement. The

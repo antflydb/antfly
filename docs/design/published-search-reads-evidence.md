@@ -7,6 +7,28 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m80
+
+At d76fb8b336 the stripped debug gates passed 281 storage checks,
+four LSM pressure cases, 32 writer cases, 71 QuePaxa maintenance cases,
+15 stored-apply checks, four placement cases and one Raft maintenance
+case. The prepared transaction, participant and registry targets
+passed. The disk guard stopped the ladder before the ranked target.
+
+The public simulation passed 44 of 45 cases. The median transfer did
+not observe the requested leader. Check the metadata driver turn and
+term progression in the rerun. A generated sparse QuePaxa merge
+survived restart. Raft rolled back after the surviving seal changed
+leaders. The first Raft proxy rejected an absent QuePaxa hash. The
+corrected proxy reproduced the rollback against the same server.
+
+The live tests also exposed an unsupported identified graph request,
+an unavailable QuePaxa decoder and a Raft graph discovery read failure.
+A broadcast join returned all rows but reported zero groups queried.
+A recovery selector encountered a Python conflict marker during the
+upstream merge. Rerun it from the resolved test tree. No
+collection error counts as a product test.
+
 ## Main runs 2127m76 to 2127m79
 
 The loopback tests for df97e8d1cf passed all ten cases in

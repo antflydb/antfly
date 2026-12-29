@@ -1289,7 +1289,7 @@ pub fn Group(comptime Peer: type) type {
             // Admission and decoder activation still require the certified
             // read position. Only the choice of proposal slot is relaxed.
             if (request_id == activation_request) return error.ReservedCatalogActivation;
-            try self.validateUserProposal(cut.index, command, false);
+            try self.admitUserProposal(cut.index, command, false);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             return self.submitEncoded(null, request_id, encoded, submitted, .{});
