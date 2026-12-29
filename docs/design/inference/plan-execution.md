@@ -4099,6 +4099,76 @@ Debug CUDA filters for KV capacity, prefill reservation, windowed layers,
 replay capacity and retired allocations: 30 passed, 2 skipped (Metal),
 including the new 131k one-allocation test.
 
+#### The decode step against llama.cpp's, kernel by kernel
+
+Measured, GB10, nsys `--cuda-graph-trace=node`: llama-bench v1.2.0
+(`-fa 1 -p 0 -n 64 -d N`) and our served planned step (`nsys launch` with
+`nsys start`/`stop` around one warm request; profiling the server's
+worker by its exit loses the trace, and the dev CLI's prefill takes
+another route). E2B, microseconds a step in the steady decode window:
+
+| Kernel | Ours 31k | llama.cpp 31k | Ours 131k | llama.cpp 131k |
+|--------|----------|---------------|-----------|----------------|
+| D512 global attention (7 a step) | 1,976 (284 a call) | 1,976 (286) | 8,034 (1,148) | 7,834 (1,137) |
+| Split merge / FA fixups | 161 | ~100 | 167 | ~98 |
+| D256 sliding attention | 274 | 320 | 284 | 321 |
+| Q6_K head | 1,703 | 1,548 | 1,724 | 1,610 |
+| Argmax over 262,144 (one CTA) | 411 | (host) | 431 | (host) |
+| F32 cuBLAS GEMV (PLE projection) | 297 | 113 (F16) | 298 | 113 |
+| Q4_0 projections | ~4,950 | ~5,300 | ~5,020 | ~5,330 |
+| GPU idle | ~480 | ~230 | ~580 | ~230 |
+
+Global attention is at parity (1% a call at 131k), so the D512 decode
+kernel was left alone. The step lost on its head: a single-CTA argmax,
+and an eager `argmaxRowsSuppress` segment break that read each token back
+to the host, so no planned step was submitted ahead (the idle row).
+
+Fixes: the wide two-stage F32 argmax (`row_selection_stats.WideRows`,
+4,096-column tiles, the scalar tie policy) admits 262,144 columns
+(96ee1af884); E2B's planned step takes the fused Q6_K head and argmax
+(`linearNoBiasArgmaxRowsSuppressDevice`, the staged six-block stage 1),
+so its token stays on the device and steps pipeline (74edb50a58).
+
+Four warm servers interleaved, 2 to 3 repetitions, 65 greedy tokens,
+other tenants up to 75% of the device (the same for every arm). "Base" is
+the KV and temp-cache fixes above; every row is the planned path; texts
+are base's at every depth (E2B 9 of 9 requests, E4B 6 of 6).
+
+| Model | Tokens | Base decode | Final decode | llama.cpp decode | Final prefill | llama.cpp prefill |
+|-------|--------|-------------|--------------|------------------|---------------|-------------------|
+| E2B | 4,030 | 9.41 | 8.12 | 8.86 | 163 | 209 |
+| E2B | 31,768 | 11.40 | 10.09 | 10.84 | 1,861 | 2,053 |
+| E2B | 130,898 | 18.08 | 16.64 | 17.05 | 17,872 | 17,780 |
+| E4B | 4,030 | 16.87 | 16.21 | 15.76 | 437 | 540 |
+| E4B | 31,768 | 20.64 | 19.94 | 19.30 | 4,241 | 4,718 |
+| E4B | 130,898 | 33.48 | 32.77 | 31.68 | 30,530 | 32,198 |
+
+E4B keeps the unfused head. With the fused head its steps pipeline too
+(14.8 / 18.3 / 31.1 ms, under llama.cpp at every depth), but at 130,898
+tokens one prompt's 65 tokens differ: "finally, a modern" against base's
+"finally, into the modern". The same fused head with
+`ANTFLY_GPT_PLAIN_KV_PIPELINE=0` gives base's text, and the lib/tile
+owner's Debug test shows the 2,560-wide fused head token-exact with the
+unfused one (ties and suppression included), so the step submitted ahead
+is at fault, not the head. Reproduced three times with the same prompts.
+It persists with the prefetch worker off, deferred frees off, CUDA graphs
+off (it diverges earlier) and the device window store off
+(`ANTFLY_INFERENCE_CUDA_KV_WINDOW=0`), so it is host state the step
+submitted ahead reads; with the plan memory owner as a generic
+pipelined-step fix.
+
+Still not done:
+
+- **E4B decode** is 1.03 to 1.05 times llama.cpp's until pipelined steps
+  match unpipelined ones; its unfused Q6_K head
+  (`antfly_linear_q6_k_q8_1_f32_tile8_e4b`) takes 3.07 ms a step (about
+  180 GB/s; with the lib/tile owner).
+- **E2B's pipelined steps** may carry the same hazard; its texts matched
+  in every request measured (24 across both A/Bs).
+- The F32 PLE projection GEMV (297 against llama.cpp's F16 113 us a step)
+  and the Q6_K head (+155 us on E2B) were not changed: an F16 PLE weight
+  changes the arithmetic and needs requalifying.
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
