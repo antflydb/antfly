@@ -1924,11 +1924,14 @@ pub const PlanCompute = struct {
         return interval;
     }
 
-    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1` hands a pipelined frame's
-    /// commands over before its predecessor has been waited for. Off until
-    /// a planned decode step has been timed with it.
+    /// A pipelined frame's commands go to the device before its predecessor
+    /// has been waited for, so the GPU never idles between planned steps.
+    /// Metal, M4 Max, ReleaseFast, 256 tokens, same token ids: Gemma 4 E2B
+    /// 127.0 -> 133.3 tok/s at 4k and 119.6 -> 125.4 at 18k, E4B 78.9 ->
+    /// 80.6, Qwen3-0.6B 225.8 -> 243.8, SmolLM2-135M 365.2 -> 426.0.
+    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=0` holds them until the wait.
     fn streamAheadEnabled() bool {
-        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", false);
+        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", true);
     }
 
     /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
