@@ -2111,7 +2111,6 @@ typedef struct antfly_metal_decode_runtime {
     // Generated (descriptor-rendered) flash-prefill paged attention. The proven
     // Gemma4 E4B local-attention shape is on by default; A4B's exact HD256 local
     // shape is admitted through the high-memory umbrella with its own rollback.
-    // ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED remains the global switch.
     id<MTLComputePipelineState> attention_flash_generated_pipeline;
     id<MTLComputePipelineState> flash_prefill_hd256_variant;
     id<MTLComputePipelineState> flash_prefill_hd256_paired_heads;
@@ -30134,7 +30133,6 @@ int antfly_metal_configure_prefill_sg(antfly_metal_decode_runtime *runtime, int 
 int antfly_metal_configure_grouped_flash_prefill(antfly_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
     if (enable && (runtime->attention_flash_generated_pipeline == nil ||
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
         antfly_metal_a4b_schedule_off("flash_prefill_hd256"))) return -1;
     if (enable) antfly_metal_prepare_grouped_q4_projection(runtime);
     if (enable && runtime->q4_0_mm_sg_aligned_pipeline && !runtime->q4_0_mm_sg_aligned_m64_pipeline &&
@@ -38883,10 +38881,6 @@ static void antfly_metal_record_prefill_kv_route(antfly_metal_decode_runtime *ru
     }
 }
 
-static bool antfly_metal_generated_flash_prefill_disabled(void) {
-    return antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED"));
-}
-
 // Flash-prefill changes the local-attention reduction path. Keep A4B admission
 // explicit until its Class-C transcript re-baseline receives human sign-off;
 // unlike already-promoted winners, the umbrella alone must not activate it.
@@ -38953,7 +38947,7 @@ static bool antfly_metal_generated_flash_prefill_shape_enabled(
     size_t head_dim,
     size_t sliding_window
 ) {
-    if (antfly_metal_generated_flash_prefill_disabled() || head_dim != 256u) return false;
+    if (head_dim != 256u) return false;
     if (antfly_metal_a4b_flash_prefill_hd256_shape(
             num_heads, num_kv_heads, head_dim, sliding_window)) {
         // The A4B-specific rollback wins over the broad generated-kernel opt-in
@@ -44494,9 +44488,9 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"))))
             ? antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_kv_prefill_sg")
             : nil;
-        // Build the generated flash route by default so proven Gemma4 E4B local
-        // layers can use it. Dispatch remains shape-gated and falls back to the
-        // hand-written route; the disable flag is the production kill switch.
+        // Build the generated flash route so proven Gemma4 E4B local layers can
+        // use it. Dispatch remains shape-gated and falls back to the
+        // hand-written route.
         const char *paired_query_setting = getenv("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_QUERY_PAIR");
         runtime->prefill_ordered_query_pair_requested = antfly_metal_env_flag_enabled(paired_query_setting);
         if (precise_library_safe && (paired_query_setting ? runtime->prefill_ordered_query_pair_requested : runtime->apple_simdgroup_device)) {
@@ -44506,7 +44500,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 paired.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength)
                 runtime->prefill_ordered_query_pair_pipeline = paired;
         }
-        if (!antfly_metal_generated_flash_prefill_disabled()) {
+        {
             runtime->attention_flash_generated_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_generated_msl_v1");
             const char *hd256_setting = getenv("ANTFLY_INFERENCE_METAL_HD256_PAIRED_HEADS");
             runtime->hd256_paired_heads_requested = antfly_metal_env_flag_enabled(hd256_setting);
@@ -44522,7 +44516,6 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
                 runtime->flash_prefill_hd256_variant = antfly_metal_make_pipeline(device, precise_library, @"paged_attention_f16kv_hd256_q8_k32_skip_rescale");
             }
         }
-        if (!antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512")))
         {
             runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_hd512_generated_msl_v1");
             const char *hd512_setting = getenv("ANTFLY_INFERENCE_METAL_HD512_PAIRED_HEADS");
@@ -44761,14 +44754,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         BOOL missing_requested_generated_pipeline =
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED")) &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) ||
             (antfly_metal_a4b_flash_prefill_hd256_enabled() &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_E2B_FLASH_PREFILL_HD256")) &&
                 antfly_metal_e2b_flash_prefill_hd256_enabled() &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) ||
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) ||
             (ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) &&
@@ -44809,14 +44799,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             fprintf(stderr, "metal-runtime-create: pipeline=nil");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) fprintf(stderr, " generated_attention_1x");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED")) &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) fprintf(stderr, " generated_flash_prefill");
             if (antfly_metal_a4b_flash_prefill_hd256_enabled() &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) fprintf(stderr, " a4b_flash_prefill_hd256");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_E2B_FLASH_PREFILL_HD256")) &&
                 antfly_metal_e2b_flash_prefill_hd256_enabled() &&
-                !antfly_metal_generated_flash_prefill_disabled() &&
                 runtime->attention_flash_generated_pipeline == nil) fprintf(stderr, " e2b_flash_prefill_hd256");
             if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED")) && runtime->rms_norm_generated_pipeline == nil) fprintf(stderr, " generated_rms_norm");
             if (ANTFLY_METAL_PARALLEL_ROW_NORMS(runtime) &&

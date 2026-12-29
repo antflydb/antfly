@@ -14427,7 +14427,6 @@ test "metal generated attention and RMS opt-ins are fail-closed and execution-co
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->generated_rms_norm_calls += 1"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
@@ -45111,7 +45110,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
     const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
     const generated_enable_env = "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED";
-    const generated_disable_env = "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED";
     const original_enable = if (std.c.getenv(enable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -45121,10 +45119,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     else
         null;
     const original_generated_enable = if (std.c.getenv(generated_enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_generated_disable = if (std.c.getenv(generated_disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
         null;
@@ -45147,17 +45141,10 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
         } else {
             _ = unsetenv(generated_enable_env);
         }
-        if (original_generated_disable) |value| {
-            _ = setenv(generated_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(generated_disable_env);
-        }
     }
     try std.testing.expectEqual(@as(c_int, 0), setenv(enable_env, "1", 1));
     try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
     try std.testing.expectEqual(@as(c_int, 0), setenv(generated_enable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(generated_disable_env));
 
     const Exercise = struct {
         fn run(expect_direct: bool, output: []f32) !void {
