@@ -4195,6 +4195,13 @@ pub const ComputeBackend = struct {
         /// Backends may fuse Gemma4 QAT PLE gate projection with its activation/slice multiply.
         linearNoBiasActivationSliceLastDim: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
 
+        /// Y = (activation(input @ gate_weight^T) * rhs) @ proj_weight^T:
+        /// a gated branch projected back (the plan's `gated-rhs-projection`
+        /// rewrite of linearNoBias -> activationMultiply -> linearNoBias).
+        /// `rhs` is [rows, mid_dim]. Backends may keep the product in a
+        /// narrower intermediate; null declines.
+        linearNoBiasActivationRhsProjection: ?*const fn (ctx: *anyopaque, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) anyerror!?CT = null,
+
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
         /// name retained for existing callers and tuned native implementations.
@@ -7693,6 +7700,11 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasActivationSliceLastDim(self: *const ComputeBackend, input: CT, weight: CT, source: CT, rows: usize, in_dim: usize, out_dim: usize, start: usize, activation: DecoderRuntimeActivationKind) !?CT {
         const op = self.vtable.linearNoBiasActivationSliceLastDim orelse return null;
         return op(self.ptr, input, weight, source, rows, in_dim, out_dim, start, activation);
+    }
+
+    pub fn linearNoBiasActivationRhsProjection(self: *const ComputeBackend, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: DecoderRuntimeActivationKind) !?CT {
+        const op = self.vtable.linearNoBiasActivationRhsProjection orelse return null;
+        return op(self.ptr, input, gate_weight, rhs, proj_weight, rows, in_dim, mid_dim, out_dim, activation);
     }
 
     pub fn addMultiplyScalarTensor(self: *const ComputeBackend, a: CT, b: CT, scalar: CT) !?CT {

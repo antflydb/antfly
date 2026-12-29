@@ -35581,6 +35581,45 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(output);
     }
 
+    /// `(activation(x G^T) * rhs) P^T` for one row whose two weights are
+    /// Q4_0 (the plan's `gated-rhs-projection` rewrite): two launches
+    /// through the weights' linear slots, the gate's activation and
+    /// multiply in its reduction's epilogue and the product held as F16
+    /// between them. Declines any other format or shape; the plan then
+    /// runs the recorded projection, activation multiply and projection.
+    fn linearNoBiasActivationRhsProjectionOp(ctx: *anyopaque, input: CT, gate_weight: CT, rhs: CT, proj_weight: CT, rows: usize, in_dim: usize, mid_dim: usize, out_dim: usize, activation: ops.DecoderRuntimeActivationKind) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (rows != 1 or in_dim == 0 or mid_dim == 0 or out_dim == 0) return null;
+        for ([_]CT{ gate_weight, proj_weight }) |weight| {
+            const buf = toBuf(weight);
+            const storage = buf.quantized_storage orelse buf.runtime_quantized_storage orelse return null;
+            if (!storage.tensor_type.eql(.{ .known = .Q4_0 })) return null;
+        }
+        if (bufHasAnyQuantizedStorage(toBuf(input)) or bufHasAnyQuantizedStorage(toBuf(rhs))) return null;
+        var mid_zero_bias_view: Buf = undefined;
+        var mid_zero_bias_shape: [1]i64 = undefined;
+        const mid_zero_bias = try self.borrowedZeroBiasBuf(&mid_zero_bias_view, &mid_zero_bias_shape, mid_dim);
+        var out_zero_bias_view: Buf = undefined;
+        var out_zero_bias_shape: [1]i64 = undefined;
+        const out_zero_bias = try self.borrowedZeroBiasBuf(&out_zero_bias_view, &out_zero_bias_shape, out_dim);
+        const gate_slot = (try self.ensureDynamicLinearSlot(gate_weight, mid_zero_bias, in_dim, mid_dim)) orelse return null;
+        const proj_slot = (try self.ensureDynamicLinearSlot(proj_weight, out_zero_bias, mid_dim, out_dim)) orelse return null;
+        var x = try self.ownedDeviceMetalTensorFromCt(input);
+        defer self.retireTemporaryWorkspaceValue(&x);
+        var r = try self.ownedDeviceMetalTensorFromCt(rhs);
+        defer self.retireTemporaryWorkspaceValue(&r);
+        if (x.dtype != .f32 or r.dtype != .f32 or r.elemCount() != mid_dim) return null;
+        const output = (try metal_runtime.tryDeviceQuantizedActivationRhsProjection(self.provider_impl, .{
+            .gate_linear_slot = gate_slot,
+            .proj_linear_slot = proj_slot,
+            .in_dim = in_dim,
+            .mid_dim = mid_dim,
+            .out_dim = out_dim,
+            .activation = activation,
+        }, x, r, 0)) orelse return null;
+        return self.takeTensor(output);
+    }
+
     fn denseDeviceF32(input: CT) ?MetalTensor {
         const buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(buf) or buf.lazy_multiply != null or buf.view_index_map != null or
@@ -43913,6 +43952,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.runDenseDecoderBlock = runDenseDecoderBlockOp;
         vt.runGatedFfnResidual = runGatedFfnResidualOp;
         vt.gatedFfnNoBias = gatedFfnNoBiasOp;
+        vt.linearNoBiasActivationRhsProjection = linearNoBiasActivationRhsProjectionOp;
         vt.runGatedDecoderBlock = runGatedDecoderBlockOp;
         vt.add = audioTapeAdd;
         vt.multiply = multiplyOp;

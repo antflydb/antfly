@@ -33,6 +33,8 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     const norm_add = backend.vtable.rmsNormAddTensor != null and backend.kind() == .metal;
     const norm_add_scale = norm_add and backend.vtable.rmsNormAddOutputScaleTensor != null;
     const greedy = backend.vtable.linearNoBiasArgmaxLastRowSuppressTensor != null and backend.kind() == .metal;
+    const gated = backend.vtable.linearNoBiasActivationRhsProjection != null and backend.kind() == .metal;
+    if (gated and greedy and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (greedy and heads and norm_add_scale) return &(greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (greedy and heads and norm_add) return &(greedy_head_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
@@ -60,6 +62,30 @@ const greedy_head_rules = [_]Rewrite{.{
             const rows: usize, const in_dim: usize, const out_dim: usize = .{ linear[3], linear[4], linear[5] };
             if (rows != 1 or argmax[2] != out_dim) return null;
             return match.backend().linearNoBiasArgmaxLastRowSuppressTensor(linear[1], linear[2], rows, in_dim, out_dim, argmax[3]);
+        }
+    }.apply,
+}};
+
+/// A gated branch projected back: `(activation(x G^T) * rhs) P^T`, with
+/// `rhs` computed elsewhere (a per-layer input, or an up projection). A
+/// backend with the fused entry runs the gate with its activation and
+/// multiply in the reduction's epilogue and hands the product straight to
+/// the projection; it declines formats and shapes it does not serve.
+const gated_rhs_projection_rules = [_]Rewrite{.{
+    .name = "gated-rhs-projection",
+    .pattern = &.{
+        .{ .op = .linearNoBias },
+        .{ .op = .activationMultiply, .inputs = &.{.{ .from = 0 }} },
+        .{ .op = .linearNoBias, .inputs = &.{.{ .from = 1 }} },
+    },
+    .apply = struct {
+        fn apply(match: *const Match) anyerror!?ops.CT {
+            const gate = try match.args(.linearNoBias, 0);
+            const product = try match.args(.activationMultiply, 1);
+            const proj = try match.args(.linearNoBias, 2);
+            const rows: usize, const in_dim: usize, const mid_dim: usize = .{ gate[3], gate[4], gate[5] };
+            if (proj[3] != rows or proj[4] != mid_dim) return null;
+            return match.backend().linearNoBiasActivationRhsProjection(gate[1], gate[2], product[2], proj[2], rows, in_dim, mid_dim, proj[5], product[3]);
         }
     }.apply,
 }};

@@ -25928,6 +25928,25 @@ pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+/// One row through two prepared Q4_0 slots: `(activation(x G^T) * rhs) P^T`,
+/// the product held as F16 in `gated` between the two reductions.
+pub extern fn antfly_metal_decode_runtime_apply_activation_rhs_projection_q4_0_slots_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    rhs_handle: ?*anyopaque,
+    rhs_offset: usize,
+    in_dim: usize,
+    mid_dim: usize,
+    out_dim: usize,
+    activation_kind: u32,
+    gate_linear_slot: usize,
+    proj_linear_slot: usize,
+    gated_handle: ?*anyopaque,
+    gated_offset: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
@@ -31707,6 +31726,79 @@ pub fn tryDeviceQuantizedGatedFfn(
         output.deviceByteOffset(),
     );
     if (rc != 0) stats.quantized_gated_ffn_runtime_failures += 1;
+    return finishDeviceOutput(&output, rc);
+}
+
+/// `(activation(input G^T) * rhs) P^T` for one row through two prepared Q4_0
+/// linear slots, the gate's activation and multiply in its reduction's
+/// epilogue and the product rounded to F16 for the projection (the decode
+/// runtime's per-layer input kernels). `rhs` is `mid_dim` F32 values at
+/// `rhs_byte_offset` past the tensor's own offset. Null for any other slot
+/// format or shape.
+pub fn tryDeviceQuantizedActivationRhsProjection(
+    self: anytype,
+    request: anytype,
+    input: MetalTensor,
+    rhs: MetalTensor,
+    rhs_byte_offset: usize,
+) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (!input.isDevice() or !rhs.isDevice()) return null;
+    if (request.gate_linear_slot >= decoder_runtime_linear_slot_capacity or
+        request.proj_linear_slot >= decoder_runtime_linear_slot_capacity)
+    {
+        return null;
+    }
+    if (input.elemCount() != request.in_dim) return null;
+    if (!rawLinearSlotPrepared(self, request.gate_linear_slot) or
+        !rawLinearSlotPrepared(self, request.proj_linear_slot))
+    {
+        return null;
+    }
+    if (self.raw_linear_slot_kinds[request.gate_linear_slot] != .quantized or
+        self.raw_linear_slot_kinds[request.proj_linear_slot] != .quantized)
+    {
+        return null;
+    }
+    if (ensureQuantizedRuntimeLinearSlotPrepared(self, request.gate_linear_slot, request.in_dim, request.mid_dim) != .q4_0 or
+        ensureQuantizedRuntimeLinearSlotPrepared(self, request.proj_linear_slot, request.mid_dim, request.out_dim) != .q4_0)
+    {
+        return null;
+    }
+    const gated_shape = [_]i32{ 1, std.math.cast(i32, request.mid_dim) orelse return null };
+    var gated = MetalTensor.deviceAllocate(
+        @ptrCast(runtime),
+        request.mid_dim * @sizeOf(f16),
+        .private,
+        &gated_shape,
+    ) catch return null;
+    defer gated.deinit();
+    const shape = [_]i32{ 1, std.math.cast(i32, request.out_dim) orelse return null };
+    var output = MetalTensor.deviceAllocate(
+        @ptrCast(runtime),
+        request.out_dim * @sizeOf(f32),
+        .private,
+        &shape,
+    ) catch return null;
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_apply_activation_rhs_projection_q4_0_slots_device(
+        runtime,
+        input.deviceHandle(),
+        input.deviceByteOffset(),
+        rhs.deviceHandle(),
+        rhs.deviceByteOffset() + rhs_byte_offset,
+        request.in_dim,
+        request.mid_dim,
+        request.out_dim,
+        @backingInt(request.activation),
+        request.gate_linear_slot,
+        request.proj_linear_slot,
+        gated.deviceHandle(),
+        gated.deviceByteOffset(),
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    );
     return finishDeviceOutput(&output, rc);
 }
 
@@ -42228,6 +42320,148 @@ test "metal native PLE residual q4_k single row uses fused activation rhs" {
             std.debug.print("q4_k PLE fused mismatch idx={d} expected={d} got={d}\n", .{ i, exp, got });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "metal native Q4_0 activation-rhs projection matches the PLE residual route bit for bit, in and outside a frame" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const hidden_size: usize = 1536;
+    const ple_hidden_size: usize = 256;
+    const gate_row_bytes: usize = hidden_size / 32 * 18;
+    const proj_row_bytes: usize = ple_hidden_size / 32 * 18;
+    const allocator = std.testing.allocator;
+    const gate_raw = try allocator.alloc(u8, ple_hidden_size * gate_row_bytes);
+    defer allocator.free(gate_raw);
+    const proj_raw = try allocator.alloc(u8, hidden_size * proj_row_bytes);
+    defer allocator.free(proj_raw);
+    var dense: [hidden_size]f32 = undefined;
+    for (0..ple_hidden_size) |row| {
+        for (&dense, 0..) |*value, col| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((row * 19 + col * 7 + 5) % 113)) - 56)) / 89.0;
+        for (0..hidden_size / 32) |block| quant_codec.quantizeQ4_0Block(dense[block * 32 ..][0..32], gate_raw[row * gate_row_bytes + block * 18 ..][0..18]);
+    }
+    for (0..hidden_size) |row| {
+        for (dense[0..ple_hidden_size], 0..) |*value, col| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((row * 23 + col * 11 + 17) % 127)) - 63)) / 97.0;
+        for (0..ple_hidden_size / 32) |block| quant_codec.quantizeQ4_0Block(dense[block * 32 ..][0..32], proj_raw[row * proj_row_bytes + block * 18 ..][0..18]);
+    }
+    const gate_shape = [_]i64{ @intCast(ple_hidden_size), @intCast(hidden_size) };
+    const proj_shape = [_]i64{ @intCast(hidden_size), @intCast(ple_hidden_size) };
+    const gate_storage = QuantizedStorage{ .tensor_type = .{ .known = .Q4_0 }, .raw_bytes = gate_raw, .shape = &gate_shape, .raw_owned = false, .allocator = allocator };
+    const proj_storage = QuantizedStorage{ .tensor_type = .{ .known = .Q4_0 }, .raw_bytes = proj_raw, .shape = &proj_shape, .raw_owned = false, .allocator = allocator };
+    const gate_bias_data = @as([ple_hidden_size]f32, @splat(0.0));
+    const proj_bias_data = @as([hidden_size]f32, @splat(0.0));
+    var gate_bias = try MetalTensor.ownedCloneFrom(&gate_bias_data, &[_]i32{@intCast(ple_hidden_size)});
+    defer gate_bias.deinit();
+    var proj_bias = try MetalTensor.ownedCloneFrom(&proj_bias_data, &[_]i32{@intCast(hidden_size)});
+    defer proj_bias.deinit();
+    var dummy_weight_value = [_]f32{0.0};
+    const dummy_weight = MetalTensor.borrowed(dummy_weight_value[0..].ptr, 1, &[_]i32{0});
+    var prep_stats: ops.NativeQuantTimingStats = .{};
+    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{ .weight = dummy_weight, .bias = gate_bias, .quantized_storage = @as(?*const QuantizedStorage, &gate_storage), .slot = 40, .in_dim = hidden_size, .out_dim = ple_hidden_size, .retain_dense_fallback = false }, &prep_stats));
+    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{ .weight = dummy_weight, .bias = proj_bias, .quantized_storage = @as(?*const QuantizedStorage, &proj_storage), .slot = 41, .in_dim = ple_hidden_size, .out_dim = hidden_size, .retain_dense_fallback = false }, &prep_stats));
+    var norm_weight_data: [hidden_size]f32 = undefined;
+    for (&norm_weight_data, 0..) |*value, i| value.* = 0.85 + @as(f32, @floatFromInt(i % 7)) * 0.025;
+    var norm_weight = try MetalTensor.ownedCloneFrom(&norm_weight_data, &[_]i32{@intCast(hidden_size)});
+    defer norm_weight.deinit();
+    try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .slot = 10, .weight = norm_weight, .hidden_size = hidden_size }));
+    try std.testing.expect(ensureQuantizedRuntimeLinearSlotPrepared(&provider, 40, hidden_size, ple_hidden_size) == .q4_0);
+    try std.testing.expect(ensureQuantizedRuntimeLinearSlotPrepared(&provider, 41, ple_hidden_size, hidden_size) == .q4_0);
+
+    var hidden_data: [hidden_size]f32 = undefined;
+    for (&hidden_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 29 + 3) % 131)) - 65)) / 101.0;
+    // The per-layer input is one slice of a wider row, as the decoder passes it.
+    const ple_offset: usize = 3 * ple_hidden_size;
+    var ple_data: [4 * ple_hidden_size]f32 = undefined;
+    for (&ple_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 31 + 11) % 137)) - 68)) / 103.0;
+    var hidden = try testDeviceTensorFromSlice(runtime, &hidden_data, &[_]i32{ 1, @intCast(hidden_size) });
+    defer hidden.deinit();
+    var ple_wide = try testDeviceTensorFromSlice(runtime, &ple_data, &[_]i32{ 1, @intCast(ple_data.len) });
+    defer ple_wide.deinit();
+    var ple = try ple_wide.retainedView(ple_offset * @sizeOf(f32), ple_hidden_size * @sizeOf(f32), &[_]i32{ 1, @intCast(ple_hidden_size) });
+    defer ple.deinit();
+
+    const activation: ops.DecoderRuntimeActivationKind = .gelu_new;
+    var route = (try decoderRuntimeApplyPleResidualDevice(&provider, .{
+        .hidden = hidden,
+        .ple = ple,
+        .gate_linear_slot = 40,
+        .proj_linear_slot = 41,
+        .post_norm_slot = 10,
+        .hidden_size = hidden_size,
+        .ple_hidden_size = ple_hidden_size,
+        .eps = 1e-6,
+        .activation = activation,
+    })) orelse return error.UnexpectedNull;
+    defer route.deinit();
+
+    const request = .{ .gate_linear_slot = @as(usize, 40), .proj_linear_slot = @as(usize, 41), .in_dim = hidden_size, .mid_dim = ple_hidden_size, .out_dim = hidden_size, .activation = activation };
+    var stats: ops.NativeQuantTimingStats = .{};
+    var projected = (try tryDeviceQuantizedActivationRhsProjection(&provider, request, hidden, ple_wide, ple_offset * @sizeOf(f32))) orelse return error.UnexpectedNull;
+    defer projected.deinit();
+    var fused = (try decoderRuntimeApplyRmsNormAdd(&provider, .{ .input = projected, .norm_slot = 10, .residual = hidden, .rows = 1, .hidden_size = hidden_size, .eps = 1e-6 }, &stats)) orelse return error.UnexpectedNull;
+    defer fused.deinit();
+
+    // Inside a frame: the same kernels on the frame's command buffer.
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
+    var framed = (try tryDeviceQuantizedActivationRhsProjection(&provider, request, hidden, ple, 0)) orelse return error.UnexpectedNull;
+    defer framed.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_wait_frame(runtime));
+
+    var route_view = try route.readView();
+    defer route_view.deinit();
+    var fused_view = try fused.readView();
+    defer fused_view.deinit();
+    var projected_view = try projected.readView();
+    defer projected_view.deinit();
+    var framed_view = try framed.readView();
+    defer framed_view.deinit();
+    const want = try tensorHostSlice(&route_view);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(try tensorHostSlice(&fused_view))));
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(try tensorHostSlice(&projected_view))), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(try tensorHostSlice(&framed_view))));
+
+    // Against an F64 reference of the unrounded chain: only the product's
+    // F16 rounding separates them.
+    const dequantize = struct {
+        fn run(a: std.mem.Allocator, raw: []const u8, count: usize) ![]f32 {
+            const values = try a.alloc(f32, count);
+            for (0..count / 32) |block| {
+                const bytes = raw[block * 18 ..][0..18];
+                const d: f32 = @as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little)));
+                for (0..16) |j| {
+                    values[block * 32 + j] = d * @as(f32, @floatFromInt(@as(i32, bytes[2 + j] & 15) - 8));
+                    values[block * 32 + 16 + j] = d * @as(f32, @floatFromInt(@as(i32, bytes[2 + j] >> 4) - 8));
+                }
+            }
+            return values;
+        }
+    }.run;
+    const gate_dense = try dequantize(allocator, gate_raw, ple_hidden_size * hidden_size);
+    defer allocator.free(gate_dense);
+    const proj_dense = try dequantize(allocator, proj_raw, hidden_size * ple_hidden_size);
+    defer allocator.free(proj_dense);
+    var product: [ple_hidden_size]f64 = undefined;
+    for (&product, 0..) |*value, o| {
+        var sum: f64 = 0;
+        for (0..hidden_size) |i| sum += @as(f64, gate_dense[o * hidden_size + i]) * hidden_data[i];
+        const g = 0.5 * sum * (1.0 + std.math.tanh(0.7978845608028654 * (sum + 0.044715 * sum * sum * sum)));
+        value.* = g * ple_data[ple_offset + o];
+    }
+    const got = try tensorHostSlice(&projected_view);
+    for (got, 0..) |value, o| {
+        var sum: f64 = 0;
+        var magnitude: f64 = 0;
+        for (product, 0..) |p, i| {
+            sum += @as(f64, proj_dense[o * ple_hidden_size + i]) * p;
+            magnitude += @abs(@as(f64, proj_dense[o * ple_hidden_size + i]) * p);
+        }
+        try std.testing.expectApproxEqAbs(sum, @as(f64, value), 1e-3 * magnitude + 1e-4);
     }
 }
 

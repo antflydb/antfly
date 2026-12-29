@@ -80221,6 +80221,113 @@ int antfly_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
 }
 
 
+// One row through two prepared Q4_0 slots:
+// out = (activation(x G^T) * rhs) P^T. The gate reduction's epilogue applies
+// the activation and the multiply by `rhs` and writes the product as F16 to
+// `gated`, which the projection reads (the same two kernels and rounding as
+// the decode runtime's per-layer input branch). Encodes on the active frame
+// (its planned encoder when one is open) or on a command buffer of its own.
+int antfly_metal_decode_runtime_apply_activation_rhs_projection_q4_0_slots_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    void *rhs_handle,
+    size_t rhs_offset,
+    size_t in_dim,
+    size_t mid_dim,
+    size_t out_dim,
+    uint32_t activation_kind,
+    size_t gate_linear_slot,
+    size_t proj_linear_slot,
+    void *gated_handle,
+    size_t gated_offset,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || input_handle == NULL || rhs_handle == NULL || gated_handle == NULL || output_handle == NULL) return -1;
+    if (runtime->q4_0_activation_rhs_reduce_f16_output_pipeline == nil ||
+        runtime->q4_0_reduce_f16_input_pipeline == nil) return -2;
+    if (in_dim == 0 || mid_dim == 0 || out_dim == 0 ||
+        in_dim > UINT32_MAX || mid_dim > UINT32_MAX || out_dim > UINT32_MAX ||
+        in_dim % 32u != 0 || mid_dim % 32u != 0) return -3;
+    if (gate_linear_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
+        proj_linear_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -4;
+
+    antfly_metal_quant_linear_slot_view gate_view;
+    antfly_metal_quant_linear_slot_view proj_view;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, ANTFLY_METAL_QUANT_FORMAT_Q4_0, gate_linear_slot, in_dim, mid_dim, &gate_view) != 0) return -5;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, ANTFLY_METAL_QUANT_FORMAT_Q4_0, proj_linear_slot, mid_dim, out_dim, &proj_view) != 0) return -6;
+
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> rhs_buffer = (__bridge id<MTLBuffer>)rhs_handle;
+        id<MTLBuffer> gated_buffer = (__bridge id<MTLBuffer>)gated_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        if (!antfly_metal_buffer_range_valid(input_buffer, input_offset, in_dim * sizeof(float)) ||
+            !antfly_metal_buffer_range_valid(rhs_buffer, rhs_offset, mid_dim * sizeof(float)) ||
+            !antfly_metal_buffer_range_valid(gated_buffer, gated_offset, mid_dim * sizeof(uint16_t)) ||
+            !antfly_metal_buffer_range_valid(output_buffer, output_offset, out_dim * sizeof(float))) return -7;
+
+        const bool frame_owned = runtime->active_frame_cb == nil;
+        id<MTLCommandBuffer> command_buffer = frame_owned
+            ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+            : runtime->active_frame_cb;
+        if (command_buffer == nil) return -8;
+
+        antfly_metal_quant_matmul_descriptor gate = {
+            .slot = gate_linear_slot,
+            .format = ANTFLY_METAL_QUANT_FORMAT_Q4_0,
+            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F16,
+            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_ACTIVATION_RHS_MUL,
+            .fallback_pipeline = runtime->q4_0_activation_rhs_reduce_f16_output_pipeline,
+            .input_buffer = input_buffer,
+            .input_offset = input_offset,
+            .weight_buffer = gate_view.weight_buffer,
+            .weight_offset = gate_view.weight_offset,
+            .rhs_buffer = rhs_buffer,
+            .rhs_offset = rhs_offset,
+            .output_buffer = gated_buffer,
+            .output_offset = gated_offset,
+            .rows = 1,
+            .in_dim = in_dim,
+            .out_dim = mid_dim,
+            .values_per_block = gate_view.values_per_block,
+            .bytes_per_block = gate_view.bytes_per_block,
+            .activation_kind = activation_kind,
+            .q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_PLE,
+            .failure_code = -9,
+        };
+        if (antfly_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &gate) != 0) return -9;
+
+        antfly_metal_quant_matmul_descriptor proj = {
+            .slot = proj_linear_slot,
+            .format = ANTFLY_METAL_QUANT_FORMAT_Q4_0,
+            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F16,
+            .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE,
+            .fallback_pipeline = runtime->q4_0_reduce_f16_input_pipeline,
+            .input_buffer = gated_buffer,
+            .input_offset = gated_offset,
+            .weight_buffer = proj_view.weight_buffer,
+            .weight_offset = proj_view.weight_offset,
+            .output_buffer = output_buffer,
+            .output_offset = output_offset,
+            .rows = 1,
+            .in_dim = mid_dim,
+            .out_dim = out_dim,
+            .values_per_block = proj_view.values_per_block,
+            .bytes_per_block = proj_view.bytes_per_block,
+            .q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_PLE,
+            .failure_code = -10,
+        };
+        if (antfly_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &proj) != 0) return -10;
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -11);
+    }
+}
+
 int antfly_metal_decode_runtime_update_attention_span(
     antfly_metal_decode_runtime *runtime,
     const uint8_t *encoded_key,
