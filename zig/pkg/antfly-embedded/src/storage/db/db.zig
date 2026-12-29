@@ -64020,25 +64020,18 @@ pub const DB = struct {
     ) anyerror!types.SearchResult {
         const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         const self = page.db;
-        const direct = chunk_backed and page.direct;
-        return try db_query_result_shape.postprocessTextSearchResult(alloc, page.afterPresence(req), raw, chunk_backed, .{
-            .worker_stop = stop,
-            .ctx = self,
-            .is_visible = isVisibleSearchHitCallback,
-            .visibility_proven = identity_visibility_proven and !chunk_backed and ttlDurationNs(self) == 0,
-            .filter_visible_many_ctx = if (direct) page else null,
-            .filter_visible_many = if (direct) SearchResultContext.filter else filterStoredSearchCandidatesManyCallback,
-            .filter_visible_many_controlled = if (direct) SearchResultContext.filterControlled else filterStoredSearchCandidatesManyControlled,
-            .resolve_parent_id = resolveChunkParentIdCallback,
-            .load_parent_stored = loadParentStoredForSearchCallback,
-            .load_stored = loadStoredSearchDocumentCallback,
-            .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
-            .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
-            .load_many_parent_stored = loadParentStoredForSearchManyCallback,
-            .load_many_stored = loadStoredSearchDocumentManyCallback,
-            .load_projected_stored = loadProjectedSearchDocumentCallback,
-            .load_many_projected_stored = loadProjectedSearchDocumentManyCallback,
-        });
+        var processor = page.processor(req, raw.hits.len, chunk_backed, isVisibleSearchHitCallback);
+        processor.worker_stop = stop;
+        processor.visibility_proven = identity_visibility_proven and !chunk_backed and ttlDurationNs(self) == 0;
+        if (page.pin_batches or (chunk_backed and page.direct)) {
+            processor.filter_visible_many_ctx = page;
+            processor.filter_visible_many = SearchResultContext.filter;
+            processor.filter_visible_many_controlled = SearchResultContext.filterControlled;
+        } else {
+            processor.filter_visible_many = filterStoredSearchCandidatesManyCallback;
+            processor.filter_visible_many_controlled = filterStoredSearchCandidatesManyControlled;
+        }
+        return db_query_result_shape.postprocessTextSearchResult(alloc, page.afterPresence(req), raw, chunk_backed, processor);
     }
 
     fn searchTextQueryCallback(
@@ -66755,10 +66748,11 @@ pub const DB = struct {
     ) anyerror!types.SearchResult {
         const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         const self = page.db;
+        var processor = page.processor(req, raw.hits.len, chunk_backed, if (chunk_backed) isVisibleSearchHitCallback else isVisibleNonChunkSearchHitCallback);
         var presence = VectorSearchPresenceContext{
             .db = self,
             .ordinary = !chunk_backed,
-            .page = if (page.direct and (chunk_backed or page.source_ancestor)) page else null,
+            .page = if (page.pin_batches or (page.direct and (chunk_backed or page.source_ancestor))) page else null,
         };
         var preparing = true;
         errdefer if (preparing) {
@@ -66774,21 +66768,9 @@ pub const DB = struct {
             }
         }
         preparing = false;
-        return try db_query_result_shape.postprocessVectorSearchResult(alloc, page.afterPresence(req), raw, chunk_backed, .{
-            .ctx = self,
-            .is_visible = if (chunk_backed) isVisibleSearchHitCallback else isVisibleNonChunkSearchHitCallback,
-            .filter_visible_many = filterVectorSearchCandidatesManyCallback,
-            .filter_visible_many_ctx = &presence,
-            .resolve_parent_id = resolveChunkParentIdCallback,
-            .load_parent_stored = loadParentStoredForSearchCallback,
-            .load_stored = loadStoredSearchDocumentCallback,
-            .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
-            .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
-            .load_many_parent_stored = loadParentStoredForSearchManyCallback,
-            .load_many_stored = loadStoredSearchDocumentManyCallback,
-            .load_projected_stored = loadProjectedSearchDocumentCallback,
-            .load_many_projected_stored = loadProjectedSearchDocumentManyCallback,
-        });
+        processor.filter_visible_many = filterVectorSearchCandidatesManyCallback;
+        processor.filter_visible_many_ctx = &presence;
+        return db_query_result_shape.postprocessVectorSearchResult(alloc, page.afterPresence(req), raw, chunk_backed, processor);
     }
 
     fn searchMatchAll(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
@@ -69866,13 +69848,11 @@ fn ordinalProjectionFields(fields: []const []const u8, include_all_fields: bool)
     return fields;
 }
 
-// Both handles are borrowed from the query's generation bundle. A null
-// schema in a pinned read is the captured schemaless state.
-/// Direct members must survive candidate selection and hydration at the
-/// same commit. Pin on the first physical member. Count-only, grouped and
-/// primary-only text pages retain their existing probe paths.
+/// A page owns one source cut for member presence, predicate reads and
+/// hydration. Each batch forks it so borrowed bodies die with the batch.
 const SearchResultContext = struct {
     db: *DB,
+    pin_batches: bool = false,
     direct: bool = false,
     source_ancestor: bool = false,
     selected_unit: ?[]const u8 = null,
@@ -69892,6 +69872,60 @@ const SearchResultContext = struct {
             .direct = !req.count_only and (req.return_mode == .member or req.return_mode == .chunk) and
                 (req.include_stored or req.hierarchy_include_source or req.hierarchy_include_unit or unit != null),
         };
+    }
+
+    const Processor = db_query_result_shape.SearchResultPostprocessor;
+
+    fn processor(self: *@This(), req: types.SearchRequest, count: usize, chunk_backed: bool, visible: @FieldType(Processor, "is_visible")) Processor {
+        // Preserve cheap probes on unfiltered primary-only and source pages.
+        // Unit grouping also reads member bodies in windows before projection.
+        const residual = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0;
+        self.pin_batches = (residual and (chunk_backed or count > db_query_result_shape.member_batch_size)) or
+            (chunk_backed and (req.return_mode == .unit or req.return_mode == .unit_with_chunks));
+        return .{
+            .ctx = self.db,
+            .is_visible = visible,
+            .resolve_doc_set_doc_ids = DB.resolveDocSetDocIdsCallback,
+            .resolve_doc_ids_to_doc_set = DB.resolveDocIdsToDocSetCallback,
+            .pinned_read_ctx = self,
+            .resolve_parent_id = resolveParent,
+            .load_parent_stored = projectedOne,
+            .load_stored = one,
+            .load_many_parent_stored = projected,
+            .load_many_stored = many,
+            .load_projected_stored = projectedOne,
+            .load_many_projected_stored = projected,
+        };
+    }
+
+    fn batchRead(self: *@This()) !?PinnedSearchRead {
+        return if (self.txn != null or self.pin_batches) try self.read() else null;
+    }
+
+    fn many(ctx: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        return loadStoredSearchDocumentsManyAt(self.db, a, keys, null, try self.batchRead());
+    }
+
+    fn one(ctx: ?*anyopaque, a: Allocator, key: []const u8) !?[]u8 {
+        const rows = try many(ctx, a, &.{key});
+        defer a.free(rows);
+        return rows[0];
+    }
+
+    fn projected(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        return self.db.loadProjectedSearchDocumentManyAt(a, req, keys, try self.batchRead());
+    }
+
+    fn projectedOne(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, key: []const u8) !?[]u8 {
+        const rows = try projected(ctx, a, req, &.{key});
+        defer a.free(rows);
+        return rows[0];
+    }
+
+    fn resolveParent(ctx: ?*anyopaque, a: Allocator, hit: types.SearchHit) ![]u8 {
+        return db_query_result_shape.resolveChunkParentId(a, hit, .{ .ctx = ctx, .load_stored = one });
     }
 
     // Native presence already checked the selected producer and unit at
@@ -73988,7 +74022,7 @@ fn filterSearchHitVisibility(
     const shared: ?PinnedSearchRead = if (page) |context| cut: {
         // Sparse and dense hits can still be physical keys without an
         // artifact ref here. Text hits have already been decoded.
-        if (check == .legacy_vector or context.txn != null or context.selected_unit != null) break :cut try context.read();
+        if (check == .legacy_vector or context.pin_batches or context.txn != null or context.selected_unit != null) break :cut try context.read();
         for (hits) |hit| if (hit.artifact_ref != null) break :cut try context.read();
         break :cut null;
     } else null;
@@ -131732,6 +131766,74 @@ test "db source visibility pins member bodies, producer revisions and ancestors 
         1 => "{\"body\":\"new\"}",
         else => "new state",
     } };
+
+    // The parent predicate must admit the same version later returned
+    // as an ancestor, even across the 256-key predicate batch boundary.
+    const ReplaceParents = struct {
+        threadlocal var rows: []const docstore_mod.KVPair = &.{};
+        threadlocal var batches: usize = 0;
+        fn afterRead(owner: *DB, keys: []const []const u8) !void {
+            if (keys.len == 0 or internal_keys.isInternalUserKey(keys[0])) return;
+            if (batches < 2) try std.testing.expect(keys.len <= db_query_result_shape.member_batch_size);
+            batches += 1;
+            if (rows.len == 0) return;
+            try owner.core.store.putBatch(rows, &.{});
+            rows = &.{};
+        }
+    };
+    {
+        ReplaceParents.rows = after;
+        ReplaceParents.batches = 0;
+        defer ReplaceParents.rows = &.{};
+        test_stored_search_batch = ReplaceParents.afterRead;
+        defer test_stored_search_batch = null;
+        var filtered = types.SearchRequest{
+            .index_name = "text",
+            .return_mode = .member,
+            .hierarchy_include_source = true,
+            .limit = count,
+            .filter_query_json = "{\"term\":{\"body\":\"old\"}}",
+        };
+        var admitted = try db.searchTextQuery(a, filtered, .{ .match_all = {} });
+        defer admitted.deinit();
+        try std.testing.expectEqual(0, ReplaceParents.rows.len);
+        try std.testing.expectEqual(count, admitted.hits.len);
+        for (admitted.hits) |hit| try std.testing.expectEqualStrings("{\"body\":\"old\"}", hit.ancestor_source_data.?);
+        filtered.include_stored = false;
+        var changed = try db.searchTextQuery(a, filtered, .{ .match_all = {} });
+        defer changed.deinit();
+        try std.testing.expectEqual(0, changed.hits.len);
+        try db.core.store.putBatch(before, &.{});
+
+        // Repeat on vector candidates. A grouped hit projects its parent
+        // after filtering. A primary-only page still needs bounded windows.
+        filtered.return_mode = .parent;
+        filtered.hierarchy_include_source = false;
+        for ([_]bool{ true, false }) |grouped| {
+            filtered.include_stored = grouped;
+            const hits = try a.alloc(types.SearchHit, count);
+            for (hits, 0..) |*hit, i| {
+                const key = before[3 * i].key;
+                const id = before[3 * i + 2].value;
+                hit.* = .{
+                    .id = try a.dupe(u8, if (grouped) key else id),
+                    .artifact_ref = if (grouped) try artifact_ids.decodeArtifactRefAlloc(a, key) else null,
+                };
+            }
+            ReplaceParents.rows = after;
+            ReplaceParents.batches = 0;
+            var page = SearchResultContext.init(&db, filtered);
+            defer page.deinit();
+            var result = try DB.postprocessVectorSearchResultCallback(&page, a, filtered, .{ .alloc = a, .hits = hits, .total_hits = count }, grouped);
+            defer result.deinit();
+            try std.testing.expectEqual(0, ReplaceParents.rows.len);
+            try std.testing.expectEqual(count, result.hits.len);
+            if (grouped) {
+                for (result.hits) |hit| try std.testing.expectEqualStrings("{\"body\":\"old\"}", hit.stored_data.?);
+            } else try std.testing.expectEqual(2, ReplaceParents.batches);
+            try db.core.store.putBatch(before, &.{});
+        }
+    }
 
     // Publish a complete replacement after the first batch of member
     // bodies. No revision or ancestor on this page may see that write.

@@ -122,6 +122,9 @@ pub const SearchHitVisibilityEvaluator = struct {
 };
 
 pub const StoredPatternFilterExecutor = struct {
+    /// When present, the payload and parent callbacks share a read view
+    /// across batches. Visibility and ordinal lookups keep their own context.
+    pinned_read_ctx: ?*anyopaque = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     ctx: ?*anyopaque,
     load_stored: *const fn (
@@ -165,6 +168,9 @@ pub const StoredPatternFilterExecutor = struct {
 };
 
 pub const SearchResultPostprocessor = struct {
+    /// When present, the payload and parent callbacks share a read view
+    /// across batches. Visibility and ordinal lookups keep their own context.
+    pinned_read_ctx: ?*anyopaque = null,
     visibility_proven: bool = false,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     ctx: ?*anyopaque,
@@ -1176,7 +1182,7 @@ pub const DirectMemberLoader = struct {
     }
 };
 
-const member_batch_size = 256;
+pub const member_batch_size = 256;
 
 /// Borrow immutable IDs from the result. A page with many siblings
 /// encodes the state key once, regardless of how many batches it spans.
@@ -1651,7 +1657,7 @@ const PatternParentMemo = struct {
         // which can equal a separate literal document ID.
         if (hit.artifact_ref) |artifact| return artifact.document_id;
         if (self.parents.get(hit.id)) |value| return value;
-        const parent = executor.resolve_parent_id.?(executor.ctx, alloc, hit) catch |err| switch (err) {
+        const parent = executor.resolve_parent_id.?(executor.pinned_read_ctx orelse executor.ctx, alloc, hit) catch |err| switch (err) {
             error.InvalidChunkArtifact, error.StoredDocMissing => null,
             else => return err,
         };
@@ -2097,9 +2103,9 @@ fn filterParentFields(
         const keys = groups.keys()[start..end];
         var single: [1]?[]u8 = undefined;
         const rows = if (executor.load_parent_stored_many) |read|
-            try read(executor.ctx, alloc, unprojected, keys)
+            try read(executor.pinned_read_ctx orelse executor.ctx, alloc, unprojected, keys)
         else blk: {
-            single[0] = try executor.load_parent_stored.?(executor.ctx, alloc, unprojected, keys[0]);
+            single[0] = try executor.load_parent_stored.?(executor.pinned_read_ctx orelse executor.ctx, alloc, unprojected, keys[0]);
             break :blk single[0..];
         };
         defer {
@@ -2276,38 +2282,46 @@ pub fn filterStoredSearchPatternMask(
     if (patterns.needs_stored and parent_aware) {
         try filterParentFields(alloc, req, executor, &parents, &patterns, value_work, hits, keep_hits, control);
     } else if (patterns.positive != null or patterns.negative != null) {
-        // The bulk loader chooses one read view for all missing documents.
+        // A native read view spans every window. External bulk loaders
+        // without that guarantee must still get a single call.
+        const read_ctx = executor.pinned_read_ctx orelse executor.ctx;
+        const window_size = if (executor.pinned_read_ctx != null) member_batch_size else hits.len;
         var missing: std.ArrayListUnmanaged([]const u8) = .empty;
         defer missing.deinit(alloc);
-        if (patterns.needs_stored and executor.load_many_stored != null) {
-            for (hits, keep_hits, 0..) |hit, live, i| {
-                if (i % member_batch_size == 0) try control.check();
-                if (live and hit.stored_data == null) try missing.append(alloc, hit.id);
-            }
-        }
-        const loaded = if (missing.items.len > 0)
-            try executor.load_many_stored.?(executor.ctx, alloc, missing.items)
-        else
-            null;
-        defer if (loaded) |rows| freeOptionalOwnedBytes(alloc, rows);
-        if (loaded) |rows| if (rows.len != missing.items.len) return error.InvalidSearchResult;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        var cursor: usize = 0;
-        for (hits, keep_hits, 0..) |hit, *live, i| {
-            if (i % member_batch_size == 0) try control.check();
-            if (!live.*) continue;
-            // ID-only clauses on a member still address the source (#957).
-            const parent = if (parent_aware) try parents.get(alloc, executor, hit) else null;
-            const stored = if (!patterns.needs_stored) null else if (hit.stored_data) |bytes| bytes else if (loaded) |rows| blk: {
-                defer cursor += 1;
-                break :blk rows[cursor];
-            } else try executor.load_stored(executor.ctx, alloc, hit.id);
-            defer if (hit.stored_data == null and loaded == null) {
-                if (stored) |bytes| alloc.free(bytes);
-            };
-            _ = arena.reset(.retain_capacity);
-            live.* = try patterns.matches(arena.allocator(), parent orelse hit.id, stored, value_work, req.value_search_execution);
+        var start: usize = 0;
+        while (start < hits.len) : (start += window_size) {
+            const end = @min(start + window_size, hits.len);
+            missing.clearRetainingCapacity();
+            if (patterns.needs_stored and executor.load_many_stored != null) {
+                for (hits[start..end], keep_hits[start..end], 0..) |hit, live, i| {
+                    if (i % member_batch_size == 0) try control.check();
+                    if (live and hit.stored_data == null) try missing.append(alloc, hit.id);
+                }
+            }
+            const loaded = if (missing.items.len > 0)
+                try executor.load_many_stored.?(read_ctx, alloc, missing.items)
+            else
+                null;
+            defer if (loaded) |rows| freeOptionalOwnedBytes(alloc, rows);
+            if (loaded) |rows| if (rows.len != missing.items.len) return error.InvalidSearchResult;
+            var cursor: usize = 0;
+            for (hits[start..end], keep_hits[start..end], 0..) |hit, *live, i| {
+                if (i % member_batch_size == 0) try control.check();
+                if (!live.*) continue;
+                // ID-only clauses on a member still address the source (#957).
+                const parent = if (parent_aware) try parents.get(alloc, executor, hit) else null;
+                const stored = if (!patterns.needs_stored) null else if (hit.stored_data) |bytes| bytes else if (loaded) |rows| blk: {
+                    defer cursor += 1;
+                    break :blk rows[cursor];
+                } else try executor.load_stored(read_ctx, alloc, hit.id);
+                defer if (hit.stored_data == null and loaded == null) {
+                    if (stored) |bytes| alloc.free(bytes);
+                };
+                _ = arena.reset(.retain_capacity);
+                live.* = try patterns.matches(arena.allocator(), parent orelse hit.id, stored, value_work, req.value_search_execution);
+            }
         }
     }
     // No candidate changes ownership until every load and match succeeds.
@@ -2332,6 +2346,7 @@ fn stripCountOnlySearchHits(result: types.SearchResult) types.SearchResult {
 fn candidateFilters(processor: SearchResultPostprocessor, chunk_backed: bool) StoredPatternFilterExecutor {
     return .{
         .ctx = processor.ctx,
+        .pinned_read_ctx = processor.pinned_read_ctx,
         .worker_stop = processor.worker_stop,
         .load_stored = processor.load_stored,
         .load_many_stored = processor.load_many_stored,
@@ -2345,7 +2360,7 @@ fn candidateFilters(processor: SearchResultPostprocessor, chunk_backed: bool) St
 
 fn candidateShaper(processor: SearchResultPostprocessor) ChunkParentResultShaper {
     return .{
-        .ctx = processor.ctx,
+        .ctx = processor.pinned_read_ctx orelse processor.ctx,
         .resolve_parent_id = processor.resolve_parent_id,
         .worker_stop = processor.worker_stop,
         .load_parent_stored = processor.load_parent_stored,
