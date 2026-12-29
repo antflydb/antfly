@@ -18,7 +18,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -29,10 +28,25 @@ import (
 // An old reader emitted a row of synthetic image links above each row of
 // photo labels. A grounded reader emits one positioned line per label.
 // Accept only that lossless change of representation. Ordinary tables,
-// appended text layers and reviewed readings keep their original checks.
+// unaccounted PDF rows and reviewed readings keep their original checks.
 const maxSheetBytes = 256 << 10
 
-var photoCell = regexp.MustCompile("^(?:" + numberedPhoto.String() + ")$")
+// Preserve every printed character in a labelled cell, including rating
+// marks and captions. A line break may become exactly one space.
+func sheetLabel(value string) (string, bool) {
+	if len(value) > 1024 {
+		return "", false
+	}
+	value = strings.ReplaceAll(value, "<br>", " ")
+	if strings.ContainsAny(value, "<>\r\n|[]") || pageStamp.MatchString(value) {
+		return "", false
+	}
+	hits := numberedPhoto.FindAllStringIndex(value, 2)
+	if len(hits) != 1 || hits[0][1] < len(value) && value[hits[0][1]] != ' ' {
+		return "", false
+	}
+	return value, true
+}
 
 func (s comparisonSet) needsSheetRegions(start, count int) bool {
 	if !s.availableV1 || s.primary == nil || s.secondary == nil || len(s.primary.sheets) == 0 {
@@ -51,6 +65,55 @@ type sheetRegion struct {
 	BBox reviewBox `json:"bbox"`
 }
 
+// An appended layer may repeat columns in a different reading order.
+// Account for every line exactly once. Never forgive broken names,
+// checkbox lookalikes, extra sleeve text or different symbol counts.
+func positionedSheet(old, text string, regions, pageBox json.RawMessage, hybrid bool) bool {
+	if !hybrid {
+		return sheetPreserved(old, text, regions, pageBox)
+	}
+	if len(old) > maxSheetBytes {
+		return false
+	}
+	grid, extra, ok := strings.Cut(old, embeddedRows)
+	if !ok || !sheetPreserved(grid, text, regions, pageBox) {
+		return false
+	}
+	cells := make(map[string]int)
+	for {
+		_, tail, seen := strings.Cut(grid, "<td>")
+		if !seen {
+			break
+		}
+		var cell string
+		cell, grid, ok = strings.Cut(tail, "</td>")
+		if !ok {
+			return false
+		}
+		if strings.HasPrefix(cell, "![image]") {
+			continue
+		}
+		for line := range strings.SplitSeq(cell, "<br>") {
+			cells[line]++
+		}
+	}
+	if len(cells) == 0 {
+		return false
+	}
+	for line := range strings.SplitSeq(extra, "\n") {
+		if line == "" || cells[line] == 0 {
+			return false
+		}
+		cells[line]--
+	}
+	for _, n := range cells {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Byte spans must partition the candidate into precisely the expected
 // lines. Decoder checks length and nulls explicitly (fixed Go arrays can
 // silently truncate a malformed coordinate list).
@@ -67,7 +130,13 @@ func sheetPreserved(old, text string, regions, pageBox json.RawMessage) bool {
 	if !ok {
 		return false
 	}
-	grid, footer, ok := strings.Cut(tail, "</table>")
+	// A reader may wrap each pair of rows in its own table.
+	// Consume wrappers explicitly, never strip arbitrary HTML.
+	endGrid := strings.LastIndex(tail, "</table>")
+	if endGrid < 0 {
+		return false
+	}
+	grid, footer := tail[:endGrid], tail[endGrid+len("</table>"):]
 	head, footer = strings.TrimSpace(head), strings.TrimSpace(footer)
 	// A separate credit or page number may precede the identifier.
 	// Require it verbatim as a distinct line below the grid.
@@ -75,7 +144,7 @@ func sheetPreserved(old, text string, regions, pageBox json.RawMessage) bool {
 	if end := strings.LastIndexAny(footer, " \n\t\r"); end >= 0 {
 		credit, footer = strings.TrimSpace(footer[:end]), footer[end+1:]
 	}
-	if !ok || !literalStamp.MatchString(footer) || strings.ContainsAny(head, "<>\r\n|[]") || pageStamp.MatchString(head) || strings.ContainsAny(credit, "<>\r\n|[]") || pageStamp.MatchString(credit) || numberedPhoto.MatchString(credit) {
+	if !literalStamp.MatchString(footer) || strings.ContainsAny(head, "<>\r\n|[]") || pageStamp.MatchString(head) || strings.ContainsAny(credit, "<>\r\n|[]") || pageStamp.MatchString(credit) || numberedPhoto.MatchString(credit) {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(regions))
@@ -112,15 +181,24 @@ func sheetPreserved(old, text string, regions, pageBox json.RawMessage) bool {
 
 	width, total := 0, 0
 	images := true
+	wrapped := false
 	for rest := strings.TrimSpace(grid); rest != ""; {
+		if images && strings.HasPrefix(rest, "<thead>") {
+			wrapped = true
+			rest = strings.TrimSpace(rest[len("<thead>"):])
+		}
 		if !strings.HasPrefix(rest, "<tr>") {
 			return false
 		}
 		rest = strings.TrimSpace(rest[len("<tr>"):])
 		var bottom, top, right, lowest float64
 		cells := 0
-		for strings.HasPrefix(rest, "<td>") {
-			value, more, found := strings.Cut(rest[len("<td>"):], "</td>")
+		open, close := "<td>", "</td>"
+		if wrapped && images {
+			open, close = "<th>", "</th>"
+		}
+		for strings.HasPrefix(rest, open) {
+			value, more, found := strings.Cut(rest[len(open):], close)
 			if !found || total+cells >= 1024 {
 				return false
 			}
@@ -131,7 +209,8 @@ func sheetPreserved(old, text string, regions, pageBox json.RawMessage) bool {
 					return false
 				}
 			} else {
-				if !photoCell.MatchString(value) {
+				value, valid := sheetLabel(value)
+				if !valid {
 					return false
 				}
 				b, ok := line(value)
@@ -160,6 +239,32 @@ func sheetPreserved(old, text string, regions, pageBox json.RawMessage) bool {
 			return false
 		}
 		rest = strings.TrimSpace(rest[len("</tr>"):])
+		if wrapped {
+			tags := []string{"</thead>", "<tbody>"}
+			if !images {
+				tags = []string{"</tbody>"}
+			}
+			for _, t := range tags {
+				if !strings.HasPrefix(rest, t) {
+					return false
+				}
+				rest = strings.TrimSpace(rest[len(t):])
+			}
+			if !images {
+				wrapped = false
+				if rest != "" {
+					for _, t := range []string{"</table>", "<table>"} {
+						if !strings.HasPrefix(rest, t) {
+							return false
+						}
+						rest = strings.TrimSpace(rest[len(t):])
+					}
+					if !strings.HasPrefix(rest, "<thead>") {
+						return false
+					}
+				}
+			}
+		}
 		if images {
 			width = cells
 		} else {

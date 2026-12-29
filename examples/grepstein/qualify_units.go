@@ -408,17 +408,19 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				if visit != nil {
 					origin := literalOrigin{nativeText: plain}
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
-						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
-						// A completed legacy read can have a partial quality task.
-						// Its standalone attachment markers are still synthetic.
-						text = legacyLiteral(text)
-						origin.legacyMachine = !p.Quality.Verified && !p.Quality.Partial && !slices.Contains(p.Quality.Reasons, "partial_review") && !slices.Contains(p.Quality.Reasons, "reviewed_transcript")
-						for token := range strings.SplitSeq(p.Warning, ";") {
-							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
-								origin.legacyHybrid = true
-								break
-							}
+						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
+						machine := !p.Quality.Verified && !p.Quality.Partial && !slices.Contains(p.Quality.Reasons, "partial_review") && !slices.Contains(p.Quality.Reasons, "reviewed_transcript")
+						recorded := p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial"
+						if recorded {
+							text = legacyLiteral(text)
+							origin.legacyMachine = machine
+							origin.legacyHybrid = hybridWarning(p.Warning)
 						}
+						// Pre-task manifests can prove the same numeric rows
+						// only. Require the immutable window locator checked
+						// above and never treat a missing task as completed.
+						early := legacy && expectedPDF != "" && p.Tasks.OCR == "" && p.Tasks.Native == "" && p.Quality.Status == "" && len(p.Quality.Reasons) == 0
+						origin.legacyLedger = machine && (early || recorded) && hybridWarning(p.Warning) && strings.HasPrefix(text, frameStart)
 					}
 					if err := visit(units+1, text, origin); err != nil {
 						return 0, err
@@ -490,6 +492,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							return 0, err
 						}
 						report := comparisons[0].report
+						proof.Suggestions.compareOriginal(id, units+1, comparisons[0].primary)
 						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						// Preserve the strict two-reference change and binding in
 						// the journal. Only serving-v1 availability can use a
@@ -497,8 +500,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if comparisons[0].availableV1 && issue != "" && !human && proof.Correction == nil &&
 							p.Status == "completed" && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
 							ref, n := comparisons[0].primary, units+1
-							if issue == "literal_regression" && p.Method == "ocr_text" && p.Tasks.OCR == "completed" &&
-								ref.sheets[n] && p.Rotation != nil && *p.Rotation == 0 && sheetPreserved(ref.pages[units], text, p.Regions, p.PageBox) {
+							if issue == "literal_regression" && p.Method == "ocr_text" && expectedPDF != "" && p.Digest == expectedPDF &&
+								((p.Tasks.OCR == "completed" && ref.ledgers[n] && hybridWarning(p.Warning) && ledgerPreserved(ref.pages[units], text)) ||
+									(ref.sheets[n] && p.Rotation != nil && *p.Rotation == 0 && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial" && ref.hybrids[n]) &&
+										positionedSheet(ref.pages[units], text, p.Regions, p.PageBox, ref.hybrids[n]))) {
 								issue = ""
 							} else if issue == "literal_comparison_unsupported" && p.Method == "ocr_retained" &&
 								n <= len(ref.machine) && ref.machine[n-1] && retainedSyntax(ref.pages[units], text) {
@@ -512,6 +517,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
 							report.preview.Suggestions = p.reviewSuggestions(id, units+1)
+							report.preview.Suggestions.compareOriginal(id, units+1, comparisons[0].primary)
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++
 								continue
@@ -541,6 +547,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								detail := failedReading(comparisons[0].primary.pages[units], text, p.Warning)
 								detail.V1Issue = failure
 								detail.SolidPanel = solidPanelHint(p.Trigger, text)
+								detail.Check = proofHint(comparisons[0].primary.pages[units], text, p.Trigger)
 								report.add(units+1, detail)
 								if change != "" {
 									report.add(units+1, literalIssue{Reason: change, V1Issue: issue, V1Labels: comparisons[0].primary.contactHint(units+1, text), V2Labels: comparisons[0].secondary.contactHint(units+1, text)})

@@ -1570,15 +1570,27 @@ These are hints for reviewers. The complete readings still determine
 the comparison and its fingerprint.
 
 For `available` against serving v1, a machine-generated attachment grid
-can become one line per filename. Each row must have matching placeholder
-and label counts. The candidate must preserve every numbered filename,
-its order, repeated entries, the heading, any credit and the footer.
-PDF text spans must cover every line within the unrotated page and put labels in the same rows
-from left to right. Missing boxes, mixed cells and appended layers keep
-the discrepancy open. An exact retained OCR transcript can also preserve
-a bare less-than sign or a standard unchecked checkbox in a valid table.
-These checks leave review fingerprints, warnings, corrections and the
-`complete` policy intact.
+can become one positioned line per photo. Require sequential placeholders,
+matching row widths, every printed label in order (including duplicates,
+ratings and captions), the heading, any credit and the footer. Each line
+needs a distinct PDF span in the correct row and column on an unrotated
+page. An appended PDF layer must account for exactly the same lines,
+including repeats. A changed mark or an extra line keeps the page open.
+
+For a four-column numeric ledger, the old export can put its first data
+row in the header and number the remaining rows from zero. Compare that
+layout to an empty header followed by all the data rows only when both
+machine readings retain the same PDF rows. Check every digit against both
+tables, including leading zeroes, and require the exact footer. Never
+project these comparison rules into a transcript or a human decision.
+
+Private review distinguishes exact readings, matching grids and grids
+with different headings. Inspect each suggestion against the original.
+Only a whole-page reading with the expected identifier can supply a draft.
+The draft can omit sequential image placeholders when the entire grid and
+heading match. Crops remain separate observations even when their labels
+agree. The original suggestion stays visible. These checks preserve review
+fingerprints, warnings, corrections and the `complete` policy.
 
 To replay a private, independently checked snapshot without serving data,
 run this from `examples/grepstein` on each target branch.

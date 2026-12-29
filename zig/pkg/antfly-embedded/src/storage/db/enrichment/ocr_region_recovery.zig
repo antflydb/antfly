@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conservative layout recovery for sparse PDF pages. Every visible pixel
-//! belongs to one crop and cropped regions retain top-to-bottom order.
+//! Conservative layout recovery for sparse PDF pages. Transcription
+//! bands partition a page. Review-only observations may overlap.
 const std = @import("std");
 
 pub const max_regions = 8;
@@ -62,6 +62,31 @@ pub const Plan = struct {
         return true;
     }
 };
+
+// A sparse fallback cannot validate concatenated text. Keep the two
+// observations separate. The overlap lets a reviewer compare boundary
+// lines, even when the page has no detectable whitespace gutter.
+pub fn reviewHalves(w: u32, h: u32, limit: u8) ?Plan {
+    if (limit < 2 or @min(w, h) < 384 or @max(w, h) > 8192) return null;
+    var result = Plan{ .count = 2 };
+    const extent = @max(w, h);
+    const margin = @min(96, extent / 16);
+    const low = extent / 2 - margin;
+    const high = extent / 2 + margin;
+    result.boxes[0] = .{ .left = 0, .top = 0, .right = if (w > h) high else w, .bottom = if (w > h) h else high };
+    result.boxes[1] = .{ .left = if (w > h) low else 0, .top = if (w > h) 0 else low, .right = w, .bottom = h };
+    return result;
+}
+
+test "content aware OCR bounds overlapping review observations" {
+    const check = std.testing.expect;
+    try check(reviewHalves(1024, 2000, 1) == null);
+    try check(reviewHalves(200, 800, 2) == null);
+    const portrait = reviewHalves(1024, 2001, 4).?;
+    try check(portrait.count == 2 and portrait.boxes[0].bottom == 1096 and portrait.boxes[1].top == 904 and portrait.boxes[1].bottom == 2001);
+    const landscape = reviewHalves(2001, 1024, 2).?;
+    try check(landscape.boxes[0].right == 1096 and landscape.boxes[1].left == 904 and landscape.boxes[1].bottom == 1024);
+}
 
 /// Keep the outline of each band without retaining any page-sized scratch.
 fn addRow(bands: *Plan, left: u32, right: u32, y: u32, gap: u32, limit: u8) bool {
@@ -444,7 +469,7 @@ pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anyty
 }
 
 pub fn detailForReview(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype, comptime both_axes: bool) !?Photo {
-    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
+    if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return null;
     var mid: usize = 0;
     var samples: usize = 0;
     var tones: u16 = 0;
@@ -558,7 +583,7 @@ test "PDF evidence photo detail requires texture and clustered strokes" {
 }
 
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
-    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len / stride < h) return null;
+    if (w < 192 or h < 192 or w > 8192 or h > 8192 or stride < @as(usize, w) * 4 or rgba.len < @as(usize, h - 1) *| stride +| @as(usize, w) * 4) return null;
     const tile = 48;
     var bounds = Box{ .left = w, .top = h, .right = 0, .bottom = 0 };
     var count: u32 = 0;
@@ -631,6 +656,11 @@ test "OCR quality photo detector excludes footer and honors padded strides and o
     };
     const selected = (try photo(pixels, 400, 400, 404 * 4, owner)).?;
     try std.testing.expect(selected.sideways);
+    // A view of the right half of a raster ends at the last pixel.
+    // The stride includes the next row's prefix, except in the last row.
+    const view = pixels[0 .. pixels.len - 16];
+    try std.testing.expectEqual(selected, (try photo(view, 400, 400, 404 * 4, owner)).?);
+    try std.testing.expect(try photo(view[0 .. view.len - 1], 400, 400, 404 * 4, owner) == null);
     try std.testing.expect(selected.box.bottom < 380);
     const rotated = try quarterTurn(a, pixels, 400, 400, 404 * 4, true, owner);
     defer a.free(rotated);

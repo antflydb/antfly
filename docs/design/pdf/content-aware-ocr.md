@@ -818,6 +818,28 @@ alternate reader for a private suggestion. An invalid caption in a
 description-only producer never triggers a literal read. Timeouts,
 cancellation and capacity errors retain their existing retry policies.
 
+When a sparse stamped page hits the grounding output limit and the policy
+provides `ocr.recovery_render` and at least two recovery slots, split the
+longer axis into overlapping halves. Reuse one bounded render and one
+recovery deadline. Check orientation per crop, map each box back into
+the primary raster and record its actual dimensions, DPI and rotation.
+A truncated first crop still permits the second attempt. Store the two
+observations separately with a `regions` receipt. Overlap creates duplicate
+text, so concatenation cannot establish a complete transcript.
+
+A terminal inference failure while verifying a stamped PDF text layer
+can produce one independent plain read from a pinned alternate. Require
+a complete, warning-free result with the expected identifier and valid
+source geometry. This is evidence for review only. It cannot certify the
+layer, clear the original failure or replace an authenticated correction.
+
+Compare numbered contact labels in order, including duplicates, printed
+rating marks and numeric labels in photo grids. Ignore generated image
+links and keep appended PDF rows out of the primary label stream. Check
+the positions of individually grounded labels in display order. Overlap
+or a reversal raises `conflicting_label_boxes`. Keep the original grounding
+for review and fall back to page-level citations on a fresh read.
+
 ### Detector, caption and review lifetimes
 
 The [artifact model policy](../artifact-pipeline-migrations.md#model-roles-and-ownership)
