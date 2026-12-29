@@ -63,6 +63,16 @@ for the local tests matched the installed files after the build.
 
 ### Checks on draft PR #2300
 
+On December 29 UTC, [CI on the merge](https://github.com/antflydb/antfly/commit/a41203f0dc7e8907f01ac934987f090c3551523e/checks)
+reported two failures, 22 successes, 12 skips and a pending release
+preflight. The failures were the SDK check below and the
+[native read-session test](#read-sessions-across-the-native-boundary).
+The Linux media cache and Apple Silicon lake matrix jobs were skipped.
+The [million-chunk test](../../zig/e2e/antfly/test_artifacts.py) passed
+on the earlier macOS arm64 package `b36da18c7666` in 1,406 seconds.
+That result covers correctness on the named build. It cannot establish
+the performance or CI status of later packages.
+
 The [SDK job on the merge](https://github.com/antflydb/antfly/actions/runs/52479839996/job/162351507702)
 stopped at the Python Lite type check. The same sources produced 843
 errors and 12 warnings locally. At `36e33d8a4e` the locked Python environment
@@ -136,6 +146,44 @@ tests in `opaque-read-session-abi-integration-test` with the stripped
 Debug settings above. This includes full-index document writes, vector
 lookups, retained reads, failed callbacks and invalid handle checks.
 Linux x86_64 CI still needs a rerun.
+
+### SQL, grant revocation and receipt policy on the follow-up
+
+On December 29 UTC the stripped Debug CLI `5e456f6b1946` on macOS arm64
+passed the [PostgreSQL 18.7 value comparison](../../zig/e2e/antfly/test_pgcrypto.py)
+and [clustered managed reads](../../zig/e2e/antfly/test_managed_enrollment.py)
+in 332 seconds total. This build included ongoing handoff work.
+The results here cover SQL only.
+
+- `67a98d7c34` adds LATIN5 conversion. The comparison includes all 255
+  nonzero bytes and encrypted byte values in both directions.
+- `a5b3c109b8` lets an inner join through the same public native column
+  narrow two managed scans. The run used the default workload and checked
+  reads across a leadership change. The focused SQL run passed 153 tests,
+  including the different-column and outer join controls.
+- The 151 proof and authorization tests covered `56b6d65f4e` and
+  `5e846baa90`. Buffered graph results require the current projection
+  grants at release. Live capture and foreign-key receipts require the
+  enrolled ML-DSA-87 verifier. The standalone native reporter can use
+  historical verification only under the earlier activation policy.
+
+### Recovery of each retained tenant generation
+
+The same CLI `5e456f6b1946` and Go tenant probe `510a4a14031c` passed
+the three [local tenant fleet tests](../../zig/e2e/antfly/test_tenant_failover.py)
+in 206 seconds on encrypted APFS. Both Raft and QuePaxa recovered a lost
+commit reply. For the four retained inventory members the test recovered
+each generation independently on a fresh cluster with its own keys.
+
+| Recovery input | Destination | Processes restarted | Rows read back | Source access |
+| --- | --- | ---: | ---: | --- |
+| Base and incremental segment | QuePaxa | 6 | 138 | HTTP 403 |
+| Merged copy | Raft | 6 | 138 | HTTP 403 |
+| Rotated copy | QuePaxa | 6 | 138 | HTTP 403 |
+
+The fleet check required a recovery receipt for each generation. This
+run used process restarts on the same filesystem. It covered neither a
+volume remount nor cloud recovery permissions.
 
 ### Linux arm64 ownership and object storage
 

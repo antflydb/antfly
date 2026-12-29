@@ -8969,6 +8969,20 @@ FROM range_records r LEFT JOIN range_labels l
   ON r._id = l._id AND l.notes = $1
 ```
 
+An inner join can also narrow two managed scans through the same
+public text column on a single native scan. In this query, the planner
+can look up `$1` in both managed tables. The native scan receives no
+inferred filter. The predicate on `l.notes` still requires a decrypt
+grant, even though no label appears in the output.
+
+```sql
+SELECT n.score, r.notes
+FROM range_native n
+JOIN range_records r ON n.id = r._id
+JOIN range_labels l ON n.id = l._id
+WHERE r._id = $1 AND l.notes IS NOT NULL
+```
+
 Stripped Debug CLI `214bcdc38692` passed prepared left, inner and
 mixed-storage joins on encrypted APFS. A disjunction with a public
 first branch still required the grant on its protected second branch.
