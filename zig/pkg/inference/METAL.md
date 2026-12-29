@@ -440,7 +440,7 @@ as part of the layer rather than a frontend post-block multiply.
 
 `scripts/regen-metal-artifacts.sh` precompiles ten Metal libraries for Apple
 GPU family 7 and later. These include the shared shader library in its fast and precise forms, and the tiled
-projection, tensor program, gated delta, GLiDE, MPP gate, relative attention
+projection, tensor program, gated delta, Decider readout, MPP gate, relative attention
 training and MTP head libraries. The metallibs are stored LZFSE-compressed in
 `src/backends/metal_artifacts/` and embedded with `#embed`. Compression favors
 load speed, like the CUDA fatbin's `--compress-mode=speed`: the 5 MB shader

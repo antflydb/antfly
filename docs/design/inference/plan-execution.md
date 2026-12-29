@@ -9021,7 +9021,7 @@ installed packages:
 
 | Model | vLLM | llama.cpp | Other | Chosen |
 | --- | --- | --- | --- | --- |
-| Perplexity Decider Flash v1.2 | none: no Perplexity Decider model or read strategy in vLLM 0.35.0 or its open pull requests (its `/v1/systemone` decision endpoint serves other vendors' checkpoints) | mainline: [`conversion/pplx_decider.py`](https://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/conversion/pplx_decider.py), in v1.2.0; the readout runs in `scripts/glide/bench_decider_llama.cpp` | the publisher's PyTorch package in the [pinned snapshot](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2/tree/281b36bf3a1107754a1c9ad5ae30851ac83579c3) (`source/`), eager and compiled CUDA graphs | PyTorch graph (fastest), llama.cpp |
+| Perplexity Decider Flash v1.2 | none: no Perplexity Decider model or read strategy in vLLM 0.35.0 or its open pull requests (its `/v1/systemone` decision endpoint serves other vendors' checkpoints) | mainline: [`conversion/pplx_decider.py`](https://github.com/ggml-org/llama.cpp/blob/e922afc6eaafefa3aafe1ef5a806643171b46841/conversion/pplx_decider.py), in v1.2.0; the readout runs in `scripts/decider/bench_decider_llama.cpp` | the publisher's PyTorch package in the [pinned snapshot](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2/tree/281b36bf3a1107754a1c9ad5ae30851ac83579c3) (`source/`), eager and compiled CUDA graphs | PyTorch graph (fastest), llama.cpp |
 | Inkling 2 Mini | mainline: Inkling 2 served from the same NVFP4/MXFP8 checkpoint (0.35.0 installed) | mainline: text and vision [#32217](https://github.com/ggml-org/llama.cpp/pull/32217) (2026-11-14), Mini's looped layers [#32694](https://github.com/ggml-org/llama.cpp/pull/32694) (2026-11-20), NVFP4 on Metal; GGUF [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) | MLX community 4-bit conversions (a different quantization) | vLLM on CUDA, llama.cpp v1.2.0 on CUDA and Metal (NVFP4 GGUF) |
 | DiffusionGemma 26B-A4B | mainline: block diffusion with `--diffusion-config` ([Google's developer guide](https://developers.googleblog.com/diffusiongemma-the-developer-guide/), [recipe](https://recipes.vllm.ai/Google/diffusiongemma-26B-A4B-it), `models/diffusion_gemma.py` in 0.35.0); Metal in [vllm-metal #994](https://github.com/vllm-project/vllm-metal/pull/994) | not in mainline (v1.2.0 has no `diffusion-gemma` architecture). Two open forks: [#24423](https://github.com/ggml-org/llama.cpp/pull/24423) (branch `diffusion-visual-updates`, the one Unsloth's GGUFs name, updated 2026-12-23) and [#24427](https://github.com/ggml-org/llama.cpp/pull/24427) (`nvidia-diffusion-gemma`, idle since 2026-08-24). The earlier qualification's "pinned fork" is #24423's author's branch at [`1093adc`](https://github.com/danielhanchen/llama.cpp/blob/1093adc1d29917ea740f5bd21cde3e0d6bda3909/conversion/diffusion_gemma.py) with its `llama-diffusion-cli` | Transformers (the BF16 oracle of the earlier qualification) | vLLM (mainline, the developer guide's sampler) |
 
@@ -9045,9 +9045,10 @@ short prompts.
 
 ### Decider Flash v1.2
 
-Decider runs on CUDA only: the loader refuses a joint Decider checkpoint on
-any other backend (`session_loader.zig`, `UnsupportedGlideBackend`), so
-there is no Metal row and no Metal reference was measured. The checkpoint
+At the time of this measurement Decider ran on CUDA only, so there is no
+Metal row and no Metal reference was measured; the loader now refuses only
+non-GPU backends (`DeciderRequiresGpu`), and Metal rows are in
+[The Decider on plans, on CUDA and Metal](#the-decider-on-plans-on-cuda-and-metal-2026-12-27). The checkpoint
 was not downloaded to wolfspider: with nothing of ours to compare it would
 only have cost the host 19 GB (the 9 GB snapshot and its 9 GB GGUF) of a
 disk already near its 20 GB floor.
@@ -9056,7 +9057,7 @@ On the GB10 the references are the publisher's package from the pinned
 snapshot (eager BF16 as the oracle, its compiled CUDA-graph engine as the
 fast path, flash-linear-attention 0.5.2 on the path) and llama.cpp v1.2.0
 with the BF16 GGUF from its own converter, driven by
-`glide/bench_decider_llama.cpp`; `glide/decider_reference.sh` runs all
+`decider/bench_decider_llama.cpp`; `decider/decider_reference.sh` runs all
 three and `test-decider-cuda` (ReleaseFast) runs ours on the same fixtures.
 The long fixtures are one repeated-text state with three questions. Times
 are request text to host probabilities, medians of seven (five for
@@ -9096,7 +9097,7 @@ PyTorch's resident set was about 12.2 GB throughout (the eager model on the
 host); ours about 0.6 GB and llama.cpp 1.8–6.2 GB.
 
 Limits: the backbone declares 262,144 positions; our runtime refuses
-inputs past 40,000 tokens (`glide.default_decoder_max_len`, the decision
+inputs past 40,000 tokens (`decider.default_max_len` at the time, the decision
 config sets no other), so 38,912 is the deepest length both engines take.
 The publisher's graph engine served 65,536 and 131,072 tokens (three
 samples each, 0 flips against its eager oracle, whose 131k capture took
@@ -9108,7 +9109,7 @@ What failed, and why:
 - **Ours is 14% slower than the PyTorch graph at 8,192 tokens, 2.2× at
   16,384, 4.2× at 32,768 and 4.5× at 38,912** (cause found, not fixed).
   The fast attention paths stop at 8,192 keys: the shared cuDNN SDPA graph returns no plan past
-  8,192 tokens (`ops/cuda/families/qwen35/glide/compute.zig`, `if (length >
+  8,192 tokens (`ops/cuda/families/qwen35/decider/compute.zig`, `if (length >
   8192) return null`) and the per-KV-head dense planner requires
   1,024–8,192 keys (same file). Past that the tiled attention takes over.
   Extending either needs a workspace budget for longer segments, the
@@ -9308,11 +9309,11 @@ installed by `reference/install_extras.sh` (CUDA host: `headers`, `fla`,
 
 ```sh
 # Decider (GB10): fixtures, then each engine under the GPU lock
-glide/decider_reference.sh capture
-glide/decider_reference.sh long 38912
-glide/decider_reference.sh torch "$WORK/long-38912.json" graph
-glide/decider_reference.sh llama "$WORK/long-38912.json"
-DECIDER_TEST=<test-decider-cuda binary> glide/decider_reference.sh ours "$WORK/long-38912.json"
+decider/decider_reference.sh capture
+decider/decider_reference.sh long 38912
+decider/decider_reference.sh torch "$WORK/long-38912.json" graph
+decider/decider_reference.sh llama "$WORK/long-38912.json"
+DECIDER_TEST=<test-decider-cuda binary> decider/decider_reference.sh ours "$WORK/long-38912.json"
 # Inkling 2 Mini (GB10 or, with BACKEND=metal and LLAMA_BIN, a Mac)
 inkling2/reference.sh ids vllm            # or llama
 RUN_ARGS="--kv-budget-mb 25088" inkling2/reference.sh depth ours 2,75,690,2600 64 3
@@ -11100,7 +11101,7 @@ and 4.5x at 38,912, and inputs past 40,000 tokens were refused.
 Verified causes, three of them:
 
 - The forward split a long segment into one attention call per KV head
-  (`glide_decoder.segmentAttention`), mirroring Metal's GEMM planner: at
+  (`decider_decoder.segmentAttention`), mirroring Metal's GEMM planner: at
   16,384 tokens the grouped call outgrows its 256 MiB workspace. A split
   call has one KV head, which the cuDNN flash graph (`denseGroupedF16`:
   four KV heads) never takes. The split is now Metal-only
@@ -11414,9 +11415,9 @@ go from the score accumulators to the value product in registers (F16 once
 a tile), and the values through `ldmatrix.trans`. The softmax keeps F32
 row maxima and sums and divides at the end. It ships as PTX for compute
 8.0 built with CUDA 13.0 (`unmasked_gqa_flash.ptx`, source hash checked by
-a test), so it does not touch the kernel images. GLiDE's square segments
+a test), so it does not touch the kernel images. The Decider's square segments
 take it before the cuDNN graph and the dense tiles (the segment's keys and
-values rounded once to F16); `ANTFLY_GLIDE_CUDA_FLASH_ATTENTION=0` restores
+values rounded once to F16); `ANTFLY_DECIDER_CUDA_FLASH_ATTENTION=0` restores
 the old order.
 
 Standalone (Decider's sixteen query heads on four KV heads, random
@@ -11466,7 +11467,7 @@ attributed further.
   2.4 to 2.6 at 38,912, now in the GEMM launches and host gaps above, not
   attention. Past 40,000 tokens is still refused (`InvalidTensorShape`
   after admission at 65,536); that check is not in the attention path (the
-  GLiDE attention entry checks return `InvalidShape`) and was not found.
+  Decider attention entry checks return `InvalidShape`) and was not found.
 - **Gemma 4 decode at short depth on E2B**: an 801-key global layer and the
   windowed layers stay on the per-head kernel (fewer than 16 CTAs).
 - **DiffusionGemma** is 2.4 to 2.6 times vLLM at 3,480 and 31,770 tokens
@@ -11476,7 +11477,7 @@ attributed further.
 
 Tests (Debug, GB10): the filtered run of the new tests (staged decode
 against F64 at seven geometries and depths, the head-major flash adapter
-against F64 on both geometries, the GLiDE square-segment flash against F64,
+against F64 on both geometries, the Decider square-segment flash against F64,
 the selection, PTX source hash and Q4 evidence tests) passed 51 of 52, the
 skip the cuDNN-only Decider test (no cuDNN on the host). The unfiltered
 `zig build test-embeddinggemma2` on 9df4db00f0: 10,834 selected, 9,405
@@ -11665,8 +11666,7 @@ was 27.5 ms in one of two rounds (17.4 in the other).
   plan switch does not apply.
 - **Parakeet's encoder and the Nemotron 3 diarizer** already run through
   plans by default, through their models' long-lived `plan.Session`.
-- **The Decider** is a GLiDE decoder on CUDA only, not an encoder on this
-  path.
+- **The Decider** is a Qwen3.5 decoder, not an encoder on this path.
 - **LightOnOCR-3's vision tower** runs in the generation pipeline, not on
   this path.
 - **ModernBERT and NomicBERT**: no checkpoint on the measurement hosts, not
@@ -14509,7 +14509,7 @@ and image rows.
 
 ### Decider past 40,000 tokens
 
-What failed: raising `glide.default_decoder_max_len` past 40,000 failed with
+What failed: raising the Decider's default decoder length past 40,000 failed with
 `InvalidTensorShape` at 65,536 tokens after admission.
 
 Verified cause (found by reading the checks along the forward rather than
@@ -14517,11 +14517,11 @@ from a trace; the unstripped Debug build waited behind the shared build
 lock and was cancelled once the cause was found): `gatedDeltaLinearCore` and
 its batch twin returned `InvalidTensorShape` for `n > 65535`
 (`gated_delta_core.zig`), because the recurrent core's prefix convolution
-(`lighton_prefix_conv_normalize_cached_gates`, launched by `prepareGlide` and
+(`lighton_prefix_conv_normalize_cached_gates`, launched by `prepareDecider` and
 the parallel-prefix `run`) put one block per token in `gridDim.y`, whose
 limit is 65,535. Two more bounds sat behind it: the tiled FFN declined past
-40,000 rows (`glideGatedFfnNoBias`, which would have sent those rows to the
-generic FFN) and the non-fused chunk workspace (`glide/delta.zig`) refused
+40,000 rows (`deciderGatedFfnNoBias`, which would have sent those rows to the
+generic FFN) and the non-fused chunk workspace (`decider/delta.zig`) refused
 past 65,535.
 
 Fix (029f878b03): tokens past 65,535 continue in `blockIdx.z`
@@ -14530,7 +14530,7 @@ launch of fewer tokens is the old launch); the token bound is now the one
 the kernels' 32-bit signed row offsets set (`gated_delta.maxPrefixTokens`,
 2^31 / channels: 262,144 for the Decider's 8,192 channels, 209,715 for 48
 value heads); the FFN and chunk workspace take the same range; and
-`default_decoder_max_len` is 262,144, the checkpoint's
+`decider.default_max_len` is 262,144, the checkpoint's
 `max_position_embeddings` (the joint protocol sets `max_length: null`).
 `lighton_recurrent.ptx` was regenerated with NVCC 13.0.88
 (`regen_cuda_standalone.py --family gated_delta --write`). A Debug test runs
@@ -14559,8 +14559,8 @@ profile of the same binary had 701 allocations taking 13.7 s in seven
 forwards.
 
 Fix (f03030716e, 720ca28fd6): request high-water reuse
-(`request_high_water.zig`). Within a request (a GLiDE readout, a joint
-Decider forward, a DiffusionGemma generation) an idle temporary stays cached
+(`request_high_water.zig`). Within a request (a joint Decider forward, a
+DiffusionGemma generation) an idle temporary stays cached
 while the bytes the context holds stay under the most the request had in
 use; a miss first gives back idle buffers that would pass that mark; a
 larger idle buffer serves a temporary only while the request's handed-out
@@ -14827,7 +14827,7 @@ prefill and refinement costs as the text rows above.
 
 Every served number in this section came from a non-plan forward (inferred
 from the routes, not instrumented per request): the Decider's
-`glide_decoder` forward on the CUDA backend, Gemma 4's CUDA generation
+`decider_decoder` forward on the CUDA backend, Gemma 4's CUDA generation
 prefill (A4B on its resident `cuda_a4b` decoder; E2B and E4B prefill through
 `decoder_prefill`'s eager chunk forward, with the planned plain-KV path
 serving decode only), and DiffusionGemma's resident session. Where each
@@ -14835,12 +14835,12 @@ change sits:
 
 | Change | Reached from | On the plan? |
 |---|---|---|
-| Prefix convolution past 65,535 tokens, token bounds | `gatedDeltaLinearCore` (called directly by `glide_decoder`) and the recurrent module | No: a direct CUDA call; the op it implements would carry it once the Decider forward runs through `PlanCompute` and calls it as a backend op |
-| Grouped flash for square GLiDE segments | `segmentAttentionGrouped` backend op | Yes: a plan forward calling the op reaches it |
+| Prefix convolution past 65,535 tokens, token bounds | `gatedDeltaLinearCore` (called directly by `decider_decoder`) and the recurrent module | No: a direct CUDA call; the op it implements would carry it once the Decider forward runs through `PlanCompute` and calls it as a backend op |
+| Grouped flash for square Decider segments | `segmentAttentionGrouped` backend op | Yes: a plan forward calling the op reaches it |
 | Grouped flash prefill for Gemma 4 | paged GQA attention backend op (`launchGqaAttentionDecodeTurboquantF32`) | Yes: the plan's typed paged-GQA entry calls the same op |
 | Visible spans for A4B images | `decoderRuntimeSetPrefillVisibleSpans` (decoder region, hidden from the plan) plus the paged GQA op | Partly: the kernel is on the op; the spans should travel in the paged GQA request (its visibility) instead of a backend-wide setter |
 | DiffusionGemma canvas and media attention | `cuda_compute.headMajor*FlashAttention`, called directly from `diffusion_gemma.zig` | No: needs a backend op (head-major grouped attention with key segments, causal window and spans) with a plan lowering, called by the DiffusionGemma forward |
-| Request high-water reuse | the CUDA temporary cache, opened by the GLiDE readout and the DiffusionGemma session | No: a planned forward already replays its allocations at planned offsets (`plan/layout.zig`, `plan_arena`), which would subsume it |
+| Request high-water reuse | the CUDA temporary cache, opened by the Decider forward and the DiffusionGemma session | No: a planned forward already replays its allocations at planned offsets (`plan/layout.zig`, `plan_arena`), which would subsume it |
 
 ### Not done
 
@@ -16194,7 +16194,7 @@ gone.
 
 ### What changed
 
-The joint forward (`glide_decoder.jointLogits`) now makes only backend
+The joint forward (`decider_decoder.jointLogits`) now makes only backend
 calls, and the session runs it through a plan kept between requests
 (`runPlannedJoint`, `plan.runOnceUncaptured`, one plan per input shape;
 CUDA segments run without graph captures, Metal segments keep their
@@ -16203,9 +16203,9 @@ backend ops:
 
 | Op | Request | CUDA | Metal |
 |---|---|---|---|
-| `depthwiseGatedDelta` (existing entry, now `?CT`) | `segments` (packed sequences, each from a zero history), optional `projection` + `residual`, `consume_mixed` | each sequence on `gatedDeltaLinearCore`'s chunk schedule into one output; with a projection the gated norm moves into `gated_projection.Residual`'s staging | `glidePackedCore` (one dispatch per stage for all sequences), the qualified core per sequence where it is missing; projection then add |
+| `depthwiseGatedDelta` (existing entry, now `?CT`) | `segments` (packed sequences, each from a zero history), optional `projection` + `residual`, `consume_mixed` | each sequence on `gatedDeltaLinearCore`'s chunk schedule into one output; with a projection the gated norm moves into `gated_projection.Residual`'s staging | `deciderPackedCore` (one dispatch per stage for all sequences), the qualified core per sequence where it is missing; projection then add |
 | `linearNoBiasQuad` (new) | four projections of one input | `sharedProjections`: the input staged once in F16 | absent (four `linearNoBias`) |
-| `linearNoBiasQkv` (existing) | | a GLiDE context stages the input once | unchanged |
+| `linearNoBiasQkv` (existing) | | a Decider context stages the input once | unchanged |
 | `headNormMrope` (new) | per-head RMS norm and partial M-RoPE over `stride`-wide heads (query half of interleaved query/gate heads) | `headRmsRope` kernel | absent (split, norm, rotate) |
 | `interleavedGateProjection` (new) | `residual + (input * sigmoid(gate)) W^T` | `Residual` with the interleaved sigmoid staging | absent |
 | `gatedFfnNoBias` (existing) | pre-norm fields flattened (`pre_norm_weight`, `pre_norm_eps`, `pre_norm_offset`) so a plan can carry the request | unchanged | declines (generic FFN) |
@@ -16213,8 +16213,9 @@ backend ops:
 The ops are mechanism-named and call existing kernels; no kernel source
 changed, so there are no new `lib/tile` descriptions. Metal had every
 kernel already (the packed gated-delta core and the width-256 segment
-attention that GLiDE uses); what kept the Decider off Metal was the load
-gate (`UnsupportedGlideBackend`), the CUDA-resident readout weight (the
+attention); what kept the Decider off Metal was the load
+gate (it refused every backend but CUDA; `DeciderRequiresGpu` now refuses
+only non-GPU backends), the CUDA-resident readout weight (the
 head's host copy is uploaded where no resident copy exists) and the
 checkpoint's bare `language_model.*` weight names (`Qwen3_5Model` saves no
 `model.` root; `unwrapBareLanguageModelPrefix`).
@@ -16227,15 +16228,14 @@ cuMemAlloc fix of round two; the Decider's own `beginReadoutRequest` hook
 is deleted.
 
 The staged shared projections and the residual output projection now take
-every row the recurrence takes (262,144, `glide.sharedRowLimit`); they were
+every row the recurrence takes (262,144, `decider.sharedRowLimit`); they were
 bounded at 16,384, past which each projection converted its own F32 input
-(`ANTFLY_GLIDE_CUDA_SHARED_ROWS` lowers the bound). GLiDE's hand-built
-forward keeps 16,384.
+(`ANTFLY_DECIDER_CUDA_SHARED_ROWS` lowers the bound).
 
 ### CUDA (GB10, glowworm)
 
 ReleaseFast `test-decider-cuda` of `a5308686f9` (the hand-built forward
-still behind `ANTFLY_GLIDE_DECODER_HAND_BUILT=1`, the plan rows with the
+still behind an environment switch, since deleted, the plan rows with the
 16,384 bound by default and the 262,144 bound by environment, which is the
 final default), PyTorch's compiled graph from the same session, under the
 GPU lock with the device idle before each engine; median ms of three
@@ -16323,20 +16323,16 @@ Every Decider row labelled plan ran through `PlanCompute` (the test prints
 `decider plan: forward through a plan` with the plan cache's hits); after
 this section's last commit the plan is the only forward the Decider has,
 with the same ops forward on the backend directly when plans are off.
-Deleted: the `ANTFLY_GLIDE_DECODER_HAND_BUILT` switch and its joint path,
-the session's `beginReadoutRequest`/`finishReadoutBatch` bracket around
-the joint forward and `CudaCompute.beginReadoutRequest`. Still non-plan:
-GLiDE's own readouts (`featureRows`, `imageFeatureRows`), which keep
-`fullAttentionCuda`, `linearAttentionCuda` and `linearAttentionMetal`; the
-same ops would serve them, but GLiDE has its own qualification and was not
-requalified here.
+Deleted: the hand-built switch and its joint path, the session's
+`beginReadoutRequest`/`finishReadoutBatch` bracket around the joint forward
+and `CudaCompute.beginReadoutRequest`.
 
 ### Tests
 
-Debug, `-Dstrip=true`: `test-glide-cuda` on glowworm, 68 passed, 2 skipped
-(the two cuDNN tests: no cuDNN on the host), including the new "GLiDE CUDA
-packed depthwise gated delta matches each sequence alone and its projected
-residual"; `test-decider-metal` built on wolfspider and run on the laptop,
+Debug, `-Dstrip=true`: the CUDA decision suite (now
+`test-decider-cuda`) on glowworm, 68 passed, 2 skipped (the two cuDNN tests:
+no cuDNN on the host), including the new "CUDA packed depthwise gated delta
+matches each sequence alone and its projected residual"; `test-decider-metal` built on wolfspider and run on the laptop,
 20 of 20 passed, including "Metal packed depthwise gated delta matches each
 sequence on the qualified core and adds its projection" and the Decider
 parity on the short set and 8,192 tokens through the plan and eagerly.
@@ -16367,7 +16363,6 @@ tree.
 - With plans off (`ANTFLY_INFERENCE_PLAN=0`) the CUDA forward no longer
   opens the high-water scope, so it allocates as round two's "reuse off"
   arm.
-- GLiDE readouts on the ops forward (above).
 
 ## Planned programs' host metadata: one bounded axis per shape, 2026-12-27
 
@@ -17010,12 +17005,11 @@ deleted, with their launchers and tests:
 reference. EmbeddingGemma 2 text kernels wait for its port to plans, and
 the vision tower waits for the shared vision block.
 
-## The Decider and GLiDE on plans, round two, 2026-12-28
+## The Decider on plans, round two, 2026-12-28
 
 Follow-up to the section above. Every row in this section is a plan
 forward unless it says eager (the same ops forward with
-`ANTFLY_INFERENCE_PLAN=0`, non-plan) or base (`3151a44ecf`, the
-hand-built GLiDE forward, non-plan).
+`ANTFLY_INFERENCE_PLAN=0`, non-plan).
 
 ### Metal measurements moved to wolfspider
 
@@ -17045,18 +17039,17 @@ sessions.
   Objective-C encoder, so a Decider row past about 64,000 tokens fell to
   flash (653 s at 65,536 on the laptop). The bound is now the caller's
   (`SegmentAttentionGrouped.metal_workspace_limit_bytes`, 2 GiB from the
-  GLiDE decoder: one KV head's 128-row tile over 262,144 keys), and the
+  Decider decoder: one KV head's 128-row tile over 262,144 keys), and the
   encoder only checks the buffer it was given. CUDA's admission keeps its
   256 MiB term.
 - **CUDA memory at 8,192 tokens.** A replayed forward held its arena next
   to the idle temporaries earlier forwards cached (about 1 GiB). The CUDA
   arena now trims the idle temporary cache before it grows.
-- **GLiDE's text readouts** (`featureRows`) run the same ops forward through
-  a plan (`runPlannedDecoder`, keyed by shape). `fullAttentionCuda`,
+- **Decider training features** (`featureRows`) run the same ops forward
+  through a plan (`runPlannedDecoder`, keyed by shape). `fullAttentionCuda`,
   `linearAttention`, `linearAttentionCuda`, `linearAttentionCudaProjections`
   and `linearAttentionMetal` are deleted, with the per-layer recurrent state
-  arrays. GLiDE image readouts (27B, CUDA) take the same ops forward without
-  a plan.
+  arrays.
 
 ### Metal (wolfspider)
 
@@ -17098,8 +17091,8 @@ request from the checkpoint's mapped BF16 weights and released at its end
 provider already keeps slots across requests for mirrored weights; mapped
 dense weights were excluded because GLiNER's and Whisper's prepared-slot
 accounting expects their slots on the request. `runPlannedDecoder` now
-calls `MetalCompute.keepMappedModelSlotsOnProvider`, so the Decider's and
-GLiDE's slots over mapped weights are keyed on the provider
+calls `MetalCompute.keepMappedModelSlotsOnProvider`, so the Decider's
+slots over mapped weights are keyed on the provider
 (`projector_linear_slots`) and the next request reuses them: 0 dynamic slots
 at teardown, peak footprint unchanged (713 against 718 MB, the slots read
 the mapping). The request-slots column is the same build with the
@@ -17116,10 +17109,7 @@ plan:
 | 16,384 | **16,137** | – | – |
 
 0 flips; largest probability differences 0.0067 short, 0.0064 at 8,192,
-0.0098 at 16,384. GLiDE on Metal gains as well (base is the previous plan
-binary, second alternated pair; flips and differences unchanged): 0.8B
-single 1,951 to 1,893 ms, batched 1,839 to 1,823; 2B single 4,200 to
-4,035, batched 3,920 to 3,874.
+0.0098 at 16,384.
 
 ### CUDA (GB10)
 
@@ -17156,35 +17146,15 @@ kernel 43,547 ms (its second sample, 84 s, was disturbed and is dropped).
 Level with PyTorch (0.4% ahead on the means, inside the spread), with
 28,325 against 32,008 MiB.
 
-### GLiDE qualification
-
-The fixtures were captured again (`capture_reference.py`, CPU FP32, the
-pinned `glide/` packages fetched into the model store beside the
-checkpoints). `glide-bench --mode both --budget 8192 --max-dlogit 0.05
---max-dprob 0.01`, base (hand-built) against new (plan), alternated twice,
-second pair shown; every run 0 flips with identical largest differences:
-
-| Model | Backend | Single, base / plan ms | Batched, base / plan ms | max dlogit / dprob |
-|---|---|---|---|---|
-| GLiDE-0.8B | CUDA | 586.7 / 587.7 | 629.6 / 553.1 | 0.00331 / 0.00104 |
-| GLiDE-2B | CUDA | 934.6 / 943.6 | 888.9 / 849.1 | 0.00233 / 0.00032 |
-| GLiDE-0.8B | Metal | 2,093.6 / 1,987.8 | 1,908.7 / 1,859.9 | 0.00003 / 0.000006 |
-| GLiDE-2B | Metal | 4,433.0 / 4,278.2 | 4,013.7 / 3,952.6 | 0.00003 / 0.00001 |
-
-GLiDE-0.4B is a ModernBERT encoder and does not use this forward. GLiDE-27B
-(midloop, images) has no checkpoint on these hosts and was not run.
-
 ### Not done
 
 - **Metal below 400 tokens**: 152 ms against llama.cpp's 136 at 152 tokens,
   167 against 155 at 164, 300 against 292 at 363. The forward is now one frame bound by device time
   (about 126 ms of kernels); the rest of the gap is per-request host time
   outside the forward (about 20 ms). Not profiled per kernel.
-- **GLiDE-2B single prompts on CUDA** are 1% slower than the hand-built
-  forward (943.6 against 934.6 ms); batched they are 4% faster.
 - **CUDA 131,072 tokens** is level with PyTorch, not ahead.
 - Metal past 65,536 tokens (131,072 would need about twice 65,536's 14 GB
-  footprint next to the mapped weights) and GLiDE-27B were not run.
+  footprint next to the mapped weights) was not run.
 
 ## Speculative decoding drafters, 2026-12-26
 

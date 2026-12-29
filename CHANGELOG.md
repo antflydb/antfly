@@ -172,6 +172,10 @@ with the series overview above and are not a complete version-by-version record
 of 0.3. Changes must be assigned to their release tags before publishing final
 versioned notes.
 
+- **GLiDE removed** — Fastino GLiDE support is removed: typed decisions, the
+  CUDA, Metal and browser runtimes, the mail demo's local classification and
+  GLiDE fine-tuning. Perplexity Decider v1.2 keeps the decision readout.
+
 - **GLiDE typed decisions** — Fastino `GLiDE-0.4B`, `GLiDE-0.8B` and
   `GLiDE-2B` checkpoints serve through `/ai/v1/decisions` and appear under
   deciders, loaded from their Hugging Face download unchanged. All run natively
