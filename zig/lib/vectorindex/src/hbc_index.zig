@@ -4083,6 +4083,7 @@ pub threadlocal var refinement_trace_ordinal: ?usize = null;
 /// decision, so never expose them through a serving configuration.
 pub const PassageRerankProbe = struct {
     adaptive: bool = false,
+    tail_scale: f32 = 1,
     four_bit_scale: f32 = 1,
     refined: u64 = 0,
     reordered: u64 = 0,
@@ -5976,9 +5977,16 @@ test "public rerank completes estimated prefix members and newly promoted hits" 
 const external_rerank_locality_target_bytes: usize = 2 * 1024 * 1024;
 const external_rerank_large_set_batch: usize = 128;
 
+fn pendingLowerDistance(item: search_results.ApproxSearchResult) f32 {
+    if (builtin.is_test and !item.bounded_projection) if (passage_rerank_probe) |probe| {
+        return item.distance - item.error_bound * probe.tail_scale;
+    };
+    return item.distance - item.error_bound;
+}
+
 fn lowerBoundFirst(items: []const search_results.ApproxSearchResult, a: usize, b: usize) bool {
-    const lhs = items[a].distance - items[a].error_bound;
-    const rhs = items[b].distance - items[b].error_bound;
+    const lhs = pendingLowerDistance(items[a]);
+    const rhs = pendingLowerDistance(items[b]);
     if (std.math.isNan(lhs) != std.math.isNan(rhs)) return std.math.isNan(lhs);
     if (lhs < rhs) return true;
     if (rhs < lhs) return false;
@@ -6341,7 +6349,7 @@ fn remainingRerankCandidatesCannotEnter(
     var pending_lower = std.math.inf(f32);
     for (ranked_items, pending_flags) |item, pending| {
         if (pending) {
-            pending_lower = @min(pending_lower, item.distance - item.error_bound);
+            pending_lower = @min(pending_lower, pendingLowerDistance(item));
             continue;
         }
         // An estimated hit can still disappear when its source or residual
@@ -6367,6 +6375,27 @@ fn remainingRerankCandidatesCannotEnter(
         }
     }.lessThan);
     return upper_storage[top_k - 1] < pending_lower;
+}
+
+test "guarded adaptive batches widen only uncertain tail distances" {
+    var items = [_]search_results.ApproxSearchResult{
+        .{ .vector_id = 2, .distance = 1, .source_scored = true },
+        .{ .vector_id = 1, .distance = 1.25, .error_bound = 0.125 },
+    };
+    const saved = passage_rerank_probe;
+    defer passage_rerank_probe = saved;
+    var probe = PassageRerankProbe{ .adaptive = true };
+    passage_rerank_probe = &probe;
+    var scratch: [items.len]f32 = undefined;
+    for ([_]bool{ true, false }) |count| {
+        probe.tail_scale = 1;
+        items[1].bounded_projection = false;
+        try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+        probe.tail_scale = 2.5;
+        try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+        items[1].bounded_projection = true;
+        try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, true }, 1, true, &scratch, count));
+    }
 }
 
 test "progressive rerank witness counting agrees with sorted bounds at every cutoff" {

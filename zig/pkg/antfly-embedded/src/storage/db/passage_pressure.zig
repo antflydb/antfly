@@ -32,7 +32,7 @@ const active_rows = 5120;
 const groups = [_][]const u8{ "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet" };
 const interval = 500 * std.time.ns_per_ms;
 
-const Study = enum { none, baseline, adaptive, tight75, tight50, certified, routing };
+const Study = enum { none, baseline, adaptive, guarded, tight75, tight50, certified, routing };
 
 fn studyMode() !Study {
     const name = platform.env.getenv("ANTFLY_BENCH_PASSAGE_STUDY") orelse return .none;
@@ -423,7 +423,8 @@ fn Wave(comptime Handle: type) type {
 fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime phase: []const u8) !void {
     const study = try studyMode();
     var probe = hbc.PassageRerankProbe{
-        .adaptive = study == .adaptive,
+        .adaptive = study == .adaptive or study == .guarded,
+        .tail_scale = if (study == .guarded) 2.5 else 1,
         .four_bit_scale = switch (study) {
             .tight75 => 0.75,
             .tight50 => 0.5,

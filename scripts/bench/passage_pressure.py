@@ -24,7 +24,15 @@ import sys
 from pathlib import Path
 
 PHASES = ("indexed", "settled", "reopened", "repeat")
-STUDIES = ("baseline", "adaptive", "tight75", "tight50", "certified", "routing")
+STUDIES = (
+    "baseline",
+    "adaptive",
+    "guarded",
+    "tight75",
+    "tight50",
+    "certified",
+    "routing",
+)
 POPULATIONS = (256, 512, 1024, 2048, 4096, 8192, 16384)
 # Lower envelope of six slow 408-query, 6000-IOPS first dense passes.
 MIN_CAP_MS = 1000 * 839041 / (6000 * 408)
@@ -213,14 +221,16 @@ def study_evidence(lines, study):
     if tuple(p["phase"] for p in probes) != PHASES:
         raise ValueError("missing study phase")
     scale = {"tight75": 0.75, "tight50": 0.50}.get(study, 1)
+    adaptive = study in ("adaptive", "guarded")
     counters = {}
     for p in probes:
         c = p["counters"]
         if (
             p["study"] != study
             or c["four_bit_scale"] != scale
-            or c["adaptive"] is not (study == "adaptive")
-            or bool(integer(c["reordered"])) != (study == "adaptive")
+            or c.get("tail_scale", 1) != (2.5 if study == "guarded" else 1)
+            or c["adaptive"] is not adaptive
+            or bool(integer(c["reordered"])) != adaptive
             or integer(c["outside"]) > integer(c["checked"])
         ):
             raise ValueError("wrong reranking treatment")
