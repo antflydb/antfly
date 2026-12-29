@@ -1521,9 +1521,7 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             assert "parents" not in target.json(), target.text
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
+@both_replication_backends
 def test_identified_batch_replays_across_dag_index_activation(
     three_by_three_backup_cluster,
 ):
@@ -1673,11 +1671,7 @@ def test_identified_batch_replays_across_dag_index_activation(
         assert target.status_code == 200 and target.json() == {}, target.text
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
-    indirect=True,
-)
+@_replication_backends(automatic_split_bytes=32 * 1024)
 @pytest.mark.parametrize("touch_both_ranges", [False, True], ids=["moved", "spanning"])
 def test_identified_dag_receipt_survives_source_shard_split(
     three_by_three_backup_cluster,

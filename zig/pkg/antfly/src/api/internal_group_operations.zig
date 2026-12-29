@@ -207,9 +207,17 @@ pub const RoutedBatchWriter = struct {
 
     pub fn boundedRequest(request: operation.RequestContext, forwarding: internal_batch_forwarding.Context) !operation.RequestContext {
         if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
-        const limit = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-        var bounded = try request.platformDeadline();
+        // Keep this absolute deadline on the caller's clock until a
+        // platform-only consumer needs it. Converting it here and back on
+        // the data runtime debits host time for a virtual-clock request.
+        const now_ns = if (request.deadline_io) |borrow| blk: {
+            var receiver = try borrow.receive();
+            break :blk @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
+        } else platform_time.monotonicNs();
+        const limit = now_ns +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+        var bounded = request;
         bounded.deadline_ns = @min(limit, bounded.deadline_ns orelse limit);
+        try bounded.ensureActive();
         return bounded;
     }
 };

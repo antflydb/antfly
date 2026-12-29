@@ -589,7 +589,14 @@ const DataRaftBatchRoute = struct {
     write_route_fence: ?antfly.metadata_api.CatalogRouteFence = null,
     /// Borrowed client identity. The receiving engine validates support for
     /// the identified batch before accepting it.
-    write_identity: ?struct { id: u128, canonical: []const u8 } = null,
+    write_identity: ?struct {
+        id: u128,
+        canonical: []const u8,
+        receipt: antfly.db.types.ClientReceipt,
+        // Only the graph claim RPC can request a reservation. A follower
+        // cannot re-encode this as a normal forwarded document write.
+        claim: ?*antfly.db.types.mutation_admission.Claim = null,
+    } = null,
     /// Exact private bootstrap for an unpublished initial FK child. Only the
     /// metadata-authorized initial-child control path may supply this.
     initial_child_bootstrap: ?@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = null,
@@ -15031,7 +15038,8 @@ pub const DataServer = struct {
         var sample = probe: {
             const timer = WorkerTimer.begin();
             defer timer.end(.admission_probe_ns);
-            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, if (delivered) .projection else .decision, probe_deadline, route.visibility_cancellation, first_point);
+            const evidence: StatementEvidence = if (route.write_identity) |client| .{ .client = client.receipt.key } else if (delivered) .projection else .decision;
+            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, evidence, probe_deadline, route.visibility_cancellation, first_point);
         };
         // Sample the exact data prefix *before* checking metadata. A split
         // may leave the route and epoch unchanged. Its barrier invalidates
@@ -21243,13 +21251,14 @@ pub const DataServer = struct {
         api_server_cfg.native_history_publication = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPublicationOperation } else null;
         api_server_cfg.native_history_roots = if (linked_storage and (self.data_raft != null or self.remote_metadata != null)) self.historyRootsSource() else null;
         api_server_cfg.backend_runtime = self.backend_runtime;
+        if (self.data_raft != null or self.quepaxa_shards != null)
+            api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimGraphRequest };
         if (self.quepaxa_shards != null or self.remote_metadata != null)
             api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
         if (self.quepaxa_shards != null) {
             api_server_cfg.split_import = .{ .ptr = self, .apply_fn = acceptQuePaxaSplitImport };
             api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve_fn = resolveQuePaxaShardWork };
             api_server_cfg.online_merge_write = self.onlineMergeWritePort();
-            api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimQuePaxaGraphRequest };
             api_server_cfg.local_windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueLocalQuePaxaWindowedKey };
             api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture_fn = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
         }
@@ -21643,15 +21652,18 @@ pub const DataServer = struct {
         return work.encode();
     }
 
-    fn claimQuePaxaGraphRequest(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken, id: u128) !@import("../api/graph_request_claim.zig").Claim {
+    fn claimGraphRequest(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken, id: u128) !@import("../api/graph_request_claim.zig").Claim {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
-        return switch (shards.route(fence.route.group_id)) {
-            .mounted => |host| host.claimGraphRequest(alloc, fence, table, req, cancellation, id),
-            .unavailable => error.StorageReadTemporarilyUnavailable,
-            .raft => error.IdentifiedBatchUnsupported,
+        if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
+            .mounted => |host| return host.claimGraphRequest(alloc, fence, table, req, cancellation, id),
+            .unavailable => return error.StorageReadTemporarilyUnavailable,
+            .raft => {},
         };
+        if (fence.statement_timeline == null) return error.IdentifiedBatchUnsupported;
+        var outcome: antfly.db.types.mutation_admission.Claim = .graph_reserved;
+        try self.commitRoutedIdentifiedBatch(alloc, fence, table, req, cancellation, id, null, &outcome);
+        return outcome;
     }
 
     fn issueLocalQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
@@ -33065,7 +33077,7 @@ pub const DataServer = struct {
     fn writeRoutedParticipantBatch(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
-        const context = try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding);
+        const context = try (try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding)).platformDeadline();
         const observed = try self.observeControlRouteOwner(group, context);
         if (observed.local)
             return writeForwardedBatch(self, alloc, authority, group, table, req, forwarding, context);
@@ -35483,7 +35495,7 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         id: u128,
     ) !void {
-        return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null);
+        return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null, null);
     }
 
     fn commitRoutedIdentifiedBatch(
@@ -35495,10 +35507,12 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         id: u128,
         hop: ?antfly.public_api.internal_batch_forwarding.Context,
+        claim: ?*antfly.db.types.mutation_admission.Claim,
     ) !void {
         if (fence.route.execution != .replicated or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
         const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
         const provider = raft.host.owned_wal_replica_provider;
+        if (claim != null and (hop != null or fence.statement_timeline == null)) return error.InvalidBatchRequest;
         const group = fence.route.group_id;
         if (self.quepaxa_shards) |shards| {
             if (shards.route(group) != .raft) return error.TopologyChanged;
@@ -35511,7 +35525,9 @@ pub const DataServer = struct {
         const hop_budget_ns = if (hop) |received| dataRaftForwardedLeaderWaitNs(received) else data_raft_batch_leader_wait_ns;
         if (hop_budget_ns == 0) return error.LeaderUnavailable;
         const deadline = @min(input_deadline orelse std.math.maxInt(u64), clock.nowNs() +| hop_budget_ns);
-        {
+        // Returned queues can carry pre-handoff requests that predate
+        // statement receipts. Only that adapter needs the handoff ledger.
+        if (fence.statement_timeline == null) {
             const catalog_now = self.write_source.catalog.budget(null).nowNs();
             const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
             var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, .ordinary);
@@ -35557,12 +35573,17 @@ pub const DataServer = struct {
             .discovery = if (hop == null) .catalog else .cached,
             .received_forwarded_request = hop != null,
             .campaign_allowed = false,
-            .allow_remote_forward = hop == null and self.api_server_cfg.internal_service_secret != null,
-            .fail_on_remote_leader = hop != null or self.api_server_cfg.internal_service_secret == null,
+            .allow_remote_forward = claim == null and hop == null and self.api_server_cfg.internal_service_secret != null,
+            .fail_on_remote_leader = claim != null or hop != null or self.api_server_cfg.internal_service_secret == null,
             .cancellation = if (forwarded_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
-            .write_identity = .{ .id = id, .canonical = canonical },
+            .write_identity = .{
+                .id = id,
+                .canonical = canonical,
+                .receipt = try antfly.db.types.ClientReceipt.init(table_name, group, id, antfly.db.types.mutation_admission.fingerprintOf(canonical)),
+                .claim = claim,
+            },
         }) catch |err| switch (err) {
             error.NotLeader => return error.LeaderUnavailable,
             else => return err,
@@ -36172,7 +36193,7 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |table_host| {
                 // Older API archives can dispatch the callback directly.
-                const bounded = try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding);
+                const bounded = try (try antfly.public_api.internal_group_operations.RoutedBatchWriter.boundedRequest(request, forwarding)).platformDeadline();
                 if (authority == .relational_topology and req.restore_staging_scope != null) {
                     const command = req.relational_topology orelse return error.InvalidBatchRequest;
                     if (command.action != .install_generation_handoff or request.batch_identity != null) return error.InvalidBatchRequest;
@@ -36292,7 +36313,7 @@ pub const DataServer = struct {
                 else => return error.IdentifiedBatchUnsupported,
             };
             if (identity.group != group_id or fence.route.group_id != group_id) return error.TopologyChanged;
-            try self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, request.cancellation, identity.id, forwarding);
+            try self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, request.cancellation, identity.id, forwarding, null);
             return {};
         }
         if (req.sql_lock) |command| {
@@ -39438,6 +39459,7 @@ pub const DataServer = struct {
             }
             var storage_owner_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor = null;
             var decision_point: ?StatementPoint = null;
+            var client_constraints: ?antfly.db.types.mutation_admission.Constraints = null;
             var peer_routes: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
             defer if (peer_routes) |*owned| owned.deinit(alloc);
             defer if (storage_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
@@ -39769,7 +39791,7 @@ pub const DataServer = struct {
                 const paired_begin = phase == .begin and admission_source.catalog.vtable.table_routing_snapshot_with_budget != null;
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
-                    (paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
+                    (route.write_identity != null or paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                         req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
                         req.context_dependency != null or req.group_source != null or req.dag_source_fence != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
@@ -39828,6 +39850,12 @@ pub const DataServer = struct {
                             &point,
                         );
                         projection = point;
+                        if (route.write_identity != null) {
+                            const commands = @import("statement_entry.zig");
+                            try commands.checkRouteScope(fence, &point);
+                            try commands.checkRowKeys(&point, fence, req);
+                            client_constraints = .{ .graph = point.has_dag };
+                        }
                         if (req.group_source) |command|
                             try @import("statement_entry.zig").checkGroupSourceKey(alloc, &point, fence, command);
                         const revision = point.snapshot.value.catalog_revision;
@@ -39869,8 +39897,8 @@ pub const DataServer = struct {
                 // without the paired document preflight.
                 const check_plan = linked_storage and ordinary and storage_owner_descriptor == null and
                     req.artifact_publication != null and req.artifact_publication.?.requiresLocalPlan();
-                const check_pressure = ordinary and storage_owner_descriptor == null and !check_plan and needsDenseRepairWritePreflight(req);
-                const check_groups = ordinary and req.merge_page == null and req.split_replication == null and
+                const check_pressure = client_constraints == null and ordinary and storage_owner_descriptor == null and !check_plan and needsDenseRepairWritePreflight(req);
+                const check_groups = client_constraints == null and ordinary and req.merge_page == null and req.split_replication == null and
                     req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0);
                 // Keep the paired kernel preflight on the exact descriptor
                 // used for the vote. Other providers keep their own checks.
@@ -39968,9 +39996,6 @@ pub const DataServer = struct {
                 if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
                 if (routed_write_admission == null or restore_owner_descriptor != null or route.initial_child_bootstrap != null)
                     return error.InvalidTimelineOwner;
-                // An ordinary timeline entry has no idempotency receipt.
-                // Reject before submission through the public typed error.
-                if (route.write_identity != null) return error.IdentifiedBatchUnsupported;
                 const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
                 const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns, decision_point, &peer_routes) catch |err| {
                     if (!retryStatementObservation(err)) return err;
@@ -39978,7 +40003,21 @@ pub const DataServer = struct {
                     continue :proposal_attempt;
                 };
                 switch (sample) {
-                    .proposal => |write| break :preflight write,
+                    .proposal => |write| {
+                        if (route.write_identity) |client| {
+                            const constraints = client_constraints orelse return error.TopologyChanged;
+                            // Physical admission and original ownership are
+                            // required for every request. Only new rows need
+                            // preflight against current source/index policy.
+                            if (write.probe.client_history == .absent and client.claim == null and !constraints.coordinated()) {
+                                var admission_context = completion_context;
+                                if (route.cancellation) |signal| admission_context.cancellation = signal.token();
+                                const owners = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                                try owners.preflightReplicatedWrite(alloc, group_id, table_name, &storage_owner_descriptor.?, req, admission_context);
+                            }
+                        }
+                        break :preflight write;
+                    },
                     .replayed => |target| break :proposal_attempt target,
                 }
             };
@@ -40050,12 +40089,16 @@ pub const DataServer = struct {
                             if (self.quepaxa_shards) |shards| {
                                 if (shards.route(group_id) != .raft) return error.TopologyChanged;
                             }
-                            if (try raft.host.http_host.host.replayReturnedRequest(group_id, identity.id, identity.canonical)) |replayed| {
-                                _ = try replayed.requireSuccess();
-                                return;
+                            const provider = raft.host.owned_wal_replica_provider;
+                            if (provider != null and provider.?.hasNativeReturn(group_id)) {
+                                if (try raft.host.http_host.host.replayReturnedRequest(group_id, identity.id, identity.canonical)) |replayed| {
+                                    _ = try replayed.requireSuccess();
+                                    if (identity.claim) |out| out.* = .ordinary_applied;
+                                    return;
+                                }
                             }
-                            const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
-                            if (!provider.supportsNativeReturnIdentifiedRows(group_id)) return error.IdentifiedBatchUnsupported;
+                            if (stamped == null and (provider == null or !provider.?.supportsNativeReturnIdentifiedRows(group_id)))
+                                return error.IdentifiedBatchUnsupported;
                         }
                         // A change to any applying voter or learner invalidates
                         // the attempt before a protocol barrier or control append.
@@ -40200,14 +40243,24 @@ pub const DataServer = struct {
                             const commands = @import("statement_entry.zig");
                             const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
                             const current = @import("statement_close.zig").Admission.atRaftBarrier(group_id, timeline, proof, status.hard.commit_index, routed_write_admission != null);
-                            const bytes = (if (vote) |*pending|
+                            const row_clock: @import("antfly_local_sources").storage_db_apply_receipts.visibility.RowClock = .{
+                                .lineage = timeline.lineage,
+                                .physical = proposal_time,
+                                .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
+                            };
+                            const bytes = (if (route.write_identity) |client| identified: {
+                                const selection = commands.proposeIdentified(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req, client.id, client.receipt.digest, client.claim != null, client_constraints orelse return error.TopologyChanged) catch |err| break :identified err;
+                                switch (selection) {
+                                    .command => |command| break :identified command,
+                                    .replay => |result| {
+                                        if (client.claim) |out| out.* = result;
+                                        return;
+                                    },
+                                }
+                            } else if (vote) |*pending|
                                 pending.take(target, current, status.last_index, proposal_req, input.digest)
                             else
-                                commands.proposeMutation(alloc, target, input.before, input.probe, current, status.last_index, .{
-                                    .lineage = timeline.lineage,
-                                    .physical = proposal_time,
-                                    .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
-                                }, proposal_req, input.participant, if (input.decision) |*plan| plan else null)) catch |err| {
+                                commands.proposeMutation(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req, input.participant, if (input.decision) |*plan| plan else null)) catch |err| {
                                 if (!retryStatementObservation(err)) return err;
                                 resample_admission = true;
                                 continue :proposal_attempt;
@@ -40237,7 +40290,7 @@ pub const DataServer = struct {
                                 !before.matches(self.encodingPositionLocked(group_id, protocol_activation_entry.?))) continue :proposal_attempt;
                         }
                         if (route.row_dispatch) |state| state.* = .submitted;
-                        const receipt = if (route.write_identity) |identity| identified: {
+                        const receipt = if (if (stamped == null) route.write_identity else null) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
                             const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
                             defer alloc.free(wire);
@@ -89873,7 +89926,7 @@ fn consumerTests() type {
             };
             const route: DataRaftBatchRoute = .{ .discovery = .catalog };
             try std.testing.expect(RaftEncodingPosition.eligible(req, route));
-            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .catalog, .write_identity = .{ .id = 5, .canonical = "row" } }));
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .catalog, .write_identity = .{ .id = 5, .canonical = "row", .receipt = try antfly.db.types.ClientReceipt.init("docs", 1, 5, @splat(1)) } }));
             try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .cached, .required_local_work = .{ .term = 7, .replica_epoch = 1 } }));
             req.activate_range_tracking = true;
             try std.testing.expect(!RaftEncodingPosition.eligible(req, route));
@@ -89913,12 +89966,22 @@ fn consumerTests() type {
                 .forwards_remaining = 1,
                 .campaign_allowed = false,
             };
-            for ([_]Clock{ source, destination }, [_]Clock{ destination, source }) |from, to| {
+            for ([_]Clock{ source, destination }, [_]Clock{ destination, source }, [_]*VoprIo{ &gateway, &voter }) |from, to, caller| {
                 const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = from.nowNs() + 700 * ms, .deadline_io = from.io };
                 try std.testing.expectEqual(to.nowNs() + 700 * ms, try DataServer.forwardedBatchDeadline(to, context, hop));
                 var shorter = hop;
                 shorter.remaining_ms = 120;
                 try std.testing.expectEqual(to.nowNs() + 120 * ms, try DataServer.forwardedBatchDeadline(to, context, shorter));
+                // Include the actual gateway hop cap. Advancing only the
+                // calling clock must charge the elapsed admission time once.
+                const Writer = antfly.public_api.internal_group_operations.RoutedBatchWriter;
+                const limited = try Writer.boundedRequest(context, shorter);
+                try std.testing.expect(limited.deadline_io != null);
+                try std.testing.expectEqual(from.nowNs() + 120 * ms, limited.deadline_ns.?);
+                caller.monotonic_ns += 40 * ms;
+                try std.testing.expectEqual(to.nowNs() + 80 * ms, try DataServer.forwardedBatchDeadline(to, limited, shorter));
+                caller.monotonic_ns += 80 * ms;
+                try std.testing.expectError(error.DeadlineExceeded, Writer.boundedRequest(limited, hop));
                 try std.testing.expectError(error.DeadlineExceeded, DataServer.forwardedBatchDeadline(to, .{ .deadline_ns = from.nowNs(), .deadline_io = from.io }, hop));
             }
         }

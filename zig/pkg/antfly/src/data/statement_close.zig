@@ -216,10 +216,10 @@ pub const Stamp = struct {
     /// Resolve only under the caller's descriptor lease. The owner rechecks
     /// its physical incarnation and receipt during the primary commit.
     pub fn apply(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool) !void {
-        _ = try applyWithAdmission(db, expected, receipt, bytes, rows, bypass, false);
+        _ = try applyWithAdmission(db, expected, receipt, bytes, rows, bypass, .{});
     }
 
-    pub fn applyWithAdmission(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool, worker: bool) !?[16]u8 {
+    pub fn applyWithAdmission(db: anytype, expected: *const Fence, receipt: Receipt, bytes: []const u8, rows: ?local.storage_db_selected_root.db.types.BatchRequest, bypass: bool, order: local.storage_db_types.mutation_admission.Ordered) !?[16]u8 {
         const payload = try decode(bytes, expected);
         // The descriptor lease pins the mount. MetadataReceipt.prepareAt
         // validates the durable lineage, physical domain and ordered position
@@ -231,13 +231,13 @@ pub const Stamp = struct {
             return error.InvalidTimelineOwner;
         switch (payload) {
             .participant, .seal, .topology, .owner_control, .merge_copy, .registry => return error.UnsupportedTimelineEffect,
-            .rows => |clock| return db.applyOrderedTimelineMutationWithAdmission(rows orelse return error.MissingTimelineRows, receipt, clock, bypass, worker),
+            .rows => |clock| return db.applyOrderedTimelineMutationWithAdmission(rows orelse return error.MissingTimelineRows, receipt, clock, bypass, order),
             .close => |through| {
                 if (rows != null) return error.UnsupportedTimelineEffect;
                 try db.applyOrderedTimelineCloseWithAdmission(receipt, .{
                     .lineage = expected.statement_timeline.?.lineage,
                     .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
-                }, through, worker);
+                }, through, order);
                 return null;
             },
         }

@@ -35,12 +35,38 @@ pub fn fromAdmitted(batch: []const u8) !?Digest {
     return result;
 }
 
-/// Return the rest of a canonical identified object, excluding the
-/// opening brace. Never search for a marker inside a user document.
-pub fn admittedFields(batch: []const u8) !?[]const u8 {
-    _ = try fromAdmitted(batch) orelse return null;
-    return batch[field.len + 2 * @sizeOf(Digest) + suffix.len ..];
-}
+/// Raft and QuePaxa replicate identical statement bytes. The original
+/// fingerprint remains first for log receipt lookup. Applying replicas
+/// need no side channel to record the exact client identity with the rows.
+pub const Statement = struct {
+    id: u128,
+    fingerprint: Digest,
+    fields: []const u8,
+
+    const member = "\"statement_request_id\":\"";
+
+    pub fn decode(bytes: []const u8) !?Statement {
+        const fingerprint = try fromAdmitted(bytes) orelse return null;
+        const tail = bytes[field.len + 2 * @sizeOf(Digest) + suffix.len ..];
+        const end = member.len + 32;
+        if (tail.len <= end + suffix.len or !std.mem.startsWith(u8, tail, member) or
+            !std.mem.startsWith(u8, tail[end..], suffix)) return error.InvalidReplicatedBatch;
+        var buf: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&buf, tail[member.len..end]) catch return error.InvalidReplicatedBatch;
+        const id = std.mem.readInt(u128, &buf, .big);
+        if (id == 0 or !std.mem.eql(u8, tail[member.len..end], &std.fmt.bytesToHex(buf, .lower)) or
+            !std.mem.eql(u8, bytes[field.len..][0..64], &std.fmt.bytesToHex(fingerprint, .lower)))
+            return error.InvalidReplicatedBatch;
+        return .{ .id = id, .fingerprint = fingerprint, .fields = tail[end + suffix.len ..] };
+    }
+
+    pub fn encode(a: std.mem.Allocator, id: u128, fingerprint: Digest, batch: []const u8) ![]u8 {
+        if (id == 0 or batch.len < 2 or batch[0] != '{' or batch[batch.len - 1] != '}') return error.InvalidReplicatedBatch;
+        var buf: [16]u8 = undefined;
+        std.mem.writeInt(u128, &buf, id, .big);
+        return std.mem.concat(a, u8, &.{ field, &std.fmt.bytesToHex(fingerprint, .lower), suffix, member, &std.fmt.bytesToHex(buf, .lower), suffix, batch[1..] });
+    }
+};
 
 pub fn addToBatch(alloc: std.mem.Allocator, fingerprint: Digest, batch: []const u8) ![]u8 {
     if (batch.len == 0 or batch[0] != '{') return error.InvalidReplicatedBatch;

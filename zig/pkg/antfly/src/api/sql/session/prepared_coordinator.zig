@@ -1495,7 +1495,7 @@ fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, ba
         .clock = catalog.budget(deadline),
         .cancellation = context.cancellation,
     });
-    var destination = (try router_mod.resolveCapturedGroupRoute(a, catalog, router, fence, .any_active)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
+    var destination = (try router_mod.resolveCapturedGroupRoute(a, catalog, router, fence, .prefer_leader)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
     defer destination.deinit(a);
     const outcome = switch (destination) {
         .local => try (server.cfg.graph_request_claim orelse return error.IdentifiedBatchUnsupported).claim(a, fence, table, batch, request.request_id, context),

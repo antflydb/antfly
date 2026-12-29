@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const abi = @import("kernel_owner_abi");
+const admission_policy = @import("antfly_local_sources").storage_db_types.mutation_admission;
 const error_identity = @import("kernel_error_identity");
 const maintenance = @import("antfly_local_sources").storage_maintenance;
 const system_store_client = @import("kernel_system_store_client.zig");
@@ -834,7 +835,9 @@ pub const Owner = struct {
 
         fn decodeProgress(self: Timeline, req: abi.StatementProgressRequest, result: abi.StatementProgressResult) !visibility.TimelineProbe {
             if (!std.meta.eql(self.binding, decodeBinding(result)) or result.index == 0 or result.term == 0) return error.InvalidTimelineOwner;
-            return .{ .binding = self.binding, .progress = .{
+            const history = try admission_policy.History.decode(result.client_history);
+            if ((req.client_key == null) != (history == .pending)) return error.InvalidTimelineRecord;
+            return .{ .binding = self.binding, .client_history = history, .progress = .{
                 .position = .{ .term = result.term, .index = result.index },
                 .owner = .{ .lineage = req.lineage, .incarnation = req.domain },
                 .last = @fromBackingInt(std.mem.readInt(u128, &result.last, .big)),
@@ -914,7 +917,11 @@ pub const Owner = struct {
         }
 
         pub fn probeTimeline(self: Timeline, lineage: [16]u8) !?visibility.TimelineProbe {
-            return self.read(.{ .operation = .probe, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
+            return self.probeAdmission(lineage, null);
+        }
+
+        pub fn probeAdmission(self: Timeline, lineage: [16]u8, key: ?*const [32]u8) !?visibility.TimelineProbe {
+            return self.read(.{ .operation = .probe, .client_key = key, .table_name = .fromSlice(self.table), .group_id = self.group, .lineage = lineage, .domain = self.binding.domain() orelse return error.InvalidTimelineOwner }) catch |err| switch (err) {
                 error.StorageBusy => null,
                 else => return err,
             };
@@ -1030,16 +1037,18 @@ pub const Owner = struct {
     }
 
     pub fn statementAtRaftEntry(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64) !void {
-        _ = try self.statementAtRaftEntryWithAdmission(table, fence_json, stamp, rows_json, term, index, false);
+        _ = try self.statementAtRaftEntryWithAdmission(table, fence_json, stamp, rows_json, term, index, .{});
     }
 
-    pub fn statementAtRaftEntryWithAdmission(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64, worker: bool) !?[16]u8 {
+    pub fn statementAtRaftEntryWithAdmission(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64, order: admission_policy.Ordered) !?[16]u8 {
+        const identity: ?abi.StatementAtRaftEntryRequest.ClientReceipt = if (order.client) |c| .{ .key = c.key, .digest = c.digest } else null;
         var committed: [16]u8 = @splat(0);
         try statusToError(abi.antfly_storage_owner_statement_at_raft_entry(self.handle, &.{
-            .entry = .{ ._reserved0 = if (worker) abi.StatementAtRaftEntryRequest.worker_flag else 0, .table_name = .fromSlice(table), .request_json = .fromSlice(rows_json), .raft_term = term, .raft_index = index },
+            .entry = .{ ._reserved0 = if (order.worker) abi.StatementAtRaftEntryRequest.worker_flag else 0, .table_name = .fromSlice(table), .request_json = .fromSlice(rows_json), .raft_term = term, .raft_index = index },
             .fence_json = .fromSlice(fence_json),
             .stamp = stamp,
             .local_row_commit = &committed,
+            .client = if (identity) |*c| c else null,
         }));
         return if (std.mem.allEqual(u8, &committed, 0)) null else committed;
     }

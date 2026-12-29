@@ -904,6 +904,7 @@ pub const InstalledBaseline = struct {
 /// Read-only observations cannot attest installation of a migration cut.
 pub const TimelineProbe = struct {
     binding: Binding,
+    client_history: @import("db/mutation_admission.zig").History = .pending,
     progress: Progress,
 
     /// A nonblocking probe returns null only for apply contention.

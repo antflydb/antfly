@@ -19,7 +19,7 @@ const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
 const types = local.storage_db_types;
 
-pub const Claim = enum { ordinary_applied, graph_reserved };
+pub const Claim = types.mutation_admission.Claim;
 
 pub const Port = struct {
     ptr: *anyopaque,

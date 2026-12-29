@@ -2983,7 +2983,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 },
             };
             defer alloc.free(plain);
-            const bytes = if (identity) |request| try request_identity.addToBatch(alloc, request.digest, plain) else plain;
+            const bytes = if (identity) |request| try commands.identifiedRows(alloc, request.key.id(), request.digest, plain) else plain;
             defer if (identity != null) alloc.free(bytes);
             if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -3093,8 +3093,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
-                if (purpose == .graph_reservation and !routing.has_dag) return error.GraphConstraintNotReady;
-                if (purpose == .identified_proposal) try self.requirePlainIdentifiedRoute(read.fence, &routing, rows);
+                if (purpose == .graph_reservation or purpose == .identified_proposal)
+                    try types.mutation_admission.checkSelection(purpose == .graph_reservation, .{ .graph = routing.has_dag });
                 const proposal = purpose == .proposal or purpose == .identified_proposal;
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
                 if (predecessor) |private| {
@@ -4295,12 +4295,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn receiptDecision(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
             const durable = original.fingerprint orelse return error.RequestConflict;
-            return switch (types.mutation_admission.decide(fingerprint, .{ .committed = durable }, .{})) {
-                .replay => .ordinary_applied,
-                .resume_graph => .graph_reserved,
-                .conflict => error.RequestConflict,
-                else => error.RaftBatchWriteOutcomeUnknown,
-            };
+            const policy = types.mutation_admission;
+            return try policy.recorded(policy.decide(fingerprint, .{ .committed = durable }, .{})) orelse error.RaftBatchWriteOutcomeUnknown;
         }
 
         fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
@@ -4386,7 +4382,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 const progress = cut.observed.progress.progress;
                 if (progress.seal != null) return error.TopologyChanged;
-                const bytes = try @import("statement_entry.zig").graphReservation(a, target, progress.closed, fingerprint);
+                const bytes = try @import("statement_entry.zig").graphReservation(a, target, id, progress.closed, fingerprint);
                 defer a.free(bytes);
                 _ = self.chooseStatement(a, &read, &req, target, quorum, prefix, .{ .graph_reservation = id }, bytes, entropy.interface()) catch |err| switch (err) {
                     error.PrefixChanged => continue,
@@ -5117,7 +5113,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             _ = try result.requireSuccess();
                             return;
                         }
-                        try self.requirePlainIdentifiedRoute(fence, &routing, req);
+                        if (!self.binding.native_first) try types.mutation_admission.checkSelection(false, .{ .graph = routing.has_dag });
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null);
@@ -6052,15 +6048,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        /// Revalidate the chosen plan under the proposal gate. This guard
-        /// has no authority to initiate or redirect a transaction.
-        fn requirePlainIdentifiedRoute(self: *Self, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, rows: types.BatchRequest) !void {
-            if (self.binding.native_first) return;
-            try checkRouteScope(fence, routing);
-            try checkRowKeys(routing, fence, rows);
-            try types.mutation_admission.requireOrdinary(.{ .graph = routing.has_dag });
-        }
-
         fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, has_ordered_control: bool) !*const table_manager.TableRecord {
             // A published restore keeps its physical namespace through
             // later routing changes, including splits and merges.
@@ -6099,20 +6086,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Cleanup keys address the shard's guarded internal retirement queue.
             if (!online_merge and req.context_dependency == null and !req.graph_endpoint_cleanup) try checkRowKeys(routing, fence, req);
             return record;
-        }
-
-        fn checkRouteScope(fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot) !void {
-            const current = routing.fenceForRoute(fence.route);
-            try current.validateStatementRoute(fence);
-            if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
-                !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-        }
-
-        fn checkRowKeys(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: metadata.CatalogRouteFence, req: types.BatchRequest) !void {
-            for (req.writes) |row| try checkKey(routing, fence, row.key);
-            for (req.transforms) |row| try checkKey(routing, fence, row.key);
-            for (req.deletes) |key| try checkKey(routing, fence, key);
-            for (req.predicates) |predicate| try checkKey(routing, fence, predicate.key);
         }
     };
 }
@@ -7290,11 +7263,9 @@ fn checkActive(source: *writes.ProvisionedTableWriteSource, fence: metadata.Cata
     if (source.catalog.budget(null).nowNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
 }
 
-fn checkKey(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: metadata.CatalogRouteFence, key: []const u8) !void {
-    const route = routing.resolveRouteForKey(key) orelse return error.TopologyChanged;
-    if (!std.meta.eql(route, fence.route)) return error.TopologyChanged;
-}
-
+const checkRouteScope = @import("statement_entry.zig").checkRouteScope;
+const checkRowKeys = @import("statement_entry.zig").checkRowKeys;
+const checkKey = @import("statement_entry.zig").checkRoutedKey;
 const checkGroupSourceKey = @import("statement_entry.zig").checkGroupSourceKey;
 
 fn isDagActivationCommand(req: types.BatchRequest) bool {

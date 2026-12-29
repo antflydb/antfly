@@ -4356,7 +4356,7 @@ fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, f
     const clock = @import("antfly_platform").time;
     const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
     while (true) {
-        return owner.statementAtRaftEntryWithAdmission("docs", fence, stamp, rows, term, index, false) catch |err| switch (err) {
+        return owner.statementAtRaftEntryWithAdmission("docs", fence, stamp, rows, term, index, .{}) catch |err| switch (err) {
             error.RaftApplyWriterUnavailable => {
                 if (clock.monotonicNs() >= deadline) return err;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);

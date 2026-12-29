@@ -7948,6 +7948,7 @@ pub fn storageOwnerStatementProgress(owner: ?*anyopaque, request: *const kernel_
 fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementProgressResult, parent: ?*kernel_owner_abi.StatementParentResult) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.client_key != null and (request.operation != .probe or parent != null)) return .invalid_argument;
     const handle = asHandle(owner) orelse return .invalid_argument;
     if (request.group_id == 0 or request.group_id != handle.storage_owner_group_id or !borrowedBytesValid(request.table_name)) return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -8000,12 +8001,13 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
                 };
                 break :blk point;
             }
-            const sample = handle.db.probeMountedTimeline(request.lineage, if (request.operation == .replay_probe) request.bounds else null) catch |err| return storageOwnerStatusFromError(err);
+            const sample = handle.db.probeStatementAdmission(request.lineage, if (request.operation == .replay_probe) request.bounds else null, if (request.client_key) |key| key.* else null) catch |err| return storageOwnerStatusFromError(err);
             const observed = sample orelse return storageOwnerStatusFromError(error.StorageBusy);
             if (!std.meta.eql(observed.binding, binding)) return .invalid_argument;
             // The ordinary probe ABI cannot carry the transition plan.
             // Never present a frozen owner as eligible for new proposals.
             if (request.operation == .probe and observed.progress.seal != null) return storageOwnerStatusFromError(error.StorageBusy);
+            result.client_history = observed.client_history.encode();
             break :blk observed.progress;
         },
         .verify_install => blk: {
@@ -8065,6 +8067,7 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     const fence = &expected.value;
     if (fence.route.group_id != handle.storage_owner_group_id) return .invalid_argument;
     const payload = Stamp.decode(&request.stamp, fence) catch |err| return storageOwnerStatusFromError(err);
+    if (request.client != null and payload != .rows and payload != .close) return .invalid_argument;
     if (payload == .merge_copy) {
         ordered.applyMergeCopy(handle.alloc, &handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), true, entry._reserved0 != 0) catch |err|
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
@@ -8100,7 +8103,10 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     }
     const rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer ordered.freeRows(handle.alloc, rows);
-    const committed = ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, entry._reserved0 != 0) catch |err| {
+    const committed = ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, .{
+        .worker = entry._reserved0 != 0,
+        .client = if (request.client) |identity| .{ .key = identity.key, .digest = identity.digest } else null,
+    }) catch |err| {
         return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedBatchApplyError(err, if (rows) |r| &r.req else null));
     };
     if (request.local_row_commit) |out| {

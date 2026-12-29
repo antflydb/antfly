@@ -37,9 +37,42 @@ pub fn clientHistory(alloc: Allocator, store: *docstore_mod.DocStore, client: po
         else => return err,
     };
     defer alloc.free(bytes);
-    if (bytes.len != @sizeOf(policy.Digest)) return error.CorruptOutcomeMarker;
-    return .{ .committed = bytes[0..@sizeOf(policy.Digest)].* };
+    return decodeClientMarker(bytes);
 }
+
+/// Read the marker through the same transaction that supplied the observed
+/// timeline. A second store lookup would race replacement and ordered apply.
+pub fn clientHistoryTxn(txn: anytype, key: policy.Digest) !policy.History {
+    const physical: ClientKey = internal_keys.client_receipt_prefix ++ key;
+    const bytes = txn.get(&physical) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        else => return err,
+    };
+    return decodeClientMarker(bytes);
+}
+
+fn decodeClientMarker(bytes: []const u8) !policy.History {
+    if (bytes.len != @sizeOf(policy.History.Bytes)) return error.CorruptOutcomeMarker;
+    const marker = try policy.History.decode(bytes[0..@sizeOf(policy.History.Bytes)].*);
+    return switch (marker) {
+        .committed, .rejected => marker,
+        .absent, .pending => error.CorruptOutcomeMarker,
+    };
+}
+
+pub const ClientMarker = struct {
+    key: ClientKey = undefined,
+    value: policy.History.Bytes = undefined,
+
+    pub fn bind(self: *ClientMarker, client: policy.ClientReceipt, rejection: ?policy.Rejection) docstore_mod.KVPair {
+        const result: policy.History = if (rejection) |reason|
+            .{ .rejected = .{ .fingerprint = client.digest, .reason = reason } }
+        else
+            .{ .committed = client.digest };
+        self.* = .{ .key = clientKey(client), .value = result.encode() };
+        return .{ .key = &self.key, .value = &self.value };
+    }
+};
 
 pub const ordered_apply_receipt_value_len = 2 * @sizeOf(u64);
 

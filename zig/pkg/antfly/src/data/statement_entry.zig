@@ -329,7 +329,7 @@ pub fn applyRegistry(a: std.mem.Allocator, db: anytype, table: []const u8, fence
         const phase = command.rows.transaction.?;
         if (phase != .prepare or phase.prepare.external_activation) return err;
         const reason: visibility.Rejection = if (err == error.IntentConflict) .intent_conflict else visibility.Rejection.dagDecision(err) orelse return err;
-        try db.recordTimelineRejectionWithAdmission(position, lineage, reason, worker);
+        try db.recordTimelineRejectionWithAdmission(position, lineage, reason, .{ .worker = worker });
         if (reason == .intent_conflict) return error.IntentConflict;
         return reason.dagFailure();
     };
@@ -748,7 +748,7 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
                 error.StalePreparedTimelineVote => .version_conflict,
                 else => return err,
             };
-            try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, worker);
+            try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, .{ .worker = worker });
             break :record rejected;
         };
         return;
@@ -764,14 +764,16 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
 }
 
 pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool) !void {
-    _ = try applyMutationWithAdmission(db, fence, receipt, stamp, rows, bypass, false);
+    _ = try applyMutationWithAdmission(db, fence, receipt, stamp, rows, bypass, .{});
 }
 
-pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !?[16]u8 {
+pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, order: local.storage_db_types.mutation_admission.Ordered) !?[16]u8 {
     try checkOwner(fence, rows);
+    if (order.client != null and rows != null and visibility.ArtifactEffect.isControl(rows.?))
+        return error.InvalidReplicatedBatch;
     // Catalog and DAG controls consume their own durable, typed rejections.
     if (rows == null or rows.?.artifact_catalog != null or rows.?.dag_source_fence != null)
-        return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker);
+        return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, order);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     const frozen = rows.?.prepared_enrichments_json != null;
     if (try db.timelineRejection(receipt, lineage)) |reason| switch (reason) {
@@ -779,7 +781,7 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
         .version_conflict => return if (frozen) error.TimelineVersionConflict else error.InvalidTimelineRecord,
         else => return error.InvalidTimelineRecord,
     };
-    return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
+    return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, order) catch |err| {
         // Only a frozen precondition failure can consume the position
         // without its postimages. Never classify a storage failure or
         // an unknown outcome as a failed condition.
@@ -788,7 +790,7 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
             error.StalePreparedTimelineVote => if (frozen) .version_conflict else return err,
             else => return err,
         };
-        try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, worker);
+        try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, order);
         return if (rejected == .version_conflict) error.TimelineVersionConflict else error.IntentConflict;
     };
 }
@@ -1315,9 +1317,9 @@ pub fn applyMergeCopy(a: std.mem.Allocator, db: anytype, fence: *const Fence, re
     if (try expected.current(prior.position, receipt)) {
         if (!std.meta.eql(expected.last, encodeTime(prior.last)) or !std.meta.eql(expected.closed, encodeTime(prior.closed)))
             return error.InvalidTimelineRecord;
-        const assigned = db.applyOrderedTimelineMutationWithAdmission(parsed.request.*, receipt, .{ .lineage = lineage, .physical = parsed.request.timestamp_ns }, bypass, worker) catch |err| switch (err) {
+        const assigned = db.applyOrderedTimelineMutationWithAdmission(parsed.request.*, receipt, .{ .lineage = lineage, .physical = parsed.request.timestamp_ns }, bypass, .{ .worker = worker }) catch |err| switch (err) {
             error.MergeCopyFenced, error.TimelineDrainRequired => {
-                try db.recordTimelineRejectionWithAdmission(receipt, lineage, .version_conflict, worker);
+                try db.recordTimelineRejectionWithAdmission(receipt, lineage, .version_conflict, .{ .worker = worker });
                 return error.TimelineVersionConflict;
             },
             else => return err,
@@ -1327,11 +1329,12 @@ pub fn applyMergeCopy(a: std.mem.Allocator, db: anytype, fence: *const Fence, re
     }
     // Another receiver mutation won the slot. Persist a retryable rejection
     // with its position, preserving both visibility clocks on every replica.
-    try db.recordTimelineRejectionWithAdmission(receipt, lineage, .version_conflict, worker);
+    try db.recordTimelineRejectionWithAdmission(receipt, lineage, .version_conflict, .{ .worker = worker });
     return error.TimelineVersionConflict;
 }
 
 pub const Owned = struct {
+    client_receipt: ?local.storage_db_types.ClientReceipt = null,
     catalog: Wire.Catalog = .{ .revision = 0, .schema_json = "", .indexes_json = "" },
     source: ?SourceControl = null,
     seal: ?SealCommand = null,
@@ -1421,12 +1424,30 @@ fn excludeMergeInputs(req: Request) !void {
 
 /// Both consensus engines validate the logical key under the same
 /// catalog admission used to bind the descriptor in the proposed entry.
+pub fn checkRouteScope(fence: Fence, routing: anytype) !void {
+    const current = routing.fenceForRoute(fence.route);
+    try current.validateStatementRoute(fence);
+    if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
+        !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+}
+
+pub fn checkRowKeys(routing: anytype, fence: Fence, req: Request) !void {
+    for (req.writes) |row| try checkRoutedKey(routing, fence, row.key);
+    for (req.transforms) |row| try checkRoutedKey(routing, fence, row.key);
+    for (req.deletes) |key| try checkRoutedKey(routing, fence, key);
+    for (req.predicates) |predicate| try checkRoutedKey(routing, fence, predicate.key);
+}
+
+pub fn checkRoutedKey(routing: anytype, fence: Fence, key: []const u8) !void {
+    const route = routing.resolveRouteForKey(key) orelse return error.TopologyChanged;
+    if (!std.meta.eql(route, fence.route)) return error.TopologyChanged;
+}
+
 pub fn checkGroupSourceKey(a: std.mem.Allocator, routing: anytype, fence: Fence, command: local.storage_db_group_source_contract.Command) !void {
     if (routing.has_dag and !routing.coversKeyspace()) return error.TopologyChanged;
     const key = try command.routeAlloc(a);
     defer a.free(key);
-    const selected = routing.resolveRouteForKey(key) orelse return error.TopologyChanged;
-    if (!std.meta.eql(selected, fence.route)) return error.TopologyChanged;
+    try checkRoutedKey(routing, fence, key);
 }
 
 pub fn checkGroupedOwner(fence: *const Fence, command: local.storage_db_group_source_contract.Command) !void {
@@ -2130,17 +2151,17 @@ const GraphClaim = struct {
 
     const prefix = "\"statement_graph_reservation\":";
 
-    fn tagged(self: GraphClaim, a: std.mem.Allocator) ![]u8 {
+    fn tagged(self: GraphClaim, a: std.mem.Allocator, id: u128) ![]u8 {
         const body = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = true });
         defer a.free(body);
         const tag = request_identity.graphReservation(self.statement_graph_reservation);
-        const result = try request_identity.addToBatch(a, tag, body);
+        const result = try request_identity.Statement.encode(a, id, tag, body);
         errdefer a.free(result);
         if (result.len > max_bytes) return error.InvalidReplicatedBatch;
         return result;
     }
 
-    fn open(a: std.mem.Allocator, target: Target, bytes: []const u8, plain: []const u8) !Owned {
+    fn open(a: std.mem.Allocator, target: Target, id: u128, bytes: []const u8, plain: []const u8) !Owned {
         try target.validate();
         // Parse only the native wire. A second identity, work claim, or
         // source wrapper cannot dispatch another command from this field.
@@ -2152,20 +2173,65 @@ const GraphClaim = struct {
         if (parsed.value.close.statement_rows != null) return error.InvalidReplicatedBatch;
         // Recompute the domain-separated tag and verify the complete wire,
         // including the recorded catalog, even on a later replay.
-        const expected = try parsed.value.tagged(a);
+        const expected = try parsed.value.tagged(a, id);
         defer a.free(expected);
         if (!std.mem.eql(u8, bytes, expected)) return error.InvalidReplicatedBatch;
         return decodeWire(a, target, parsed.value.close, null, .graph_reservation);
     }
 };
 
-pub fn graphReservation(a: std.mem.Allocator, target: Target, through: @FieldType(visibility.Progress, "closed"), fingerprint: request_identity.Digest) ![]u8 {
+pub const ClientProposal = union(enum) {
+    replay: local.storage_db_types.mutation_admission.Claim,
+    command: []u8,
+};
+
+/// An absent receipt is useful only for the *very next* ordered slot.
+/// Recheck both the physical owner and the suffix under proposal ownership.
+/// No new version, intent or graph is evaluated for an existing result.
+pub fn proposeIdentified(
+    a: std.mem.Allocator,
+    target: Target,
+    before: Proof,
+    probe: visibility.TimelineProbe,
+    now: admission.Admission,
+    last_index: u64,
+    clock: visibility.RowClock,
+    rows: Request,
+    id: u128,
+    fingerprint: request_identity.Digest,
+    graph: bool,
+    constraints: local.storage_db_types.mutation_admission.Constraints,
+) !ClientProposal {
+    try admitMutation(target, before, probe, now, last_index, clock);
+    const policy = local.storage_db_types.mutation_admission;
+    const result = policy.decide(fingerprint, probe.client_history, constraints);
+    if (try policy.recorded(result)) |prior| {
+        if (!graph and prior == .graph_reserved) return error.TopologyChanged;
+        return .{ .replay = prior };
+    }
+    try policy.checkSelection(graph, constraints);
+    if (graph) return .{ .command = try graphReservation(a, target, id, probe.progress.closed, fingerprint) };
+    const plain = try proposeRows(a, target, before, probe, now, clock, rows);
+    defer a.free(plain);
+    return .{ .command = try identifiedRows(a, id, fingerprint, plain) };
+}
+
+/// Stamp the same command for any consensus transport. Quorum selection
+/// and last-slot validation belong to the adapter, receipt contents do not.
+pub fn identifiedRows(a: std.mem.Allocator, id: u128, fingerprint: request_identity.Digest, plain: []const u8) ![]u8 {
+    const bytes = try request_identity.Statement.encode(a, id, fingerprint, plain);
+    errdefer a.free(bytes);
+    if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
+    return bytes;
+}
+
+pub fn graphReservation(a: std.mem.Allocator, target: Target, id: u128, through: @FieldType(visibility.Progress, "closed"), fingerprint: request_identity.Digest) ![]u8 {
     try target.validate();
     const stamp = try Stamp.encode(target.fence, .{ .close = through });
     const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
     const claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = Wire.init(target, stamp, descriptor, null) };
-    return claim.tagged(a);
+    return claim.tagged(a, id);
 }
 
 /// Fast dispatch for the canonical internal wire shape. The strict
@@ -2176,9 +2242,9 @@ const WorkClaim = @import("quepaxa_work.zig").Claim;
 pub fn looksLikeEntry(bytes: []const u8) bool {
     if (WorkClaim.isStatement(bytes)) return true;
     if (sourceControl(bytes) or sealAction(bytes) != null or isMergeCopy(bytes)) return true;
-    const tagged = request_identity.admittedFields(bytes) catch return false;
-    if (tagged) |fields| if (std.mem.startsWith(u8, fields, GraphClaim.prefix)) return true;
-    const data = tagged orelse if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
+    const tagged = request_identity.Statement.decode(bytes) catch return false;
+    const data = if (tagged) |identity| identity.fields else if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
+    if (tagged != null and std.mem.startsWith(u8, data, GraphClaim.prefix)) return true;
     const prefix = "\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
     // At most six encoded bytes per byte of a validated table name.
@@ -2204,16 +2270,20 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         if (!owned.closes_frontier) return error.InvalidShardWorkClaim;
         return owned;
     }
-    if (try request_identity.admittedFields(bytes)) |fields| {
+    if (try request_identity.Statement.decode(bytes)) |identity| {
         if (bytes.len > max_bytes or !looksLikeEntry(bytes)) return error.InvalidReplicatedBatch;
-        const plain = try std.mem.concat(a, u8, &.{ "{", fields });
+        const plain = try std.mem.concat(a, u8, &.{ "{", identity.fields });
         defer a.free(plain);
-        if (std.mem.startsWith(u8, fields, GraphClaim.prefix)) return GraphClaim.open(a, target, bytes, plain);
-        var rows = try decodeCommand(a, target, plain);
-        errdefer rows.deinit(a);
-        if (rows.rows == null or rows.participant_body != null or rows.source != null or
-            visibility.ArtifactEffect.isControl(rows.rows.?.req)) return error.InvalidReplicatedBatch;
-        return rows;
+        const claim = std.mem.startsWith(u8, identity.fields, GraphClaim.prefix);
+        var owned = if (claim)
+            try GraphClaim.open(a, target, identity.id, bytes, plain)
+        else
+            try decodeCommand(a, target, plain);
+        errdefer owned.deinit(a);
+        if (!claim and (owned.rows == null or owned.participant_body != null or owned.source != null or
+            visibility.ArtifactEffect.isControl(owned.rows.?.req))) return error.InvalidReplicatedBatch;
+        owned.client_receipt = try local.storage_db_types.ClientReceipt.init(target.table, target.fence.route.group_id, identity.id, identity.fingerprint);
+        return owned;
     }
     if (std.mem.startsWith(u8, bytes, "{" ++ GraphClaim.prefix)) return error.InvalidReplicatedBatch;
     if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
@@ -2379,7 +2449,8 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
             try std.testing.expectEqual(self.current.progress.owner.lineage, lineage);
             return visibility.rejection(self, position);
         }
-        pub fn recordTimelineRejectionWithAdmission(self: *@This(), position: Receipt, lineage: [16]u8, reason: visibility.Rejection, worker: bool) !void {
+        pub fn recordTimelineRejectionWithAdmission(self: *@This(), position: Receipt, lineage: [16]u8, reason: visibility.Rejection, order: local.storage_db_types.mutation_admission.Ordered) !void {
+            const worker = order.worker;
             try std.testing.expectEqual(self.current.progress.owner.lineage, lineage);
             try std.testing.expect(worker and self.size == 0);
             if (self.busy) return error.RaftApplyWriterUnavailable;
@@ -2522,6 +2593,31 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
     try checkGraphReplayAdmission(a, target, probe, clock);
+    {
+        var keyed = probe;
+        keyed.client_history = .absent;
+        var rows = Request{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
+        if (comptime @hasField(Request, "source_producer")) rows.source_producer = .ordinary;
+        const fingerprint = request_identity.digest("increment");
+        const proposal = try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{});
+        defer a.free(proposal.command);
+        var command = try decode(a, target, proposal.command);
+        defer command.deinit(a);
+        try std.testing.expectEqual(fingerprint, command.client_receipt.?.digest);
+        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, false, .{}));
+        var lost = ready;
+        lost.local_leader = false;
+        if (proposeIdentified(a, target, proof, keyed, lost, 7, clock, rows, 42, fingerprint, false, .{})) |unexpected| {
+            if (unexpected == .command) a.free(unexpected.command);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == error.ReadUnavailable or err == error.NotLeader);
+        try std.testing.expectError(error.TopologyChanged, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{ .graph = true }));
+        keyed.client_history = .{ .committed = fingerprint };
+        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{ .graph = true })).replay == .ordinary_applied);
+        keyed.client_history = .{ .committed = request_identity.graphReservation(fingerprint) };
+        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{})).replay == .graph_reserved);
+        try std.testing.expectError(error.RequestConflict, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, @splat(9), false, .{}));
+    }
     {
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(target.descriptor.schema_json, &digest, .{});
@@ -3009,12 +3105,13 @@ fn checkMergeReplay(a: std.mem.Allocator, target: Target, binding: visibility.Bi
         pub fn timelineRejection(self: *@This(), _: Position, _: [16]u8) !?visibility.Rejection {
             return self.rejection;
         }
-        pub fn recordTimelineRejectionWithAdmission(self: *@This(), position: Position, _: [16]u8, reason: visibility.Rejection, _: bool) !void {
+        pub fn recordTimelineRejectionWithAdmission(self: *@This(), position: Position, _: [16]u8, reason: visibility.Rejection, _: local.storage_db_types.mutation_admission.Ordered) !void {
             if (self.busy) return error.RaftApplyWriterUnavailable;
             self.rejection = reason;
             self.mounted.progress.position = position;
         }
-        pub fn applyOrderedTimelineMutationWithAdmission(self: *@This(), rows: Request, position: Position, clock: visibility.RowClock, bypass: bool, worker: bool) anyerror!?[16]u8 {
+        pub fn applyOrderedTimelineMutationWithAdmission(self: *@This(), rows: Request, position: Position, clock: visibility.RowClock, bypass: bool, order: local.storage_db_types.mutation_admission.Ordered) anyerror!?[16]u8 {
+            const worker = order.worker;
             try rows.requireTimelineMerge();
             try std.testing.expect(bypass and worker);
             try std.testing.expectEqual(rows.timestamp_ns, clock.physical);
@@ -3052,7 +3149,7 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     const fingerprint = request_identity.digest(ordinary);
     const tag = request_identity.graphReservation(fingerprint);
     const through = local.storage_statement_read_fence.timeline.Time.tick(15);
-    const bytes = try graphReservation(a, target, through, fingerprint);
+    const bytes = try graphReservation(a, target, 55, through, fingerprint);
     defer a.free(bytes);
     try std.testing.expect(looksLikeEntry(bytes));
     try std.testing.expectEqual(tag, (try request_identity.fromAdmitted(bytes)).?);
@@ -3064,18 +3161,19 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     wrong_root.descriptor.lsm_root_generation += 1;
     try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_root, bytes));
 
-    const fields = (try request_identity.admittedFields(bytes)).?;
+    try std.testing.expectEqualDeep(try local.storage_db_types.ClientReceipt.init(target.table, target.fence.route.group_id, 55, tag), claim.client_receipt.?);
+    const fields = (try request_identity.Statement.decode(bytes)).?.fields;
     const untagged = try std.mem.concat(a, u8, &.{ "{", fields });
     defer a.free(untagged);
     try std.testing.expect(!looksLikeEntry(untagged));
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, untagged));
-    const substituted = try request_identity.addToBatch(a, fingerprint, untagged);
+    const substituted = try request_identity.Statement.encode(a, 55, fingerprint, untagged);
     defer a.free(substituted);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, substituted));
-    const bare = try request_identity.addToBatch(a, tag, plain_close);
+    const bare = try request_identity.Statement.encode(a, 55, tag, plain_close);
     defer a.free(bare);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, bare));
-    const nested = try request_identity.addToBatch(a, tag, bytes);
+    const nested = try request_identity.Statement.encode(a, 55, tag, bytes);
     defer a.free(nested);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
     const noncanonical = try std.mem.concat(a, u8, &.{ bytes, " " });
@@ -3086,11 +3184,11 @@ fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const
     const inner = try std.json.parseFromSlice(Wire, a, ordinary, .{});
     defer inner.deinit();
     var substituted_claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = inner.value };
-    const rows = try substituted_claim.tagged(a);
+    const rows = try substituted_claim.tagged(a, 55);
     defer a.free(rows);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, rows));
     substituted_claim.close.statement_rows = null;
-    const masquerading = try substituted_claim.tagged(a);
+    const masquerading = try substituted_claim.tagged(a, 55);
     defer a.free(masquerading);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, masquerading));
     const label = "\"close\":";
@@ -3255,7 +3353,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer decoded.deinit(a);
         try std.testing.expectEqualDeep(plan.context_dependency, decoded.rows.?.req.context_dependency);
         try std.testing.expect(!decoded.needsGraphReplayIndexes());
-        const identified_plan = try identities.addToBatch(a, @splat(9), command);
+        const identified_plan = try identities.Statement.encode(a, 55, @splat(9), command);
         defer a.free(identified_plan);
         try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, identified_plan));
         var injected = plan;
@@ -3302,7 +3400,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         wrong.source_producer = .ordinary;
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, wrong));
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, activation));
-        const identified_dag = try identities.addToBatch(a, @splat(8), body);
+        const identified_dag = try identities.Statement.encode(a, 55, @splat(8), body);
         defer a.free(identified_dag);
         try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, identified_dag));
     }
@@ -3317,7 +3415,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer decoded_graph.deinit(a);
         try std.testing.expectEqualStrings("immutable", decoded_graph.rows.?.req.leann_record.?.record);
         try std.testing.expect(!decoded_graph.needsGraphReplayIndexes());
-        const tagged_graph = try identities.addToBatch(a, @splat(8), ordered_graph);
+        const tagged_graph = try identities.Statement.encode(a, 55, @splat(8), ordered_graph);
         defer a.free(tagged_graph);
         try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_graph));
         var mixed_graph = graph;
@@ -3325,14 +3423,19 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, mixed_graph));
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, graph));
     }
-    const tagged = try identities.addToBatch(a, @splat(7), encoded);
+    const tagged = try identities.Statement.encode(a, 55, @splat(7), encoded);
     defer a.free(tagged);
     try std.testing.expect(looksLikeEntry(tagged));
     var identified = try decode(a, target, tagged);
     defer identified.deinit(a);
     try std.testing.expectEqual(17, identified.rows.?.req.timestamp_ns);
     try std.testing.expect(identified.independentStorageApply());
-    const nested = try identities.addToBatch(a, @splat(8), tagged);
+    try std.testing.expectEqualDeep(try local.storage_db_types.ClientReceipt.init(target.table, target.fence.route.group_id, 55, @splat(7)), identified.client_receipt.?);
+    try std.testing.expectError(error.InvalidReplicatedBatch, identities.Statement.encode(a, 0, @splat(7), encoded));
+    const no_id = try identities.addToBatch(a, @splat(7), encoded);
+    defer a.free(no_id);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, no_id));
+    const nested = try identities.Statement.encode(a, 55, @splat(8), tagged);
     defer a.free(nested);
     try std.testing.expect(!looksLikeEntry(nested));
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
@@ -3354,7 +3457,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer a.free(invalid);
         try std.testing.expectError(error.InvalidShardWorkClaim, decode(a, target, invalid));
     }
-    const tagged_close = try identities.addToBatch(a, @splat(8), plain_close);
+    const tagged_close = try identities.Statement.encode(a, 55, @splat(8), plain_close);
     defer a.free(tagged_close);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_close));
     if (@import("raft_batch.zig").decode(a, encoded)) |legacy| {

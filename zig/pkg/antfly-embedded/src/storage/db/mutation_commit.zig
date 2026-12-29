@@ -4035,11 +4035,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             // Commit the original identity with rows, replay cursor and outbox.
             // Both buffers remain live until the primary ticket is consumed.
-            var client_key: @import("apply_receipts.zig").ClientKey = undefined;
-            if (opts.client_receipt) |*client| {
-                client_key = @import("apply_receipts.zig").clientKey(client.*);
-                try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = &client_key, .value = &client.digest });
-            }
+            var client_marker: @import("apply_receipts.zig").ClientMarker = .{};
+            if (opts.client_receipt) |client|
+                try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, client_marker.bind(client, null));
             // Transaction completion owns its own idempotency boundary.
             // Ordinary mutations include the range head in the row commit.
             const ordered_apply_receipt_write: ?docstore_mod.KVPair = if (ordered_writes.len != 0) ordered_writes[0] else null;

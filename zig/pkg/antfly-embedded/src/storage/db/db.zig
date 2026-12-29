@@ -10237,7 +10237,7 @@ pub const DB = struct {
             // The failed transaction has rolled back. Consume only the exact
             // ordered decision. A resource wait still owns the same slot.
             const reason = apply_receipts.visibility.Rejection.topologyDecision(err) orelse return err;
-            try self.recordTimelineRejectionWithAdmission(receipt, lineage, reason, false);
+            try self.recordTimelineRejectionWithAdmission(receipt, lineage, reason, .{});
             return err;
         };
     }
@@ -10245,10 +10245,12 @@ pub const DB = struct {
     /// Internal ordered row command. The caller must validate the route,
     /// writer protocol and dependency lineage before appending this entry.
     pub fn applyOrderedTimelineMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool) anyerror!void {
-        _ = try self.applyOrderedTimelineMutationWithAdmission(request, identity, clock, bypass_write_gate, false);
+        _ = try self.applyOrderedTimelineMutationWithAdmission(request, identity, clock, bypass_write_gate, .{});
     }
 
-    pub fn applyOrderedTimelineMutationWithAdmission(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool, worker: bool) anyerror!?[16]u8 {
+    pub fn applyOrderedTimelineMutationWithAdmission(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool, order: types.mutation_admission.Ordered) anyerror!?[16]u8 {
+        const worker = order.worker;
+        const client = order.client;
         if (request.transaction != null) return error.InvalidBatchRequest;
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
         var row_commit: ?[16]u8 = null;
@@ -10259,6 +10261,7 @@ pub const DB = struct {
             .bypass_replication_write_gate = bypass_write_gate,
             .ordered_apply_receipt = identity,
             .timeline_clock = clock,
+            .client_receipt = client,
             .ordered_worker = worker,
         };
         if (comptime @hasField(types.BatchRequest, "source_producer")) {
@@ -10861,6 +10864,10 @@ pub const DB = struct {
     }
 
     pub fn probeMountedTimeline(self: *DB, lineage: [16]u8, bounds: ?[32]u8) !?TimelineProbe {
+        return self.probeStatementAdmission(lineage, bounds, null);
+    }
+
+    pub fn probeStatementAdmission(self: *DB, lineage: [16]u8, bounds: ?[32]u8, client_key: ?[32]u8) !?TimelineProbe {
         // Replay is already on the serialized apply path and must make
         // progress through a concurrent background refresh. Keep ordinary
         // progress sampling nonblocking.
@@ -10879,6 +10886,7 @@ pub const DB = struct {
         }
         return .{
             .binding = binding,
+            .client_history = if (client_key) |key| try apply_receipts.clientHistoryTxn(&txn, key) else .pending,
             .progress = try apply_receipts.visibility.Progress.load(&txn, .{
                 .lineage = lineage,
                 .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
@@ -11016,10 +11024,12 @@ pub const DB = struct {
     /// Only the ordered apply owner may supply an idle close. No read or
     /// local clock observation can advance the replicated floor.
     pub fn applyOrderedTimelineClose(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time) !void {
-        return self.applyOrderedTimelineCloseWithAdmission(identity, owner, through, false);
+        return self.applyOrderedTimelineCloseWithAdmission(identity, owner, through, .{});
     }
 
-    pub fn applyOrderedTimelineCloseWithAdmission(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time, worker: bool) !void {
+    pub fn applyOrderedTimelineCloseWithAdmission(self: *DB, identity: OrderedApplyReceipt, owner: apply_receipts.visibility.Owner, through: @import("../statement_timeline.zig").Time, order: types.mutation_admission.Ordered) !void {
+        const worker = order.worker;
+        const client = order.client;
         self.admitOrderedMetadata(worker) catch |err| {
             if (err == error.RaftApplyWriterUnavailable) self.core.apply_mutex.traceDeferral("close_apply", identity.index);
             return err;
@@ -11036,7 +11046,7 @@ pub const DB = struct {
         const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
         trace.sourcePhase("timeline_close_write");
         if (markers.len != 2) return error.MissingTimelineBaseline;
-        try self.core.store.tryPutOrderedMarkers(markers);
+        try self.publishStatementControl(markers, client, null);
     }
 
     /// Data Raft serializes apply. A conflicting PREPARE or ordinary row
@@ -11046,10 +11056,12 @@ pub const DB = struct {
     }
 
     pub fn recordTimelineConflictWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, worker: bool) !void {
-        return self.recordTimelineRejectionWithAdmission(identity, lineage, .intent_conflict, worker);
+        return self.recordTimelineRejectionWithAdmission(identity, lineage, .intent_conflict, .{ .worker = worker });
     }
 
-    pub fn recordTimelineRejectionWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, reason: apply_receipts.visibility.Rejection, worker: bool) !void {
+    pub fn recordTimelineRejectionWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, reason: apply_receipts.visibility.Rejection, order: types.mutation_admission.Ordered) !void {
+        const worker = order.worker;
+        const client = order.client;
         const visibility = apply_receipts.visibility;
         try self.admitOrderedMetadata(worker);
         defer self.core.unlockApply();
@@ -11062,15 +11074,43 @@ pub const DB = struct {
             defer read.abort();
             _ = try visibility.Progress.load(&read, .{ .lineage = lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner });
         }
-        try self.storeRejectionAssumeApply(identity, reason, markers);
+        try self.publishStatementControl(markers, client, .{ .position = identity, .reason = reason });
     }
 
     /// The metadata receipt and its terminal result must share a publication.
     /// The caller owns apply from receipt preparation through this write.
     fn storeRejectionAssumeApply(self: *DB, identity: OrderedApplyReceipt, reason: apply_receipts.visibility.Rejection, markers: []const docstore_mod.KVPair) !void {
         if (markers.len != 2) return error.MissingTimelineBaseline;
+        try self.publishStatementControl(markers, null, .{ .position = identity, .reason = reason });
+    }
+
+    /// The terminal result, optional graph claim and ordered cursor are one
+    /// primary publication. Apply admission spans both validation and publish.
+    fn publishStatementControl(self: *DB, markers: []const docstore_mod.KVPair, client: ?types.ClientReceipt, rejected: ?struct {
+        position: OrderedApplyReceipt,
+        reason: apply_receipts.visibility.Rejection,
+    }) !void {
+        if (markers.len != 2) return error.MissingTimelineBaseline;
+        var writes: [4]docstore_mod.KVPair = undefined;
+        @memcpy(writes[0..2], markers);
+        var n: usize = 2;
         var bytes: [17]u8 = undefined;
-        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &apply_receipts.visibility.rejection_key, .value = reason.encode(identity, &bytes) } });
+        if (rejected) |r| {
+            writes[n] = .{ .key = &apply_receipts.visibility.rejection_key, .value = r.reason.encode(r.position, &bytes) };
+            n += 1;
+        }
+        var marker: apply_receipts.ClientMarker = .{};
+        if (client) |identity| {
+            if (try apply_receipts.clientHistory(self.alloc, self.core.store, identity) != .absent)
+                return error.InvalidTimelinePosition;
+            writes[n] = marker.bind(identity, if (rejected) |r| switch (r.reason) {
+                .intent_conflict => .intent_conflict,
+                .version_conflict => .version_conflict,
+                else => return error.InvalidTimelineRecord,
+            } else null);
+            n += 1;
+        }
+        try self.core.store.tryPutOrderedMarkers(writes[0..n]);
     }
 
     pub fn timelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !bool {
@@ -14510,6 +14550,7 @@ pub const DB = struct {
             .ordinary => return false,
             .conflict => return error.RequestConflict,
             .replay => {},
+            .rejected => |reason| return reason.failure(),
             else => return error.CommitDecisionUnknown,
         }
         if (opts.ordered_apply_receipt == null and opts.replication_applied_lsn_marker == null) {
@@ -184845,7 +184886,7 @@ fn checkOrderedVectorPublication(stamped: bool) !void {
             defer old.abort();
             const prior = try vis.Progress.load(&old, self.identity);
             const lower = try vis.rowSince(&old, self.db.statementBinding(), self.identity.lineage);
-            const result = try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, false);
+            const result = try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{});
             const sequence = self.db.core.nextDerivedSequence();
             if (effect == .metadata) try std.testing.expectEqual(before, sequence) else try std.testing.expect(sequence > before);
             const expected = if (effect == .visible) clock_time.tick(entry.index) else lower;
@@ -184856,7 +184897,7 @@ fn checkOrderedVectorPublication(stamped: bool) !void {
 
             // A crash between the primary commit and driver acknowledgement
             // must not append replay twice or mint a second clock assignment.
-            try std.testing.expect(try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, false) == null);
+            try std.testing.expect(try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{}) == null);
             try std.testing.expectEqual(sequence, self.db.core.nextDerivedSequence());
             var read = try self.db.core.store.beginReadTxn();
             defer read.abort();
@@ -186775,7 +186816,7 @@ const TimelineMergeTest = struct {
 
     fn apply(db: *DB, index: u64, request: types.BatchRequest) !void {
         const receipt = OrderedApplyReceipt{ .term = if (index < 4) 1 else if (index < 7) 2 else 3, .index = index };
-        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, receipt, clock, false, true) == null);
+        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, receipt, clock, false, .{ .worker = true }) == null);
     }
 
     fn expectDonorIndexed(f: @This(), db: *DB) !void {
@@ -186892,12 +186933,12 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };
     var unlabelled = req;
     unlabelled.source_producer = .unlabelled;
-    try std.testing.expectError(error.UnsupportedTimelineEffect, leader.applyOrderedTimelineMutationWithAdmission(unlabelled, entry, clock, false, true));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, leader.applyOrderedTimelineMutationWithAdmission(unlabelled, entry, clock, false, .{ .worker = true }));
     try std.testing.expectEqual(@as(u64, 2), (try leader.orderedApplyReceipt()).?.index);
     try std.testing.expect(try leader.timelineRejection(entry, lineage) == null);
     _ = try apply_receipts.visibility.MetadataReceipt.captureFrozenRow(req);
-    const expected = (try leader.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
-    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true));
+    const expected = (try leader.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{ .worker = true })).?;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{ .worker = true }));
     try std.testing.expectEqual(@as(u64, 2), (try voter.orderedApplyReceipt()).?.index);
     try std.testing.expect(try voter.timelineRejection(entry, lineage) == null);
     // A partial no-op refresh still reconciles the complete installed set.
@@ -186907,11 +186948,11 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
         defer read.abort();
         try std.testing.expectEqualDeep(catalog.binding.digest, (try inventory.local(&read)).digest);
     }
-    const result = (try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
+    const result = (try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{ .worker = true })).?;
     try std.testing.expectEqual(expected, result);
     try expectSeededDenseVector(a, &leader, "doc", "shared", &.{ 1, 2, 3 });
     try expectSeededDenseVector(a, &voter, "doc", "shared", &.{ 1, 2, 3 });
-    try std.testing.expect(try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true) == null);
+    try std.testing.expect(try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, .{ .worker = true }) == null);
     try std.testing.expectEqual(@as(usize, 0), counting.calls);
 }
 
@@ -208411,7 +208452,7 @@ test "db ordered timeline grouped controls publish once inside the ordered prefi
     var before = try db.core.store.beginReadTxn();
     defer before.abort();
     try std.testing.expect((try state.readSnapshot(tmp, &before, group, partition)) == null);
-    try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(publish, position, clock, true, false)) == null);
+    try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(publish, position, clock, true, .{})) == null);
     const sequence = db.core.nextDerivedSequence();
     try db.applyOrderedTimelineMutation(publish, position, clock, true);
     try std.testing.expectEqual(sequence, db.core.nextDerivedSequence());
@@ -208478,7 +208519,7 @@ test "db ordered timeline grouped controls replay the committed definition when 
         const event: source_index.Invalidation = .{ .definition = definition, .partition = partition, .document = "one", .source_revision = 1, .ordinal = 1 };
         const request: types.BatchRequest = .{ .group_source = .{ .namespace = first.namespace, .definition = definition, .artifact = "turns", .action = .invalidate, .invalidate = .{ .owner = source, .event = event } } };
         const position: OrderedApplyReceipt = .{ .term = 1, .index = if (i == 0) 3 else 5 };
-        for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(request, position, clock, true, false)) == null);
+        for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(request, position, clock, true, .{})) == null);
         const status = try db.artifactInventoryStatus();
         try std.testing.expectEqual(next.binding.digest, status.local.digest);
         try std.testing.expectEqual(if (i == 0) first.binding else next.binding, status.ordered.?);
@@ -208576,7 +208617,7 @@ fn checkOrderedGroupRetirement(readded: bool) !void {
     try std.testing.expectEqual(entry, (try vis.Progress.load(&before, owner)).position);
 
     const accepted: OrderedApplyReceipt = .{ .term = 1, .index = 4 };
-    for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(control, accepted, clock, true, false)) == null);
+    for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(control, accepted, clock, true, .{})) == null);
     try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineMutation(control, .{ .term = 2, .index = 4 }, clock, true));
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
@@ -218374,7 +218415,7 @@ test "statement repair context plans consume their positions without publishing 
         const entry: OrderedApplyReceipt = .{ .term = 1, .index = @intCast(index) };
         // Retry each exact entry as after a lost acknowledgment.
         for (0..2) |_| {
-            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, entry, F.clock, false, true) == null);
+            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, entry, F.clock, false, .{ .worker = true }) == null);
             var read = try db.core.store.beginReadTxn();
             defer read.abort();
             try std.testing.expectEqualStrings("a", try read.get(key));
@@ -219918,6 +219959,65 @@ const ClientReceiptCounter = struct {
         try std.testing.expectEqual(edited, parsed.value.edited);
     }
 };
+
+test "db ordered timeline client receipts survive leader loss including graph reservations and terminal failures" {
+    const t = std.testing;
+    const C = ClientReceiptCounter;
+    const policy = types.mutation_admission;
+    const Time = @import("../statement_timeline.zig").Time;
+    const lineage: [16]u8 = @splat(7);
+    const client = try C.receipt(51, C.increment);
+    const reject = try C.receipt(52, C.changed);
+    const graph = try C.receipt(53, C.changed);
+    var reservation = graph;
+    reservation.digest = policy.graphReservation(graph.digest);
+    var directory = try TestDirectory.init("ordered-statement-receipts");
+    defer directory.cleanup();
+    var opts = C.options;
+    opts.online_source_authority = .raft;
+    opts.primary_backend = .{ .lsm = .{} };
+    {
+        var db = try DB.open(t.allocator, directory.path(), opts);
+        defer db.close();
+        const owner = apply_receipts.visibility.Owner{ .lineage = lineage, .incarnation = db.statementBinding().domain().? };
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, Time.tick(1), bounds);
+        var seed = C.seed;
+        seed.source_producer = .ordinary;
+        try db.applyOrderedTimelineMutation(seed, .{ .term = 1, .index = 2 }, .{ .lineage = lineage, .physical = 2 }, false);
+        var old = try db.core.store.beginReadTxn();
+        defer old.abort();
+        var inc = C.increment;
+        inc.source_producer = .ordinary;
+        const receipt = OrderedApplyReceipt{ .term = 1, .index = 3 };
+        const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };
+        _ = try db.applyOrderedTimelineMutationWithAdmission(inc, receipt, clock, true, .{ .client = client });
+        const replay_seq = db.core.nextDerivedSequence();
+        // Replay after storage commit but before advancing the driver.
+        _ = try db.applyOrderedTimelineMutationWithAdmission(inc, receipt, clock, true, .{ .client = client });
+        try t.expectEqual(replay_seq, db.core.nextDerivedSequence());
+        try t.expect(try apply_receipts.clientHistoryTxn(&old, client.key) == .absent);
+        try t.expectEqual(2, (try apply_receipts.visibility.Progress.load(&old, owner)).position.index);
+        try C.expectCounter(&db, 2, false);
+        try db.recordTimelineRejectionWithAdmission(.{ .term = 2, .index = 4 }, lineage, .intent_conflict, .{ .client = reject });
+        try db.applyOrderedTimelineCloseWithAdmission(.{ .term = 2, .index = 5 }, owner, Time.tick(5), .{ .client = reservation });
+        try db.recordTimelineRejectionWithAdmission(.{ .term = 2, .index = 6 }, lineage, .version_conflict, .{});
+    }
+    var replacement = try DB.open(t.allocator, directory.path(), opts);
+    defer replacement.close();
+    try C.expectCounter(&replacement, 2, false);
+    const observed = (try replacement.probeStatementAdmission(lineage, null, client.key)).?;
+    try t.expectEqual(6, observed.progress.position.index);
+    try t.expect(policy.decide(client.digest, observed.client_history, .{ .graph = true }) == .replay);
+    try t.expect(policy.decide(reject.digest, observed.client_history, .{}) == .conflict);
+    const claim = (try replacement.probeStatementAdmission(lineage, null, graph.key)).?;
+    try t.expect(policy.decide(graph.digest, claim.client_history, .{}) == .resume_graph);
+    const rejection = (try replacement.probeStatementAdmission(lineage, null, reject.key)).?;
+    try t.expectError(error.IntentConflict, policy.recorded(policy.decide(reject.digest, rejection.client_history, .{ .graph = true })));
+    try t.expectEqualDeep(observed.progress, rejection.progress);
+    try t.expectEqualDeep(claim.progress, rejection.progress);
+}
 
 test "db standalone client receipt survives reopen while derived replay is behind" {
     const t = std.testing;
@@ -225339,7 +225439,7 @@ test "time series pinned pending ordered row recovers its assignment after a los
     var context: u8 = 0;
     hooks.test_before_primary_commit = .{ .ptr = &context, .run = Fault.fail };
     defer hooks.test_before_primary_commit = null;
-    try std.testing.expectError(error.NoSpaceLeft, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true));
+    try std.testing.expectError(error.NoSpaceLeft, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true }));
     try std.testing.expect(hooks.test_before_primary_commit == null);
     try std.testing.expect((try db.get(a, "row")) == null);
     const unchanged = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
@@ -225348,7 +225448,7 @@ test "time series pinned pending ordered row recovers its assignment after a los
 
     hooks.test_fail_after_primary_commit = error.InjectedPostCommitFailure;
     defer hooks.test_fail_after_primary_commit = null;
-    try std.testing.expectError(error.InjectedPostCommitFailure, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true));
+    try std.testing.expectError(error.InjectedPostCommitFailure, db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true }));
     try std.testing.expect(hooks.test_fail_after_primary_commit == null);
     const durable = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
     const assigned = try baseline.next();
@@ -225364,7 +225464,7 @@ test "time series pinned pending ordered row recovers its assignment after a los
     const row = (try db.get(a, "row")) orelse return error.TestUnexpectedResult;
     defer a.free(row);
     try std.testing.expectEqualStrings(mutation.writes[0].value, row);
-    try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
+    try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true }) == null);
     const recovered = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualDeep(durable.progress, recovered.progress);
 }
@@ -225415,7 +225515,7 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
         defer db.executor.resumeWorker(name);
         try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
         // Reuse the previous physical tick to force a logical suffix.
-        const committed = (try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true)) orelse return error.TestUnexpectedResult;
+        const committed = (try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true })) orelse return error.TestUnexpectedResult;
         const live = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
         const assigned = std.mem.readInt(u128, &committed, .big);
         try std.testing.expectEqual(@backingInt(live.progress.last), assigned);
@@ -225425,7 +225525,7 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
             // resume. Acknowledging the requested barrier here is incorrect.
             try std.testing.expectError(error.DerivedWorkerPaused, db.waitForCurrentSyncLevel(.full_index));
         } else {
-            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
+            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true }) == null);
         }
         try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
         const k = try internal_keys.documentKeyAlloc(a, "next");
@@ -225456,7 +225556,7 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
         db = try DB.open(a, tmp.path(), options);
         opened = true;
         try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
-        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
+        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, .{ .worker = true }) == null);
         try std.testing.expectEqual(before + 1, db.core.nextDerivedSequence());
     }
     try db.waitForCurrentSyncLevel(.full_index);

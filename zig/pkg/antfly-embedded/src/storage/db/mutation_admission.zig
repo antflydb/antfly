@@ -39,6 +39,14 @@ pub const ClientReceipt = struct {
     }
 };
 
+/// Facts applicable to this one ordered position, including its optional
+/// original client identity. Replication adapters cannot re-plan a committed
+/// operation when a newer catalog becomes available.
+pub const Ordered = struct {
+    worker: bool = false,
+    client: ?ClientReceipt = null,
+};
+
 pub fn fingerprintOf(canonical: []const u8) Digest {
     var hash: Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
@@ -64,12 +72,55 @@ pub const Constraints = struct {
     }
 };
 
+/// Only deterministic, terminal decisions can consume a client identity.
+/// Transport failures and indeterminate proposals never become receipts.
+pub const Rejection = enum(u8) {
+    intent_conflict = 3,
+    version_conflict = 4,
+
+    pub fn failure(self: Rejection) anyerror {
+        return switch (self) {
+            .intent_conflict => error.IntentConflict,
+            .version_conflict => error.TimelineVersionConflict,
+        };
+    }
+};
+
 pub const History = union(enum) {
     absent,
     committed: Digest,
     // The request exists but its outcome is not yet covered by this read.
     pending,
+    rejected: struct { fingerprint: Digest, reason: Rejection },
+
+    // The storage owner and its isolated ABI share one bounded representation.
+    // An unfilled result cannot certify absence. Only terminal outcomes may
+    // be persisted in the document store.
+    pub const Bytes = [33]u8;
+    pub fn encode(self: History) Bytes {
+        return switch (self) {
+            .pending => @splat(0),
+            .absent => [_]u8{1} ++ @as(Digest, @splat(0)),
+            .committed => |digest| [_]u8{2} ++ digest,
+            .rejected => |r| [_]u8{@backingInt(r.reason)} ++ r.fingerprint,
+        };
+    }
+
+    pub fn decode(bytes: Bytes) !History {
+        const value = bytes[1..].*;
+        return switch (bytes[0]) {
+            0, 1 => if (!std.mem.allEqual(u8, &value, 0)) error.CorruptOutcomeMarker else if (bytes[0] == 1) .absent else .pending,
+            2 => .{ .committed = value },
+            3, 4 => .{ .rejected = .{ .fingerprint = value, .reason = @fromBackingInt(@intCast(bytes[0])) } },
+            else => error.CorruptOutcomeMarker,
+        };
+    }
 };
+
+/// A durable identity can attest either a completed row command or the
+/// ownership of a still-resolvable graph transaction. The latter never
+/// constitutes a successful document mutation on its own.
+pub const Claim = enum { ordinary_applied, graph_reserved };
 
 pub const Decision = union(enum) {
     replay,
@@ -77,6 +128,7 @@ pub const Decision = union(enum) {
     ordinary,
     coordinate: Constraints,
     resume_graph,
+    rejected: Rejection,
     retry,
 };
 
@@ -86,6 +138,10 @@ pub const Decision = union(enum) {
 pub fn decide(fingerprint: Digest, history: History, constraints: Constraints) Decision {
     switch (history) {
         .pending => return .retry,
+        .rejected => |r| return if (std.mem.eql(u8, &r.fingerprint, &fingerprint))
+            .{ .rejected = r.reason }
+        else
+            .conflict,
         .committed => |original| {
             if (std.mem.eql(u8, &original, &fingerprint)) return .replay;
             if (std.mem.eql(u8, &original, &graphReservation(fingerprint))) return .resume_graph;
@@ -93,6 +149,25 @@ pub fn decide(fingerprint: Digest, history: History, constraints: Constraints) D
         },
         .absent => return plan(constraints),
     }
+}
+
+/// Adapters supply their authoritative lookup. Only absence permits the
+/// caller to start preparing the selected kind of mutation.
+pub fn recorded(decision: Decision) !?Claim {
+    return switch (decision) {
+        .replay => .ordinary_applied,
+        .resume_graph => .graph_reserved,
+        .conflict => error.RequestConflict,
+        .rejected => |reason| reason.failure(),
+        .retry => error.RaftBatchWriteOutcomeUnknown,
+        .ordinary, .coordinate => null,
+    };
+}
+
+pub fn checkSelection(graph_claim: bool, constraints: Constraints) !void {
+    if (graph_claim) {
+        if (!constraints.graph) return error.GraphConstraintNotReady;
+    } else try requireOrdinary(constraints);
 }
 
 pub fn requireOrdinary(constraints: Constraints) !void {
@@ -112,6 +187,12 @@ test "mutation admission preserves original outcomes across constraint and leade
     try expect(!std.meta.eql(scope.key, (try ClientReceipt.init("docs", 5, 8, id)).key));
     try std.testing.expectError(error.InvalidRequestIdentity, ClientReceipt.init("docs", 4, 0, id));
     try expect(decide(id, .absent, .{}) == .ordinary);
+    try expect(try recorded(decide(id, .absent, .{})) == null);
+    try expect(try recorded(decide(id, .{ .committed = id }, .{ .graph = true })) == .ordinary_applied);
+    try expect(try recorded(decide(id, .{ .committed = graphReservation(id) }, .{})) == .graph_reserved);
+    try std.testing.expectError(error.RequestConflict, recorded(.conflict));
+    try std.testing.expectError(error.GraphConstraintNotReady, checkSelection(true, .{}));
+    try std.testing.expectError(error.TopologyChanged, checkSelection(false, .{ .graph = true }));
     for ([_]Constraints{ .{ .graph = true }, .{ .participants = true }, .{ .source = true }, .{ .integrity = true } }) |constraints| {
         try expect(decide(id, .absent, constraints) == .coordinate);
         try expect(decide(id, .pending, constraints) == .retry);
@@ -119,4 +200,13 @@ test "mutation admission preserves original outcomes across constraint and leade
         try expect(decide(id, .{ .committed = fingerprintOf("different") }, constraints) == .conflict);
     }
     try expect(decide(id, .{ .committed = graphReservation(id) }, .{}) == .resume_graph);
+    for ([_]Rejection{ .intent_conflict, .version_conflict }) |reason| {
+        const record: History = .{ .rejected = .{ .fingerprint = id, .reason = reason } };
+        const durable = try History.decode(record.encode());
+        try std.testing.expectEqualDeep(record, durable);
+        try expect(decide(id, durable, .{ .graph = true }).rejected == reason);
+        try expect(decide(fingerprintOf("other"), durable, .{}) == .conflict);
+    }
+    try expect(try History.decode(@splat(0)) == .pending);
+    try std.testing.expectError(error.CorruptOutcomeMarker, History.decode(@splat(255)));
 }

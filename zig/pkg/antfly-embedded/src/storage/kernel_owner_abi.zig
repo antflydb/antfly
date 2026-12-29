@@ -110,7 +110,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 165 requires the receiving owner to verify vector adoption before a copy is proposed.
 // Version 166 returns the durable per-member lineage for cross-table statements.
 // Version 167 binds external statement votes to the prepared-registry owner.
-pub const abi_version: u32 = 167;
+// Version 168 binds optional client receipt lookup and publication to the
+// exact probed progress or ordered command.
+pub const abi_version: u32 = 168;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1809,6 +1811,7 @@ pub const StatementProgressRequest = extern struct {
     predecessor: u64 = 0,
     baseline: [16]u8 = @splat(0),
     bounds: [32]u8 = @splat(0),
+    client_key: ?*const [32]u8 = null,
 };
 
 /// row_clock returns the last committed row time in last. All receipt and
@@ -1822,6 +1825,7 @@ pub const StatementProgressResult = extern struct {
     index: u64 = 0,
     last: [16]u8 = @splat(0),
     closed: [16]u8 = @splat(0),
+    client_history: [33]u8 = @splat(0),
 };
 
 /// A transition probe may return a sealed head. Keep the ordinary
@@ -1882,6 +1886,9 @@ pub const StatementAtRaftEntryRequest = extern struct {
     stamp: [128]u8 = @splat(0),
     /// Optional borrowed output. Zero for metadata and duplicate delivery.
     local_row_commit: ?*[16]u8 = null,
+    client: ?*const ClientReceipt = null,
+
+    pub const ClientReceipt = extern struct { key: [32]u8, digest: [32]u8 };
 };
 
 pub extern fn antfly_storage_owner_statement_at_raft_entry(owner: ?*anyopaque, request: *const StatementAtRaftEntryRequest) callconv(.c) Status;

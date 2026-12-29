@@ -436,6 +436,147 @@ test "retained read client search cohort drains a statement owner after the last
     try std.testing.expectEqual(0, source.entries.items.len);
 }
 
+test "retained read client search cohort drains a statement owner after the last shared pin even on failed join validation" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
+    const Probe = struct {
+        const proof = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
+        route: metadata_api.CatalogRouteFence,
+        leader: bool = true,
+        frozen: usize = 0,
+        retained: usize = 0,
+        captures: usize = 0,
+        releases: usize = 0,
+        opens: usize = 0,
+
+        fn get(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+            const f = get(raw).route;
+            const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
+            groups[0] = f.route;
+            return .{ .found = .{
+                .metadata_group_id = f.metadata_group_id,
+                .metadata_incarnation = f.metadata_incarnation,
+                .catalog_revision = f.catalog_revision,
+                .table_id = f.table_id,
+                .topology_epoch = f.topology_epoch,
+                .statement_timeline = f.statement_timeline,
+                .groups = groups,
+            } };
+        }
+        fn validate(raw: *anyopaque, group: u64, captured: Proof, _: ?u64, _: db_types.CancellationToken) !void {
+            const self = get(raw);
+            self.frozen += 1;
+            try std.testing.expectEqual(self.route.route.group_id, group);
+            try std.testing.expectEqual(proof, captured);
+            if (!self.leader) return error.NotLeader;
+        }
+        fn certify(raw: *anyopaque, _: u64, _: u64, _: u64, _: read_gate.ReadSafetyBarrier.Position, _: ?u64, _: db_types.CancellationToken) !Proof {
+            const self = get(raw);
+            self.retained += 1;
+            if (!self.leader) return error.NotLeader;
+            return proof;
+        }
+        fn capture(raw: *anyopaque, _: std.mem.Allocator) !Native.Snapshot {
+            get(raw).captures += 1;
+            return .{ .ptr = raw, .vtable = &.{ .open = open, .release = release } };
+        }
+        fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_types.ScanOptions) !table_read_source.RelationalReadView {
+            get(raw).opens += 1;
+            return .{ .ptr = raw, .vtable = &.{ .next = undefined, .close = close } };
+        }
+        fn release(raw: *anyopaque) void {
+            get(raw).releases += 1;
+        }
+        fn local(_: *anyopaque) !void {}
+        fn close(_: *anyopaque) void {}
+    };
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    var probe: Probe = .{ .route = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 10,
+        .table_id = 7,
+        .topology_epoch = 7,
+        .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
+        .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    } };
+    var source = Source.init(a, "unused", .{
+        .ptr = &probe,
+        .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .validate_route = Probe.resolve },
+    }, .{ .ptr = &probe, .vtable = &.{ .wait_read_safe = undefined, .validate_frozen = Probe.validate, .certify_completed_prefix = Probe.certify } });
+    var entry: Source.Entry = .{
+        .group_id = 21,
+        .table_name = @constCast("docs"),
+        .generation = 7,
+        .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+        .schema_json = &.{},
+        .indexes_json = &.{},
+        .restore_bootstrap_json = &.{},
+        .initial_child_bootstrap_json = &.{},
+        .owner = undefined,
+        .resident = true,
+        .active_users = 1,
+    };
+    {
+        const snapshots = acquire: {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const held = try arena.allocator().create(Source.RetainedStatementFence);
+            var lease = Source.Lease{ .source = &source, .entry = &entry };
+            const name = try lease.shareStatement("docs");
+            held.* = .{
+                .alloc = arena.allocator(),
+                .source = &source,
+                .owner = lease,
+                .native = .{ .ptr = &probe, .vtable = &.{ .validate = Probe.local, .open = undefined, .release = Probe.close, .capture_snapshot = Probe.capture } },
+                .route = probe.route,
+                .group = 21,
+                .table = name,
+                .frozen_proof = Probe.proof,
+            };
+            defer Source.RetainedStatementFence.release(held);
+            const first = try Source.RetainedStatementFence.captureSnapshot(held, a);
+            errdefer first.deinit();
+            try std.testing.expectEqual(0, probe.frozen);
+            try std.testing.expectError(error.SqlStatementSnapshotRequired, first.open(a, "", "", .{}));
+            try Source.RetainedStatementFence.validate(held);
+            try std.testing.expectEqual(1, probe.frozen);
+
+            // An earlier success cannot certify a later fork. Lose the
+            // leader after capture and before the cohort validates again.
+            const second = try Source.RetainedStatementFence.captureSnapshot(held, a);
+            errdefer second.deinit();
+            try std.testing.expectEqual(1, probe.frozen);
+            probe.leader = false;
+            try std.testing.expectError(error.NotLeader, Source.RetainedStatementFence.validate(held));
+            try std.testing.expectEqual(2, probe.frozen);
+            break :acquire .{ first, second };
+        };
+        defer snapshots[0].deinit();
+        defer snapshots[1].deinit();
+        try std.testing.expectEqual(1, entry.active_users);
+        try std.testing.expectError(error.NotLeader, snapshots[0].open(a, "", "", .{}));
+        probe.leader = true;
+        // The retained proof is healthy again, but the second fork never
+        // passed validation under the original overlapping fences.
+        try std.testing.expectError(error.SqlStatementSnapshotRequired, snapshots[1].open(a, "", "", .{}));
+        try std.testing.expectEqual(1, probe.retained);
+        try std.testing.expectEqual(0, probe.opens);
+        const view = try snapshots[0].open(a, "", "", .{});
+        defer view.deinit();
+        try std.testing.expectEqual(1, probe.opens);
+        try std.testing.expectEqual(3, probe.retained);
+    }
+    try std.testing.expectEqual(2, probe.captures);
+    try std.testing.expectEqual(probe.captures, probe.releases);
+    try std.testing.expectEqual(0, entry.active_users);
+}
+
 test "owner publication retries after temporary exclusion without another notification" {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
@@ -2782,12 +2923,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         readers: ?*StatementReaders = null,
 
         /// A statement and its native pins share one registry acquisition.
-        /// This small allocation can outlive the admission arena. It owns no
-        /// native gate, request controls or route, only the read lease's name
-        /// and a count of references to the same immutable owner.
+        /// The lease name and admission counters can outlive the capture
+        /// arena without retaining the mutation gate, controls or route.
         const StatementReaders = struct {
             refs: std.atomic.Value(usize) = .init(1),
             table: []const u8,
+            // Only snapshots of this exact fence share these counters.
+            snapshots_issued: std.atomic.Value(u64) = .init(0),
+            snapshots_validated: std.atomic.Value(u64) = .init(0),
         };
 
         fn shareStatement(self: *Lease, table: []const u8) ![]const u8 {
@@ -5108,7 +5251,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const descriptor = decoded.applyDescriptor(target.descriptor);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, decoded.needsGraphReplayIndexes(), position);
         defer lease.deinit();
-        decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
+        decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, .{ .worker = worker, .client = decoded.client_receipt }) catch |err| {
             if (decoded.topology_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.control_rejection = rejection;
@@ -12751,11 +12894,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     // result will also supply a local projection barrier.
     pub const StatementEvidence = union(enum) {
         decision,
+        client: [32]u8,
         projection,
         external: [88]u8,
 
         fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
-            if (self == .external) return error.InvalidTimelineOwner;
+            if (self == .external or self == .client) return error.InvalidTimelineOwner;
             sequence.* = 0;
             return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
         }
@@ -12871,6 +13015,12 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, controls: ReadControls) !StatementObservation {
         const timeline = try lease.owner().timelineOwner(table, group);
+        if (evidence == .client) {
+            if (id != null) return error.InvalidTimelineOwner;
+            const sample = try timeline.probeAdmission(lineage, &evidence.client) orelse return error.RaftApplyWriterUnavailable;
+            try controls.check();
+            return .{ .progress = sample };
+        }
         const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         var sequence: u64 = 0;
         if (evidence == .external) {
@@ -14844,6 +14994,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         pub fn validate(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            // A concurrent or subsequent fork must get its own check.
+            const issued = if (self.owner.readers) |r| r.snapshots_issued.load(.acquire) else 0;
             try validateLocal(self);
             if (self.frozen_proof) |proof| {
                 if (self.published) {
@@ -14862,6 +15014,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const barrier = self.source.read_safety_barrier;
                 const validate_proof = barrier.vtable.validate_frozen orelse return error.SqlStatementSnapshotRequired;
                 try validate_proof(barrier.ptr, self.group, proof, self.route.admission_deadline_ns, self.route.admission_cancellation);
+                if (issued != 0) _ = self.owner.readers.?.snapshots_validated.fetchMax(issued, .release);
             }
         }
         // The route was checked before acquiring this owner. A published
@@ -14987,10 +15140,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const authority = try self.snapshotAuthority();
-            try validate(self);
+            // The cohort validates its frozen proofs after forking every
+            // primary snapshot, while all mutation gates still overlap.
+            // Remote owners also validate before publishing a snapshot token.
+            // Keep the route, cancellation and native checks around the fork
+            // without requesting two extra quorum reads per participant.
+            const pending = if (indexes.len == 0 and authority == .certified and self.route.route.execution == .replicated)
+                self.owner.readers
+            else
+                null;
+            if (pending != null) try validateLocal(self) else try validate(self);
             const native = try self.native.captureSnapshotWithGraphs(alloc, indexes);
             errdefer native.deinit();
-            try validate(self);
+            if (pending != null) try validateLocal(self) else try validate(self);
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
             const name = try alloc.dupe(u8, self.table);
@@ -15004,6 +15166,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained_route.admission_deadline_io = null;
             const snapshot = try alloc.create(RoutedStatementSnapshot);
             snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .authority = authority };
+            if (pending) |r| snapshot.validation_ticket = r.snapshots_issued.fetchAdd(1, .release) + 1;
             return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.openNative, .graph_page = RoutedStatementSnapshot.graphPage, .release = RoutedStatementSnapshot.close } };
         }
     };
@@ -15228,10 +15391,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         cancellation: ?@import("antfly_cancellation").CancellationToken,
         deadline_ns: ?u64,
         authority: Authority,
+        validation_ticket: u64 = 0,
 
         const Authority = union(enum) { standalone, published: read_gate.ReadSafetyBarrier.FrozenProof, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
+            // A later retained prefix cannot substitute for the cohort's
+            // common frozen instant, even after the fence has closed.
+            if (self.validation_ticket != 0 and self.owner.readers.?.snapshots_validated.load(.acquire) < self.validation_ticket)
+                return error.SqlStatementSnapshotRequired;
             return checkAuthority(self, request);
         }
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {

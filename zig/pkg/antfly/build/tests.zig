@@ -9211,6 +9211,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db ordered timeline merge ",
             "ordered artifact inventory authored ",
             "db ordered timeline grouped ",
+            "db ordered timeline client receipts",
             "db standalone client receipt",
             "storage.hot_standby client receipt",
             "storage.hot_standby normalizes client receipts",
