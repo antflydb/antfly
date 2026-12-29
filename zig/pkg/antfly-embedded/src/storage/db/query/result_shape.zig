@@ -22,6 +22,7 @@ const artifact_ids = @import("../artifact_ids.zig");
 const internal_keys = @import("../../internal_keys.zig");
 const hierarchy_navigation = @import("../../hierarchy_navigation.zig");
 const graph_exec = @import("graph_exec.zig");
+const PublicPlan = @import("../document_query.zig").PublicPlan;
 
 pub const VisibleHitEvaluator = struct {
     worker_stop: ?*const std.atomic.Value(bool) = null,
@@ -709,24 +710,48 @@ const ChunkUnitIdentity = struct {
     }
 };
 
+/// Only decode the requested markers. Logical unit keys contain escaped
+/// separators, so they cannot be compared as raw JSON. The caller's
+/// scratch outlives every borrowed string. Arrays of bytes are not strings.
+fn chunkMarkers(
+    scratch: Allocator,
+    payload: []const u8,
+    comptime names: []const []const u8,
+    comptime non_string: enum { reject, ignore },
+) ![names.len]?[]const u8 {
+    var fields: [names.len]?[]const u8 = undefined;
+    @import("antfly-json").objectFields(@import("antfly_platform").allocator.reclaimingScratch(scratch), payload, names, &fields) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidChunkArtifact,
+        else => return err,
+    };
+    for (&fields) |*field| {
+        const raw = field.* orelse continue;
+        if (raw.len == 0 or raw[0] != '"') {
+            if (non_string == .reject) return error.InvalidChunkArtifact;
+            field.* = null;
+            continue;
+        }
+        field.* = try std.json.parseFromSliceLeaky([]const u8, scratch, raw, .{ .allocate = .alloc_if_needed });
+    }
+    return fields;
+}
+
 fn resolveHitUnitIdentity(
     alloc: Allocator,
     hit: types.SearchHit,
     stored: []const u8,
 ) !ChunkUnitIdentity {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const fingerprint = parsed.value.object.get(hierarchy_navigation.unit_fingerprint_field);
-    if (fingerprint != null and (fingerprint.? != .string or fingerprint.?.string.len == 0)) {
-        return error.InvalidChunkArtifact;
-    }
+    var buf: [4096]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&buf, @import("antfly_platform").allocator.reclaimingScratch(alloc));
+    var arena = std.heap.ArenaAllocator.init(stack.allocator());
+    defer arena.deinit();
+    const markers = try chunkMarkers(arena.allocator(), stored, &.{ "_parent_unit_key", hierarchy_navigation.unit_fingerprint_field }, .reject);
+    const fingerprint = markers[1];
+    if (fingerprint) |value| if (value.len == 0) return error.InvalidChunkArtifact;
 
-    const unit_key = if (parsed.value.object.get("_parent_unit_key")) |value| blk: {
-        if (value != .string or !internal_keys.isDocumentUnitArtifactRecordKey(value.string)) {
-            return error.InvalidChunkArtifact;
-        }
-        break :blk try alloc.dupe(u8, value.string);
+    const unit_key = if (markers[0]) |key| blk: {
+        if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidChunkArtifact;
+        break :blk try alloc.dupe(u8, key);
     } else if (hit.artifact_ref) |artifact_ref| blk: {
         if (artifact_ref.kind == .asset) {
             const unit_id = artifact_ref.unit_id orelse return error.UnsupportedHierarchyGrouping;
@@ -754,7 +779,7 @@ fn resolveHitUnitIdentity(
     errdefer alloc.free(unit_key);
     return .{
         .key = unit_key,
-        .fingerprint = if (fingerprint) |value| try alloc.dupe(u8, value.string) else null,
+        .fingerprint = if (fingerprint) |value| try alloc.dupe(u8, value) else null,
     };
 }
 
@@ -813,11 +838,20 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
 /// Skip the text, dense vectors and provenance when only membership
 /// matters. The private key identifies the document, producer and unit.
 pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u8) !bool {
+    const UnitKey = struct {
+        bytes: []const u8,
+
+        // []const u8 alone would also accept a JSON array of integers.
+        pub fn jsonParse(a: Allocator, scanner: anytype, options: std.json.ParseOptions) !@This() {
+            if (try scanner.peekNextTokenType() != .string) return error.UnexpectedToken;
+            return .{ .bytes = try std.json.innerParse([]const u8, a, scanner, options) };
+        }
+    };
     var buf: [512]u8 align(@alignOf(std.c.max_align_t)) = undefined;
     var stack: std.heap.BufferFirstAllocator = .init(&buf, alloc);
     var arena = std.heap.ArenaAllocator.init(stack.allocator());
     defer arena.deinit();
-    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: []const u8 }, arena.allocator(), payload, .{
+    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_if_needed,
     }) catch |err| switch (err) {
@@ -825,8 +859,9 @@ pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u
         error.MissingField => return error.UnsupportedHierarchyGrouping,
         else => return error.InvalidChunkArtifact,
     };
-    if (!internal_keys.isDocumentUnitArtifactRecordKey(marker._parent_unit_key)) return error.InvalidChunkArtifact;
-    return std.mem.eql(u8, marker._parent_unit_key, unit);
+    const key = marker._parent_unit_key.bytes;
+    if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidChunkArtifact;
+    return std.mem.eql(u8, key, unit);
 }
 
 fn selectedUnit(keys: []const []const u8, key: []const u8) bool {
@@ -1238,6 +1273,19 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         hierarchyAncestorProjectionRequest(req, req.hierarchy_source_fields, false)
     else
         null;
+    // Project the unit's own public fields without resolving synthetic
+    // document fields or compacting arrays a second time in the response
+    // encoder. Reuse the plan across windows.
+    var unit_projection = if (req.hierarchy_include_unit and !req.hierarchy_unit_include_all_fields)
+        try PublicPlan.init(scratch, .{
+            .fields = req.hierarchy_unit_fields,
+            .include_all_fields = false,
+            .output_exact = true,
+        })
+    else
+        null;
+    defer if (unit_projection) |*plan| plan.deinit();
+    const unit_plan = if (unit_projection) |*plan| plan else null;
 
     var first: usize = 0;
     while (first < hits.len) : (first += member_batch_size) {
@@ -1363,17 +1411,34 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
                 }
                 continue;
             }
+            // The member key alone names its source, including legacy
+            // plain-text chunks with no JSON producer metadata.
+            if (!req.hierarchy_include_unit or hit.ancestor_unit_data != null) {
+                if (req.hierarchy_include_source and hit.ancestor_source_data == null) {
+                    const parent = artifact_ids.memberDocumentIdAlloc(scratch, key) catch |err| switch (err) {
+                        error.InvalidInternalUserKey => continue,
+                        else => return err,
+                    };
+                    infos[i] = .{ .parent_doc_key = parent orelse continue };
+                }
+                continue;
+            }
             const info = parseChunkAncestorInfoAlloc(scratch, key, payload) catch |err| switch (err) {
                 error.InvalidChunkArtifact, error.InvalidInternalUserKey => continue,
                 else => return err,
             };
             infos[i] = info;
-            if (!req.hierarchy_include_unit or hit.ancestor_unit_data != null) continue;
             const unit = info.unit_key orelse continue;
             if (!std.mem.eql(u8, key, unit)) continue;
             // A unit member and its ancestor share a key. Reuse the full
             // payload even if the hit already holds a narrower projection.
-            if (full) |bytes| hit.ancestor_unit_data = try retainLoadedBody(body_alloc, alloc, stored, bytes);
+            if (full) |bytes| {
+                hit.ancestor_unit_data = if (unit_plan) |plan|
+                    (try plan.apply(scratch, alloc, bytes)).json
+                else
+                    try retainLoadedBody(body_alloc, alloc, stored, bytes);
+                hit.projected_ancestors.unit = unit_plan != null;
+            }
             // This key was already read, including a definitive miss.
             scratch.free(unit);
             infos[i].?.unit_key = null;
@@ -1384,7 +1449,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         }
         if (req.hierarchy_include_unit) {
             try control.check();
-            try hydrateDirectAncestors(.unit, alloc, window, positions[0..count], infos, loader, &primaries, null);
+            try hydrateDirectAncestors(.unit, alloc, window, positions[0..count], infos, loader, &primaries, unit_plan);
         }
     }
     try control.check();
@@ -1436,7 +1501,7 @@ fn hydrateDirectAncestors(
     infos: []const ?ChunkAncestorInfo,
     loader: DirectMemberLoader,
     primaries: *const PrimaryMembers,
-    projection: ?*const types.SearchRequest,
+    projection: if (level == .source) ?*const types.SearchRequest else ?*const PublicPlan,
 ) !void {
     // Adjacent or interleaved siblings can share one physical ancestor.
     // Keep references only through this bounded window. SearchHit still
@@ -1474,7 +1539,10 @@ fn hydrateDirectAncestors(
         const bytes = value.* orelse continue;
         const target = &@field(hits[group.first], field);
         if (projection) |req| {
-            target.* = try loader.project.?(loader.ctx, alloc, req.*, key, bytes);
+            target.* = if (level == .source)
+                try loader.project.?(loader.ctx, alloc, req.*, key, bytes)
+            else
+                (try req.apply(scratch, alloc, bytes)).json;
             @field(hits[group.first].projected_ancestors, @tagName(level)) = true;
         } else {
             target.* = bytes;
@@ -1558,38 +1626,25 @@ fn parseChunkAncestorInfoAlloc(alloc: Allocator, chunk_key: []const u8, payload:
     defer decoded.deinit(alloc);
     // Native keys own source identity. Generic asset payloads are application
     // data and may legitimately contain fields named parent_doc_key.
-    const parent_doc_key = try alloc.dupe(u8, decoded.document_id);
+    const parent_doc_key = decoded.document_id;
+    decoded.document_id = &.{};
     errdefer alloc.free(parent_doc_key);
     if (decoded.kind == .asset) return .{
         .parent_doc_key = parent_doc_key,
         .unit_key = if (decoded.unit_id) |unit| try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, decoded.name, unit) else null,
     };
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload orelse return error.InvalidChunkArtifact, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const object = parsed.value.object;
-    const source_artifact_name = try jsonObjectStringDupe(alloc, object, "_source_artifact_name");
-    defer if (source_artifact_name) |name| alloc.free(name);
-    const parent_unit_id = decoded.unit_id;
-
-    const unit_key = if (source_artifact_name != null and parent_unit_id != null)
-        try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, source_artifact_name.?, parent_unit_id.?)
-    else blk: {
-        const unit_id = decoded.unit_id orelse break :blk null;
-        const producer = if (decoded.kind == .asset) decoded.name else if (decoded.source) |source| source.name else break :blk null;
-        break :blk try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, producer, unit_id);
-    };
-
+    // Ordinary chunks have no unit. Their payload can be plain text.
+    const unit_id = decoded.unit_id orelse return .{ .parent_doc_key = parent_doc_key };
+    var buf: [4096]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&buf, @import("antfly_platform").allocator.reclaimingScratch(alloc));
+    var arena = std.heap.ArenaAllocator.init(stack.allocator());
+    defer arena.deinit();
+    const markers = try chunkMarkers(arena.allocator(), payload orelse return error.InvalidChunkArtifact, &.{"_source_artifact_name"}, .ignore);
+    const producer = markers[0] orelse if (decoded.source) |source| source.name else return .{ .parent_doc_key = parent_doc_key };
     return .{
         .parent_doc_key = parent_doc_key,
-        .unit_key = unit_key,
+        .unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, producer, unit_id),
     };
-}
-
-fn jsonObjectStringDupe(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) !?[]u8 {
-    const value = object.get(key) orelse return null;
-    if (value != .string) return null;
-    return try alloc.dupe(u8, value.string);
 }
 
 fn searchHitScoresEqual(left: ?f32, right: ?f32) bool {
@@ -2569,39 +2624,49 @@ fn reconcileArtifactRef(alloc: Allocator, slot: *?types.ArtifactRef, resolved: t
     } else slot.* = try resolved.clone(alloc);
 }
 
-fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+/// The physical key distinguishes an artifact from a document whose literal
+/// key is also a public artifact ID. Transfer both owned values in one pass.
+fn externalizeInternalIdentity(alloc: Allocator, hit: anytype) !bool {
     var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
     defer resolved.deinit(alloc);
-
-    const id = try alloc.dupe(u8, resolved.id);
+    const member = resolved.artifact_ref != null;
+    if (resolved.artifact_ref) |ref| {
+        if (hit.artifact_ref == null) {
+            hit.artifact_ref = ref;
+            resolved.artifact_ref = null;
+        } else try reconcileArtifactRef(alloc, &hit.artifact_ref, ref);
+    }
     alloc.free(hit.id);
-    hit.id = id;
-    if (resolved.artifact_ref) |artifact_ref| try reconcileArtifactRef(alloc, &hit.artifact_ref, artifact_ref);
+    hit.id = resolved.id;
+    resolved.id = &.{};
+    return member;
+}
 
+fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+    if (internal_keys.isInternalUserKey(hit.id)) _ = try externalizeInternalIdentity(alloc, hit);
     for (hit.chunk_hits) |*chunk_hit| {
         try externalizeChunkHitIdentity(alloc, chunk_hit);
     }
 }
 
 fn externalizeChunkHitIdentity(alloc: Allocator, hit: *types.ChunkHit) !void {
-    var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
-    defer resolved.deinit(alloc);
-
-    // A shard may already have externalized this member before the coordinator
-    // shapes its grouped page. Recover that public identity and validate it
-    // against the retained reference instead of clearing provenance on pass two.
-    if (resolved.artifact_ref == null)
-        resolved.artifact_ref = try artifact_ids.decodeArtifactPublicIdAlloc(alloc, resolved.id);
-
-    const id = try alloc.dupe(u8, resolved.id);
-    alloc.free(hit.id);
-    hit.id = id;
-    if (resolved.artifact_ref) |artifact_ref| {
-        try reconcileArtifactRef(alloc, &hit.artifact_ref, artifact_ref);
+    if (internal_keys.isInternalUserKey(hit.id)) {
+        if (try externalizeInternalIdentity(alloc, hit)) return;
     } else {
-        if (hit.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
-        hit.artifact_ref = null;
+        // A shard may already have externalized a grouped member. Validate
+        // its typed reference on subsequent passes. A source match (including
+        // a document matched by its own embedding) can have any literal ID.
+        const ref = hit.artifact_ref orelse return;
+        if (!std.mem.eql(u8, ref.document_id, hit.id)) {
+            if (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id)) |decoded| {
+                var public = decoded;
+                defer public.deinit(alloc);
+                return reconcileArtifactRef(alloc, &hit.artifact_ref, public);
+            }
+        }
     }
+    if (hit.artifact_ref) |*ref| ref.deinit(alloc);
+    hit.artifact_ref = null;
 }
 
 fn loadStoredForVisibleHit(
@@ -4697,6 +4762,26 @@ test "externalizeSearchResultArtifactIds preserves public nested identity and re
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
 }
 
+test "externalizeSearchResultArtifactIds leaves literal nested source IDs untyped" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0", "af1:bad" }) |literal| {
+        const embedding: types.ArtifactRef = .{ .document_id = @constCast(literal), .name = @constCast("vectors"), .kind = .embedding };
+        for (0..3) |variant| {
+            var hit: types.ChunkHit = .{ .id = if (variant == 0)
+                try internal_keys.documentKeyAlloc(a, literal)
+            else
+                try a.dupe(u8, literal) };
+            defer hit.deinit(a);
+            if (variant == 2) hit.artifact_ref = try embedding.clone(a);
+            for (0..2) |_| {
+                try externalizeChunkHitIdentity(a, &hit);
+                try std.testing.expect(hit.artifact_ref == null);
+                try std.testing.expectEqualStrings(literal, hit.id);
+            }
+        }
+    }
+}
+
 test "externalizeSearchResultArtifactIds rejects mismatched public nested provenance" {
     const a = std.testing.allocator;
     const ref: types.ArtifactRef = .{ .document_id = @constCast("doc:a"), .name = @constCast("chunks"), .kind = .chunk, .chunk_id = 0 };
@@ -4956,6 +5041,125 @@ test "external lake chunk postprocessing owns parent and member hydration failur
         const req: types.SearchRequest = .{ .return_mode = mode, .include_stored = true };
         if (vector) try std.testing.expectError(error.TestStoredLoadFailure, postprocessVectorSearchResult(a, req, raw, true, processor)) else try std.testing.expectError(error.TestStoredLoadFailure, postprocessTextSearchResult(a, req, raw, true, processor));
     };
+}
+
+test "reshapeChunkBackedResult reads unit metadata within a fixed scratch budget" {
+    const a = std.testing.allocator;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "page");
+    defer a.free(unit);
+    const chunk = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "parts", "page", 1);
+    defer a.free(chunk);
+    // Older chunks can lack a producer. That must not erase the source.
+    var legacy = try parseChunkAncestorInfoAlloc(a, chunk, "{\"_source_artifact_name\":null}");
+    defer legacy.deinit(a);
+    try std.testing.expectEqualStrings("doc", legacy.parent_doc_key);
+    try std.testing.expect(legacy.unit_key == null);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"boxes\":[");
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.print(a, "null],\"_parent_\\u0075nit_key\":{f},", .{std.json.fmt(unit, .{})});
+    try raw.appendSlice(a, "\"_artifact_unit_fingerprint\":\"r\\u0031\",\"_source_artifact_name\":\"p\\u0061ges\"}");
+    for ([_]bool{ false, true }) |group| {
+        var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+        const work = budget.allocator();
+        if (group) {
+            var identity = try resolveHitUnitIdentity(work, .{ .id = chunk }, raw.items);
+            defer identity.deinit(work);
+            try std.testing.expectEqualStrings(unit, identity.key);
+            try std.testing.expectEqualStrings("r1", identity.fingerprint.?);
+        } else {
+            var info = try parseChunkAncestorInfoAlloc(work, chunk, raw.items);
+            defer info.deinit(work);
+            try std.testing.expectEqualStrings("doc", info.parent_doc_key);
+            try std.testing.expectEqualStrings(unit, info.unit_key.?);
+        }
+        try std.testing.expect(!budget.exhausted);
+        try std.testing.expectEqual(0, budget.live);
+    }
+}
+
+test "reshapeChunkBackedResult requires unambiguous string unit markers" {
+    const a = std.testing.allocator;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "page");
+    defer a.free(unit);
+    const hit: types.SearchHit = .{ .id = @constCast("chunk") };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.appendSlice(a, "{\"_parent_unit_key\":[");
+    for (unit, 0..) |byte, i| {
+        if (i != 0) try bytes.append(a, ',');
+        try bytes.print(a, "{d}", .{byte});
+    }
+    try bytes.appendSlice(a, "]}");
+    try std.testing.expectError(error.InvalidChunkArtifact, resolveHitUnitIdentity(a, hit, bytes.items));
+    try std.testing.expectError(error.InvalidChunkArtifact, chunkBelongsToUnit(a, unit, bytes.items));
+    const malformed = try std.fmt.allocPrint(a, "{{\"_parent_unit_key\":{f},\"data\":{{\"a\":1,\"a\":2}}}}", .{std.json.fmt(unit, .{})});
+    defer a.free(malformed);
+    try std.testing.expectError(error.DuplicateField, resolveHitUnitIdentity(a, hit, malformed));
+    const duplicate = try std.fmt.allocPrint(a, "{{\"_parent_unit_key\":{f},\"_parent_unit_\\u006bey\":{f}}}", .{ std.json.fmt(unit, .{}), std.json.fmt(unit, .{}) });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.DuplicateField, resolveHitUnitIdentity(a, hit, duplicate));
+    try std.testing.expectError(error.InvalidChunkArtifact, chunkBelongsToUnit(a, unit, duplicate));
+}
+
+test "reshapeChunkBackedResult projects one unit before distributing it to siblings" {
+    const Test = struct {
+        body: []const u8,
+        units: usize = 0,
+
+        fn many(raw: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const values = try a.alloc(?[]u8, keys.len);
+            @memset(values, null);
+            errdefer freeOptionalOwnedBytes(a, values);
+            for (keys, values) |key, *slot| {
+                if (internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+                    self.units += 1;
+                    slot.* = try a.dupe(u8, self.body);
+                } else {
+                    slot.* = try a.dupe(u8, "{\"_source_artifact_name\":\"units\"}");
+                }
+            }
+            return values;
+        }
+    };
+    const a = std.testing.allocator;
+    const pad = try a.alloc(u8, 32 * 1024);
+    defer a.free(pad);
+    @memset(pad, 'a');
+    const raw = try std.mem.concat(a, u8, &.{ "{\"text\":\"", pad, "\",\"spans\":[3,7],\"_artifact_unit_fingerprint\":\"private\"}" });
+    defer a.free(raw);
+    for ([_]bool{ false, true }) |unit| {
+        var test_loader: Test = .{ .body = raw };
+        var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 256 * 1024 };
+        var output = std.heap.ArenaAllocator.init(budget.allocator());
+        defer output.deinit();
+        const out = output.allocator();
+        const hits = try out.alloc(types.SearchHit, if (unit) 1 else 32);
+        for (hits, 0..) |*hit, i| hit.* = .{
+            .id = if (unit)
+                try internal_keys.documentUnitArtifactKeyAlloc(out, "doc", "units", "page")
+            else
+                try internal_keys.documentUnitChunkArtifactKeyAlloc(out, "doc", "parts", "page", @intCast(i)),
+        };
+        var result: types.SearchResult = .{ .alloc = out, .hits = hits, .total_hits = @intCast(hits.len) };
+        defer result.deinit();
+        try hydrateDirectMemberPage(.{
+            .return_mode = .member,
+            .include_stored = false,
+            .hierarchy_include_unit = true,
+            .hierarchy_unit_include_all_fields = false,
+            .hierarchy_unit_fields = &.{ "spans.1", "_artifact_unit_fingerprint" },
+        }, &result, .{ .ctx = &test_loader, .load_stored = null, .load_many_stored = Test.many });
+        try std.testing.expectEqual(1, test_loader.units);
+        try std.testing.expect(!budget.exhausted);
+        for (hits, 0..) |hit, i| {
+            try std.testing.expect(hit.stored_data == null and hit.projected_ancestors.unit);
+            try std.testing.expectEqualStrings("{\"spans\":[7]}", hit.ancestor_unit_data.?);
+            if (i != 0) try std.testing.expect(hit.ancestor_unit_data.?.ptr != hits[0].ancestor_unit_data.?.ptr);
+        }
+    }
 }
 
 test "reshapeChunkBackedResult releases discarded member bodies outside the result arena" {

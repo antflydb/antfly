@@ -110558,6 +110558,80 @@ test "artifact text replay deletes only keys owned by its source projection" {
     try std.testing.expectEqualStrings(body_key, keys[0]);
 }
 
+test "db source visibility keeps legacy parent filters separate from exact member IDs" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("legacy-parent-filter");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const foreign = try internal_keys.chunkArtifactKeyAlloc(temp, "other", "parts", 0);
+    const alias = (try artifact_ids.resolvePublicArtifactIdentityAlloc(temp, foreign)).id;
+    const own = try internal_keys.chunkArtifactKeyAlloc(temp, alias, "parts", 0);
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    for ([_][]const u8{ foreign, alias, own }) |id| try segment.addStoredDoc(id, "{}");
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    try db.core.textIndex("text").?.indexSegment(bytes);
+    try db.core.store.putBatch(&.{
+        .{ .key = try internal_keys.documentKeyAlloc(temp, "other"), .value = "{}" },
+        .{ .key = try internal_keys.documentKeyAlloc(temp, alias), .value = "{}" },
+        .{ .key = foreign, .value = "{}" },
+        .{ .key = own, .value = "{}" },
+    }, &.{});
+
+    // A segment without ordinals must enforce exactly the same source
+    // boundary as an ordinal-backed one, including a literal "af1:" key.
+    const parents = [_][]const u8{alias};
+    const expansion = types.canonicalGroupedMatchDescendantRequest(.{
+        .index_name = "text",
+        .return_mode = .parent_with_chunks,
+        .hierarchy_grouped_matches = true,
+        .max_chunks_per_parent = 4,
+        .hierarchy_match_include_all_fields = false,
+    }, &parents);
+    var included = try db.searchTextQuery(a, expansion, .{ .match_all = {} });
+    defer included.deinit();
+    try std.testing.expectEqual(2, included.hits.len);
+    var sources: usize = 0;
+    for (included.hits) |hit| {
+        if (hit.artifact_ref) |member| {
+            try std.testing.expectEqualStrings(alias, member.document_id);
+        } else {
+            try std.testing.expectEqualStrings(alias, hit.id);
+            sources += 1;
+        }
+    }
+    try std.testing.expectEqual(1, sources);
+
+    const direct: types.SearchRequest = .{ .index_name = "text", .return_mode = .member, .limit = 4 };
+    var negative = direct;
+    negative.exclude_doc_ids = &parents;
+    var excluded = try db.searchTextQuery(a, negative, .{ .match_all = {} });
+    defer excluded.deinit();
+    try std.testing.expectEqual(1, excluded.hits.len);
+    try std.testing.expectEqualStrings(alias, excluded.hits[0].id);
+    try std.testing.expectEqualStrings("other", (excluded.hits[0].artifact_ref orelse return error.MissingMember).document_id);
+
+    // The scoring clause still addresses both hits with this public ID.
+    var exact = try db.searchTextQuery(a, direct, .{ .doc_id = .{ .ids = &parents } });
+    defer exact.deinit();
+    try std.testing.expectEqual(2, exact.hits.len);
+    sources = 0;
+    for (exact.hits) |hit| {
+        try std.testing.expectEqualStrings(alias, hit.id);
+        if (hit.artifact_ref) |member| {
+            try std.testing.expectEqualStrings("other", member.document_id);
+        } else sources += 1;
+    }
+    try std.testing.expectEqual(1, sources);
+}
+
 test "db source visibility selects unit descendants at the member presence snapshot" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("member-unit-cut");
@@ -112612,6 +112686,22 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
     try waitForDerivedReplayTarget(&db);
     for ([_][]const u8{ shaped_key, "af1:bad" }, [_][]const u8{ "zebracorn", "easydragon" }) |id, term| {
         const match: types.TextQuery = .{ .match = .{ .field = "title", .text = term } };
+        var grouped = try db.search(alloc, .{
+            .index_name = "full_text_index_v0",
+            .full_text = match,
+            .return_mode = .parent_with_chunks,
+            .hierarchy_grouped_matches = true,
+            .max_chunks_per_parent = 2,
+            .include_stored = true,
+        });
+        defer grouped.deinit();
+        try std.testing.expectEqual(1, grouped.hits.len);
+        try std.testing.expectEqualStrings(id, grouped.hits[0].id);
+        try std.testing.expectEqual(1, grouped.hits[0].chunk_hits.len);
+        const source = grouped.hits[0].chunk_hits[0];
+        try std.testing.expectEqualStrings(id, source.id);
+        try std.testing.expect(source.artifact_ref == null);
+        try std.testing.expect(std.mem.indexOf(u8, source.stored_data orelse return error.MissingPrimaryStored, term) != null);
         const exact: types.TextQuery = .{ .doc_id = .{ .ids = &.{id} } };
         for ([_]types.SearchRequest{
             .{ .full_text = exact },
