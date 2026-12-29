@@ -89,10 +89,38 @@ fn executeForDb(live_db: *db_mod.DB, request: *const abi.LocalQueryRequest, out_
         if (nested == .string) body = std.json.parseFromSliceLeaky(std.json.Value, parsed.arena.allocator(), nested.string, .{}) catch |err|
             return fail(if (err == error.OutOfMemory) err else error.InvalidQueryRequest, json_parse_stage, out_failure);
     };
+    // Retained data owns historical document versions. The live owner still
+    // decides who may read those versions, through the last encoded byte.
+    const retained_request = body == .object and body.object.contains("_native_cut");
+    if (retained_request and request.dialect != .internal)
+        return fail(error.InvalidQueryRequest, .validate_request, out_failure);
+    var policy = if (retained_request)
+        live_db.beginSearchPolicyLease() catch |err| return fail(err, .validate_request, out_failure)
+    else
+        null;
+    defer if (policy) |*lease| lease.release();
+    const status = dispatchLocalQuery(live_db, request, body, parsed.value, out_response, out_failure);
+    if (status == .ok) if (policy) |*lease| lease.check() catch |err| {
+        alloc.free(out_response.buffer.slice());
+        out_response.* = .{};
+        return fail(err, .validate_request, out_failure);
+    };
+    return status;
+}
+
+fn dispatchLocalQuery(
+    live_db: *db_mod.DB,
+    request: *const abi.LocalQueryRequest,
+    body: std.json.Value,
+    envelope: std.json.Value,
+    out_response: *abi.QueryOwnedResponse,
+    out_failure: *abi.FailureIdentity,
+) abi.Status {
+    const alloc = std.heap.c_allocator;
+    const table_name = request.table_name.slice();
     var retained: ?db_mod.DB = null;
     defer if (retained) |*cut| cut.close();
     if (body == .object) if (body.object.get("_native_cut")) |input| {
-        if (request.dialect != .internal) return fail(error.InvalidQueryRequest, .validate_request, out_failure);
         const bytes = std.json.Stringify.valueAlloc(alloc, input, .{}) catch |err| return fail(err, .validate_request, out_failure);
         defer alloc.free(bytes);
         var descriptor = std.json.parseFromSlice(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child, alloc, bytes, .{}) catch |err| return fail(err, .validate_request, out_failure);
@@ -111,7 +139,7 @@ fn executeForDb(live_db: *db_mod.DB, request: *const abi.LocalQueryRequest, out_
             owned.req.cancellation = requestCancellationToken(request);
             if (request.has_execution_deadline != 0) owned.req.execution_deadline_ns = request.execution_deadline_ns;
             if (request.kind == .preflight) {
-                const max_work: u32 = if (parsed.value.object.get("max_work")) |value| if (value == .integer) std.math.cast(u32, value.integer) orelse return fail(error.InvalidQueryRequest, .preflight, out_failure) else return fail(error.InvalidQueryRequest, .preflight, out_failure) else 0;
+                const max_work: u32 = if (envelope.object.get("max_work")) |value| if (value == .integer) std.math.cast(u32, value.integer) orelse return fail(error.InvalidQueryRequest, .preflight, out_failure) else return fail(error.InvalidQueryRequest, .preflight, out_failure) else 0;
                 var summary = cover.preflight(alloc, owned.req, max_work) catch |err| return fail(err, .preflight, out_failure);
                 defer summary.deinit(alloc);
                 const summary_bytes = std.json.Stringify.valueAlloc(alloc, summary, .{}) catch |err| return fail(err, .preflight, out_failure);

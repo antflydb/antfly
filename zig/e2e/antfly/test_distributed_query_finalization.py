@@ -292,6 +292,13 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
     )
     replay = {**snapshot, "reranker": reranker}
     assert rows(_hits(distributed_api_url, table, replay)) == original[::-1]
+    # A remote carrier must keep text for coordinator reranking without
+    # including the hidden field in the final public projection.
+    for endpoint in cluster.data_api_urls:
+        hidden = _hits(endpoint, table, {**replay, "fields": []})
+        assert [hit["_id"] for hit in hidden] == ["doc-beta", "doc-alpha"]
+        assert [hit["_score"] for hit in hidden] == pytest.approx([0.95, 0.6])
+        assert all(not hit.get("_source") for hit in hidden)
     assert (
         rows(
             _hits(distributed_api_url, table, {**replay, "search_after": ["doc-alpha"]})
@@ -390,7 +397,9 @@ def test_distributed_sorted_first_page_uses_typed_statement_window(
     assert live["live_read"] and not live.get("remote_snapshot")
     assert rows(live) == original[:1]
 
-    first = _query(api, table, first_page, retain=True)
+    first = _query(
+        api, table, {**first_page, "consistency": {"mode": "published"}}, retain=True
+    )
     token = first["remote_snapshot"]
     assert token.startswith("native2:") and not first.get("live_read")
     assert rows(first) == original[:1]

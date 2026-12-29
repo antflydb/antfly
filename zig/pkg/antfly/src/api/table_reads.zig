@@ -11638,6 +11638,7 @@ fn queryRetainedCarrierResult(
 ) !db_mod.types.SearchResult {
     if (group_ids.len != 1) return error.CatalogGenerationChanged;
     var worker_req = distributedSearchShardRequest(req, &.{}, true);
+    requireFinalizationSource(&worker_req, req);
     worker_req.identity_read_generation = null;
     // The carrier owns retrieval over the old cover; the outer coordinator
     // still owns aggregation and runtime transforms for this public request.
@@ -12709,6 +12710,11 @@ fn statementRetrievalInput(req: db_mod.types.SearchRequest) db_mod.types.SearchR
     if (coordinatorScoresHits(req) and req.graph_metric_rerank == null and !req.evaluation_graph and
         req.relation_aggregations_json.len == 0 and !req.count_only and req.limit != 0)
         prepareRetrievalWindow(&input, req);
+    requireFinalizationSource(&input, req);
+    return input;
+}
+
+fn requireFinalizationSource(input: *db_mod.types.SearchRequest, req: db_mod.types.SearchRequest) void {
     if (statementNeedsSource(req)) {
         input.field_projection_json = "";
         input.field_projection_plan = null;
@@ -12718,7 +12724,6 @@ fn statementRetrievalInput(req: db_mod.types.SearchRequest) db_mod.types.SearchR
         input.include_stored = true;
         input.defer_stored_projection = false;
     }
-    return input;
 }
 
 pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
@@ -14303,7 +14308,7 @@ fn queryMergeRuntimeSchemaAlloc(
     return tableMergeRuntimeSchemaAlloc(alloc, table);
 }
 
-fn tableMergeRuntimeSchemaAlloc(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord) !?storage_schema.TableSchema {
+fn tableMergeRuntimeSchemaAlloc(alloc: std.mem.Allocator, table: anytype) !?storage_schema.TableSchema {
     const schema_json = if (table.read_schema_json.len > 0) table.read_schema_json else table.schema_json;
     if (schema_json.len == 0) return null;
 
@@ -14321,7 +14326,10 @@ fn mergeSearchResultsWithTableRuntimeSchema(
     offset: u32,
     limit: u32,
 ) !db_mod.types.SearchResult {
-    const runtime_schema = try queryMergeRuntimeSchemaAlloc(alloc, catalog, table_name);
+    const runtime_schema = if (req.native_query_cut) |cut|
+        try tableMergeRuntimeSchemaAlloc(alloc, cut.recipe orelse return error.CatalogGenerationChanged)
+    else
+        try queryMergeRuntimeSchemaAlloc(alloc, catalog, table_name);
     defer if (runtime_schema) |schema| storage_schema.freeSchema(alloc, schema);
     if (req.fusion_union) {
         // Keep every shard's candidates; the coordinator fuses them itself.
@@ -22040,7 +22048,7 @@ fn queryRemoteWithScratch(
     table_name: []const u8,
     req: db_mod.types.SearchRequest,
 ) !db_mod.types.SearchResult {
-    var result = queryResponseRemote(executor, scratch, base_uri, group_id, table_name, req) catch |err| {
+    var result = requestRemoteQuery(executor, scratch, base_uri, group_id, table_name, req, .candidates) catch |err| {
         if (req.document_authority_mode != .none and err == error.UnexpectedHttpStatus)
             return error.StorageReadTemporarilyUnavailable;
         return err;
@@ -22075,6 +22083,18 @@ fn queryResponseRemote(
     table_name: []const u8,
     input: db_mod.types.SearchRequest,
 ) !query_api.QueryResponse {
+    return requestRemoteQuery(executor, alloc, base_uri, group_id, table_name, input, .response);
+}
+
+fn requestRemoteQuery(
+    executor: http_common.RequestExecutor,
+    alloc: std.mem.Allocator,
+    base_uri: []const u8,
+    group_id: u64,
+    table_name: []const u8,
+    input: db_mod.types.SearchRequest,
+    purpose: enum { candidates, response },
+) !query_api.QueryResponse {
     var req = try bindDocumentAuthorityToGroup(input, group_id);
     if (req.native_query_cut) |cut| if (cut.create) {
         req.native_query_cut = try cut.forGroup(group_id);
@@ -22088,11 +22108,12 @@ fn queryResponseRemote(
     try checkQueryDeadline(req);
     var cancellation = queryRequestCancellation(req);
     const cancellation_ptr = if (req.cancellation != null) &cancellation else null;
-    // A retained carrier owns the whole original cover and finalizes the
-    // page itself. Candidate-only encodings may omit the public projection
-    // (including exclusions) and aggregations for a later coordinator.
-    const complete_page = usesRetainedQueryCarrier(req);
-    const vector_body = if (complete_page or req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
+    // A carrier executes over the entire original cover. Only a direct
+    // response is ready for the public projection. A coordinator may still
+    // need private retrieval fields for reranking, evaluation or select.
+    const carrier = usesRetainedQueryCarrier(req);
+    const complete_page = carrier and purpose == .response;
+    const vector_body = if (carrier or req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
     var result = if (vector_body) |body| vector: {
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);

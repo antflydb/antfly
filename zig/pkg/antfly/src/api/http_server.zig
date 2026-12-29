@@ -12448,6 +12448,7 @@ pub const ApiHttpServer = struct {
         // Internal owners already select the retained DB before schema routing.
         // Only a request-scoped resolver owns capability descriptor memory.
         if (resolver) |cache| if (query_req.remote_snapshot) |token| if (std.mem.startsWith(u8, token, @import("native_retained_cut.zig").prefix)) {
+            if (cache.joined_statement) return error.RetainedQuerySnapshotUnavailable;
             const captured_here = if (cache.native_capture_token) |minted| std.mem.eql(u8, minted, token) else false;
             var store = try @import("lake_index_store.zig").Store.openNativeWithTransport(alloc, self.cfg.node_config, self.cfg.secret_store, true, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir, try self.lakeProviderTransport());
             defer store.deinit();
@@ -12508,7 +12509,9 @@ pub const ApiHttpServer = struct {
             defer if (binding) |*value| value.deinit(self.alloc);
             break :external binding != null;
         };
-        const can_observe_physical_coverage = !external_source and if (self.table_reads) |source|
+        // Retained owners validate dynamic sort fields on the sealed generation.
+        // A probe of today's physical columns can incorrectly reject replay.
+        const can_observe_physical_coverage = query_req.native_query_cut == null and !external_source and if (self.table_reads) |source|
             source.supportsObservedDynamicFieldCapabilitySets()
         else
             false;
@@ -20032,9 +20035,13 @@ pub const ApiHttpServer = struct {
             const context: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
             if (try self.queryTableDefinition(resolver.arena, resolver, table_name, context)) |table| {
                 const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(resolver.arena, table.schema_json);
-                if (external == null and table.storage.engine != .object and !resolver.prefer_retained_snapshot and
-                    (resolver.joined_statement or !self.cfg.native_retained_cuts or tables_api.timelineDocumentStatement(&table, query_req.req) or
-                        try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
+                // A one-table cursor cannot represent a joined statement or
+                // enforce a minimum revision on its own. Serve those requests
+                // on the live cohort even if a reusable page was preferred.
+                if (external == null and table.storage.engine != .object and
+                    (resolver.joined_statement or query_req.req.read_mode == .at_least or
+                        (!resolver.prefer_retained_snapshot and (!self.cfg.native_retained_cuts or tables_api.timelineDocumentStatement(&table, query_req.req) or
+                            try tables_api.primaryReachablePage(resolver.arena, query_req.req)))))
                 {
                     query_req.req.response_live_read = true;
                 } else if (external == null and table.storage.engine != .object) {
@@ -20044,6 +20051,7 @@ pub const ApiHttpServer = struct {
                     defer self.source.freeAdminSnapshot(&capture);
                     const cover = try @import("native_retained_cut.zig").captureCover(resolver.arena, capture, table_name, table.table_id);
                     query_req.req.remote_snapshot = try @import("native_query_repository.zig").saveWithCover(alloc, &store, self.embedding_provider_runtime.io, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, @import("lake_retained_cut.zig").configuredTtl(self.cfg.node_config), cover, context.cancellation);
+                    if (query_req.req.read_mode == .published) query_req.req.read_mode = .snapshot;
                     resolver.native_capture_token = query_req.req.remote_snapshot;
                     resolver.readiness.captured = true;
                 }
