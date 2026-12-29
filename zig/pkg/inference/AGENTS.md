@@ -52,6 +52,9 @@ workflow are in `docs/design/inference/kernel-authoring.md`.
   (`src/dev/`); add subcommands there, never model-specific commands in the
   shipped `antfly` CLI.
 - Measure one architecture with `zig build dev-cli -Ddev-architectures=<a,b>`.
+- `-Dtest-architectures=<a,b>` narrows the test binaries the same way; a
+  family's tests start with `try built.skipUnless(.family);`. Gates never set
+  either option; run `scripts/check_pruned_builds.sh` before pushing.
 - In a pruned build, guard any `*ArchConfig` payload access with
   `if (comptime !model_definition.hasPayload(.tag)) return ...;`.
 - Never write `arch_config != .tag`: Zig 0.17 folds it to `false` when a
