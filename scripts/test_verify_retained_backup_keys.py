@@ -6066,6 +6066,12 @@ def interrupt_staging_after_rename(patch, dest):
         "timeout_cancel",
         "timeout_corrupt",
         "timeout_after_scan",
+        "timeout_offline",
+        "timeout_offline_approved",
+        "timeout_offline_replaced",
+        "timeout_offline_corrupt",
+        "timeout_offline_partial",
+        "timeout_offline_missing",
         "invalid_timeout",
         "invalid_budget",
         "resume_partial",
@@ -6521,6 +6527,11 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
     if case.startswith("timeout_"):
         from recovery import staging as workspace
 
+        offline = case.startswith("timeout_offline")
+        if offline and case != "timeout_offline":
+            assert staging.main([*arguments, "--dry-run"]) == 0
+            approval = hashlib.sha256(capsys.readouterr().out.encode()).hexdigest()
+            arguments.extend(["--expect-plan-sha256", approval])
         scanned = []
         clock = SimpleNamespace(now=0)
 
@@ -6563,8 +6574,31 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             cancelled = capsys.readouterr().out
             assert json.loads(cancelled)["status"] == "cancelled"
             assert staging.main(cancel) == 0 and capsys.readouterr().out == cancelled
-        if case == "timeout_corrupt":
+        if offline:
+            (root / "blobs").rename(tmp_path / "offline")
+        if case == "timeout_offline_approved":
+            assert (
+                staging.main([*arguments, "--resume", "--max-expanded-bytes", "1024"])
+                == 2
+            )
+            assert not capsys.readouterr().out and not (dest / "refs").exists()
+        if case == "timeout_offline_replaced":
+            preview = staging.preview
+
+            def replace_after_plan(*args, **kwargs):
+                proposed = preview(*args, **kwargs)
+                other = tmp_path / "replacement"
+                other.write_bytes(paths[-1].read_bytes())
+                other.replace(paths[-1])
+                return proposed
+
+            monkeypatch.setattr(staging, "preview", replace_after_plan)
+        if case in ("timeout_corrupt", "timeout_offline_corrupt"):
             paths[-1].write_bytes(b"x" * paths[-1].stat().st_size)
+        if case == "timeout_offline_partial":
+            paths[-1].write_bytes(paths[-1].read_bytes()[:-1])
+        if case == "timeout_offline_missing":
+            paths[-1].unlink()
         scanned.clear()
 
         def record(command, timeout):
@@ -6573,11 +6607,19 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
 
         monkeypatch.setattr(repository, "native_report", record)
         status = staging.main([*arguments, "--resume", "--max-copy-bytes", "1"])
+        if case in (
+            "timeout_offline_partial",
+            "timeout_offline_missing",
+            "timeout_offline_replaced",
+        ):
+            assert status == 2 and not capsys.readouterr().out and not scanned
+            assert not (dest / "refs").exists()
+            return
         assert inodes == [path.stat().st_ino for path in paths]
         assert scanned == (
             [] if case == "timeout_cancel" else ["verify-manifest", "verify", "verify"]
         )
-        if case in ("timeout_cancel", "timeout_corrupt"):
+        if case in ("timeout_cancel", "timeout_corrupt", "timeout_offline_corrupt"):
             assert status == 2 and not capsys.readouterr().out
             assert not (dest / "refs").exists()
         else:
@@ -7409,6 +7451,11 @@ def test_stage_native_set_publishes_only_complete_selection(
             assert staging.main([*unpinned, "--resume"]) == 2
             assert not capsys.readouterr().out
             assert not (dest / "refs").exists()
+            # The shared catalog and first shard are complete. Resume still
+            # needs the final byte of the second shard and both pinned refs.
+            for donor in reports:
+                if donor != new_path:
+                    donor.unlink()
         if case == "bounded_revised":
             # The second ref changes revision without changing its manifest.
             ref = root / "refs/weekly"

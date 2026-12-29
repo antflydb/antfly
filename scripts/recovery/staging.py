@@ -291,6 +291,31 @@ class NativeStage:
                 self._write(stream, view[prefix:])
         return self.root / relative
 
+    def complete_blob(self, relative, size):
+        """Pin an installed object for retry. Only native verification trusts it."""
+        if not self.resume:
+            return None
+        # The approved-plan pass cannot create directories, register outputs
+        # or append to partial files. Check the same private path on both passes.
+        path = self.root
+        try:
+            for part in relative.parent.parts:
+                path /= part
+                self.check(path, stat.S_ISDIR)
+            path /= relative.name
+            info = self.check(path, stat.S_ISREG)
+        except FileNotFoundError:
+            if self.published:
+                raise
+            return None
+        if info.st_nlink != 1 or info.st_size > size:
+            raise ValueError("invalid staged file")
+        if info.st_size != size:
+            if self.published:
+                raise ValueError("incomplete published blob")
+            return None
+        return path, file_generation(info)
+
     def blob(self, relative, pins, size):
         # The repository verifier authenticates the whole file, including
         # the reused prefix, before any reference becomes visible.

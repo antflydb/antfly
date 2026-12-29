@@ -590,6 +590,16 @@ repository, checked them in the fleet manifest after cold recovery,
 and compared both generations with simulated GCS copies. The signers
 and storage endpoints were local.
 
+On stripped Debug CLI `efdef9185a8a` the metadata coordinator also
+recovered two retained generations with their donor payloads offline.
+The drill stopped staging after the final byte was copied, before the
+first authentication pass. An unrelated keyring could not publish the
+private selection. The correct keys allowed verification and the refs
+rename. After a second interruption just after that rename, the same
+wrong keys still failed. Both retries used the original local files,
+donor metadata, signer policy and approved plan. A partial blob requires
+the remaining bytes from its donor.
+
 For a machine-readable inventory, pass `--dependency-manifest` to the
 [fleet verifier](../scripts/verify_key_retirement_evidence.py) with a
 version 3 or newer plan. The [manifest contract](../docs/reference/s3-storage.md#fleet-dependency-manifest)

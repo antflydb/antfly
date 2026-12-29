@@ -1064,9 +1064,11 @@ reports the current inventory ref and `copied_blob_bytes` for this call.
 No refs are published while pending. Staging verifies signatures and
 archive contents only once all selected blobs have been copied. A pending
 result therefore supplies no evidence of successful authentication.
-Resuming checks the source metadata again and opens only the source
-blobs with missing bytes. The final invocation needs enough time to
-verify the complete staged selection.
+On resume, donor blobs may be offline for objects already copied in
+full, even before the refs rename. A missing or partial copy still
+requires its donor. The staged length determines which bytes to copy.
+Staging rechecks donor metadata and any approved plan, then authenticates
+the entire selection before publication. Allow time for that final pass.
 
 Set `--timeout` to a positive number of seconds for each generation's
 authentication. The default is 900 seconds. If authentication times out
@@ -1088,11 +1090,11 @@ trust in the copied bytes. The command copies missing blob tails, checks
 metadata against the source and reauthenticates every staged object and
 signature. It rejects unexpected entries, links and mismatched metadata.
 If publication was interrupted after the refs rename and the marker is
-still present, retrying verifies the published files in place. At this
-point the donor blobs may be offline. Keep the donor metadata, detached
-signatures and recovery configuration available. Supply the same plan
-digest if one was approved. The retry checks the installed blob lengths
-against that plan and authenticates every installed object again.
+still present, retrying verifies the published files in place.
+Keep the donor metadata, detached signatures and recovery configuration
+available. Supply the same plan digest if one was approved. The retry
+checks the installed blob lengths against that plan and authenticates
+every installed object again.
 
 To cancel an **unpublished** selection, stop the active copy or wait
 until it returns `pending`. Supply the original ordered references,
