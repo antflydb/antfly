@@ -79,7 +79,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
         },
         .gliner => &.{
-            .{ .name = "extract", .summary = "<text> <label>... [--backend native|metal|cuda] [--repeat N]: span extraction through the architecture session", .run = @import("gliner.zig").extract },
+            .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
         },
         .whisper => &.{
             .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
