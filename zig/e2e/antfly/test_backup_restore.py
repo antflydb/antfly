@@ -1327,11 +1327,17 @@ def _lookup_doc_from_url(
     *,
     timeout_s=10.0,
     consistency: str | None = None,
+    fields: str | None = None,
 ) -> dict | None:
+    params = {}
+    if consistency is not None:
+        params["consistency"] = consistency
+    if fields is not None:
+        params["fields"] = fields
     try:
         response = session.get(
             f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
-            params={"consistency": consistency} if consistency is not None else None,
+            params=params or None,
             timeout=timeout_s,
         )
         if response.status_code >= 400:
@@ -2239,6 +2245,42 @@ def test_unique_claim_probes_are_independent_bounded_and_joined(monkeypatch, fai
     assert all(session.closed and session.used for session in sessions)
 
 
+def _matches_batch_document(actual, expected):
+    if actual is None:
+        return False
+    if "_embeddings" not in expected:
+        return actual == expected
+    # The ordinary document projection omits external embeddings. A projected
+    # dense vector is a JSON array even when the batch supplied packed f32s.
+    # Require the full document and exact stored precision for every input.
+    supplied = expected["_embeddings"]
+    observed = actual.get("_embeddings")
+    if not isinstance(supplied, dict) or not isinstance(observed, dict):
+        return False
+    if {k: v for k, v in actual.items() if k != "_embeddings"} != {
+        k: v for k, v in expected.items() if k != "_embeddings"
+    }:
+        return False
+    for name, vector in supplied.items():
+        value = observed.get(name)
+        if not isinstance(value, list) or not value:
+            return False
+        try:
+            if isinstance(vector, str):
+                raw = base64.b64decode(vector, validate=True)
+            elif isinstance(vector, list):
+                raw = struct.pack(f"<{len(vector)}f", *vector)
+            else:
+                # A descriptor or a sparse field omitted from the projection
+                # cannot prove the submitted values.
+                return False
+            if struct.pack(f"<{len(value)}f", *value) != raw:
+                return False
+        except (ValueError, OverflowError, struct.error):
+            return False
+    return True
+
+
 def _batch_cluster_docs_when_writable(
     cluster,
     session: requests.Session,
@@ -2312,6 +2354,11 @@ def _batch_cluster_docs_when_writable(
             # after admission. A reported abort is safe to retry; constraint
             # violations and unknown outcomes do not match either response.
             return None
+        if (
+            last_response.status_code == 409
+            and last_response.text.strip() == "write outcome unknown"
+        ):
+            return "outcome_unknown"
         if (retry_delay := precommit_batch_retry_delay(last_response)) is not None:
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
@@ -2325,8 +2372,6 @@ def _batch_cluster_docs_when_writable(
                 # pre-commit abort. Reconcile effects without another write.
                 return {"code": "transaction_outcome_unknown"}
         if last_response.status_code == 409:
-            if last_response.text.strip() == "write outcome unknown":
-                return {"code": "transaction_outcome_unknown"}
             try:
                 payload = last_response.json()
             except ValueError:
@@ -2378,8 +2423,9 @@ def _batch_cluster_docs_when_writable(
                         key,
                         timeout_s=min(10.0, remaining),
                         consistency="read_index",
+                        fields="*,_embeddings" if "_embeddings" in expected else None,
                     )
-                    if actual != expected:
+                    if not _matches_batch_document(actual, expected):
                         return False
                     matched += 1
                 for key in deletes:
@@ -5556,6 +5602,52 @@ def test_setup_batch_observes_tenant_keys_as_single_path_segments():
     ]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_setup_batch_observes_external_vectors_without_replaying(packed):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    vector = [4.02, -2.75]
+    raw = struct.pack("<2f", *vector)
+    supplied = base64.b64encode(raw).decode() if packed else vector
+    expected = {"body": "row", "_embeddings": {"profiles": supplied}}
+    projected = {
+        "body": "row",
+        "_embeddings": {"profiles": list(struct.unpack("<2f", raw))},
+    }
+    for other in (
+        {"body": "row"},
+        {**projected, "body": "older"},
+        {"body": "row", "_embeddings": {"profiles": [4.02]}},
+        {"body": "row", "_embeddings": {"profiles": [4.02, -2.74]}},
+        {"body": "row", "_embeddings": {"different": vector}},
+    ):
+        assert not _matches_batch_document(other, expected)
+
+    session = Mock()
+    session.post.return_value = SimpleNamespace(
+        status_code=409, text="write outcome unknown"
+    )
+    session.get.return_value = Mock(status_code=200, json=lambda: projected)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster, session, "rows", inserts={"item": expected}
+        )
+        is None
+    )
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+    assert session.get.call_args.kwargs["params"] == {
+        "consistency": "read_index",
+        "fields": "*,_embeddings",
+    }
+
+
 def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
     from types import SimpleNamespace
 
@@ -5570,8 +5662,9 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
         clock[0] = 30.0
         return SimpleNamespace(status_code=409, text="write outcome unknown")
 
-    def lookup(_session, _base, _table, key, *, timeout_s, consistency):
+    def lookup(_session, _base, _table, key, *, timeout_s, consistency, fields):
         assert consistency == "read_index"
+        assert fields is None
         calls.append(key)
         assert timeout_s == 10
         if key == "a" and calls.count(key) == 2:
