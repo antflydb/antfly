@@ -1173,13 +1173,13 @@ def test_managed_fixture_publication_preserves_private_config(tmp_path):
     ]
 
 
-def _prepared_managed_point(connection, statement, params):
-    """Repeat ordinary DML only if pgwire proves it refused a precommit read."""
+def _execute_after_read_refusal(connection, statement, *args, **kwargs):
+    """Repeat the exact autocommit command only on a proven precommit refusal."""
     psycopg = pytest.importorskip("psycopg")
     deadline = time.monotonic() + 20
     for attempt in range(3):
         try:
-            return connection.execute(statement, params, prepare=True)
+            return connection.execute(statement, *args, **kwargs)
         except psycopg.errors.TooManyConnections as error:
             delay = 0.25 * (attempt + 1)
             try:
@@ -1206,11 +1206,16 @@ def _prepared_managed_point(connection, statement, params):
             time.sleep(delay)
 
 
-def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch):
+@pytest.mark.parametrize("prepared", [True, False])
+def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch, prepared):
     psycopg = pytest.importorskip("psycopg")
     monkeypatch.setattr(time, "sleep", Mock())
-    sql = "DELETE FROM enrolled_records WHERE _id = %s"
-    params = ("pgwire-visit",)
+    if prepared:
+        args = ("DELETE FROM enrolled_records WHERE _id = %s", ("pgwire-visit",))
+        options = {"prepare": True}
+    else:
+        args = ("REVOKE managed_write FROM writer",)
+        options = {}
     message = "A consistent SQL statement read is temporarily unavailable."
 
     class Refused(psycopg.errors.TooManyConnections):
@@ -1224,13 +1229,15 @@ def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch):
 
     conn = Mock(autocommit=True)
     conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
-    result = Mock(statusmessage="DELETE 1")
+    result = Mock(statusmessage="DELETE 1" if prepared else "REVOKE ROLE")
     conn.execute.side_effect = [Refused(), result]
-    assert _prepared_managed_point(conn, sql, params) is result
-    assert conn.execute.call_args_list == [call(sql, params, prepare=True)] * 2
+    assert _execute_after_read_refusal(conn, *args, **options) is result
+    assert conn.execute.call_args_list == [call(*args, **options)] * 2
     for error in (
         Refused("SQL execution capacity is temporarily exhausted."),
         Refused(detail='{"retryable":true,"transaction_id":"pending"}'),
+        Refused(detail='{"retryable":true,"ddl_receipt":"pending"}'),
+        Refused(detail='{"retryable":1}'),
         Refused(detail='{"retryable":false}'),
         Refused(detail="truncated"),
         psycopg.errors.StatementCompletionUnknown(),
@@ -1240,17 +1247,17 @@ def test_prepared_managed_point_preserves_uncertain_outcomes(monkeypatch):
         conn.execute.reset_mock()
         conn.execute.side_effect = [error, result]
         with pytest.raises(type(error)):
-            _prepared_managed_point(conn, sql, params)
+            _execute_after_read_refusal(conn, *args, **options)
         conn.execute.assert_called_once()
     conn.execute.reset_mock()
     conn.execute.side_effect = Refused()
     with pytest.raises(Refused):
-        _prepared_managed_point(conn, sql, params)
+        _execute_after_read_refusal(conn, *args, **options)
     assert conn.execute.call_count == 3
     conn.execute.reset_mock()
     conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
     with pytest.raises(Refused):
-        _prepared_managed_point(conn, sql, params)
+        _execute_after_read_refusal(conn, *args, **options)
     conn.execute.assert_called_once()
 
 
@@ -5679,7 +5686,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 writer_conn.execute(pg_insert, ("pgwire-visit", 9, notes), prepare=True)
             assert (
-                admin_conn.execute(f"GRANT {role_names[1]} TO {writer}").statusmessage
+                _execute_after_read_refusal(
+                    admin_conn, f"GRANT {role_names[1]} TO {writer}"
+                ).statusmessage
                 == "GRANT ROLE"
             )
             assert (
@@ -5702,14 +5711,18 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, public_query)
             assert (
-                admin_conn.execute(f"GRANT {role_names[0]} TO {reader}").statusmessage
+                _execute_after_read_refusal(
+                    admin_conn, f"GRANT {role_names[0]} TO {reader}"
+                ).statusmessage
                 == "GRANT ROLE"
             )
             assert select(reader_conn, public_query).fetchall() == [(7,)]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query)
             assert (
-                admin_conn.execute(f"GRANT {role_names[2]} TO {reader}").statusmessage
+                _execute_after_read_refusal(
+                    admin_conn, f"GRANT {role_names[2]} TO {reader}"
+                ).statusmessage
                 == "GRANT ROLE"
             )
             result = select(reader_conn, private_query)
@@ -5720,7 +5733,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 "SELECT visits, notes FROM enrolled_records WHERE _id = 'pgwire-visit'",
             ).fetchall() == [(9, notes)]
             assert (
-                admin_conn.execute(f"GRANT {role_names[0]} TO {writer}").statusmessage
+                _execute_after_read_refusal(
+                    admin_conn, f"GRANT {role_names[0]} TO {writer}"
+                ).statusmessage
                 == "GRANT ROLE"
             )
             # The granting connection has no retained state under test. A
@@ -6155,7 +6170,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                     # DELETE returning 40003 cannot safely be replayed.
                     _verified_managed_write(writer_conn, statement, params, tag=tag)
                 else:
-                    cursor = _prepared_managed_point(writer_conn, statement, params)
+                    cursor = _execute_after_read_refusal(
+                        writer_conn, statement, params, prepare=True
+                    )
                     assert cursor.statusmessage == tag
 
             mutate(pg_update, (12, "pgwire-visit"), "UPDATE 1")
@@ -6240,8 +6257,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 verify_writer_receipt(writer_conn)
             admin_conn = sql_connections.enter_context(connect(origin))
             assert (
-                admin_conn.execute(
-                    f"REVOKE {role_names[1]} FROM {writer}"
+                _execute_after_read_refusal(
+                    admin_conn, f"REVOKE {role_names[1]} FROM {writer}"
                 ).statusmessage
                 == "REVOKE ROLE"
             )
@@ -6249,8 +6266,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(writer_conn, pg_observe, (pg_managed_key,), prepare=True)
             assert (
-                admin_conn.execute(
-                    f"REVOKE {role_names[2]} FROM {reader}"
+                _execute_after_read_refusal(
+                    admin_conn, f"REVOKE {role_names[2]} FROM {reader}"
                 ).statusmessage
                 == "REVOKE ROLE"
             )
