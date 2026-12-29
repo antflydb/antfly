@@ -558,3 +558,51 @@ pub const memorilla_entries = .{
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
 pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };
+
+/// Standalone images, families and exports are named for their operation,
+/// never a model or a device. The legacy exports that remain are listed here
+/// with their owner; the list only shrinks.
+const legacy_exports = [_][]const u8{
+    // Shared with the Metal Whisper logits hook (`whisper_logits.zig`).
+    "antfly_tile_whisper_logits_partials",
+    "antfly_tile_whisper_logits_partials_combine",
+};
+
+/// The Triton SM121 vision projection images (`gelu`, `residual`, `top1`)
+/// keep their device-named files and `lighton_*` entries until the lib/tile
+/// `bf16_weight_rows_mma` replacement matches them in every row band
+/// (branch `plan-2106-standalonemove`); then they go, with this list.
+const legacy_producers = [_][]const u8{ "projection_gelu_bf16.py", "projection_residual_bf16.py", "projection_top1_bf16.py" };
+
+fn legacyProducer(producer: []const u8) bool {
+    for (legacy_producers) |name| if (std.mem.eql(u8, name, producer)) return true;
+    return false;
+}
+
+fn deviceToken(token: []const u8) bool {
+    return token.len > 2 and std.ascii.eqlIgnoreCase(token[0..2], "sm") and std.ascii.isDigit(token[2]);
+}
+
+fn operationName(name: []const u8) bool {
+    if (!@import("region.zig").operationFamilyName(name)) return false;
+    var tokens = std.mem.tokenizeAny(u8, name, "._-/");
+    while (tokens.next()) |token| if (deviceToken(token)) return false;
+    return true;
+}
+
+test "standalone CUDA images and exports carry no model or device names" {
+    for (profiles) |spec| {
+        if (legacyProducer(spec.producer)) continue;
+        try std.testing.expect(operationName(spec.family));
+        try std.testing.expect(operationName(spec.file));
+        try std.testing.expect(operationName(spec.producer));
+        const exports = if (spec.exports.len == 0) &[_][]const u8{spec.entry} else spec.exports;
+        for (exports) |name| {
+            if (operationName(name)) continue;
+            var legacy = false;
+            for (legacy_exports) |allowed| legacy = legacy or std.mem.eql(u8, allowed, name);
+            if (!legacy) std.debug.print("model- or device-named standalone export: {s}\n", .{name});
+            try std.testing.expect(legacy);
+        }
+    }
+}
