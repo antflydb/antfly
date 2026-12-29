@@ -1630,7 +1630,7 @@ pub const RemoteBackupStore = struct {
             .store = self,
             .io = io,
             .direction = .upload,
-            .cancellation = objectCancellationToken(cancellation),
+            .owner = cancellation,
             .arena = .init(alloc),
         };
         defer files.arena.deinit();
@@ -1649,7 +1649,6 @@ pub const RemoteBackupStore = struct {
             });
         }
         try files.flush();
-        try cancellation.check();
     }
 
     /// Transfers the files of one directory, several at a time, within the
@@ -1659,7 +1658,8 @@ pub const RemoteBackupStore = struct {
         /// Owns only the local files.
         io: std.Io,
         direction: enum { upload, download },
-        cancellation: ?object_storage.CancellationToken,
+        /// Checkpoints run only before dispatch and after every worker drains.
+        owner: CancellationToken,
         /// Holds the pending files.
         arena: std.heap.ArenaAllocator,
         pending: std.ArrayList(File) = .empty,
@@ -1677,12 +1677,14 @@ pub const RemoteBackupStore = struct {
         }
 
         fn flush(self: *DirectoryTransfer) !void {
+            try self.owner.check();
             try object_storage.parallel.forEach(self, .{
                 .alloc = self.store.client.allocator,
                 .io = self.store.client.fanOutIo(),
                 .count = self.pending.items.len,
-                .cancellation = self.cancellation,
+                .cancellation = objectCancellationToken(self.owner),
             });
+            try self.owner.check();
             self.pending = .empty;
             self.memory = 0;
             _ = self.arena.reset(.retain_capacity);
@@ -1749,10 +1751,7 @@ pub const RemoteBackupStore = struct {
     ) !void {
         if (page_size == 0) return error.InvalidPageSize;
         try cancellation.check();
-        const object_cancellation = object_storage.CancellationToken.fromCallback(
-            cancellation.ptr,
-            cancellation.is_cancelled_fn,
-        );
+        const object_cancellation = objectCancellationToken(cancellation);
         const base_key = try self.keyAlloc(alloc, src_suffix);
         defer alloc.free(base_key);
         const key_prefix = if (base_key.len == 0)
@@ -1761,21 +1760,29 @@ pub const RemoteBackupStore = struct {
             try std.fmt.allocPrint(alloc, "{s}/", .{base_key});
         defer alloc.free(key_prefix);
 
-        // Native prefix transfers do not yet expose semantic cancellation.
-        // Preserve that fast path for uncancellable callers; restore jobs use
-        // per-object transfers so active provider requests can be interrupted.
-        if (object_cancellation == null) {
-            if (try self.client.getPrefixWithIo(destination_io, self.bucket, key_prefix, dest_path)) |downloaded| {
-                if (downloaded == 0) return error.FileNotFound;
-                return;
-            }
+        // The native walker runs owner checks synchronously. Preserve a
+        // fallible checkpoint even when the caller has no asynchronous probe.
+        if (try self.client.getPrefixWithControl(destination_io, self.bucket, key_prefix, dest_path, .{
+            .cancellation = object_cancellation,
+            .owner = if (cancellation.check_fn != null) .{
+                .ptr = &cancellation,
+                .check_fn = struct {
+                    fn check(raw: *const anyopaque) !void {
+                        const token: *const CancellationToken = @ptrCast(@alignCast(raw));
+                        try token.check();
+                    }
+                }.check,
+            } else null,
+        })) |downloaded| {
+            if (downloaded == 0) return error.FileNotFound;
+            return;
         }
 
         var files: DirectoryTransfer = .{
             .store = self,
             .io = destination_io,
             .direction = .download,
-            .cancellation = object_cancellation,
+            .owner = cancellation,
             .arena = .init(alloc),
         };
         defer files.arena.deinit();
@@ -3900,7 +3907,11 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
         for (durable_dirs.items) |path| alloc.free(path);
         durable_dirs.deinit(alloc);
     }
-    try durable_dirs.append(alloc, try alloc.dupe(u8, dest_path));
+    {
+        const root = try alloc.dupe(u8, dest_path);
+        errdefer alloc.free(root);
+        try durable_dirs.append(alloc, root);
+    }
 
     var walker = try src_dir.walk(alloc);
     defer walker.deinit();
@@ -3952,17 +3963,7 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
     }
     hashArtifactU64(&hasher, total_size);
 
-    std.mem.sort([]u8, durable_dirs.items, {}, struct {
-        pub fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
-            if (lhs.len != rhs.len) return lhs.len > rhs.len;
-            return std.mem.order(u8, lhs, rhs) == .gt;
-        }
-    }.lessThan);
-    for (durable_dirs.items) |directory| {
-        try cancellation.check();
-        try fs_paths.syncDirPortable(io, directory);
-    }
-    try syncPathAncestorsWithIo(io, std.fs.path.dirname(dest_path) orelse ".");
+    try syncBackupDirectories(io, durable_dirs.items, dest_path, cancellation);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
@@ -3980,6 +3981,7 @@ pub fn copyFileAndHashCancellable(
     hasher: *std.crypto.hash.sha2.Sha256,
     cancellation: CancellationToken,
 ) !void {
+    try cancellation.check();
     if (std.fs.path.dirname(destination_path)) |parent| try ensureDirPathWithIo(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
         try std.Io.Dir.openFileAbsolute(io, source_path, .{})
@@ -3990,18 +3992,22 @@ pub fn copyFileAndHashCancellable(
     var destination = try Publication.createPrivate(io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
     defer destination.close(io);
     var buffer: [256 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, buffer[0..@min(buffer.len, initial_stat.size)]);
     var offset: u64 = 0;
     while (offset < initial_stat.size) {
         try cancellation.check();
         const len: usize = @intCast(@min(initial_stat.size - offset, buffer.len));
         if (try source.readPositionalAll(io, buffer[0..len], offset) != len)
             return error.SourceFileChanged;
+        try cancellation.check();
         hasher.update(buffer[0..len]);
         try destination.writePositionalAll(io, buffer[0..len], offset);
         offset += len;
     }
     if (!localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
+    try cancellation.check();
     try destination.sync(io);
+    try cancellation.check();
 }
 
 pub const CopyDurability = enum {
@@ -4062,18 +4068,23 @@ pub fn copyDirectoryRecursiveWithIo(
         }
     }
 
-    if (durability == .transient) return;
-    std.mem.sort([]u8, durable_dirs.items, {}, struct {
+    if (durability == .transient) return cancellation.check();
+    try syncBackupDirectories(io, durable_dirs.items, dest_path, cancellation);
+}
+
+fn syncBackupDirectories(io: std.Io, directories: [][]u8, dest_path: []const u8, cancellation: CancellationToken) !void {
+    try cancellation.check();
+    std.mem.sort([]u8, directories, {}, struct {
         pub fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             if (lhs.len != rhs.len) return lhs.len > rhs.len;
             return std.mem.order(u8, lhs, rhs) == .gt;
         }
     }.lessThan);
-    for (durable_dirs.items) |dir_path| {
+    for (directories) |dir_path| {
         try cancellation.check();
         try fs_paths.syncDirPortable(io, dir_path);
     }
-    try syncPathAncestorsWithIo(io, std.fs.path.dirname(dest_path) orelse ".");
+    try syncPathAncestorsCancellable(io, std.fs.path.dirname(dest_path) orelse ".", cancellation);
 }
 
 pub fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
@@ -4179,6 +4190,7 @@ pub fn copyFileAbsoluteWithIoOptions(
     var dest = try Publication.createPrivate(io, std.Io.Dir.cwd(), dest_path, .{ .truncate = true });
     defer dest.close(io);
     var writer_buf: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &writer_buf);
     var writer = dest.writer(io, &writer_buf);
     var src_reader: std.Io.File.Reader = .initSize(src, io, &.{}, src_stat.size);
     _ = writer.interface.sendFileAll(&src_reader, .unlimited) catch |err| switch (err) {
@@ -4215,19 +4227,25 @@ pub fn copyFileAbsoluteWithIoOptionsCancellable(
     defer dest.close(io);
 
     var buffer: [256 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, buffer[0..@min(buffer.len, src_stat.size)]);
     var offset: u64 = 0;
     while (offset < src_stat.size) {
         try cancellation.check();
         const wanted: usize = @intCast(@min(src_stat.size - offset, buffer.len));
         const read = try src.readPositionalAll(io, buffer[0..wanted], offset);
         if (read != wanted) return error.SourceFileChanged;
+        try cancellation.check();
         try dest.writePositionalAll(io, buffer[0..read], offset);
         offset += read;
     }
     const final_src_stat = try src.stat(io);
     if (final_src_stat.size != src_stat.size or !std.meta.eql(final_src_stat.mtime, src_stat.mtime))
         return error.SourceFileChanged;
-    if (durability == .durable) try dest.sync(io);
+    if (durability == .durable) {
+        try cancellation.check();
+        try dest.sync(io);
+    }
+    try cancellation.check();
 }
 
 pub fn ensureDirPath(path: []const u8) !void {
@@ -4241,13 +4259,19 @@ pub fn ensureDirPathWithIo(io: std.Io, path: []const u8) !void {
 }
 
 pub fn syncPathAncestorsWithIo(io: std.Io, start_path: []const u8) !void {
+    return syncPathAncestorsCancellable(io, start_path, .none);
+}
+
+fn syncPathAncestorsCancellable(io: std.Io, start_path: []const u8, cancellation: CancellationToken) !void {
     var current = start_path;
     while (true) {
+        try cancellation.check();
         try fs_paths.syncDirPortable(io, if (current.len == 0) "." else current);
         const parent = std.fs.path.dirname(current) orelse break;
         if (std.mem.eql(u8, parent, current)) break;
         current = parent;
     }
+    try cancellation.check();
 }
 
 pub fn stringifyJsonAlloc(alloc: std.mem.Allocator, value: anytype) ![]u8 {

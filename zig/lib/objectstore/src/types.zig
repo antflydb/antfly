@@ -55,6 +55,28 @@ pub const CancellationToken = struct {
     }
 };
 
+/// A native download must validate a listed version on the handle used
+/// for the transfer. An unguarded read after a stat is insufficient.
+pub const FileDownloadOptions = struct {
+    cancellation: ?CancellationToken = null,
+    listed: ?struct { size: u64, etag: []const u8 } = null,
+};
+
+/// A prefix walk can renew a lease on the calling task. Only the
+/// lightweight cancellation probe may be forwarded to file I/O workers.
+pub const PrefixControl = struct {
+    cancellation: ?CancellationToken = null,
+    owner: ?struct {
+        ptr: *const anyopaque,
+        check_fn: *const fn (*const anyopaque) anyerror!void,
+    } = null,
+
+    pub fn check(self: PrefixControl) !void {
+        if (self.owner) |owner| try owner.check_fn(owner.ptr);
+        if (self.cancellation) |token| try token.check();
+    }
+};
+
 pub const ObjectChecksumAlgorithm = enum {
     crc32_base64,
     crc32c_base64,

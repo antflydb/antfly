@@ -13613,6 +13613,55 @@ test "remote portable file transfer uses objectstore file paths" {
     try std.testing.expectEqualStrings("portable-file-body", restored);
 }
 
+test "remote backup directory download checks admission between files and after draining" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Admission = struct {
+        io: std.Io,
+        a: []const u8,
+        b: []const u8,
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (try pathExistsWithIo(self.io, self.a) or try pathExistsWithIo(self.io, self.b)) return error.DeadlineExceeded;
+        }
+    };
+    for ([_]bool{ false, true }) |native| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/objects", .{tmp.sub_path});
+        defer alloc.free(root);
+        var memory = object_storage.MemoryObjectStorage.init(alloc);
+        defer memory.deinit();
+        var filesystem = try object_storage.FilesystemObjectStorage.initWithIo(alloc, root, io);
+        defer filesystem.deinit();
+        var store = try RemoteBackupStore.initWithClient(alloc, if (native) filesystem.client() else memory.client(), "bucket", "backups");
+        defer store.deinit();
+        try store.writeBytes(alloc, "snap/a", "alpha", "application/octet-stream");
+        try store.writeBytes(alloc, "snap/b", "bravo", "application/octet-stream");
+        const staging = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/staging", .{tmp.sub_path});
+        defer alloc.free(staging);
+        const path_a = try std.fs.path.join(alloc, &.{ staging, "a" });
+        defer alloc.free(path_a);
+        const path_b = try std.fs.path.join(alloc, &.{ staging, "b" });
+        defer alloc.free(path_b);
+        const admission: Admission = .{ .io = io, .a = path_a, .b = path_b };
+        const token: CancellationToken = .{ .ptr = &admission, .check_fn = Admission.check };
+        // No boolean probe. The owner becomes invalid while copying the
+        // first object. Neither the native walk nor the next page may run on.
+        try std.testing.expectError(error.DeadlineExceeded, store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", staging, 1, token));
+        try std.testing.expect((try pathExistsWithIo(io, path_a)) != (try pathExistsWithIo(io, path_b)));
+        try tmp.dir.deleteTree(io, "staging");
+        // A final, single-object page must recheck its owner after draining.
+        try store.writeBytes(alloc, "last/a", "final", "application/octet-stream");
+        try std.testing.expectError(error.DeadlineExceeded, store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "last", staging, 5, token));
+        try std.testing.expect(try pathExistsWithIo(io, path_a));
+        try tmp.dir.deleteTree(io, "staging");
+        try store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", staging, 1, .none);
+        try std.testing.expect(try pathExistsWithIo(io, path_a));
+        try std.testing.expect(try pathExistsWithIo(io, path_b));
+    }
+}
+
 test "remote backup directory download paginates and enforces segment prefix" {
     const alloc = std.testing.allocator;
     const dest_root = ".zig-cache/test-paginated-backup-download";
@@ -19078,6 +19127,47 @@ test "filesystem backup listing is bounded and cursor stable" {
     var resumed = try listClusterBackups(alloc, root, "file:///backups", .{ .limit = 1, .cursor = sparse.next_cursor });
     defer resumed.deinit(alloc);
     try std.testing.expectEqualStrings("prod-snap-2", resumed.backups[0].backup_id);
+}
+
+test "native backup directory copy checks admission after empty and final writes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const Admission = struct {
+        path: []const u8,
+        size: ?u64 = null,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const stat = std.Io.Dir.cwd().statFile(std.testing.io, self.path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            if (self.size == null or stat.size == self.size.?) return error.DeadlineExceeded;
+        }
+    };
+    for ([_]CopyDurability{ .transient, .durable }) |durability| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "empty");
+        const src = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/empty", .{tmp.sub_path});
+        defer alloc.free(src);
+        const dst = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/staging", .{tmp.sub_path});
+        defer alloc.free(dst);
+        var admission: Admission = .{ .path = dst };
+        const token: CancellationToken = .{ .ptr = &admission, .check_fn = Admission.check };
+        try std.testing.expectError(error.DeadlineExceeded, copyDirectoryRecursiveWithIo(alloc, io, src, dst, durability, token));
+        const file = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/source", .{tmp.sub_path});
+        defer alloc.free(file);
+        const staged = try std.fmt.allocPrint(alloc, "{s}/file", .{dst});
+        defer alloc.free(staged);
+        try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "final" });
+        admission = .{ .path = staged, .size = 5 };
+        try std.testing.expectError(error.DeadlineExceeded, copyFileAbsoluteWithIoOptionsCancellable(io, file, staged, durability, token));
+        try tmp.dir.deleteFile(io, "staging/file");
+        admission.size = 0;
+        try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "" });
+        try std.testing.expectError(error.DeadlineExceeded, copyFileAbsoluteWithIoOptionsCancellable(io, file, staged, durability, token));
+    }
 }
 
 test "native backup directory copy preserves nested files" {

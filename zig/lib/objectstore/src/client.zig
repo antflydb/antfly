@@ -64,8 +64,8 @@ pub const Client = struct {
         put_objects: ?*const fn (*anyopaque, Allocator, []const u8, []const types.PutObjectRequest) anyerror![]types.PutResult = null,
         put_source: ?*const fn (*anyopaque, Allocator, []const u8, []const u8, types.UploadSource, types.PutOptions) anyerror!types.PutResult = null,
         get_file: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8) anyerror!void = null,
-        get_file_with_options: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8, types.GetOptions) anyerror!void = null,
-        get_prefix: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8) anyerror!usize = null,
+        get_file_with_options: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8, types.FileDownloadOptions) anyerror!void = null,
+        get_prefix: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8, types.PrefixControl) anyerror!usize = null,
         /// Preferred speculative read window, bounded by the caller's own cap.
         /// Match the transport's useful parallelism rather than issuing extra
         /// waves of misses on short tails. Exact requested batches are unchanged.
@@ -365,15 +365,29 @@ pub const Client = struct {
         }
         var object = try self.getObject(bucket, key, opts);
         defer object.deinit(self.allocator);
-        try ensureParentDir(io, dest_path);
-        try writeFileAtomically(io, dest_path, object.body);
+        var staged = try transfer.stageDownload(io, dest_path, opts.cancellation);
+        defer staged.deinit(io);
+        var offset: usize = 0;
+        while (offset < object.body.len) {
+            if (opts.cancellation) |token| try token.check();
+            const end = @min(object.body.len, offset +| 1024 * 1024);
+            try staged.file.writePositionalAll(io, object.body[offset..end], offset);
+            offset = end;
+        }
+        try transfer.publishDownload(&staged, io, opts.cancellation);
     }
 
     /// Like `getFileWithIo` for an object whose size and ETag are already known,
     /// for example from a listing. Fails if the object has changed since.
     pub fn getFileVersionWithIo(self: *Client, io: std.Io, bucket: []const u8, key: []const u8, dest_path: []const u8, size: u64, etag: []const u8, cancellation: ?types.CancellationToken) !void {
-        if (self.vtable.get_file_with_options != null or self.vtable.get_file != null)
-            return self.getWholeFileWithIo(io, bucket, key, dest_path, cancellation);
+        if (cancellation) |token| try token.check();
+        if (etag.len == 0) return error.PreconditionFailed;
+        if (self.vtable.get_file_with_options) |get_file| {
+            return get_file(self.ptr, self.allocator, io, bucket, key, dest_path, .{
+                .cancellation = cancellation,
+                .listed = .{ .size = size, .etag = etag },
+            });
+        }
         return self.downloadFile(io, .{ .store = self, .io = io, .bucket = bucket, .key = key, .size = size, .etag = etag }, dest_path, cancellation);
     }
 
@@ -406,25 +420,18 @@ pub const Client = struct {
     }
 
     fn downloadFile(self: *Client, io: std.Io, source: FileDownload, dest_path: []const u8, cancellation: ?types.CancellationToken) !void {
-        if (cancellation) |token| try token.check();
-        try ensureParentDir(io, dest_path);
-        const tmp_path = try tempPathAlloc(dest_path, io);
-        defer std.heap.page_allocator.free(tmp_path);
-        errdefer deleteFilePath(io, tmp_path) catch {};
-
-        {
-            var download = source;
-            download.file = try createFilePath(io, tmp_path);
-            defer download.file.close(io);
-            try parallel.forEach(&download, .{
-                .alloc = self.allocator,
-                .io = self.fanOutIo(),
-                .count = std.math.cast(usize, std.math.divCeil(u64, download.size, transfer.download_part_bytes) catch unreachable) orelse return error.ObjectTooLarge,
-                .cancellation = cancellation,
-            });
-        }
-        if (cancellation) |token| try token.check();
-        try renameFilePath(io, tmp_path, dest_path);
+        var staged = try transfer.stageDownload(io, dest_path, cancellation);
+        defer staged.deinit(io);
+        var download = source;
+        download.file = staged.file;
+        try parallel.forEach(&download, .{
+            .alloc = self.allocator,
+            .io = self.fanOutIo(),
+            // Even an empty listing needs a conditional read before publishing.
+            .count = std.math.cast(usize, std.math.divCeil(u64, @max(1, download.size), transfer.download_part_bytes) catch unreachable) orelse return error.ObjectTooLarge,
+            .cancellation = cancellation,
+        });
+        try transfer.publishDownload(&staged, io, cancellation);
     }
 
     const FileDownload = struct {
@@ -441,16 +448,19 @@ pub const Client = struct {
             const offset = index * transfer.download_part_bytes;
             const length = @min(transfer.download_part_bytes, self.size - offset);
             var part = try self.store.getObject(self.bucket, self.key, .{
-                .range = .{ .offset = offset, .length = length },
+                // Single-part reads need no Range header. This also covers empty
+                // objects, for which a byte range would be unsatisfiable.
+                .range = if (self.size > length) .{ .offset = offset, .length = length } else null,
                 .if_match_etag = self.etag,
                 .skip_metadata_probe = true,
-                .max_response_bytes = @intCast(length),
+                .max_response_bytes = @intCast(@max(length, 1)),
                 .cancellation = cancellation,
             });
             defer part.deinit(self.store.allocator);
             if (self.version) |expected| if (part.metadata.version_id) |actual| {
                 if (!std.mem.eql(u8, expected, actual)) return error.PreconditionFailed;
             };
+            if (part.body.len > length) return error.PreconditionFailed;
             if (part.body.len != length) return error.ShortObjectRead;
             try self.file.writePositionalAll(self.io, part.body, offset);
         }
@@ -466,8 +476,17 @@ pub const Client = struct {
     /// Returns null when the provider has no native prefix transfer. A
     /// non-null count is the number of files atomically published below dest.
     pub fn getPrefixWithIo(self: *Client, io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8) !?usize {
+        return self.getPrefixWithControl(io, bucket, prefix, dest_path, .{});
+    }
+
+    /// The provider borrows control until this call returns. It must check
+    /// the owner on this task between files, including during a native walk.
+    pub fn getPrefixWithControl(self: *Client, io: std.Io, bucket: []const u8, prefix: []const u8, dest_path: []const u8, control: types.PrefixControl) !?usize {
         const get_prefix = self.vtable.get_prefix orelse return null;
-        return try get_prefix(self.ptr, self.allocator, io, bucket, prefix, dest_path);
+        try control.check();
+        const count = try get_prefix(self.ptr, self.allocator, io, bucket, prefix, dest_path, control);
+        try control.check();
+        return count;
     }
 
     pub fn statObject(self: *Client, bucket: []const u8, key: []const u8) !types.ObjectMetadata {
@@ -766,59 +785,11 @@ test "objectstore file reads observe cancellation between bounded chunks" {
     try std.testing.expectEqual(@as(u8, 0), body[1024 * 1024]);
 }
 
-fn ensureParentDir(io: std.Io, path: []const u8) !void {
-    const parent = std.fs.path.dirname(path) orelse return;
-    try std.Io.Dir.cwd().createDirPath(io, parent);
-}
-
 fn openFilePath(io: std.Io, path: []const u8) !std.Io.File {
     return if (std.fs.path.isAbsolute(path))
         try std.Io.Dir.openFileAbsolute(io, path, .{})
     else
         try std.Io.Dir.cwd().openFile(io, path, .{});
-}
-
-fn writeFileAtomically(io: std.Io, path: []const u8, contents: []const u8) !void {
-    const tmp_path = try tempPathAlloc(path, io);
-    defer std.heap.page_allocator.free(tmp_path);
-    errdefer deleteFilePath(io, tmp_path) catch {};
-
-    {
-        var file = try createFilePath(io, tmp_path);
-        defer file.close(io);
-
-        var buf: [4096]u8 = undefined;
-        var writer = file.writer(io, &buf);
-        try writer.interface.writeAll(contents);
-        try writer.end();
-    }
-
-    try renameFilePath(io, tmp_path, path);
-}
-
-fn tempPathAlloc(path: []const u8, io: std.Io) ![]u8 {
-    return try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp-objectstore-{d}", .{ path, uniqueNs(io) });
-}
-
-fn createFilePath(io: std.Io, path: []const u8) !std.Io.File {
-    return if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true })
-    else
-        try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-}
-
-fn deleteFilePath(io: std.Io, path: []const u8) !void {
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.deleteFileAbsolute(io, path)
-    else
-        try std.Io.Dir.cwd().deleteFile(io, path);
-}
-
-fn renameFilePath(io: std.Io, source: []const u8, destination: []const u8) !void {
-    if (std.fs.path.isAbsolute(destination))
-        try std.Io.Dir.renameAbsolute(source, destination, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io);
 }
 
 var unique_counter: std.atomic.Value(u64) = .init(0);
@@ -890,6 +861,50 @@ test "object read batches preserve misses and release every allocation on fallba
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "listed downloads publish private files only for the listed object" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |native| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/objects", .{tmp.sub_path});
+        defer alloc.free(root);
+        const dest = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/restore/tree/file", .{tmp.sub_path});
+        defer alloc.free(dest);
+        var memory = @import("memory.zig").MemoryClient.init(alloc);
+        defer memory.deinit();
+        var filesystem = try @import("filesystem.zig").FilesystemClient.initWithIo(alloc, root, io);
+        defer filesystem.deinit();
+        var store = if (native) filesystem.client() else memory.client();
+        var empty = try store.putObject("bucket", "snap", "", .{});
+        defer empty.deinit(alloc);
+        try store.getFileVersionWithIo(io, "bucket", "snap", dest, 0, empty.etag.?, null);
+        var buf: [16]u8 = undefined;
+        const relative = "restore/tree/file";
+        try std.testing.expectEqualStrings("", try tmp.dir.readFile(io, relative, &buf));
+        var first = try store.putObject("bucket", "snap", "alpha", .{});
+        defer first.deinit(alloc);
+        try store.getFileVersionWithIo(io, "bucket", "snap", dest, 5, first.etag.?, null);
+        if (@import("builtin").os.tag != .windows)
+            try std.testing.expect((try tmp.dir.statFile(io, relative, .{})).permissions.toMode() & 0o077 == 0);
+        var next = try store.putObject("bucket", "snap", "bravo", .{});
+        defer next.deinit(alloc);
+        try std.testing.expectError(error.PreconditionFailed, store.getFileVersionWithIo(io, "bucket", "snap", dest, 0, empty.etag.?, null));
+        try std.testing.expectError(error.PreconditionFailed, store.getFileVersionWithIo(io, "bucket", "snap", dest, 5, first.etag.?, null));
+        try std.testing.expectError(error.PreconditionFailed, store.getFileVersionWithIo(io, "bucket", "snap", dest, 5, "", null));
+        try std.testing.expectEqualStrings("alpha", try tmp.dir.readFile(io, relative, &buf));
+        try store.getFileWithIo(io, "bucket", "snap", dest, .{ .range = .{ .offset = 1, .length = 2 } });
+        try std.testing.expectEqualStrings("ra", try tmp.dir.readFile(io, relative, &buf));
+        if (@import("builtin").os.tag != .windows)
+            try std.testing.expect((try tmp.dir.statFile(io, relative, .{})).permissions.toMode() & 0o077 == 0);
+        var dir = try tmp.dir.openDir(io, "restore/tree", .{ .iterate = true });
+        defer dir.close(io);
+        var iter = dir.iterate();
+        try std.testing.expectEqualStrings("file", (try iter.next(io)).?.name);
+        try std.testing.expect(try iter.next(io) == null);
+    }
 }
 
 test "every provider downloads file ranges in parallel with one request each" {
