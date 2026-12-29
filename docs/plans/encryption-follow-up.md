@@ -102,6 +102,22 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### Recovery-shard regressions from the main merge
+
+The [Linux recovery shard](https://github.com/antflydb/antfly/actions/runs/52479839966/job/162487898386)
+reported eight failures. Local reruns below use the stripped macOS arm64
+Debug CLI `246e66a5cdbb`. The Linux rerun remains open.
+
+- All three changefeed pressure runs passed, including the standalone
+  lease reset and Raft and QuePaxa cold restarts. Fresh Raft requests
+  select the observed leader. Each workload still writes 29 large rows.
+  An ambiguous reply permits strong observation only. All ten associated
+  routing, refusal and read checks passed.
+- The portable Raft backup freeze crash passed along with two request
+  tests. A typed rejection before commit respects its retry delay.
+  The selected gateway must report the freeze, then commit and serve
+  the same marker after cleanup.
+
 ### Restore receipts and voter recovery on the follow-up
 
 The Zig inputs at `7bdb0a85a1` matched the checked source diff

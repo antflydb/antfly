@@ -36,7 +36,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 import test_cdc as cdc
-from helpers import PhaseTimings, wait_until
+from helpers import PhaseTimings, precommit_batch_retry_delay, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
@@ -2172,6 +2172,112 @@ def test_backup_checkpoint_dispatch(
     )
 
 
+def _backup_freeze_retry_at(response):
+    delay = precommit_batch_retry_delay(response)
+    assert (
+        delay is not None
+        and "X-Antfly-Raft-Batch-Outcome" not in response.headers
+        and "X-Antfly-Raft-Mutation-Outcome" not in response.headers
+    ), (response.status_code, response.text)
+    return time.monotonic() + delay
+
+
+def _backup_freeze_batch(session, apis, table, mutation, *, timeout_s, ready_at=0):
+    # Only a definite precommit refusal permits another probe. A 409 is
+    # the freeze observation itself and must reach the caller immediately.
+    deadline = time.monotonic() + timeout_s
+    attempt = 0
+    while True:
+        assert ready_at < deadline, "backup freeze retry exceeds submission deadline"
+        if (delay := ready_at - time.monotonic()) > 0:
+            time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "backup freeze submission timed out"
+        api = apis[attempt % len(apis)]
+        response = session.post(
+            f"{api}/tables/{table}/batch",
+            json=mutation,
+            timeout=min(15, remaining),
+            allow_redirects=False,
+        )
+        if response.status_code != 503:
+            return api, response
+        ready_at = _backup_freeze_retry_at(response)
+        attempt += 1
+
+
+def test_backup_freeze_batch_respects_backoff_and_reuses_frozen_gateway(monkeypatch):
+    from unittest.mock import Mock
+
+    now = 0.0
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    refused = requests.Response()
+    refused.status_code = 503
+    refused._content = (
+        b'{"code":"transaction_precommit_read_unavailable",'
+        b'"retryable":true,"retry_after_ms":1250}'
+    )
+    frozen = requests.Response()
+    frozen.status_code = 409
+    frozen._content = b'{"code":"integrity_topology_busy","retryable":true}'
+    committed = requests.Response()
+    committed.status_code = 201
+    session = Mock(spec_set=["post"])
+    session.post.side_effect = [refused, frozen, refused, committed]
+    mutation = {"inserts": {"doc:2": {"title": "after cancellation"}}}
+    apis = ("http://a", "http://b")
+    api, blocked = _backup_freeze_batch(session, apis, "t", mutation, timeout_s=30)
+    assert api == apis[1] and blocked is frozen and now == 1.25
+    resume_at = _backup_freeze_retry_at(blocked)
+    advance(0.25)  # Simulate cleanup consuming part of the backoff.
+    _, resumed = _backup_freeze_batch(
+        session, (api,), "t", mutation, timeout_s=15, ready_at=resume_at
+    )
+    assert resumed is committed and now == 3.5
+    calls = session.post.call_args_list
+    assert [c.args[0] for c in calls] == [
+        f"{url}/tables/t/batch" for url in (apis[0], api, api, api)
+    ]
+    assert [c.kwargs["timeout"] for c in calls] == [15, 15, 14.25, 13]
+    assert all(
+        c.kwargs["json"] == mutation and not c.kwargs["allow_redirects"] for c in calls
+    )
+
+
+def test_backup_freeze_batch_never_replays_uncertain_or_expired_attempts(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    refusal = {"code": "transaction_precommit_read_unavailable", "retryable": True}
+    for body in (
+        b"write unavailable",
+        {"retryable": True},
+        refusal | {"transaction_id": "t"},
+        refusal | {"mutation_outcome": "unknown"},
+        refusal | {"catalog_receipt": {}},
+        refusal | {"retry_after_ms": 30000},
+    ):
+        response = requests.Response()
+        response.status_code = 503
+        response._content = (
+            body if isinstance(body, bytes) else json.dumps(body).encode()
+        )
+        session = Mock(spec_set=["post"])
+        session.post.return_value = response
+        with pytest.raises(AssertionError):
+            _backup_freeze_batch(
+                session, ("http://a", "http://b"), "t", {}, timeout_s=30
+            )
+        session.post.assert_called_once()
+
+
 def _exercise_backup_owner_reply(
     cluster, owner_link_fault, backup_format, coordinator_role
 ):
@@ -2262,30 +2368,12 @@ def _exercise_backup_owner_reply(
                 assert not list(cluster.root.rglob("cohort-pin-*"))
                 doc = {"title": "after cancellation"}
                 mutation = {"inserts": {"doc:2": doc}, "sync_level": "write"}
-                responses = {}
-
-                def frozen_gateway():
-                    # A gateway without a usable route during failover can
-                    # reject before admission. Require an explicit freeze
-                    # and retry the write on the same gateway after cleanup.
-                    for api in cluster.data_api_urls:
-                        blocked = session.post(
-                            f"{api}/tables/{table}/batch", json=mutation, timeout=15
-                        )
-                        responses[api] = (blocked.status_code, blocked.text)
-                        if (
-                            blocked.status_code == 503
-                            and blocked.text.strip() == "write unavailable"
-                        ):
-                            continue
-                        assert blocked.status_code == 409, responses
-                        assert blocked.json()["code"] == "integrity_topology_busy"
-                        return api
-                    return None
-
-                api = wait_until(frozen_gateway, timeout_s=30)
-                assert api, (responses, cluster.debug_logs())
-                batch = f"{api}/tables/{table}/batch"
+                api, blocked = _backup_freeze_batch(
+                    session, cluster.data_api_urls, table, mutation, timeout_s=30
+                )
+                assert blocked.status_code == 409, blocked.text
+                assert blocked.json()["code"] == "integrity_topology_busy"
+                resume_at = _backup_freeze_retry_at(blocked)
                 owner_link_fault.heal()
                 expire(reservation)
                 node_id = cluster.data_node_ids[index]
@@ -2302,7 +2390,10 @@ def _exercise_backup_owner_reply(
                 assert wait_until(cancelled, timeout_s=30), cluster.debug_logs()
                 assert not aggregate_path.exists()
                 assert not reservation.exists()
-                resumed = session.post(batch, json=mutation, timeout=15)
+                # Reuse only the gateway that demonstrated the freeze.
+                _, resumed = _backup_freeze_batch(
+                    session, (api,), table, mutation, timeout_s=15, ready_at=resume_at
+                )
                 assert resumed.status_code == 201, resumed.text
                 assert resumed.json()["status"] == "committed"
                 assert resumed.json()["inserted"] == 1
