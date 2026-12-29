@@ -7356,12 +7356,12 @@ pub const HostedProvisionedTableReadSource = struct {
         };
         errdefer response.deinit(alloc);
         if (encoded_fence != null) {
-            const ack = response.header(metadata_api.catalog_route_fence_ack_header) orelse {
-                std.log.warn("routed read peer did not acknowledge catalog fence uri={s}", .{request.uri});
-                return error.StorageReadTemporarilyUnavailable;
-            };
-            if (!std.mem.eql(u8, ack, metadata_api.catalog_route_fence_ack_value)) {
-                std.log.warn("routed read peer returned unsupported catalog fence acknowledgement uri={s} ack={s}", .{ request.uri, ack });
+            const ack = response.header(metadata_api.catalog_route_fence_ack_header);
+            if (!std.mem.eql(u8, ack orelse "", metadata_api.catalog_route_fence_ack_value)) {
+                // A private read can be refused before route admission.
+                // Never turn that refusal into a retry at another voter.
+                if (response.status == 401 or response.status == 403) return error.Forbidden;
+                std.log.warn("routed read peer failed catalog fence acknowledgement status={d} present={}", .{ response.status, ack != null });
                 return error.StorageReadTemporarilyUnavailable;
             }
         }
@@ -17619,6 +17619,9 @@ fn lookupRemoteWithFence(
             .seed_plan_json = opts.seed_plan_json,
         },
     ) catch |err| {
+        // A certified absence is a read result, subject to the same
+        // cancellation and deadline checks as a successful row.
+        if (err == error.AuthoritativeLookupMissing) try checkLookupOptionsActive(opts);
         if (retryable and err == error.Timeout) {
             // An expired caller cannot authorize another read. An expired
             // peer attempt carries neither a document nor proof of absence.
@@ -20167,7 +20170,7 @@ fn consumerTests() type {
                 timeouts: usize = 0,
                 attempt_ms: ?u32 = null,
                 unavailable: usize = 0,
-                acknowledge: bool = true,
+                acknowledgement: ?[]const u8 = "1",
                 absence: []const u8 = "1",
                 status: u16 = 404,
                 certified_reads: usize = 0,
@@ -20176,9 +20179,12 @@ fn consumerTests() type {
                 route_unavailable: bool = false,
                 catalog_route_missing: bool = false,
                 captured_only: bool = false,
+                local_first: bool = false,
+                cancel_on_reply: ?*std.atomic.Value(bool) = null,
                 projection_error: ?anyerror = null,
                 cancel_on_discovery: ?*std.atomic.Value(bool) = null,
                 remote_leader_healthy: bool = false,
+                const captured_key = "fixture-captured-context-read-key";
                 fn work(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.cancel_on_discovery) |signal| signal.store(true, .release);
@@ -20222,12 +20228,13 @@ fn consumerTests() type {
                 }
                 fn localStatus(ptr: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    if (self.captured_only) return .absent;
+                    if (self.captured_only and !self.local_first) return .absent;
                     return .active;
                 }
-                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
+                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (!self.remote) return error.UnexpectedReplicaRead;
+                    if (self.captured_only) return try std.fmt.allocPrint(alloc, "http://worker-{d}", .{node});
                     return try alloc.dupe(u8, "http://worker");
                 }
                 fn groupWithIngress(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
@@ -20251,6 +20258,18 @@ fn consumerTests() type {
                     self.reads += 1;
                     self.attempt_ms = req.timeout_ms;
                     if (self.captured_only) {
+                        const voter = self.reads + @as(usize, @intFromBool(!self.local_first));
+                        const uri = switch (voter) {
+                            2 => "http://worker-2/internal/v1/groups/7/",
+                            3 => "http://worker-3/internal/v1/groups/7/",
+                            else => return error.UnexpectedReplicaRead,
+                        };
+                        try std.testing.expect(std.mem.startsWith(u8, req.uri, uri));
+                        try std.testing.expect(std.mem.indexOf(u8, req.uri, "artifact_publication_audience") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, req.uri, "read_consistency=read_index") != null);
+                        const auth = @import("internal_service_auth.zig");
+                        const token = req.header(auth.header_name) orelse return error.MissingServiceToken;
+                        try auth.verifyToken(alloc, token, .{ .secret = captured_key, .issuer = "antfly-node" }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
                         const header = req.header(metadata_api.catalog_route_fence_header) orelse return error.MissingRouteFence;
                         const observed = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, header, .{});
                         defer observed.deinit();
@@ -20260,9 +20279,15 @@ fn consumerTests() type {
                     }
                     if (self.reads <= self.timeouts) return error.Timeout;
                     if (self.reads <= self.unavailable) return error.ConnectionRefused;
-                    const headers = try alloc.alloc(http_common.Header, 2);
-                    headers[0] = .{ .name = try alloc.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try alloc.dupe(u8, if (self.acknowledge) "1" else "") };
-                    headers[1] = .{ .name = try alloc.dupe(u8, metadata_api.read_index_absence_header), .value = try alloc.dupe(u8, self.absence) };
+                    if (self.cancel_on_reply) |signal| {
+                        const cancellation = req.cancellation orelse return error.TestExpectedCancellation;
+                        try std.testing.expect(!cancellation.isCancelled());
+                        signal.store(true, .release);
+                        try std.testing.expect(cancellation.isCancelled());
+                    }
+                    const headers = try alloc.alloc(http_common.Header, if (self.acknowledgement != null) 2 else 1);
+                    headers[0] = .{ .name = try alloc.dupe(u8, metadata_api.read_index_absence_header), .value = try alloc.dupe(u8, self.absence) };
+                    if (self.acknowledgement) |ack| headers[1] = .{ .name = try alloc.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try alloc.dupe(u8, ack) };
                     return .{ .status = self.status, .headers = headers, .body = try alloc.dupe(u8, if (self.captured_only) "[]" else "not found") };
                 }
                 fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
@@ -20277,6 +20302,12 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(@as(u64, 7), group);
                     try std.testing.expectEqual(group, fence.route.group_id);
+                    if (self.local_first) {
+                        try std.testing.expectEqual(0, self.reads);
+                        try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+                        try std.testing.expect(!opts.route_captured_group);
+                        try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "artifact_publication_audience") != null);
+                    }
                     if (opts.fk_generation_source_control) {
                         try std.testing.expect(opts.fk_generation_source_read_index_certified);
                         try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
@@ -20412,7 +20443,7 @@ fn consumerTests() type {
                 coordinator.internal_service_secret = null;
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index));
                 try std.testing.expectEqual(@as(usize, 0), fixture.reads);
-                coordinator.internal_service_secret = "captured-test-secret";
+                coordinator.internal_service_secret = Fixture.captured_key;
                 var row = (try coordinator.source().lookupCapturedGroup(a, cut, "rows", "", options, .read_index)) orelse return error.MissingEvidence;
                 defer row.deinit(a);
                 try std.testing.expectEqualStrings("[]", row.json);
@@ -20441,6 +20472,60 @@ fn consumerTests() type {
                 }
                 fixture.cancel_on_discovery = null;
                 try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                // Check the first remote and a remote reached only after a
+                // failed local barrier. Neither can trade an explicit denial
+                // for evidence from a second voter, even before route ACK.
+                for ([_]bool{ false, true }) |local_first| {
+                    const saved = fixture;
+                    defer fixture = saved;
+                    fixture = .{ .remote = true, .captured_only = true, .local_first = local_first, .failure = error.ReadIndexTimeout };
+                    var fallback = hosted;
+                    var routes = hosted.router.vtable.*;
+                    if (local_first) routes.resolve_group_routes = Fixture.resolveRoutes;
+                    fallback.router.vtable = &routes;
+                    const local_count: usize = @intFromBool(local_first);
+                    var control = options;
+                    control.execution_deadline_ns = control.executionNowNs() +| 5 * std.time.ns_per_s;
+                    signal.store(false, .release);
+                    request_signal.store(false, .release);
+                    fallback.internal_service_secret = null;
+                    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
+                    try std.testing.expectEqual(local_count, fixture.reads);
+                    fallback.internal_service_secret = Fixture.captured_key;
+                    for ([_]u16{ 401, 403 }) |status| {
+                        fixture.status = status;
+                        for ([_]?[]const u8{ null, "", "2", "1" }) |ack| {
+                            fixture.acknowledgement = ack;
+                            fixture.reads = 0;
+                            try std.testing.expectError(error.Forbidden, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
+                            try std.testing.expectEqual(local_count + 1, fixture.reads);
+                        }
+                    }
+                    // A valid row or certified absence arriving during
+                    // cancellation is no longer usable by the caller.
+                    fixture.acknowledgement = "1";
+                    for ([_]u16{ 200, 404 }) |status| {
+                        fixture.status = status;
+                        for ([_]*std.atomic.Value(bool){ &signal, &request_signal }) |token| {
+                            fixture.reads = 0;
+                            fixture.cancel_on_reply = token;
+                            try std.testing.expectError(error.Cancelled, fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index));
+                            try std.testing.expectEqual(local_count + 1, fixture.reads);
+                            try std.testing.expect(token.load(.acquire));
+                            token.store(false, .release);
+                        }
+                    }
+                    // Transport loss still permits a different authenticated
+                    // voter of the same group under the captured fence.
+                    fixture.cancel_on_reply = null;
+                    fixture.status = 200;
+                    fixture.reads = 0;
+                    fixture.unavailable = local_count + 1;
+                    var evidence = (try fallback.source().lookupCapturedGroup(a, cancelled, "rows", "", control, .read_index)) orelse return error.MissingEvidence;
+                    defer evidence.deinit(a);
+                    try std.testing.expectEqualStrings("[]", evidence.json);
+                    try std.testing.expectEqual(local_count + 2, fixture.reads);
+                }
                 // A router without compact placement hints must keep the
                 // capture's deadline and caller cancellation on the catalog
                 // read, both before dispatch and after losing the leader.
@@ -20566,7 +20651,7 @@ fn consumerTests() type {
             fixture.status = 404;
             const executor: http_common.RequestExecutor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
             try std.testing.expectError(error.UnexpectedHttpStatus, lookupRemote(executor, std.testing.allocator, "http://worker", 7, "rows", "absent", .{}, .stale));
-            fixture.acknowledge = false;
+            fixture.acknowledgement = "";
             try std.testing.expectError(error.UnexpectedHttpStatus, lookupRemote(executor, std.testing.allocator, "http://worker", 7, "rows", "absent", .{}, .read_index));
 
             const operations_module = @import("internal_group_operations.zig");

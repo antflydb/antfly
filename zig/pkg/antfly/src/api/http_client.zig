@@ -1020,6 +1020,9 @@ pub const ApiHttpClient = struct {
         }
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, privacy_policy_version),
+            // Explicit denial is terminal. A coordinator may try another
+            // replica for an unproved miss, never for a refused lookup.
+            401, 403 => return error.Forbidden,
             404 => {
                 if (std.mem.eql(u8, read_consistency, "read_index") and
                     std.mem.eql(u8, resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse "", route_metadata_api.catalog_route_fence_ack_value) and
