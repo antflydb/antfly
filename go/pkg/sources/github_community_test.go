@@ -35,13 +35,13 @@ func TestCommunityInventoryAndRevisionBoundRead(t *testing.T) {
 		require.Equal(t, "Bearer installation-token", r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/repos/org/repo/issues":
-			fmt.Fprint(w, `[{"id":1,"node_id":"I_1","number":1,"html_url":"https://github.com/org/repo/issues/1","title":"Retry design","body":"Keep a budget","user":{"login":"alice"},"labels":[{"name":"design"}],"state":"open"}]`)
+			fmt.Fprint(w, `[{"id":1,"node_id":"I_1","number":1,"html_url":"https://github.com/org/repo/issues/1","title":"Retry design","body":"Keep a budget","user":{"login":"alice"},"assignees":[{"login":"bob"},{"login":"carol"}],"labels":[{"name":"design"}],"state":"open"}]`)
 		case "/repos/org/repo/issues/1":
 			body := "Keep a budget"
 			if edited {
 				body = "Use a deadline"
 			}
-			fmt.Fprintf(w, `{"id":1,"node_id":"I_1","number":1,"html_url":"https://github.com/org/repo/issues/1","title":"Retry design","body":%q,"user":{"login":"alice"},"labels":[{"name":"design"}],"state":"open"}`, body)
+			fmt.Fprintf(w, `{"id":1,"node_id":"I_1","number":1,"html_url":"https://github.com/org/repo/issues/1","title":"Retry design","body":%q,"user":{"login":"alice"},"assignees":[{"login":"bob"},{"login":"carol"}],"labels":[{"name":"design"}],"state":"open"}`, body)
 		case "/repos/org/repo/issues/comments":
 			fmt.Fprint(w, `[{"id":2,"node_id":"IC_2","html_url":"https://github.com/org/repo/issues/1#issuecomment-2","body":"Agreed","issue_url":"https://api.github.com/repos/org/repo/issues/1"}]`)
 		default:
@@ -55,6 +55,8 @@ func TestCommunityInventoryAndRevisionBoundRead(t *testing.T) {
 	require.Len(t, items, 2)
 	require.Equal(t, "Retry design\n\nKeep a budget", items[0].Text)
 	require.Equal(t, "alice", items[0].Metadata["author"])
+	require.Equal(t, []string{"bob", "carol"}, items[0].Metadata["assignees"])
+	require.NotContains(t, items[1].Metadata, "assignees")
 	item, err := c.ReadCommunity(context.Background(), "installation-token", "org/repo", items[0].Kind, items[0].Endpoint)
 	require.NoError(t, err)
 	require.Equal(t, items[0].Revision, item.Revision)
@@ -106,7 +108,7 @@ func TestPullInventoryDoesNotPageMixedIssues(t *testing.T) {
 			if len(parts) == 7 && parts[6] == "reviews" {
 				fmt.Fprintf(w, `[{"node_id":"R_%s","id":%s,"html_url":"https://github.com/org/repo/pull/%s#review","body":"review"}]`, number, number, number)
 			} else {
-				fmt.Fprintf(w, `{"node_id":"P_%s","number":%s,"html_url":"https://github.com/org/repo/pull/%s","body":"PR"}`, number, number, number)
+				fmt.Fprintf(w, `{"node_id":"P_%s","number":%s,"html_url":"https://github.com/org/repo/pull/%s","body":"PR","assignees":[]}`, number, number, number)
 			}
 		}
 	}))
@@ -120,6 +122,9 @@ func TestPullInventoryDoesNotPageMixedIssues(t *testing.T) {
 		for _, item := range items {
 			if item.ID == "P_101" || item.ID == "R_101" {
 				found = true
+			}
+			if item.Kind == "pr" {
+				require.Equal(t, []string{}, item.Metadata["assignees"], "an unassigned pull request says so")
 			}
 		}
 		require.True(t, found, "the page boundary item must remain selected")
