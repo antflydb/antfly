@@ -167,7 +167,13 @@ pub const max_image_side = 4096;
 /// holds a config, so hosts that keep the checkpoint run them by default.
 pub fn releasedCheckpointDir(a: std.mem.Allocator, variable: [:0]const u8) !?[]u8 {
     if (@import("antfly_platform").env.getenv(variable)) |dir| return try a.dupe(u8, dir);
-    const models = try @import("../host/runtime_paths.zig").defaultModelsDirForDataDirAlloc(a, "");
+    // The shared model store (host/runtime_paths.zig's default). That file is
+    // its own module in the antfly build, so it cannot be imported by path here.
+    const platform = @import("antfly_platform");
+    const models = if (platform.env.getenv("ANTFLY_INFERENCE_MODELS_DIR")) |value|
+        try a.dupe(u8, value)
+    else
+        try std.fs.path.join(a, &.{ platform.env.getenv("HOME") orelse return null, ".antfly", "inference", "models" });
     defer a.free(models);
     const dir = try std.fs.path.join(a, &.{ models, "thinkingmachines", "Inkling-2-Mini" });
     errdefer a.free(dir);
