@@ -62,7 +62,10 @@ pub const RowGroup = struct {
 pub const Module = struct {
     training_schedule: ?TrainingSchedule = null,
     /// False keeps the 128-thread kernels (tests compare the two orders).
-    row8: bool = true,
+    /// Off by default: the row-of-eight kernels give wrong Inkling 2 answers
+    /// on 2,304-row appends (eager and planned alike); see plan-execution.md
+    /// "Inkling 2 CUDA residual ops in one pass". Turn back on once fixed.
+    row8: bool = false,
     training_convert: Convert = .{},
     program: Program = .{},
 
