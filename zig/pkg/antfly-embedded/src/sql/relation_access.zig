@@ -407,7 +407,10 @@ const State = struct {
                 // from the preserved input. Leave the full residual in SQL.
                 if (join.kind != .right) self.bindJoinBounds(left, right);
                 if (join.kind != .left) self.bindJoinBounds(right, left);
-                if (join.kind == .inner and self.join_inputs.len > 2) {
+                // Two scans can still form a chain across several equalities,
+                // e.g. m.public_ref = s.item AND m._id = s.item. A single
+                // pair on two scans needs only the direct binding above.
+                if (join.kind == .inner and (self.join_inputs.len > 2 or join.left_keys.len > 1)) {
                     // Direct primary-key edges already use the scan bitmap.
                     if (self.canNarrowId(left) and self.canNarrowId(right)) continue;
                     const first = (try self.publicKey(left)) orelse continue;
@@ -416,7 +419,7 @@ const State = struct {
                 }
             }
         }
-        if (self.join_inputs.len > 2) try self.propagateIdBounds();
+        if (self.join_inputs.len > 2 or self.public_key_count != 0) try self.propagateIdBounds();
         for (self.join_inputs, 0..) |input, i| {
             if (self.primary_keys[i] == null) self.primary_keys[i] = input.point;
         }
@@ -1247,6 +1250,75 @@ test "SQL relation access narrows managed joins across public mapping columns on
         const scans = try prepareScans(owned, a, backend, &plan, &.{});
         try std.testing.expectEqualDeep(case.point, scans[2].request.primary_key);
         try std.testing.expect(scans[1].request.primary_key == null and scans[1].request.conditions.len == 0);
+    }
+}
+
+test "SQL relation access narrows two scans through composite public key pairs" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+
+    // A term on the mapping column reaches the other ID directly. It
+    // reaches the mapping table's own ID only via the second equality.
+    var prepared = try compiler.compile(a,
+        \\SELECT m.notes, r.notes FROM records m JOIN records r
+        \\ON r._id=m.public_ref AND m._id=r._id WHERE m.public_ref=$1
+    , .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(2, scans.len);
+        for (scans, bound.relation.?.scans) |scan, original| {
+            try std.testing.expect(original.request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqualDeep(original.table.managed_private_projections, scan.table.managed_private_projections);
+        }
+    }
+
+    // A native column may connect two public operands but never receives
+    // an inferred scan filter. Distinct columns and outer joins cannot
+    // establish equality for all rows of the preserved mapping table.
+    const Case = struct { join: []const u8, narrow: bool = false };
+    for ([_]Case{
+        .{ .join = "JOIN scores s ON s.item=m._id AND m.public_ref=s.item", .narrow = true },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND m._id=s.other_item" },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND m._id=lower(s.item)" },
+        .{ .join = "JOIN scores s ON m.public_ref=s.item AND (m._id=s.item OR m.visits=5)" },
+        .{ .join = "LEFT JOIN scores s ON m.public_ref=s.item AND m._id=s.item" },
+        .{ .join = "FULL JOIN scores s ON m.public_ref=s.item AND m._id=s.item" },
+    }) |case| {
+        const sql = try std.mem.concat(owned, u8, &.{
+            "SELECT m.notes FROM records m ",
+            case.join,
+            " WHERE m.public_ref>'a' AND m.public_ref<='z'",
+        });
+        errdefer std.debug.print("failed composite mapping {s}\n", .{sql});
+        var query = try compiler.compile(a, sql, .{});
+        defer query.deinit();
+        const bound = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &bound, &.{});
+        const native = scans[1].request;
+        try std.testing.expect(native.primary_key == null and native.conditions.len == 0);
+        try std.testing.expect(native.managed_primary_bounds.lower == null and native.managed_primary_bounds.upper == null);
+        const bounds = scans[0].request.managed_primary_bounds;
+        try std.testing.expect(scans[0].request.primary_key == null);
+        if (case.narrow) {
+            try std.testing.expectEqualStrings("a", (bounds.lower orelse return error.MissingManagedLowerBound).key);
+            try std.testing.expectEqualStrings("z", (bounds.upper orelse return error.MissingManagedUpperBound).key);
+            try std.testing.expect(!bounds.lower.?.inclusive and bounds.upper.?.inclusive);
+        } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
     }
 }
 

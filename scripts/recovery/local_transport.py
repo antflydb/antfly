@@ -58,6 +58,7 @@ MANAGED_SQL_CHECKS = {
         f"wide-sparse-{MANAGED_SQL_ROWS}",
         "leader-failover",
         "mixed-mapping-grants",
+        "composite-mapping-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",

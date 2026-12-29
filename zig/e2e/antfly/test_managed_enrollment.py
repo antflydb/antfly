@@ -8795,6 +8795,9 @@ def test_clustered_managed_relational_range_reads(
         ("z-link", rows[0][0], b"link-lower-" + secrets.token_bytes(16)),
         ("0-link", rows[-1][0], b"link-upper-" + secrets.token_bytes(16)),
     ]
+    # Exactly one link satisfies both public equalities below. Its key has
+    # no native row and cannot add a result to the four-input bridge.
+    identity_link = (split_key, split_key, b"link-midpoint-" + secrets.token_bytes(16))
 
     def point_route(lookup):
         route = wait_until(
@@ -8918,7 +8921,7 @@ def test_clustered_managed_relational_range_reads(
                 (key, visits + 10, rows[0][2] if key == "z-upper" else label_marker),
             )
 
-        for row in link_rows:
+        for row in (*link_rows, identity_link):
             result = writes.execute(
                 "INSERT INTO range_links (_id, public_ref, notes) VALUES (%s, %s, %s)",
                 row,
@@ -9264,6 +9267,23 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def composite_link(key, marker):
+            # m.public_ref can narrow m._id only because both equal r._id.
+            # Keep the private predicate even when that lookup misses.
+            return reads.execute(
+                "SELECT m._id, r.notes FROM range_links m JOIN range_records r "
+                "ON r._id = m.public_ref AND m._id = r._id "
+                "WHERE m.public_ref = %s AND m.notes = %s",
+                (key, marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def check_composite_denied():
+            for _, key, marker in (identity_link, link_rows[0]):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    composite_link(key, marker)
+
         def optional_links(key):
             # A bound on the nullable side cannot propagate backwards
             # through m.public_ref and n.id to discard a preserved row.
@@ -9281,6 +9301,15 @@ def test_clustered_managed_relational_range_reads(
                     private_links(key, link_rows[0][2])
 
         def check_links(read_mixed):
+            assert read_mixed(lambda: composite_link(rows[0][0], link_rows[0][2])) == []
+            assert read_mixed(lambda: composite_link(split_key, identity_link[2])) == [
+                (split_key, rows[1][2])
+            ]
+            # Both public keys match. Only the protected predicate rejects it.
+            assert read_mixed(lambda: composite_link(split_key, link_rows[1][2])) == []
+            assert (
+                read_mixed(lambda: composite_link(rows[-1][0], link_rows[1][2])) == []
+            )
             assert read_mixed(public_links) == expected_links
             assert (
                 read_mixed(lambda: public_links(split_key, rows[-1][0]))
@@ -10783,10 +10812,12 @@ def test_clustered_managed_relational_range_reads(
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             public_links()
         check_link_denied()
+        check_composite_denied()
         change_grant(5, grant=True)
         check_links(read_once)
         change_grant(6, grant=False)
         check_link_denied()
+        check_composite_denied()
         assert public_links() == expected_links
         assert optional_links(rows[0][0]) == [expected_links[0], (11, "0-link", None)]
         change_grant(6, grant=True)
@@ -11750,8 +11781,10 @@ def test_clustered_managed_relational_range_reads(
             _managed_sql_check(record_property, "leader-failover")
         change_grant(2, grant=False)
         check_link_denied()
+        check_composite_denied()
         assert read_after_election(public_links) == expected_links
         _managed_sql_check(record_property, "mixed-mapping-grants")
+        _managed_sql_check(record_property, "composite-mapping-grants")
         check_bare_denied()
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -11862,6 +11895,7 @@ def test_clustered_managed_relational_range_reads(
         binary_password.encode(),
         *(notes for _, _, notes in rows),
         *(notes for _, _, notes in link_rows),
+        identity_link[2],
     )
     if load_rows:
         markers += (load_marker,)

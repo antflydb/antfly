@@ -75,6 +75,7 @@ MANAGED_SQL_GRANTS = {
         "wide-sparse-256",
         "leader-failover",
         "mixed-mapping-grants",
+        "composite-mapping-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",

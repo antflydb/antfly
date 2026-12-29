@@ -188,10 +188,25 @@ ran `SELECT 1` four connections at a time and closed all 24 concurrently.
   on macOS arm64. The pool uses 32 MiB stacks in Debug and retains the
   standard thread stack size in release builds.
 
-The emulated probe covers connection registration, reads and closure.
-It does not run the full authentication suite or reproduce native CI
-timings. The smaller QEMU default main stack failed before readiness
-in a separate test.
+The smaller QEMU default main stack failed before readiness in a
+separate test. With the ELF stack size, the unchanged Vitest suite
+under x86_64 emulation passed one remote case and hit the 30-second
+test limit in the other three. No abort was observed in that run.
+Native Linux x86_64 CI remains a separate check.
+
+The stripped Debug packages below passed the unchanged [remote](../../ts/packages/better-auth/test/remote.test.ts)
+and [upstream](../../ts/packages/better-auth/test/upstream.test.ts)
+tests with one Vitest worker and local inference disabled.
+
+| CLI host | CLI SHA-256 prefix | Result |
+| --- | --- | --- |
+| macOS arm64 | `0e2d939fba0f` | 113 tests in 585 seconds |
+| Linux arm64, glibc 2.36 target | `cf8c64cbe4b4` | 4 remote tests in 26 seconds and 109 upstream tests in 823 seconds |
+
+For Linux, Vitest ran on macOS and connected over a loopback bridge
+to the arm64 CLI in a network-isolated container. The upstream suite
+saved and reopened each schema baseline through the test directory.
+The timings include container startup.
 
 ### SQL, grant revocation and receipt policy on the follow-up
 
@@ -244,6 +259,25 @@ and no internal ones.
   after rotation and independent recovery of the retained copy and live
   successor. The combined run with the native Raft return fixtures passed
   50 tests and 35 subtests in 334 seconds.
+
+### Two equality predicates on the same join
+
+The [planner](../../zig/pkg/antfly-embedded/src/sql/relation_access.zig)
+can narrow a mapping table through two public equality predicates
+even when the query has only two inputs. For example, if both
+`m.public_ref` and `m._id` equal `r._id`, a parameter on `m.public_ref`
+can bound both primary key lookups. The executor still checks the
+protected predicate. The 154 focused SQL tests included a NULL
+parameter, unrelated columns, expressions, disjunctions and outer
+joins that cannot establish this equality.
+
+On encrypted APFS the [wide managed SQL case](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 1,008 seconds with stripped macOS arm64 Debug CLI
+`246e66a5cdbb`. Each side had 256 additional 60 KiB values. The
+prepared query returned the exact matching row, rejected a wrong
+protected value and respected grant revocation on both hits and
+misses. The receipt includes both mapping tests, leader failover,
+revocation of decryption, continued public access and spill cleanup.
 
 ### Recovery of each retained tenant generation
 
