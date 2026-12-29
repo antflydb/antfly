@@ -532,6 +532,14 @@ pub const TestPartitionProfile = struct {
 /// Qualified physical closures have independent measurements; unqualified
 /// profiles retain the existing inherited fallback.
 pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: std.Target, optimize: ?std.lang.Optimize, inherited: usize, profile: TestPartitionProfile) usize {
+    // The stripped Zig 0.17.0 Linux arm64 owner run peaked at
+    // 9,821,401,088 bytes in the physical mutation tests. Reserve the
+    // measured peak plus 20%, rounded up to a whole GiB.
+    if (host.os.tag == .linux and host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .gnu and
+        optimize == .debug and std.mem.eql(u8, name, "mutation-resource-frame-tests-local"))
+        return @max(inherited, 11 * 1024 * 1024 * 1024);
+
     if (profile.native_darwin_cpu_debug and
         host.os.tag == .macos and host.cpu.arch == .aarch64 and
         target.os.tag == .macos and target.cpu.arch == .aarch64 and optimize == .debug)
@@ -552,6 +560,23 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
         }
     }
     return testCompileMaxRss(name, host, target, optimize, inherited);
+}
+
+test "native Linux arm64 mutation partition reserves its measured Debug footprint" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const musl = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    const name = "mutation-resource-frame-tests-local";
+    const gib = 1024 * 1024 * 1024;
+    const peak: usize = 9_821_401_088;
+    const claim = testPartitionCompileMaxRss(name, linux, linux, .debug, 8 * gib, .{});
+    try std.testing.expect(claim >= peak + peak / 5);
+    try std.testing.expect(claim <= 12 * gib);
+    try std.testing.expectEqual(16 * gib, testPartitionCompileMaxRss(name, linux, linux, .debug, 16 * gib, .{}));
+    try std.testing.expectEqual(8 * gib, testPartitionCompileMaxRss(name, linux, linux, .fast, 8 * gib, .{}));
+    try std.testing.expectEqual(8 * gib, testPartitionCompileMaxRss(name, macos, linux, .debug, 8 * gib, .{}));
+    try std.testing.expectEqual(8 * gib, testPartitionCompileMaxRss(name, linux, musl, .debug, 8 * gib, .{}));
+    try std.testing.expectEqual(8 * gib, testPartitionCompileMaxRss("mutation-resource-frame-tests", linux, linux, .debug, 8 * gib, .{}));
 }
 
 test "native M4 ReleaseFast claims cover the public Metal compiler peaks" {

@@ -7,8 +7,9 @@ The choice depends on who may read the data. Volume encryption protects an offli
 ## Encryption review and qualification
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
-baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) extended
-it. [PR #2289](https://github.com/antflydb/antfly/pull/2289) tracks the
+baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) and
+[PR #2289](https://github.com/antflydb/antfly/pull/2289) extended it.
+[PR #2300](https://github.com/antflydb/antfly/pull/2300) tracks the
 remaining checks. See the [qualification record](../docs/plans/encryption-follow-up.md)
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.
@@ -34,6 +35,20 @@ to the build above. Run
 against its installed archives. The check requires all eight shared
 archives and rejects stale inference archives from an earlier build.
 The default CI audit still requires both inference archives.
+
+Use `--no-local-inference` for the lake and read-session owner cache
+checks as well. Pass `--strip` to `tools/check_read_session_owner_cache.py`.
+The lake cache check always strips its builds. The local S3 fixture
+uses `../scripts/test-lake-s3-integration.sh --no-local-inference`.
+Its receipt records the Zig arguments and identifies the MinIO binary
+separately from the Antfly package under test.
+
+The lake runtime, lake cache, read-session cache and S3 checks also
+accept an optional `--memory-overrides NAME=SIZE,...` argument. Use a
+unique compiler artifact name and pass the same value to every run
+in a cache comparison. This changes Zig’s scheduling reservation.
+Measure peak memory separately and keep the default reservations when
+qualifying the packaged build.
 
 ### Who can read maintenance jobs
 
@@ -20825,9 +20840,18 @@ That control omitted the query wait. The mixed-index fixture requests
 results. All 18 local SDK transport cases passed. A
 separate 400-cycle local-key run with the query wait observed no stale
 results. The encrypted merge regression also checks 32 replacements and
-32 deletions across a cold reopen of a 1,024-row directory. These checks
-cover acknowledged full-text updates. They do not establish that closing
-the writer drains outstanding asynchronous work.
+32 deletions across a cold reopen of a 1,024-row directory.
+
+Choose `sync_level=query` or `full_index` when the next reader must
+find an updated text term immediately after close. Five [immediate-close
+cases](../py/packages/embedded/tests/test_file_encryption.py) passed with
+library `614ea6117a7b`. Under the hosted profile, the default and `write`
+acknowledgements left the replacement row durable with index replay
+pending. A writable reopen applied the replacement and removed the old
+term. A read-only open cannot perform that repair. With `query` and
+`full_index`, the first cold read already reflected the update. The
+threaded profile also passed with `full_index`. None of these cases called
+`run_until_idle` after the replacement.
 
 The [strict loopback KMS suite](../py/packages/embedded/tests/test_kms_encryption.py)
 passed all fifteen cases with CLI `341c4bc308bb` and embedded library
