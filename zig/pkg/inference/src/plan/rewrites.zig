@@ -27,8 +27,66 @@ const Match = compute.Match;
 
 /// The rewrites a plan over `backend` applies.
 pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
-    if (backend.vtable.rmsNormHeadsRope != null) return &head_norm_rope_rules;
+    const heads = backend.vtable.rmsNormHeadsRope != null;
+    // Metal first: the CUDA plans' outputs with the fused entries are not
+    // yet checked against their unfused ones.
+    const norm_add = backend.vtable.rmsNormAddTensor != null and backend.vtable.rmsNormAddOutputScaleTensor != null and backend.kind() == .metal;
+    if (heads and norm_add) return &(norm_add_rules ++ head_norm_rope_rules);
+    if (norm_add) return &norm_add_rules;
+    if (heads) return &head_norm_rope_rules;
     return &.{};
+}
+
+/// A normalized branch added to the residual stream, as pre/post-norm
+/// decoders write it: `r + rmsNorm(x)` and, with a layer's output scale,
+/// `(r + rmsNorm(x)) * s`. A backend with the fused entries runs each chain
+/// as one kernel that keeps the normalized row in registers; either order of
+/// the add's operands matches. Longest chains first.
+const norm_add_rules = [_]Rewrite{
+    normAddScaleRule(1),
+    normAddScaleRule(0),
+    normAddRule(1),
+    normAddRule(0),
+};
+
+/// `add` operand `branch` is the normalized row; the other is the residual.
+fn normAddRule(comptime branch: u8) Rewrite {
+    return .{
+        .name = "rms-norm-add",
+        .pattern = &.{
+            .{ .op = .rmsNorm },
+            .{ .op = .add, .inputs = &.{.{ .from = 0, .operand = branch }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const norm = try match.args(.rmsNorm, 0);
+                const add = try match.args(.add, 1);
+                const residual = if (branch == 1) add[1] else add[2];
+                return match.backend().rmsNormAddTensor(norm[1], norm[2], residual, norm[3], norm[4]);
+            }
+        }.apply,
+    };
+}
+
+/// `(r + rmsNorm(x)) * s` with `s` the layer's output scale tensor.
+fn normAddScaleRule(comptime branch: u8) Rewrite {
+    return .{
+        .name = "rms-norm-add-scale",
+        .pattern = &.{
+            .{ .op = .rmsNorm },
+            .{ .op = .add, .inputs = &.{.{ .from = 0, .operand = branch }} },
+            .{ .op = .multiply, .inputs = &.{.{ .from = 1, .operand = 0 }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const norm = try match.args(.rmsNorm, 0);
+                const add = try match.args(.add, 1);
+                const scale = try match.args(.multiply, 2);
+                const residual = if (branch == 1) add[1] else add[2];
+                return match.backend().rmsNormAddOutputScaleTensor(norm[1], norm[2], residual, scale[2], norm[3], norm[4]);
+            }
+        }.apply,
+    };
 }
 
 /// The rules for an architecture converted to plans, which sees none of the
