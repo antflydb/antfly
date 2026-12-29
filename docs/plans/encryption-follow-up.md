@@ -176,6 +176,16 @@ local inference disabled. Times are elapsed fixture times.
 | `a4b5fce9035f` | [Embedding retry and graph grants](../../zig/e2e/antfly/test_context_sources_auth.py) across revoked and renewed access, including populated QuePaxa tables | 4 passed in 405 s |
 | `a4b5fce9035f` | [Remote document revocation](../../zig/e2e/antfly/test_remote_document_revocation.py) through point reads, pagination, joins and ranked replies on Raft and QuePaxa | 2 passed in 113 s |
 | `a4b5fce9035f` | [Mixed merge and rejoin](../../zig/e2e/antfly/test_encrypted_mixed_merge.py) on Raft, QuePaxa rollback and QuePaxa atomic merge | 3 passed in 171 s |
+| `a4b5fce9035f` | [Encrypted splits](../../zig/e2e/antfly/test_encrypted_mixed_split.py) and [mixed index rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) after a cold restart on both consensus backends | 6 passed across three runs |
+| `a4b5fce9035f` | [QuePaxa restores](../../zig/e2e/antfly/test_backup_restore.py) with takeover, temporary quorum loss, distinct shard rosters and five voters | 4 passed in 106 s |
+| `a4b5fce9035f` | [Live key rotation](../../zig/e2e/antfly/test_managed_enrollment.py) waiting for quorum on Raft and QuePaxa | 2 passed in 289 s |
+| `a4b5fce9035f` | Column replacement under shared and separate roles and the managed relational range workload | 3 passed across two runs |
+
+The split and rejoin retries included the missing inventory and stopped
+voter scripts in the test bundle. The first clustered range run reported
+an unknown outcome during enrollment. The isolated 256-row rerun passed
+in 824 seconds with the original deadlines. Neither run treated a lost
+reply as proof that an operation was safe to repeat.
 
 The released writer was `d9c0ce1e605d`. The transfer cases interrupted
 the work by taking voters offline. The [decoder test](../../zig/pkg/antfly/src/storage/restore_owner.zig)
