@@ -40,6 +40,9 @@ pub const cuda_source =
     \\// second pair of dense F16 rows (`k_prefix`, `v_prefix`), so a constant
     \\// prefix converted once is never copied next to the current rows; the
     \\// table then names the pages of the keys after it.
+    \\// Unmasked, `ranges` (null for none) gives each query row r its own keys
+    \\// [ranges[6r], ranges[6r + 1]), with starts and ends non-decreasing over the
+    \\// rows (compact items in order, each optionally windowed).
     \\
     \\// Width 256. A CTA takes 128 query rows of one query head on eight
     \\// warps (16 rows each): one CTA fills an SM's shared memory, so its warps
@@ -110,7 +113,8 @@ pub const cuda_source =
     \\template <bool Causal>
     \\__device__ __forceinline__ void flash_hd256(
     \\    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    \\    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    \\    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
+    \\    const unsigned* ranges) {
     \\    constexpr unsigned causal = Causal;
     \\    extern __shared__ __align__(16) half tiles[];
     \\    half* key_tiles = tiles;
@@ -141,14 +145,21 @@ pub const cuda_source =
     \\    // Causal rows of this CTA see keys from the first row's window start to
     \\    // the last row's own position.
     \\    const unsigned cta_first = query_tile * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
-    \\    const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
+    \\    const unsigned key_begin = ranges != nullptr ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     \\    // A span holding an earlier row holds the last row too (spans are
     \\    // disjoint runs), so the last row's visible end bounds the CTA's keys.
-    \\    const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
+    \\    const unsigned key_end = ranges != nullptr ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     \\    const unsigned first_tile = key_begin / kKeyTile;
     \\    const unsigned key_tiles_count = (key_end + kKeyTile - 1) / kKeyTile;
     \\    const unsigned position_upper = query_offset + row0 + g, position_lower = position_upper + 8;
     \\    const unsigned last_upper = visible_last(spans, position_upper), last_lower = visible_last(spans, position_lower);
+    \\    // Key intervals (`ranges`: stride 6, non-decreasing over rows): a row
+    \\    // sees [first, end). A tile inside the last row's start and the first
+    \\    // row's end needs no mask.
+    \\    const unsigned range_upper = min(row0 + g, rows - 1), range_lower = min(row0 + g + 8, rows - 1);
+    \\    const unsigned first_upper = ranges != nullptr ? ranges[range_upper * 6u] : 0u, end_upper = ranges != nullptr ? ranges[range_upper * 6u + 1u] : keys;
+    \\    const unsigned first_lower = ranges != nullptr ? ranges[range_lower * 6u] : 0u, end_lower = ranges != nullptr ? ranges[range_lower * 6u + 1u] : keys;
+    \\    const unsigned inner_first = ranges != nullptr ? ranges[cta_last * 6u] : 0u, inner_end = ranges != nullptr ? ranges[cta_first * 6u + 1u] : keys;
     \\    auto fetch = [&](unsigned tile) {
     \\        if (tile < key_tiles_count) {
     \\            const unsigned stage = tile & 1u;
@@ -192,16 +203,17 @@ pub const cuda_source =
     \\        }
     \\        // A tile wholly inside every row's visible keys needs no mask: within
     \\        // the span, at or before the CTA's first position, past no window.
-    \\        const bool masked = (tile + 1) * kKeyTile > keys || (causal && (window != 0 || (tile + 1) * kKeyTile > query_offset + cta_first + 1));
+    \\        const bool masked = (tile + 1) * kKeyTile > keys || (causal && (window != 0 || (tile + 1) * kKeyTile > query_offset + cta_first + 1)) ||
+    \\            (ranges != nullptr && (tile * kKeyTile < inner_first || (tile + 1) * kKeyTile > inner_end));
     \\        float next_upper = max_upper, next_lower = max_lower;
     \\#pragma unroll
     \\        for (unsigned j = 0; j < kKeyTile / 8; ++j) {
     \\            const unsigned key = tile * kKeyTile + j * 8 + 2 * t;
     \\            if (masked) {
-    \\                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-    \\                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-    \\                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-    \\                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+    \\                if (!visible(key, keys, position_upper, last_upper, window, causal) || key < first_upper || key >= end_upper) score[j][0] = -INFINITY;
+    \\                if (!visible(key + 1, keys, position_upper, last_upper, window, causal) || (key + 1) < first_upper || (key + 1) >= end_upper) score[j][1] = -INFINITY;
+    \\                if (!visible(key, keys, position_lower, last_lower, window, causal) || key < first_lower || key >= end_lower) score[j][2] = -INFINITY;
+    \\                if (!visible(key + 1, keys, position_lower, last_lower, window, causal) || (key + 1) < first_lower || (key + 1) >= end_lower) score[j][3] = -INFINITY;
     \\            }
     \\            next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
     \\            next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
@@ -273,9 +285,9 @@ pub const cuda_source =
     \\extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd256_f16kv_f32(
     \\    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     \\    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
-    \\    const half* k_prefix, const half* v_prefix, unsigned prefix) {
-    \\    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
-    \\    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    \\    const half* k_prefix, const half* v_prefix, unsigned prefix, const unsigned* ranges) {
+    \\    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
     \\}
     \\
     \\// native-program:entry antfly_unmasked_gqa_flash_hd512_f16kv_f32
@@ -297,7 +309,8 @@ pub const cuda_source =
     \\template <bool Causal>
     \\__device__ __forceinline__ void flash_hd512(
     \\    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    \\    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    \\    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix,
+    \\    const unsigned* ranges) {
     \\    constexpr unsigned causal = Causal;
     \\    extern __shared__ __align__(16) half tiles[];
     \\    half* key_tiles = tiles;
@@ -331,12 +344,19 @@ pub const cuda_source =
     \\    // Causal rows of this CTA see keys from the first row's window start to
     \\    // the last row's own position.
     \\    const unsigned cta_first = row_tile * kWideRows / group, cta_last = (min(row_tile * kWideRows + kWideRows, pairs) - 1) / group;
-    \\    const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
-    \\    const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
+    \\    const unsigned key_begin = ranges != nullptr ? ranges[cta_first * 6u] : causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
+    \\    const unsigned key_end = ranges != nullptr ? min(keys, ranges[cta_last * 6u + 1u]) : causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     \\    const unsigned first_tile = key_begin / kWideKeys;
     \\    const unsigned key_tiles_count = (key_end + kWideKeys - 1) / kWideKeys;
     \\    const unsigned position_upper = query_offset + pair_upper / group, position_lower = query_offset + pair_lower / group;
     \\    const unsigned last_upper = visible_last(spans, position_upper), last_lower = visible_last(spans, position_lower);
+    \\    // Key intervals (`ranges`: stride 6, non-decreasing over rows): a row
+    \\    // sees [first, end). A tile inside the last row's start and the first
+    \\    // row's end needs no mask.
+    \\    const unsigned range_upper = pair_upper / group, range_lower = pair_lower / group;
+    \\    const unsigned first_upper = ranges != nullptr ? ranges[range_upper * 6u] : 0u, end_upper = ranges != nullptr ? ranges[range_upper * 6u + 1u] : keys;
+    \\    const unsigned first_lower = ranges != nullptr ? ranges[range_lower * 6u] : 0u, end_lower = ranges != nullptr ? ranges[range_lower * 6u + 1u] : keys;
+    \\    const unsigned inner_first = ranges != nullptr ? ranges[cta_last * 6u] : 0u, inner_end = ranges != nullptr ? ranges[cta_first * 6u + 1u] : keys;
     \\    auto fetch = [&](unsigned tile) {
     \\        if (tile < key_tiles_count) {
     \\            const unsigned stage = tile & 1u;
@@ -402,16 +422,17 @@ pub const cuda_source =
     \\            score[j][3] = lower.y;
     \\        }
     \\        // A tile wholly inside every row's visible keys needs no mask.
-    \\        const bool masked = (tile + 1) * kWideKeys > keys || (causal && (window != 0 || (tile + 1) * kWideKeys > query_offset + cta_first + 1));
+    \\        const bool masked = (tile + 1) * kWideKeys > keys || (causal && (window != 0 || (tile + 1) * kWideKeys > query_offset + cta_first + 1)) ||
+    \\            (ranges != nullptr && (tile * kWideKeys < inner_first || (tile + 1) * kWideKeys > inner_end));
     \\        float next_upper = max_upper, next_lower = max_lower;
     \\#pragma unroll
     \\        for (unsigned j = 0; j < kWideKeys / 8; ++j) {
     \\            const unsigned key = tile * kWideKeys + j * 8 + 2 * t;
     \\            if (masked) {
-    \\                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-    \\                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-    \\                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-    \\                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+    \\                if (!visible(key, keys, position_upper, last_upper, window, causal) || key < first_upper || key >= end_upper) score[j][0] = -INFINITY;
+    \\                if (!visible(key + 1, keys, position_upper, last_upper, window, causal) || (key + 1) < first_upper || (key + 1) >= end_upper) score[j][1] = -INFINITY;
+    \\                if (!visible(key, keys, position_lower, last_lower, window, causal) || key < first_lower || key >= end_lower) score[j][2] = -INFINITY;
+    \\                if (!visible(key + 1, keys, position_lower, last_lower, window, causal) || (key + 1) < first_lower || (key + 1) >= end_lower) score[j][3] = -INFINITY;
     \\            }
     \\            next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
     \\            next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
@@ -477,9 +498,9 @@ pub const cuda_source =
     \\extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd512_f16kv_f32(
     \\    float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
     \\    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
-    \\    const half* k_prefix, const half* v_prefix, unsigned prefix) {
-    \\    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
-    \\    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    \\    const half* k_prefix, const half* v_prefix, unsigned prefix, const unsigned* ranges) {
+    \\    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
+    \\    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix, ranges);
     \\}
     \\
     \\// native-program:entry antfly_head_major_f32_to_token_f16

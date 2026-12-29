@@ -24676,6 +24676,83 @@ fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionReque
     return output.intoTensor();
 }
 
+/// `ComputeBackend.segmentAttentionGrouped`: GLiDE's packed global ranges,
+/// else per-row key intervals through the grouped flash kernels.
+fn segmentAttentionGroupedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
+    if (try glideSegmentAttentionGrouped(ctx, q, k, v, request)) |out| return out;
+    return rangedSegmentFlashAttention(ctx, q, k, v, request);
+}
+
+/// Compact items in order (EmbeddingGemma 2 text): query row r sees the keys
+/// of its first range `[ranges[6r], ranges[6r + 1])`, already clipped to any
+/// window, read on the device from `metadata` (the ranges come first). Q is
+/// `[rows * heads, d]` F32, K and V `[keys * kv_heads, d]` F32, widths 256
+/// and 512. K and V are converted once to F16 rows; the kernels round the
+/// query and the tile probabilities to F16 and keep scores, softmax and output
+/// in F32. Declines (null) a BF16 probability request, other widths, a
+/// missing metadata tensor or ranges this form does not take (later pairs in
+/// use, decreasing, empty, or wider than the window).
+fn rangedSegmentFlashAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const a = request.visibility;
+    const flash = @import("unmasked_gqa_flash.zig");
+    if (request.bf16_probability or request.metadata == null) return null;
+    if (a.queries == 0 or a.keys == 0 or a.num_heads == 0 or request.num_kv_heads == 0 or a.num_heads % request.num_kv_heads != 0) return error.InvalidShape;
+    if (!flash.supported(self.ctx.info.compute_major, self.ctx.info.driver_version, a.num_heads, request.num_kv_heads, a.head_dim)) return null;
+    if (a.ranges.len < try checkedMul(a.queries, 6) or !std.math.isFinite(request.score_scale)) return null;
+    const windowed = a.window != std.math.maxInt(u32);
+    if (windowed and (a.query_positions.len < a.queries or a.key_positions.len < a.keys)) return null;
+    var previous_first: u32 = 0;
+    var previous_end: u32 = 0;
+    for (0..a.queries) |row| {
+        const r = a.ranges[row * 6 ..][0..6];
+        if (r[0] >= r[1] or r[1] > a.keys or r[0] < previous_first or r[1] < previous_end) return null;
+        for (1..3) |pair| if (r[pair * 2] != r[pair * 2 + 1]) return null;
+        if (windowed) {
+            const position: i64 = a.query_positions[row];
+            if (@as(i64, a.key_positions[r[0]]) < position - a.window or @as(i64, a.key_positions[r[1] - 1]) > position + a.window) return null;
+        }
+        previous_first = r[0];
+        previous_end = r[1];
+    }
+    const width = request.num_kv_heads * a.head_dim;
+    const query = tensorFromCt(q);
+    try ensureF32(query);
+    try ensureCount(query, try checkedMul(a.queries, a.num_heads * a.head_dim));
+    for ([_]CT{ k, v }) |t| {
+        try ensureF32(tensorFromCt(t));
+        try ensureCount(tensorFromCt(t), try checkedMul(a.keys, width));
+    }
+    const metadata = tensorFromCt(request.metadata.?);
+    if (metadata.buffer.len < try checkedMul(a.queries, 6 * @sizeOf(u32))) return error.InvalidShape;
+    if (request.control) |control| try control.check();
+    const kv_bytes = try checkedMul(try checkedMul(a.keys, width), @sizeOf(u16));
+    var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+    defer for (&operands) |*buffer| if (buffer.ptr != 0) releaseDeviceBuffer(self, buffer);
+    for (&operands, [_]CT{ k, v }) |*buffer, t| {
+        buffer.* = try allocOperationScratch(self, kv_bytes);
+        try self.kernels.launchF32ToF16(&self.ctx, buffer.*, tensorFromCt(t).buffer, a.keys * width);
+    }
+    var output = try OwnedF32Output.alloc2(self, a.queries * a.num_heads, a.head_dim, a.queries * a.num_heads * a.head_dim);
+    defer output.deinit();
+    if (!try self.kernels.grouped_flash.run(&self.ctx, .{
+        .out = output.buffer,
+        .q = query.buffer,
+        .k = operands[0],
+        .v = operands[1],
+        .rows = a.queries,
+        .keys = a.keys,
+        .heads = a.num_heads,
+        .kv_heads = request.num_kv_heads,
+        .dim = a.head_dim,
+        .scale = request.score_scale,
+        .ranges = metadata.buffer,
+    })) return null;
+    self.stats.launch_other += 1;
+    if (request.control) |control| try control.check();
+    return output.intoTensor();
+}
+
 /// `ComputeBackend.groupedAttentionKeysF16`: token-major F32 rows to the F16
 /// rows the grouped flash kernels read (`launchF32ToF16`, the conversion
 /// `groupedAttentionOp` applies to every F32 segment).
@@ -39947,7 +40024,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .registerRuntimeObservation = &registerRuntimeObservationOp,
     .kernels = &kernel_backend_impl,
     .segmentAttention = &glideEncoderSegmentAttention,
-    .segmentAttentionGrouped = &glideSegmentAttentionGrouped,
+    .segmentAttentionGrouped = &segmentAttentionGroupedOp,
     .backendKind = &backendKind,
     .modelConstant = &modelConstantOp,
     .audioFrontend = &audioFrontendOp,
@@ -45619,6 +45696,105 @@ test "CUDA causal flash attention with visible spans agrees with an F64 oracle a
     const kv = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([8 * 8 * 256]f32, @splat(0)), &.{ 8, 8, 256 }));
     defer cb.free(kv);
     try std.testing.expect((try headMajorCausalFlashAttentionSpans(cb, query, kv, kv, 4, 1.0, &.{.{ 1, 7 }})) == null);
+}
+
+test "CUDA ranged segment attention over compact items agrees with an F64 oracle at both widths" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    // Compact items (one of a single token, ones that end inside a key tile
+    // and span several CTAs), windowed sliding layers and whole-item global
+    // layers, as EmbeddingGemma 2 text sends them.
+    const items = [_]usize{ 37, 1, 300, 129, 700 };
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, window: ?u32 };
+    for ([_]Case{
+        .{ .heads = 4, .kv_heads = 2, .dim = 256, .window = 96 },
+        .{ .heads = 4, .kv_heads = 1, .dim = 512, .window = null },
+        .{ .heads = 4, .kv_heads = 2, .dim = 256, .window = null },
+    }) |case| {
+        var rows: usize = 0;
+        for (items) |n| rows += n;
+        const ranges = try a.alloc(u32, rows * 6);
+        defer a.free(ranges);
+        const positions = try a.alloc(i32, rows);
+        defer a.free(positions);
+        @memset(ranges, 0);
+        var at: usize = 0;
+        for (items) |n| {
+            for (0..n) |i| {
+                const row = at + i;
+                positions[row] = @intCast(i);
+                const w: usize = case.window orelse n;
+                ranges[row * 6] = @intCast(at + (i -| w));
+                ranges[row * 6 + 1] = @intCast(at + @min(n, i + w + 1));
+            }
+            at += n;
+        }
+        var prng = std.Random.DefaultPrng.init(rows * 13 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, rows * case.heads * case.dim);
+        defer a.free(q);
+        const kv = try a.alloc(f32, 2 * rows * case.kv_heads * case.dim);
+        defer a.free(kv);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (kv) |*x| x.* = random.floatNorm(f32);
+        const k = kv[0 .. kv.len / 2];
+        const v = kv[kv.len / 2 ..];
+        const words = try a.alloc(i32, rows * 6);
+        defer a.free(words);
+        for (ranges, words) |r, *w| w.* = @intCast(r);
+        const metadata = try cb.ensureDeviceResidentOwned((try cb.fromInt32Shape(words, &.{@intCast(words.len)})) orelse return error.SkipZigTest);
+        defer cb.free(metadata);
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(rows * case.heads), @intCast(case.dim) }));
+        defer cb.free(query);
+        const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k, &.{ @intCast(rows * case.kv_heads), @intCast(case.dim) }));
+        defer cb.free(key);
+        const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v, &.{ @intCast(rows * case.kv_heads), @intCast(case.dim) }));
+        defer cb.free(value);
+        const out = (try cb.vtable.segmentAttentionGrouped.?(cb.ptr, query, key, value, &.{
+            .visibility = .{ .ranges = ranges, .query_positions = positions, .key_positions = positions, .window = case.window orelse std.math.maxInt(u32), .queries = rows, .keys = rows, .num_heads = case.heads, .head_dim = case.dim },
+            .metadata = metadata,
+            .num_kv_heads = case.kv_heads,
+            .score_scale = 1.0,
+        })) orelse return error.SkipZigTest;
+        defer cb.free(out);
+        const got = try cb.toFloat32(out, a);
+        defer a.free(got);
+        const scores = try a.alloc(f64, rows);
+        defer a.free(scores);
+        var worst: f64 = 0;
+        for (0..rows) |row| {
+            const first = ranges[row * 6];
+            const end = ranges[row * 6 + 1];
+            for (0..case.heads) |head| {
+                const g = head / (case.heads / case.kv_heads);
+                var peak: f64 = -std.math.inf(f64);
+                for (first..end) |j| {
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(row * case.heads + head) * case.dim + d]) * k[(j * case.kv_heads + g) * case.dim + d];
+                    scores[j] = dot;
+                    peak = @max(peak, dot);
+                }
+                var total: f64 = 0;
+                for (first..end) |j| {
+                    scores[j] = @exp(scores[j] - peak);
+                    total += scores[j];
+                }
+                for (0..case.dim) |d| {
+                    var sum: f64 = 0;
+                    for (first..end) |j| sum += scores[j] * v[(j * case.kv_heads + g) * case.dim + d];
+                    worst = @max(worst, @abs(got[(row * case.heads + head) * case.dim + d] - sum / total));
+                }
+            }
+        }
+        std.debug.print("CUDA ranged segment attention d{d} window {?d}: max |gpu - f64| = {e}\n", .{ case.dim, case.window, worst });
+        try std.testing.expect(worst < 4e-3);
+    }
 }
 
 test "CUDA grouped attention reads an F16 prefix segment in place with output bits unchanged" {

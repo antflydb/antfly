@@ -144,6 +144,10 @@ pub const Module = struct {
         k_prefix: ?Buffer = null,
         v_prefix: ?Buffer = null,
         prefix: usize = 0,
+        /// Unmasked only: device u32s, six per query row, row r seeing keys
+        /// [ranges[6r], ranges[6r + 1]); starts and ends non-decreasing over
+        /// rows, every interval non-empty and inside `keys`.
+        ranges: ?Buffer = null,
     };
 
     /// Returns false when the device or the geometry is not supported,
@@ -194,8 +198,10 @@ pub const Module = struct {
         var causal: u32 = @intFromBool(r.causal);
         if (r.spans) |spans| if (!r.causal or spans.len < @sizeOf(u32) or spans.ptr % 4 != 0) return error.InvalidShape;
         var spans: driver.CUdeviceptr = if (r.spans) |b| b.ptr else 0;
+        if (r.ranges) |ranges| if (r.causal or ranges.len < try std.math.mul(usize, r.rows, 6 * @sizeOf(u32)) or ranges.ptr % 4 != 0) return error.InvalidShape;
+        var ranges: driver.CUdeviceptr = if (r.ranges) |b| b.ptr else 0;
         var prefix_rows: u32 = @intCast(r.prefix);
-        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans, &prefix_k, &prefix_v, &prefix_rows };
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans, &prefix_k, &prefix_v, &prefix_rows, &ranges };
         const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
         const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
         try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));
