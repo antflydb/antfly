@@ -7335,6 +7335,9 @@ pub fn storageOwnerPreflightWriteAdmission(
         local.storage_db_artifact_inventory.preflightPlanAuthority(&read, namespace, expected.value) catch |err| return storageOwnerStatusFromError(err);
         return .ok;
     }
+    if (request.document_input != 0) {
+        handle.db.requireVectorIngressAuthority() catch |err| return storageOwnerStatusFromError(err);
+    }
     if (!handle.db.core.index_manager.hasGroupSources()) return .ok;
     out_has_groups.* |= kernel_owner_abi.write_admission_has_groups;
     if (request.request_json.len == 0) return .ok;
@@ -8079,7 +8082,7 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     const rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer ordered.freeRows(handle.alloc, rows);
     const committed = ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, entry._reserved0 != 0) catch |err| {
-        return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+        return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedBatchApplyError(err, if (rows) |r| &r.req else null));
     };
     if (request.local_row_commit) |out| {
         if (committed) |at| out.* = at;

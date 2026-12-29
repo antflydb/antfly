@@ -5134,10 +5134,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             };
             if (err == error.IntentConflict or err == error.TimelineVersionConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
+                if (self.deferArtifactPublication(err, r.req, lease.entry, descriptor, position)) return error.RaftApplyWriterUnavailable;
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
             return err;
         };
+        if (decoded.rows) |r| {
+            if (db_types.appliesArtifactPublication(r.req)) reserveArtifactReplay(lease.entry);
+        }
         lease.entry.apply_handoff_until_ns.store(0, .release);
         return;
     }
@@ -5236,14 +5240,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             raft_term,
             raft_index,
         ) catch |err| {
-            // A follower may be replaying a census against a serving
-            // catalog that predates the ordered producer. Refresh on the
-            // control worker, outside the Raft progress thread.
-            const publication_pending = err == error.StorageOwnerAdmissionPending and db_types.appliesArtifactPublication(req);
-            if (publication_pending or (err == error.StorageReadTemporarilyUnavailable and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json != null)) {
+            if (self.deferArtifactPublication(err, req, lease.entry, descriptor, .{ .term = raft_term, .index = raft_index })) return error.RaftApplyWriterUnavailable;
+            if (err == error.StorageReadTemporarilyUnavailable and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json != null) {
                 lease.entry.apply_handoff_until_ns.store(0, .release);
                 self.requestApplyCatalogRefresh(group_id, table_name, descriptor, .{ .term = raft_term, .index = raft_index });
-                if (publication_pending) return error.RaftApplyWriterUnavailable;
             } else if (terminal_failure) |classify| {
                 if (classify(err, req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
@@ -7507,7 +7507,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
-        if (!try lease.owner().preflightWriteAdmissionJson(table_name, "")) return;
+        if (!try lease.owner().preflightDocumentAdmission(table_name)) return;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
@@ -13466,6 +13466,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         return error.RaftApplyWriterUnavailable;
     }
 
+    // A follower can own the ordered producer before its serving catalog
+    // has installed the matching plan. Release the historical handoff so
+    // the control worker can reconcile the current catalog, then reopen
+    // the exact historical descriptor for this still-unapplied entry.
+    fn deferArtifactPublication(
+        self: *ProvisionedKernelOwnerSource,
+        err: anyerror,
+        req: db_types.BatchRequest,
+        owner: *Entry,
+        descriptor: descriptor_contract.Descriptor,
+        position: db_types.OrderedApplyReceipt,
+    ) bool {
+        if (err != error.StorageOwnerAdmissionPending or !db_types.appliesArtifactPublication(req)) return false;
+        owner.apply_handoff_until_ns.store(0, .release);
+        self.requestApplyCatalogRefresh(owner.group_id, owner.table_name, descriptor, position);
+        return true;
+    }
+
     fn requestApplyCatalogRefresh(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, entry: db_types.OrderedApplyReceipt) void {
         const key: ApplyOpenKey = .{ .group_id = group_id, .table_name = table_name };
         if (!self.mutex.tryLock()) return;
@@ -19179,6 +19197,70 @@ test "committed owner apply bounds periodic inspection deferral during artifact 
     for (1..25) |n| Source.reserveArtifactReplayAt(&entry, n * 50 * ms);
     try std.testing.expectEqual(150 * ms, entry.artifact_replay_until_ns.load(.acquire));
     try std.testing.expectEqual(1050 * ms, entry.artifact_inspection_after_ns.load(.acquire));
+}
+
+test "committed owner apply queues one catalog refresh for a blocked statement publication" {
+    const a = std.testing.allocator;
+    const Source = ProvisionedKernelOwnerSource;
+    const normalize = @import("../storage/server_db_adapter.zig").normalizeOrderedBatchApplyError;
+    const pending = error.StorageOwnerAdmissionPending;
+    const retry = error.RaftApplyWriterUnavailable;
+    const census = db_types.BatchRequest{ .artifact_publication = .{
+        .mode = .census,
+        .producer_kind = .enrichment,
+        .namespace = @splat(1),
+        .authority_epoch = 1,
+        .catalog_digest = @splat(2),
+        .producer_name = "body_chunks",
+        .producer_generation = 1,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(3),
+    } };
+    const finalize = db_types.BatchRequest{ .artifact_publication_transport = .{ .action = .finalize } };
+    const chunk = db_types.BatchRequest{ .artifact_publication_transport = .{ .action = .chunk } };
+    try std.testing.expectEqual(retry, normalize(pending, null));
+    try std.testing.expectEqual(retry, normalize(pending, &chunk));
+    try std.testing.expectEqual(retry, normalize(error.WriterLocked, &census));
+    try std.testing.expectEqual(pending, normalize(pending, &finalize));
+    const status = kernel_error_identity.statusFromError(normalize(pending, &census));
+    try std.testing.expectError(pending, kernel_error_identity.statusToError(status));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const path = try std.fmt.allocPrint(a, "{s}/group-1/table-db", .{root});
+    defer a.free(path);
+    var source = Source.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const descriptor = descriptor_contract.Descriptor{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":1}",
+    };
+    const position = db_types.OrderedApplyReceipt{ .term = 3, .index = 11 };
+    var lease = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{ .historical_raft_apply = true });
+    defer lease.deinit();
+    // Hold the control turn until the exact retry and deduplication checks
+    // complete. The next test drives the serving-to-historical handoff.
+    try source.apply_control_pending.ensureTotalCapacity(a, 1);
+    try source.apply_control_requests.ensureTotalCapacity(a, 1);
+    source.apply_control_io = std.testing.io;
+    lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
+    try std.testing.expect(!source.deferArtifactPublication(retry, census, lease.entry, descriptor, position));
+    try std.testing.expect(!source.deferArtifactPublication(pending, chunk, lease.entry, descriptor, position));
+    try std.testing.expectEqual(@as(usize, 0), source.apply_control_pending.items.len);
+    try std.testing.expect(lease.entry.apply_handoff_until_ns.load(.acquire) != 0);
+    for (0..2) |_| try std.testing.expect(source.deferArtifactPublication(pending, census, lease.entry, descriptor, position));
+    try std.testing.expectEqual(@as(u64, 0), lease.entry.apply_handoff_until_ns.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), source.apply_control_pending.items.len);
+    const queued = source.apply_control_pending.items[0];
+    try std.testing.expect(queued.refresh_serving_catalog and !queued.serving_catalog_refreshed.load(.acquire));
+    try std.testing.expectEqualStrings(descriptor.schema_json, queued.descriptor.schema_json);
+    try std.testing.expectEqual(position, queued.entry.?);
+    try std.testing.expect(source.findApplyOpenLocked(.{ .group_id = 1, .table_name = "docs" }, position) == queued);
+    try std.testing.expectError(retry, source.acquireApplyOnlyWithCatalog(1, "docs", descriptor, false, position));
 }
 
 test "committed owner apply resumes the historical open after serving refresh" {

@@ -1097,15 +1097,39 @@ test "ordered artifact inventory sparse projection checks every receiver row and
     }
     try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"replacement\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,3]}}}" }}, .sync_level = .write, .timestamp_ns = 110 }, .{ .term = 1, .index = 4 });
     try db.runUntilIdle();
+    for (0..16) |_| {
+        if (try native.advance(alloc, db.core.store, root, "doc", pin.plan()) == .closed) break;
+    } else return error.TestExpectedNativeClosure;
     var replacement = blk: {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
         try std.testing.expectError(error.EnrichmentSourceChanged, initial.requireCurrent(&read, root));
-        break :blk try certificates.prepareSparse(alloc, &read, root, "doc", node, manager);
+        var proposed = (try discover(alloc, &read, root, "doc", pin.plan(), .{ .sparse_manager = manager, .time_budget_ns = null })) orelse return error.TestMissingProjectionCompletion;
+        defer proposed.deinit();
+        try std.testing.expect(proposed.atEnd());
+        break :blk try prepareCommandForOwner(alloc, &read, root, try proposed.command(), pin.plan(), manager);
     };
     defer replacement.deinit();
+    {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        const state = @import("derived/apply_state.zig");
+        const current = (try state.loadProgressTxn(&write, "terms")).?;
+        _ = try state.contributeProgressTxn(&write, .{ .consumer = "terms", .sequence = current.applied_sequence, .generation = current.generation, .config_hash = current.config_hash, .status = .rebuilding });
+        try std.testing.expectError(error.ArtifactPublicationPending, replacement.stageCurrent(&write, root));
+    }
+    {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        _ = try replacement.stageCurrent(&write, root);
+    }
     try adapter.applyOrdered(&db, .{ .deletes = &.{"doc"}, .sync_level = .write, .timestamp_ns = 120 }, .{ .term = 1, .index = 5 });
     try db.runUntilIdle();
+    {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        try std.testing.expectError(error.EnrichmentSourceChanged, replacement.stageCurrent(&write, root));
+    }
     for ([_][]const u8{ "doc", "plain" }, 6..) |document, position| {
         for (0..16) |_| {
             if (try native.advance(alloc, db.core.store, root, document, pin.plan()) == .closed) break;
@@ -1113,7 +1137,6 @@ test "ordered artifact inventory sparse projection checks every receiver row and
         var proposal = blk: {
             var read = try db.core.store.beginReadTxn();
             defer read.abort();
-            try std.testing.expectError(error.EnrichmentSourceChanged, replacement.requireCurrent(&read, root));
             break :blk (try discover(alloc, &read, root, document, pin.plan(), .{ .sparse_manager = manager, .time_budget_ns = null })) orelse return error.TestMissingProjectionCompletion;
         };
         defer proposal.deinit();

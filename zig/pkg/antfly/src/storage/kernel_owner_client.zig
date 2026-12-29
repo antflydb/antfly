@@ -571,7 +571,7 @@ pub const Owner = struct {
     }
 
     pub fn preflightWriteAdmissionJson(self: *Owner, table_name: []const u8, request_json: []const u8) !bool {
-        return (try self.writeAdmissionFlags(table_name, request_json)) & abi.write_admission_has_groups != 0;
+        return (try self.writeAdmissionFlags(table_name, request_json, false)) & abi.write_admission_has_groups != 0;
     }
 
     pub fn preflightPlanAdmission(self: *Owner, table_name: []const u8, authority: @import("antfly_local_sources").storage_db_artifact_publication.Authority) !void {
@@ -589,12 +589,18 @@ pub const Owner = struct {
     /// Whether the table's enrichments map document fields to seeds, so a
     /// write may carry seeds without `_artifacts`/`_chunks` (#1791).
     pub fn hasSeedMappings(self: *Owner, table_name: []const u8) !bool {
-        return (try self.writeAdmissionFlags(table_name, "")) & abi.write_admission_has_seed_mappings != 0;
+        return (try self.writeAdmissionFlags(table_name, "", false)) & abi.write_admission_has_seed_mappings != 0;
     }
 
-    fn writeAdmissionFlags(self: *Owner, table_name: []const u8, request_json: []const u8) !u8 {
+    /// Run on the proposing owner before the row is ordered or prepared.
+    pub fn preflightDocumentAdmission(self: *Owner, table_name: []const u8) !bool {
+        return (try self.writeAdmissionFlags(table_name, "", true)) & abi.write_admission_has_groups != 0;
+    }
+
+    fn writeAdmissionFlags(self: *Owner, table_name: []const u8, request_json: []const u8, document_input: bool) !u8 {
         var flags: u8 = 0;
         try statusToError(abi.antfly_storage_owner_preflight_write_admission(self.handle, &.{
+            .document_input = @intFromBool(document_input),
             .table_name = .fromSlice(table_name),
             .request_json = .fromSlice(request_json),
         }, &flags));

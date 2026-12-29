@@ -2408,7 +2408,9 @@ pub const plan_admission_version = abi_version ^ 0x1000_0000;
 
 pub const WriteAdmissionRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    /// Ordinary document inputs must enter after producer authority is
+    /// active. Pressure-only probes, catalog work and replay leave this zero.
+    document_input: u32 = 0,
     table_name: BorrowedBytes = .{},
     /// Empty probes return the compiled owner's grouping capability without
     /// serializing or parsing ordinary writes on tables that have no groups.

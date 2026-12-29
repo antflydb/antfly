@@ -42034,6 +42034,27 @@ pub const DB = struct {
         return observed;
     }
 
+    /// The first explicit embedding must be stamped in the same commit as
+    /// its row. A producer census cannot infer local authorship later. Gate
+    /// proposal (including participant PREPARE), never ordered delivery: the
+    /// catalog command itself must remain able to overtake new user writes.
+    pub fn requireVectorIngressAuthority(self: *DB) !void {
+        const exec = &self.local_execution;
+        const manager = self.core.index_manager;
+        if (exec.artifact_publication_dispatcher == null or !manager.hasGeneratedEnrichmentTargets()) return;
+        const generation = manager.writePlanGeneration();
+        if (exec.producer_catalog_generation.load(.acquire) == generation) return;
+        {
+            manager.catalog_mutex.lockShared();
+            defer manager.catalog_mutex.unlockShared();
+            if (manager.writePlanGeneration() != generation) return error.StorageOwnerAdmissionPending;
+            if (manager.dense_indexes.items.len == 0 and manager.sparse_indexes.items.len == 0) return;
+        }
+        try self.enqueueGeneratedArtifactCatalog();
+        if (manager.writePlanGeneration() != generation or exec.producer_catalog_generation.load(.acquire) != generation)
+            return error.StorageOwnerAdmissionPending;
+    }
+
     /// Reconcile producer authority through the server's bounded Raft queue.
     /// Repeated observations retry crash windows without inventing readiness.
     pub fn enqueueGeneratedArtifactCatalog(self: *DB) !void {
@@ -185931,6 +185952,70 @@ const TimelineMergeTest = struct {
         return (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, time.tick(10), digest(f.base.start, f.base.end))).progress;
     }
 };
+
+test "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority" {
+    const alloc = std.testing.allocator;
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    const Capture = struct {
+        bytes: ?[]u8 = null,
+        calls: usize = 0,
+        fn enqueue(ptr: *anyopaque, _: [24]u8, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const next = try std.testing.allocator.dupe(u8, bytes);
+            if (self.bytes) |previous| std.testing.allocator.free(previous);
+            self.bytes = next;
+            self.calls += 1;
+        }
+    };
+    var dir = try TestDirectory.init("timeline-merge-authority");
+    defer dir.cleanup();
+    var db = try DB.open(alloc, dir.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 14 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(alloc, "{}");
+    try db.addIndex(.{ .name = "direct", .kind = .dense_vector, .config_json = "{\"field\":\"direct\",\"dims\":3,\"external\":true}" });
+    var recorded: Capture = .{};
+    defer if (recorded.bytes) |bytes| alloc.free(bytes);
+    db.local_execution.artifact_publication_dispatcher = .{ .ptr = &recorded, .enqueue = Capture.enqueue };
+    defer db.local_execution.artifact_publication_dispatcher = null;
+    try db.requireVectorIngressAuthority();
+    try std.testing.expectEqual(0, recorded.calls);
+    try db.addIndex(.{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"from_body\"}}" });
+    // The first user row reaches the leader ahead of the maintenance turn.
+    // Enqueuing a catalog is insufficient evidence to admit that row.
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, db.requireVectorIngressAuthority());
+    var catalog = try @import("artifact_catalog_proposal.zig").decode(alloc, recorded.bytes.?);
+    defer catalog.deinit();
+    try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog.value }, .{ .term = 1, .index = 1 });
+    var index: u64 = 2;
+    if (!catalog.value.binding.activatesWithCatalog()) {
+        try std.testing.expectError(error.StorageOwnerAdmissionPending, db.requireVectorIngressAuthority());
+        var activation = try @import("artifact_publication_transport_codec.zig").decodeBorrowed(alloc, recorded.bytes.?);
+        defer activation.deinit();
+        try adapter.applyOrdered(&db, .{ .artifact_publication = activation.command }, .{ .term = 1, .index = index });
+        index += 1;
+    }
+    const prior = recorded.calls;
+    try db.requireVectorIngressAuthority();
+    try db.requireVectorIngressAuthority();
+    try std.testing.expectEqual(prior, recorded.calls);
+    try adapter.applyOrdered(&db, .{
+        .writes = &.{.{ .key = "doc", .value = "{\"label\":\"row\",\"_embeddings\":{\"direct\":[1,0,0]}}" }},
+        .sync_level = .write,
+        .timestamp_ns = 121,
+    }, .{ .term = 1, .index = index });
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "direct");
+    defer alloc.free(key);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const acceptance = try @import("artifact_authored_acceptance.zig").readCurrent(&read, db.root_incarnation, "doc", key);
+    try std.testing.expect(acceptance != null);
+}
 
 test "db ordered timeline merge keeps vector receipts across a quarantined cold owner and rollback" {
     const a = std.testing.allocator;
