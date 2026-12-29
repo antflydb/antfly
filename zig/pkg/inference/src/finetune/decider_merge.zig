@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native GLiDE adapter export. Map one validated shard at a time, streaming
+//! Native Decider adapter export. Map one validated shard at a time, streaming
 //! changed tensors in NF4-aligned chunks. Never load the backbone onto a GPU.
 const std = @import("std");
 const st = @import("../models/safetensors.zig");
-const glide = @import("../models/glide.zig");
+const decider = @import("../models/decider.zig");
 const nf4 = @import("qlora_nf4.zig");
 const OwnedStagingDir = @import("checkpoint_publication.zig").OwnedStagingDir;
 const Allocator = std.mem.Allocator;
@@ -111,7 +111,7 @@ const Plan = struct {
     dtype: DType,
 
     fn init(report: Report, pair: ?Pair, name: []const u8, meta: st.TensorMeta) !Plan {
-        const quantized = report.method == .qlora and glide.isProjectionWeight(name, meta.shape.len);
+        const quantized = report.method == .qlora and decider.isProjectionWeight(name, meta.shape.len);
         if (pair) |p| {
             if (meta.shape.len != 2 or meta.shape[0] != p.rows or meta.shape[1] != p.cols)
                 return error.InvalidAdapterShape;
@@ -401,7 +401,7 @@ pub fn merge(gpa: Allocator, io: std.Io, base_path: []const u8, run_path: []cons
             const name = entry.key_ptr.*;
             if (shards.contains(name) or std.mem.eql(u8, name, index_name)) continue;
             // A publisher's checksums no longer describe the merged tensors.
-            if (initial.contains(glide.joint_config_file) and std.mem.eql(u8, name, "release-manifest.json")) continue;
+            if (initial.contains(decider.joint_config_file) and std.mem.eql(u8, name, "release-manifest.json")) continue;
             if (consolidated and std.mem.startsWith(u8, name, "model-") and std.mem.endsWith(u8, name, ".safetensors")) continue;
             if (entry.value_ptr.kind == .directory) {
                 try stage.createDirPath(io, name);
@@ -477,7 +477,7 @@ const Fixture = struct {
     }
 };
 
-test "consolidated GLiDE merge repairs stale index and preserves nested sidecars" {
+test "consolidated Decider merge repairs stale index and preserves nested sidecars" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -547,7 +547,7 @@ test "indexed QLoRA reconstructs frozen projections and preserves unrelated shar
     try testing.expect((try tmp.dir.statFile(io, "base/c.safetensors", .{})).inode != (try out.statFile(io, "c.safetensors", .{})).inode);
 }
 
-test "invalid GLiDE merges never publish partial output" {
+test "invalid Decider merges never publish partial output" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -572,7 +572,7 @@ test "invalid GLiDE merges never publish partial output" {
     try testing.expect(try iter.next(io) == null);
 }
 
-test "GLiDE export rejects invalid adapter rank, quantization and nonfinite factors" {
+test "Decider export rejects invalid adapter rank, quantization and nonfinite factors" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -596,7 +596,7 @@ test "GLiDE export rejects invalid adapter rank, quantization and nonfinite fact
     try testing.expectError(error.FileNotFound, Dir.cwd().access(io, f.output, .{}));
 }
 
-test "GLiDE export detects source changes and preserves a concurrent destination" {
+test "Decider export detects source changes and preserves a concurrent destination" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

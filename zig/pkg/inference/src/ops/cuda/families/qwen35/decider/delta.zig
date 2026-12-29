@@ -31,7 +31,7 @@ pub const Params = extern struct {
 };
 comptime {
     if (@sizeOf(Params) != 80 or @offsetOf(Params, "tokens") != 72)
-        @compileError("GLiDE DeltaNet CUDA parameter ABI changed");
+        @compileError("Decider DeltaNet CUDA parameter ABI changed");
 }
 pub const Layout = struct { offsets: [5]usize, sizes: [5]usize, total: usize };
 pub fn layout(tokens: usize, heads: usize) !Layout {
@@ -48,7 +48,7 @@ pub fn layout(tokens: usize, heads: usize) !Layout {
     return result;
 }
 
-test "GLiDE CUDA chunk workspace bounds and aligned nonoverlapping regions" {
+test "Decider CUDA chunk workspace bounds and aligned nonoverlapping regions" {
     for ([_]usize{ 1, 31, 32, 33, 256, 5129, 40000, 65535, 65536, 262144 }) |tokens| {
         const value = try layout(tokens, 16);
         try std.testing.expect(value.total <= std.mem.alignForward(usize, tokens, 32) * 17472 + 1280);

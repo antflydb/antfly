@@ -110,7 +110,7 @@ const lightOnNormCacheKey = CudaCompute.lightOnNormCacheKey;
 const lightOnProjectionFusionEnabled = CudaCompute.lightOnProjectionFusionEnabled;
 const lightOnProjectionResidualEnabled = CudaCompute.lightOnProjectionResidualEnabled;
 const sameCacheAdmission = CudaCompute.sameCacheAdmission;
-const glideGatedFfnNoBias = @import("../glide/compute.zig").glideGatedFfnNoBias;
+const deciderGatedFfnNoBias = @import("../decider/compute.zig").deciderGatedFfnNoBias;
 
 /// LightOnOCR state carried by `CudaCompute.lighton`.
 pub const State = struct {
@@ -1099,7 +1099,7 @@ fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, dow
 
 pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.glide.cuda) return glideGatedFfnNoBias(self, request);
+    if (self.decider.cuda) return deciderGatedFfnNoBias(self, request);
     if (request.pre_norm_weight != null) return null;
     if ((!self.lighton.fused_ffn and !self.lighton.ffn_bf16_inputs) or self.capability_profile != .lightonocr3 or
         self.lazy_host_store != null or // Paired source addresses must remain immutable.

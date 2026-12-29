@@ -160,7 +160,7 @@ class LicenseHeaderTests(unittest.TestCase):
                 source = (root / f"prototypes/{name}.cu").read_bytes()
                 image = (
                     root
-                    / "families/qwen35/glide"
+                    / "families/qwen35/decider"
                     / f"{name.removeprefix('glide_')}.ptx"
                 )
                 pin = image.read_bytes().split(b"\n", 1)[0]

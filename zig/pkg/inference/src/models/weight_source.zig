@@ -918,7 +918,7 @@ test "dense conversion rejects malformed shapes and unsupported dtypes without l
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(std.testing.allocator, &tensor));
 }
 
-test "GLiDE CUDA F32 checkpoint views handle unaligned and malformed payloads" {
+test "Decider CUDA F32 checkpoint views handle unaligned and malformed payloads" {
     const a = std.testing.allocator;
     var source = try Tensor.initFloat32(a, "weight", &.{2}, &.{ 1, -2 });
     defer source.deinit();

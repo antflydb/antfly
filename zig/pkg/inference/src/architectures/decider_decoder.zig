@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared GLiDE and Decider decoder. The full-attention layers attend
+//! Perplexity Decider decoder. The full-attention layers attend
 //! bidirectionally over the row's real tokens; the Gated-DeltaNet layers keep
 //! their causal recurrence. Pad positions are zeroed before every linear layer
 //! in the reference, so each row equals its unpadded forward.
@@ -28,10 +28,10 @@
 //! Activations stay F32 end to end. CUDA stores projection weights and tensor
 //! core operands in F16 with F32 accumulation; Metal preserves BF16 weights.
 //!
-//! Debug knobs: ANTFLY_GLIDE_DECODER_PROFILE (timings),
-//! ANTFLY_GLIDE_DECODER_DUMP=<file> (per-layer readout rows, raw f32),
-//! ANTFLY_GLIDE_DECODER_ATTENTION=gemm|auto|flash,
-//! ANTFLY_GLIDE_DECODER_FRAME_LAYERS=<n>, ANTFLY_GLIDE_DECODER_NO_PRUNE.
+//! Debug knobs: ANTFLY_DECIDER_DECODER_PROFILE (timings),
+//! ANTFLY_DECIDER_DECODER_DUMP=<file> (per-layer readout rows, raw f32),
+//! ANTFLY_DECIDER_DECODER_ATTENTION=gemm|auto|flash,
+//! ANTFLY_DECIDER_DECODER_FRAME_LAYERS=<n>, ANTFLY_DECIDER_DECODER_NO_PRUNE.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -43,34 +43,10 @@ const gpt_arch = @import("gpt.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const Config = gpt_mod.Config;
-const glide = @import("../models/glide.zig");
-const Tensor = @import("../backends/tensor.zig").Tensor;
-const projector = @import("qwen3vl_projector.zig");
-const image_plan = @import("qwen3vl_plan.zig");
+const decider = @import("../models/decider.zig");
 
-pub const image_limits = projector.Limits{ .resize_policy = .glide, .max_merged_tokens = 1024 };
-pub const image_names = [_][]const u8{ "image_patches.0", "image_patches.1", "image_patches.2", "image_patches.3", "image_patches.4", "image_patches.5", "image_patches.6", "image_patches.7" };
-
-pub fn imageGeometry(config: Config, dtype: @import("../backends/tensor.zig").DType, shape: []const i64) !projector.Geometry {
-    if (dtype != .f32 or shape.len != 3 or shape[2] != 3 * @as(i64, config.vision_patch_size) * config.vision_patch_size)
-        return error.InvalidInputShape;
-    return projector.patchTensorGeometryWithLimit(config, shape[0..2], image_limits.max_merged_tokens);
-}
-
-/// Final-norm hidden states in row-major marker order, [readout_index.len, hidden].
-pub fn readoutHidden(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    batch: usize,
-    seq_len: usize,
-    readout_index: []const i64,
-) ![]f32 {
-    return featureRows(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, false, false);
-}
-
+/// Final-layer readout rows in row-major marker order, [readout_index.len,
+/// hidden]: final-norm hidden states, or the last FFN input for training.
 pub fn featureRows(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -81,9 +57,15 @@ pub fn featureRows(
     seq_len: usize,
     readout_index: []const i64,
     last_ffn_input: bool,
-    midloop: bool,
 ) ![]f32 {
-    return textForward(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop);
+    if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedDeciderBackbone;
+    if (batch == 0 or seq_len == 0 or input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
+
+    var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);
+    defer plan.deinit(allocator);
+
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input };
+    return forward.run();
 }
 
 /// For joint decisions keep all marker states resident through the final
@@ -93,82 +75,12 @@ pub fn featureRows(
 /// the head's `[max_options, hidden]` projection, uploaded where the
 /// backend holds no resident copy.
 pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, markers: []const i64, readout: []const f32) ![]f32 {
-    if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
+    if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedDeciderBackbone;
     if (batch == 0 or seq_len == 0 or input_ids.len != batch * seq_len or mask.len != batch * seq_len or
-        readout.len != glide.max_options * @as(usize, config.hidden_size)) return error.InvalidInputShape;
+        readout.len != decider.max_options * @as(usize, config.hidden_size)) return error.InvalidInputShape;
     var plan = try Plan.init(allocator, input_ids, mask, batch, seq_len, markers);
     defer plan.deinit(allocator);
     var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .project = true, .readout = readout };
-    return forward.run();
-}
-
-fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool) ![]f32 {
-    if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
-    if (batch == 0 or seq_len == 0 or (midloop and readout_index.len != batch) or
-        input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
-
-    var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);
-    defer plan.deinit(allocator);
-
-    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input, .midloop = midloop };
-    return forward.run();
-}
-
-/// All questions about the same state share one vision-tower result per image.
-pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool) ![]f32 {
-    if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedGlideImages;
-    const batch = readout_index.len;
-    if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
-        return error.InvalidInputShape;
-    var plan = try Plan.init(a, ids, mask, batch, ids.len / batch, readout_index);
-    defer plan.deinit(a);
-    var grids: [image_names.len]image_plan.VisionGrid = undefined;
-    var geometries: [image_names.len]projector.Geometry = undefined;
-    for (images, 0..) |image, i| {
-        if (!std.mem.eql(u8, image.name, image_names[i])) return error.UnexpectedGlideInput;
-        const geometry = try imageGeometry(config, image.dtype, image.shape);
-        if (!image.isAlignedFor(f32) or image.data.len != geometry.patchCount() * @as(usize, @intCast(image.shape[2])) * @sizeOf(f32)) return error.InvalidInputShape;
-        grids[i] = .{ .temporal = 1, .height = @intCast(geometry.grid_y), .width = @intCast(geometry.grid_x) };
-        geometries[i] = geometry;
-    }
-    const modalities = try a.alloc(u8, plan.tokens);
-    defer a.free(modalities);
-    for (modalities, plan.ids) |*dest, id| dest.* = if (id == config.image_token_index) image_plan.image_modality else image_plan.text_modality;
-    const span_starts = try a.alloc(usize, images.len * batch);
-    defer a.free(span_starts);
-    for (plan.starts, plan.lengths, 0..) |start, len, row| {
-        var positions = try image_plan.buildRequestPlan(a, modalities[start..][0..len], grids[0..images.len], config.vision_spatial_merge_size, .{
-            .max_input_tokens = len,
-            .max_images = images.len,
-            .max_visual_tokens = len,
-        });
-        defer positions.deinit();
-        for (0..3) |axis| {
-            const coords = positions.axis(axis);
-            @memcpy(plan.mrope_positions[axis * plan.tokens + start ..][0..len], coords);
-            plan.readout_mrope[axis * batch + row] = coords[@intCast(readout_index[row])];
-        }
-        for (positions.visual_spans, 0..) |span, i| span_starts[i * batch + row] = start + span.token_offset;
-    }
-
-    const weight = try gpt_arch.getEmbeddingWeight(cb, config);
-    defer cb.free(weight);
-    const hidden = try cb.embeddingLookup(weight, plan.ids, plan.tokens, config.hidden_size);
-    // Forward.run consumes its initial hidden state.
-    var owns_hidden = true;
-    defer if (owns_hidden) cb.free(hidden);
-    for (images, geometries[0..images.len], 0..) |image, geometry, i| {
-        try cb.checkExecutionControl();
-        const patches = try cb.fromFloat32Shape(image.asFloat32(), &.{ @intCast(geometry.patchCount()), @intCast(image.shape[2]) });
-        defer cb.free(patches);
-        const projected = try projector.encodeNamedPatchTensorResident(cb, a, config, patches, geometry);
-        defer cb.free(projected);
-        for (span_starts[i * batch ..][0..batch]) |offset| {
-            if (!try cb.copyRows2D(a, hidden, offset, projected, 0, geometry.tokenCount(), config.hidden_size)) return error.UnsupportedResidentQwenVision;
-        }
-    }
-    var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .last_ffn_input = last_ffn_input, .midloop = midloop };
-    owns_hidden = false;
     return forward.run();
 }
 
@@ -225,7 +137,7 @@ const Plan = struct {
             if (len == 0) return error.InvalidAttentionMask;
             var previous: i64 = -1;
             for (readout_index[row * per_row ..][0..per_row]) |index| {
-                if (index <= previous or index >= len) return error.InvalidGlideReadoutIndex;
+                if (index <= previous or index >= len) return error.InvalidDeciderReadoutIndex;
                 previous = index;
             }
             lengths[row] = len;
@@ -338,7 +250,7 @@ const Profile = struct {
 /// kernel on long bidirectional rows (5k tokens: 290 vs 650 ms per layer on
 /// an M4), and matches it on short rows. Overridable for qualification.
 fn attentionStrategy() @FieldType(ops.SegmentAttentionGrouped, "metal_strategy") {
-    const raw = platform.env.getenv("ANTFLY_GLIDE_DECODER_ATTENTION") orelse return .gemm;
+    const raw = platform.env.getenv("ANTFLY_DECIDER_DECODER_ATTENTION") orelse return .gemm;
     if (std.mem.eql(u8, raw, "auto")) return .automatic;
     if (std.mem.eql(u8, raw, "flash")) return .flash;
     return .gemm;
@@ -386,48 +298,13 @@ test "only Metal attends a long Decider segment one KV head at a time" {
     try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 262144, 262144, 16, 4, 256));
 }
 
-const LayerStep = struct { layer: usize, save_input: bool = false, interpolate: bool = false };
-
-/// Logical visits to the physical layers. Each Euler pass captures its own
-/// input and blends it with the result of the entire inclusive block.
-pub fn layerStep(visit: usize, midloop: bool) LayerStep {
-    var layer = visit;
-    if (midloop) for (glide.midloop_blocks) |block| {
-        const start, const end = block;
-        const len = end - start + 1;
-        if (layer < start) break;
-        if (layer < start + 2 * len) {
-            layer = start + (layer - start) % len;
-            return .{ .layer = layer, .save_input = layer == start, .interpolate = layer == end };
-        }
-        layer -= len;
-    };
-    return .{ .layer = layer };
-}
-
-test "GLiDE CUDA 27B repeats complete middle blocks and interpolates twice per block" {
-    const expected = [_][2]usize{ .{ 0, 23 }, .{ 24, 35 }, .{ 24, 35 }, .{ 36, 47 }, .{ 36, 47 }, .{ 48, 63 } };
-    var visit: usize = 0;
-    for (expected, 0..) |range, i| for (range[0]..range[1] + 1) |layer| {
-        const step = layerStep(visit, true);
-        const in_block = i > 0 and i + 1 < expected.len;
-        try std.testing.expectEqual(layer, step.layer);
-        try std.testing.expectEqual(in_block and layer == range[0], step.save_input);
-        try std.testing.expectEqual(in_block and layer == range[1], step.interpolate);
-        visit += 1;
-    };
-    try std.testing.expectEqual(@as(usize, 88), visit);
-}
-
 const Forward = struct {
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     config: Config,
     plan: *const Plan,
     last_ffn_input: bool = false,
-    midloop: bool = false,
     project: bool = false,
-    initial_hidden: ?CT = null,
     /// Host copy of the joint readout projection.
     readout: []const f32 = &.{},
     name_buf: [256]u8 = undefined,
@@ -492,17 +369,17 @@ const Forward = struct {
         const cb = self.cb;
         const n = self.plan.tokens;
         const hidden_size: usize = self.config.hidden_size;
-        var profile = Profile{ .enabled = platform.env.getenvBool("ANTFLY_GLIDE_DECODER_PROFILE") };
+        var profile = Profile{ .enabled = platform.env.getenvBool("ANTFLY_DECIDER_DECODER_PROFILE") };
         const run_started = Profile.now();
 
-        var hidden = self.initial_hidden orelse blk: {
+        var hidden = blk: {
             const embed_w = try gpt_arch.getEmbeddingWeight(cb, self.config);
             defer cb.free(embed_w);
             break :blk try cb.embeddingLookup(embed_w, self.plan.ids, n, hidden_size);
         };
         defer cb.free(hidden);
         if (profile.enabled) profile.embed_ns = Profile.now() - run_started;
-        glide.trace.mark("forward embed");
+        decider.trace.mark("forward embed");
 
         // One command-buffer frame for the whole stack: per-layer submit/wait
         // lets the GPU drop clocks between layers (2-4x slower, erratic).
@@ -513,26 +390,20 @@ const Forward = struct {
             long_forward_layers_per_frame
         else
             self.config.num_hidden_layers;
-        const layers_per_frame = platform.env.getenvUsize("ANTFLY_GLIDE_DECODER_FRAME_LAYERS") orelse default_layers_per_frame;
+        const layers_per_frame = platform.env.getenvUsize("ANTFLY_DECIDER_DECODER_FRAME_LAYERS") orelse default_layers_per_frame;
         const Submission = @import("../execution/submission.zig").Scope;
         var frame: Submission = .{ .backend = cb };
         defer frame.deinit();
         // Debug: append the first row's readout hidden state after every layer
         // (raw f32) for layer-by-layer comparison against the reference.
-        const dump_file: ?*std.c.FILE = if (comptime !@import("builtin").link_libc) null else if (platform.env.getenvZ("ANTFLY_GLIDE_DECODER_DUMP")) |path| std.c.fopen(path, "ab") else null;
+        const dump_file: ?*std.c.FILE = if (comptime !@import("builtin").link_libc) null else if (platform.env.getenvZ("ANTFLY_DECIDER_DECODER_DUMP")) |path| std.c.fopen(path, "ab") else null;
         defer if (dump_file) |file| {
             _ = std.c.fclose(file);
         };
         var hidden_rows = n;
         if (dump_file) |file| try self.dumpRow(file, hidden, hidden_rows);
 
-        if (self.midloop and self.config.num_hidden_layers != 64) return error.UnsupportedGlideLoopedCheckpoint;
-        const visits: usize = self.config.num_hidden_layers + @as(usize, if (self.midloop) 24 else 0);
-        var block_input: ?CT = null;
-        defer if (block_input) |saved| cb.free(saved);
-        for (0..visits) |visit| {
-            const step = layerStep(visit, self.midloop);
-            const layer = step.layer;
+        for (0..self.config.num_hidden_layers) |layer| {
             try cb.checkExecutionControl();
             const layer_started = if (profile.enabled) Profile.now() else 0;
             if (cb.kind() == .metal and !frame.owns and layers_per_frame != 0) {
@@ -542,24 +413,10 @@ const Forward = struct {
             const last = layer + 1 == self.config.num_hidden_layers;
             // The readout needs only the final layer's readout rows: its
             // keys/values (or recurrence) still span every token.
-            const prune = last and !platform.env.getenvBool("ANTFLY_GLIDE_DECODER_NO_PRUNE");
+            const prune = last and !platform.env.getenvBool("ANTFLY_DECIDER_DECODER_NO_PRUNE");
             const next = try self.decoderLayer(hidden, layer, prune);
-            if (step.save_input) block_input = hidden else cb.free(hidden);
+            cb.free(hidden);
             hidden = next;
-            if (step.interpolate) {
-                const saved = block_input.?;
-                const difference = try cb.primSubtract(hidden, saved);
-                defer cb.free(difference);
-                const blended = (try cb.addWeightedScalars(saved, difference, 1, 0.5)) orelse blk: {
-                    const half = (try cb.multiplyScalar(difference, 0.5)) orelse return error.UnsupportedOperation;
-                    defer cb.free(half);
-                    break :blk try cb.add(saved, half);
-                };
-                cb.free(hidden);
-                cb.free(saved);
-                hidden = blended;
-                block_input = null;
-            }
             hidden_rows = if (prune) self.plan.readout_rows.len else n;
             if (frame.owns and (last or (layer + 1) % layers_per_frame == 0)) {
                 const wait_started = if (profile.enabled) Profile.now() else 0;
@@ -576,7 +433,7 @@ const Forward = struct {
             }
         }
 
-        glide.trace.mark("forward layers recorded");
+        decider.trace.mark("forward layers recorded");
         const tail_started = Profile.now();
         const rows = self.plan.readout_rows.len;
         const gathered = if (hidden_rows == rows and rows != n) hidden else try self.gatherReadout(hidden, hidden_size);
@@ -591,15 +448,15 @@ const Forward = struct {
         if (self.project) {
             // CUDA loads the projection as a resident weight; other
             // backends take the head's host copy.
-            const weight_ct = cb.getWeight(glide.readout_weight) catch |err| blk: {
+            const weight_ct = cb.getWeight(decider.readout_weight) catch |err| blk: {
                 if (err == error.OutOfMemory or self.readout.len == 0) return err;
-                break :blk try cb.fromFloat32Shape(self.readout, &.{ glide.max_options, @intCast(hidden_size) });
+                break :blk try cb.fromFloat32Shape(self.readout, &.{ decider.max_options, @intCast(hidden_size) });
             };
             defer cb.free(weight_ct);
-            const logits = try cb.linearNoBias(final, weight_ct, rows, hidden_size, glide.max_options);
+            const logits = try cb.linearNoBias(final, weight_ct, rows, hidden_size, decider.max_options);
             defer cb.free(logits);
             const host = try cb.toFloat32(logits, self.allocator);
-            glide.trace.mark("forward readback");
+            decider.trace.mark("forward readback");
             return host;
         }
         const out = try cb.toFloat32(final, self.allocator);
@@ -609,7 +466,7 @@ const Forward = struct {
         }
         if (profile.enabled) {
             profile.tail_ns = Profile.now() - tail_started;
-            std.debug.print("glide_decoder_profile: rows={d} tokens={d} embed_ms={d:.2} linear_ms={d:.2} full_ms={d:.2} wait_ms={d:.2} tail_ms={d:.2} total_ms={d:.2}\n", .{
+            std.debug.print("decider_decoder_profile: rows={d} tokens={d} embed_ms={d:.2} linear_ms={d:.2} full_ms={d:.2} wait_ms={d:.2} tail_ms={d:.2} total_ms={d:.2}\n", .{
                 rows,
                 n,
                 @as(f64, @floatFromInt(profile.embed_ns)) / 1e6,
@@ -661,7 +518,7 @@ const Forward = struct {
                 return gather.forward.gatherReadout(input, gather.width);
             }
         };
-        const attn_res = if (fused) mixed else try @import("glide_residual.zig").add(cb, mixed, hidden, prune, Gather{ .forward = self, .width = hidden_size });
+        const attn_res = if (fused) mixed else try @import("decider_residual.zig").add(cb, mixed, hidden, prune, Gather{ .forward = self, .width = hidden_size });
         if (self.last_ffn_input and layer + 1 == self.config.num_hidden_layers) return attn_res;
         defer cb.free(attn_res);
 
@@ -733,7 +590,7 @@ const Forward = struct {
         const sections = self.config.mrope_section;
         const rotary_dim = 2 * (@as(usize, sections[0]) + sections[1] + sections[2]);
         const expected_rotary: usize = @intFromFloat(@as(f32, @floatFromInt(head_dim)) * self.config.rope_partial_factor);
-        if (rotary_dim == 0 or rotary_dim != expected_rotary) return error.UnsupportedGlideRope;
+        if (rotary_dim == 0 or rotary_dim != expected_rotary) return error.UnsupportedDeciderRope;
 
         const normed = try self.layerNorm(hidden, layer, "input_layernorm.weight");
         defer cb.free(normed);
@@ -846,7 +703,7 @@ const Forward = struct {
         };
         defer cb.free(flat);
         return (try cb.partialMrope(flat, n, heads, head_dim, self.config.rope_theta, 1.0, mrope_positions, self.config.mrope_section)) orelse
-            error.UnsupportedGlideRope;
+            error.UnsupportedDeciderRope;
     }
 
     fn segmentAttention(self: *Forward, q: CT, k: CT, v: CT, heads: usize, kv_heads: usize, head_dim: usize, queries: Queries) !CT {
@@ -880,7 +737,7 @@ const Forward = struct {
         const narrow_tile = @min(queries.count, 128);
         if (gemmAttentionWorkspace(@min(queries.count, default_tile), span, n, heads, kv_heads, head_dim) > gemm_attention_workspace_cap)
             grouped.metal_query_tile = 128;
-        const op = cb.vtable.segmentAttentionGrouped orelse return error.GlideAttentionUnavailable;
+        const op = cb.vtable.segmentAttentionGrouped orelse return error.DeciderAttentionUnavailable;
         if (attendsPerKvHead(cb.kind(), grouped.metal_strategy, narrow_tile, span, n, heads, kv_heads, head_dim)) {
             if (try self.attentionPerKvHead(op, q, k, v, grouped, heads, kv_heads, head_dim)) |result| return result;
         }
@@ -892,7 +749,7 @@ const Forward = struct {
             grouped.metal_query_tile = null;
             if (try op(cb.ptr, q, k, v, &grouped)) |result| return result;
         }
-        return error.GlideAttentionUnavailable;
+        return error.DeciderAttentionUnavailable;
     }
 
     /// Dense attention one KV head at a time: each call scores only that
@@ -1011,7 +868,7 @@ const Forward = struct {
             .residual = if (project) hidden else null,
             .hidden = if (project) hidden_size else 0,
             .consume_mixed = true,
-        })) orelse return error.GlideDeltaNetCoreUnavailable;
+        })) orelse return error.DeciderDeltaNetCoreUnavailable;
         if (project) {
             fused.?.* = true;
             return result;
@@ -1025,7 +882,7 @@ const Forward = struct {
     }
 };
 
-test "GLiDE decoder plan packs right-padded rows without padding" {
+test "Decider decoder plan packs right-padded rows without padding" {
     const allocator = std.testing.allocator;
     const ids = [_]i64{ 5, 6, 7, 0, 8, 9, 0, 0 };
     const mask = [_]i64{ 1, 1, 1, 0, 1, 1, 0, 0 };
@@ -1047,22 +904,22 @@ test "GLiDE decoder plan packs right-padded rows without padding" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 0, 1, 0, 3, 3, 2 }, plan.core_meta);
 }
 
-test "GLiDE decoder plan rejects left padding and out-of-row readouts" {
+test "Decider decoder plan rejects left padding and out-of-row readouts" {
     const allocator = std.testing.allocator;
     const ids = [_]i64{ 0, 6, 7, 8 };
     try std.testing.expectError(error.InvalidAttentionMask, Plan.init(allocator, &ids, &.{ 0, 1, 1, 1 }, 1, 4, &.{3}));
-    try std.testing.expectError(error.InvalidGlideReadoutIndex, Plan.init(allocator, &ids, &.{ 1, 1, 0, 0 }, 1, 4, &.{2}));
+    try std.testing.expectError(error.InvalidDeciderReadoutIndex, Plan.init(allocator, &ids, &.{ 1, 1, 0, 0 }, 1, 4, &.{2}));
 }
 
-test "GLiDE dense attention workspace stays within the Metal cap for long rows" {
-    // 8 query heads, 2 KV heads, head_dim 256 (GLiDE-0.8B).
+test "Decider dense attention workspace stays within the Metal cap for long rows" {
+    // 8 query heads, 2 KV heads, head_dim 256 (a 0.8B Qwen3.5 backbone).
     try std.testing.expect(gemmAttentionWorkspace(256, 160000, 160000, 8, 2, 256) <= gemm_attention_workspace_cap);
     try std.testing.expect(gemmAttentionWorkspace(256, 180000, 180000, 8, 2, 256) > gemm_attention_workspace_cap);
     try std.testing.expect(gemmAttentionWorkspace(128, 250000, 250000, 8, 2, 256) <= gemm_attention_workspace_cap);
     try std.testing.expect(gemmAttentionWorkspace(128, 270000, 270000, 8, 2, 256) > gemm_attention_workspace_cap);
 }
 
-test "GLiDE CUDA joint marker queries keep original positions and only their own keys" {
+test "Decider CUDA joint marker queries keep original positions and only their own keys" {
     const a = std.testing.allocator;
     const ids = [_]i64{ 1, 2, 3, 4, 0, 5, 6, 7, 0, 0 };
     const mask = [_]i64{ 1, 1, 1, 1, 0, 1, 1, 1, 0, 0 };
@@ -1074,6 +931,6 @@ test "GLiDE CUDA joint marker queries keep original positions and only their own
     try std.testing.expectEqualSlices(i32, &.{ 1, 3, 0, 2 }, plan.readout_positions);
     for (0..4) |r| try std.testing.expectEqualSlices(u32, if (r < 2) &.{ 0, 4, 0, 0, 0, 0 } else &.{ 4, 7, 0, 0, 0, 0 }, plan.readout_ranges[r * 6 ..][0..6]);
     try std.testing.expectError(error.InvalidInputShape, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 2, 3 }));
-    try std.testing.expectError(error.InvalidGlideReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 1, 0, 1 }));
-    try std.testing.expectError(error.InvalidGlideReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 2, 0, 3 }));
+    try std.testing.expectError(error.InvalidDeciderReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 1, 0, 1 }));
+    try std.testing.expectError(error.InvalidDeciderReadoutIndex, Plan.init(a, &ids, &mask, 2, 5, &.{ 1, 2, 0, 3 }));
 }

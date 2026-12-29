@@ -255,7 +255,7 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
             "src/ops/cuda/families/florence/compute.zig",
             "src/ops/cuda/gated_delta_core.zig",
             "src/ops/cuda/families/gemma4/compute.zig",
-            "src/ops/cuda/families/qwen35/glide/compute.zig",
+            "src/ops/cuda/families/qwen35/decider/compute.zig",
             "src/ops/cuda/families/gliner/compute.zig",
             "src/ops/cuda/families/qwen35/lightonocr/compute.zig",
             "src/ops/cuda/cublaslt.zig",

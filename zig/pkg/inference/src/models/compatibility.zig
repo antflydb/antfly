@@ -249,14 +249,14 @@ fn assessWithRuntimeFacts(
         );
     }
 
-    // GLiDE decision checkpoints run one bidirectional readout forward over
-    // their ModernBERT or Qwen3.5 backbone; they are never served generatively.
-    if (man.glide_declared) {
-        if (man.glide_unsupported)
-            return makeIncompatible(architecture, .unsafe_runtime, "unsupported GLiDE variant (looped, NVFP4, unknown prompt format, or mismatched backbone)");
+    // Decider checkpoints run one bidirectional readout forward over their
+    // Qwen3.5 backbone; they are never served generatively.
+    if (man.decider_declared) {
+        if (man.decider_unsupported)
+            return makeIncompatible(architecture, .unsafe_runtime, "unsupported decision checkpoint (no joint protocol, NVFP4, unknown attention mode, or a non-Qwen3.5 backbone)");
         if ((man.safetensors_path != null or man.safetensors_index_path != null) and !man.usesGgufWeights())
-            return makeCompatible(architecture, "GLiDE decision readout runtime");
-        return makeIncompatible(architecture, .incomplete_bundle, "GLiDE checkpoints are served from bf16 safetensors only");
+            return makeCompatible(architecture, "Decider decision readout runtime");
+        return makeIncompatible(architecture, .incomplete_bundle, "Decider checkpoints are served from bf16 safetensors only");
     }
 
     // The LightOn profile selects the integrated resident vision tower and

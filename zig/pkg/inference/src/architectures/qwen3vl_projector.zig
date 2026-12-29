@@ -108,9 +108,9 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
 }
 
 pub const Limits = struct {
-    /// Qwen rejects undersized/extreme-aspect inputs. GLiDE smart-resizes any
+    /// Qwen rejects undersized/extreme-aspect inputs. Decider smart-resizes any
     /// positive dimensions within the encoded, pixel and visual token caps.
-    resize_policy: enum { qwen, glide } = .qwen,
+    resize_policy: enum { qwen, decider } = .qwen,
     max_encoded_image_bytes: usize = 64 * 1024 * 1024,
     max_decoded_pixels: usize = 100_000_000,
     max_images: usize = 8,

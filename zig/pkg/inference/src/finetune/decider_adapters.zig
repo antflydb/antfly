@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Train the last GLiDE feed-forward block on the exact readout positions.
+//! Train the last Decider feed-forward block on the exact readout positions.
 //! Everything before this boundary is frozen, so each prompt's residual can
 //! be cached across optimizer steps. All subsequent operations are on tape.
 const std = @import("std");
@@ -24,9 +24,9 @@ const seeded = @import("../graph/seeded_training.zig");
 const Input = @import("../graph/interpreter.zig").RuntimeInput;
 const controller = @import("seeded_gradient_trainer.zig");
 const checkpoint = @import("safetensors_checkpoint.zig");
-const train = @import("glide_training.zig");
-const glide = @import("../models/glide.zig");
-const TailShape = @import("../architectures/session_factory.zig").GlideTailShape;
+const train = @import("decider_training.zig");
+const decider = @import("../models/decider.zig");
+const TailShape = @import("../architectures/session_factory.zig").DeciderTailShape;
 const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
 const LoRALayer = @import("lora_adapter_set.zig").LoRALayer;
 const A = std.mem.Allocator;
@@ -36,28 +36,25 @@ const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction
 const Tail = struct {
     shape: TailShape,
     reduction: ReductionDevice,
-    encoder: bool,
     projections: []const []const u8,
     pre_norm: []const u8,
     final_norm: []const u8,
     options: u32,
     frozen: std.StringHashMap(CT),
 
-    fn init(a: A, cb: *ops.ComputeBackend, head: *const glide.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
-        const encoder = head.config.backbone == .encoder;
-        const prefix = if (encoder) "model" else if (head.config.joint) "language_model" else "model.language_model";
+    fn init(a: A, cb: *ops.ComputeBackend, head: *const decider.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
+        const prefix = "language_model";
         const layer = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ prefix, shape.layer });
-        const suffixes: []const []const u8 = if (encoder) &.{ "Wi", "Wo" } else &.{ "gate_proj", "up_proj", "down_proj" };
+        const suffixes: []const []const u8 = &.{ "gate_proj", "up_proj", "down_proj" };
         const names = try a.alloc([]const u8, suffixes.len);
         for (suffixes, names) |suffix, *name| name.* = try std.fmt.allocPrint(a, "{s}.mlp.{s}.weight", .{ layer, suffix });
         var tail = Tail{
             .shape = shape,
             .reduction = reduction,
-            .encoder = encoder,
             .options = options,
             .projections = names,
-            .pre_norm = try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ layer, if (encoder) "mlp_norm" else "post_attention_layernorm" }),
-            .final_norm = if (encoder) "model.final_norm.weight" else try std.fmt.allocPrint(a, "{s}.norm.weight", .{prefix}),
+            .pre_norm = try std.fmt.allocPrint(a, "{s}.post_attention_layernorm.weight", .{layer}),
+            .final_norm = try std.fmt.allocPrint(a, "{s}.norm.weight", .{prefix}),
             .frozen = std.StringHashMap(CT).init(a),
         };
         errdefer tail.deinit(cb);
@@ -65,7 +62,7 @@ const Tail = struct {
             const dim = tail.dimensions(i);
             try tail.bindFrozen(cb, name, &.{ @intCast(dim[1]), @intCast(dim[0]) }, false);
         }
-        for ([_][]const u8{ tail.pre_norm, tail.final_norm }) |name| try tail.bindFrozen(cb, name, &.{@intCast(shape.hidden)}, !encoder);
+        for ([_][]const u8{ tail.pre_norm, tail.final_norm }) |name| try tail.bindFrozen(cb, name, &.{@intCast(shape.hidden)}, true);
         const readout = try upload(cb, head.readout[0 .. options * shape.hidden], &.{ @intCast(options), @intCast(shape.hidden) });
         errdefer cb.free(readout);
         try tail.frozen.put("readout", readout);
@@ -88,7 +85,7 @@ const Tail = struct {
     fn dimensions(self: Tail, i: usize) [2]u32 {
         const s = self.shape;
         if (i + 1 == self.projections.len) return .{ s.intermediate, s.hidden };
-        return .{ s.hidden, if (self.encoder) 2 * s.intermediate else s.intermediate };
+        return .{ s.hidden, s.intermediate };
     }
 
     const Decision = struct {
@@ -99,10 +96,7 @@ const Tail = struct {
             const w = try cb.getWeight(name);
             defer cb.free(w);
             const shape = d.tail.shape;
-            if (!d.tail.encoder) return cb.rmsNorm(x, w, shape.hidden, shape.eps);
-            const zero = try cb.fromFloat32Shape(&.{0}, &.{});
-            defer cb.free(zero);
-            return cb.layerNorm(x, w, zero, shape.hidden, shape.eps);
+            return cb.rmsNorm(x, w, shape.hidden, shape.eps);
         }
 
         pub fn forward(d: Decision, cb: *const ops.ComputeBackend) !CT {
@@ -123,7 +117,7 @@ const Tail = struct {
                 .rows = d.rows,
                 .hidden = t.shape.hidden,
                 .intermediate = t.shape.intermediate,
-                .layout = if (t.encoder) .packed_geglu else .swiglu,
+                .layout = .swiglu,
             };
             const down = try mlp.forward(cb, args[0..bound]);
             defer cb.free(down);
@@ -139,7 +133,7 @@ const Tail = struct {
 
     fn graph(self: Tail, a: A, rows: u32, cfg: train.Config) !ml.lora.LoRAResult {
         var weights: [6]tracing.WeightShape = undefined;
-        if (self.projections.len != @as(usize, if (self.encoder) 2 else 3)) return error.InvalidShape;
+        if (self.projections.len != 3) return error.InvalidShape;
         for (self.projections, 0..) |name, i| {
             const dim = self.dimensions(i);
             weights[i] = .{ .name = name, .shape = ml.Shape.init(.f32, &.{ dim[1], dim[0] }) };
@@ -226,7 +220,7 @@ const BatchPlan = struct {
         var wrt: std.ArrayList(ml.NodeId) = .empty;
         defer wrt.deinit(a);
         for (adapted.adapter.adapters.items) |adapter| try wrt.appendSlice(a, &.{ adapter.lora_a_id, adapter.lora_b_id });
-        const session = try seeded.Session.init(a, graph, &.{.{ .output = output, .cotangent = seed }}, wrt.items, .{ .execution = .resident_cuda, .gradient = .{ .require_all_gradients = true }, .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = tail.reduction, .cuda_row_warp_order = if (tail.encoder) .ascending else .descending } } } });
+        const session = try seeded.Session.init(a, graph, &.{.{ .output = output, .cotangent = seed }}, wrt.items, .{ .execution = .resident_cuda, .gradient = .{ .require_all_gradients = true }, .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = tail.reduction, .cuda_row_warp_order = .descending } } } });
         return .{ .adapted = adapted, .session = session };
     }
 
@@ -278,7 +272,7 @@ fn batch(a: A, cb: *ops.ComputeBackend, tail: Tail, plan: *BatchPlan, trainer: *
     for (grads, back.parameter_ids, back.gradients.outputs) |*g, id, value| g.* = .{ .name = graph.parameterName(graph.node(id)), .value = .{ .tensor = value } };
     const result = try trainer.submitResident(identity, @floatCast(metrics.nll), grads, null);
     try plan.session.advanceParameterEpoch();
-    if (!result.optimizer_stepped) return error.MissingGlideOptimizerUpdate;
+    if (!result.optimizer_stepped) return error.MissingDeciderOptimizerUpdate;
     if (capture) |dir| {
         var buf: [64]u8 = undefined;
         try saveSnapshot(a, cb, trainer, dir, try std.fmt.bufPrint(&buf, "step-{d}.safetensors", .{result.identity.optimizer_step}), grads);
@@ -306,8 +300,8 @@ fn epoch(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config, plans: *P
     return total;
 }
 
-pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import("../ops/cuda/data_parallel.zig").Group, cb: *ops.ComputeBackend, shape: TailShape, head: *const glide.Head, training: train.Dataset, eval: train.Dataset) !void {
-    if (cfg.rank > @min(shape.hidden, shape.intermediate)) return error.InvalidGlideAdapterConfig;
+pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import("../ops/cuda/data_parallel.zig").Group, cb: *ops.ComputeBackend, shape: TailShape, head: *const decider.Head, training: train.Dataset, eval: train.Dataset) !void {
+    if (cfg.rank > @min(shape.hidden, shape.intermediate)) return error.InvalidDeciderAdapterConfig;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -355,19 +349,18 @@ pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, collective: ?*@import(
     if (collective) |group| if (group.world.rank != 0) return;
     try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
     const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
-    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .backbone = head.config.backbone, .target_weights = tail.projections, .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .world_size = if (collective) |group| group.world.size else @as(usize, 1), .training_metrics = "global", .target_weights = tail.projections, .teacher_weight = cfg.teacher_weight, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
-    std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+    std.debug.print("Decider CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
 }
 
-test "plan compute decision capture retains seeded CUDA gradients for encoder and gated decoder" {
+test "plan compute decision capture retains seeded CUDA gradients for the gated decoder" {
     const a = std.testing.allocator;
-    for ([_]bool{ true, false }) |encoder| {
+    {
         var tail = Tail{
             .shape = .{ .layer = 1, .hidden = 16, .intermediate = 32, .eps = 1e-5 },
-            .encoder = encoder,
-            .projections = if (encoder) &.{ "mlp.Wi.weight", "mlp.Wo.weight" } else &.{ "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight" },
+            .projections = &.{ "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight" },
             .pre_norm = "pre.weight",
             .final_norm = "final.weight",
             .options = 3,

@@ -19,7 +19,7 @@
 const std = @import("std");
 const BackendType = @import("../backends/backends.zig").BackendType;
 const platform = @import("antfly_platform");
-const glide_mod = @import("glide.zig");
+const decider_mod = @import("decider.zig");
 const bert = @import("bert.zig");
 const gpt_mod = @import("gpt.zig");
 const deberta_mod = @import("deberta.zig");
@@ -1920,7 +1920,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
 
     // Detect architecture from config.json
     var arch_config = loaded_model.architecture;
-    try requireGlideBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
+    try requireDeciderBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
     // Determine weight prefix for the native backend (strip from source tensor names)
     var store = loaded_model.takeWeights();
     var store_owned = true;
@@ -2337,31 +2337,23 @@ test "GGUF inspection report unwinds every owned name and container allocation f
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionReportNameOwnershipScenario, .{});
 }
 
-pub fn requireGlideBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
-    if (!mf.glide_declared) return;
-    if (mf.glide_unsupported) return error.UnsupportedGlideCheckpoint;
-    if (mf.decider_joint and backend != .cuda and backend != .metal) return error.UnsupportedGlideBackend;
-    if (mf.glide_midloop and backend != .cuda) return error.UnsupportedGlideLoopedCheckpoint;
-    if (mf.glide_backbone == .decoder and backend != .metal and backend != .cuda) return error.GlideDecoderRequiresGpu;
+pub fn requireDeciderBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
+    if (!mf.decider_declared) return;
+    if (mf.decider_unsupported) return error.UnsupportedDeciderCheckpoint;
+    if (backend != .metal and backend != .cuda) return error.DeciderRequiresGpu;
 }
 
-pub fn loadGlideHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*glide_mod.Head {
-    if (!mf.glide_declared) return null;
-    try requireGlideBackend(mf, backend);
+pub fn loadDeciderHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*decider_mod.Head {
+    if (!mf.decider_declared) return null;
+    try requireDeciderBackend(mf, backend);
     const hidden_size: usize = switch (arch_config) {
-        .modern_bert => |cfg| if (mf.glide_backbone == .encoder) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        .gpt => |cfg| if (mf.glide_backbone == .decoder and cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        else => return error.UnsupportedGlideBackbone,
+        .gpt => |cfg| if (cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedDeciderBackbone,
+        else => return error.UnsupportedDeciderBackbone,
     };
-    const head = try glide_mod.loadHead(allocator, model_path, hidden_size);
-    errdefer destroyGlideHead(allocator, head);
-    if (head.config.joint != mf.decider_joint) return error.UnsupportedGlideCheckpoint;
-    if (head.config.midloop and (backend != .cuda or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.num_hidden_layers != 64 or hidden_size != 5120))
-        return error.UnsupportedGlideLoopedCheckpoint;
-    return head;
+    return decider_mod.loadHead(allocator, model_path, hidden_size);
 }
 
-pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) void {
+pub fn destroyDeciderHead(allocator: std.mem.Allocator, head: *decider_mod.Head) void {
     head.deinit();
     allocator.destroy(head);
 }

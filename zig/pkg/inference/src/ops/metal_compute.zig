@@ -3274,12 +3274,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.lightonocr3_projections and self.lightonocr3_policy.direct_core_output;
     }
 
-    /// GLiDE packed Gated-DeltaNet core over rows concatenated without
+    /// Decider packed Gated-DeltaNet core over rows concatenated without
     /// padding: every row starts from a zero history, convolution taps stop at
     /// row boundaries, and all rows share one dispatch per stage. `meta` holds
     /// each token's row position followed by every row's (start, length).
     /// Returns null when the device lacks the kernels or a binding is misaligned.
-    pub fn glidePackedCore(cb: *const ops.ComputeBackend, request: anytype) !?CT {
+    pub fn deciderPackedCore(cb: *const ops.ComputeBackend, request: anytype) !?CT {
         if (!owns(cb) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
         if (request.tokens == 0 or request.rows == 0 or request.key_heads == 0 or request.value_heads % request.key_heads != 0 or
             request.meta.len != request.tokens + request.rows * 2) return error.InvalidTensorShape;
@@ -3326,7 +3326,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             output.deinit();
             return null;
         }
-        if (rc != 0) return error.GlideMetalCoreFailed;
+        if (rc != 0) return error.DeciderMetalCoreFailed;
         return try self.ctFromOwnedMetalTensor(output);
     }
 
@@ -20595,10 +20595,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             else => return err,
         };
         defer self.retireTemporaryWorkspaceValue(&v);
-        if (request.f16_row_flash) if (request.row_spans) |spans| {
-            if (try metal_runtime.decoderRuntimeGlideRowAttentionF32Device(self.provider_impl, q, k, v, spans, request)) |output|
-                return try self.takeTensor(output);
-        };
         const output = (try metal_runtime.decoderRuntimeSegmentAttentionF32Device(self.provider_impl, q, k, v, request)) orelse return null;
         return try self.takeTensor(output);
     }
@@ -41438,7 +41434,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .prefer_f16_mps_fallback = request.prefer_f16_mps_fallback,
             .prefer_f32_mps_fallback = !require_shared_bf16 and request.prefer_f32_mps_fallback,
             .require_preferred_dense_precision = request.require_preferred_dense_precision,
-            .glide_f16_tensor_ops = request.glide_f16_tensor_ops,
             .dense_f32_slot_storage = f32_storage,
             .dense_bf16_bytes = dense_bf16_bytes,
             .dense_f16_bytes = dense_f16_bytes,
@@ -41500,8 +41495,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&input);
         var linear_input = try retainedLinearInputView(&input, request.in_dim);
         defer self.retireTemporaryWorkspaceValue(&linear_input);
-        var glide_residual: ?MetalTensor = if (request.glide_residual) |residual| try self.ownedDeviceMetalTensorFromCt(residual) else null;
-        defer if (glide_residual) |*residual| self.retireTemporaryWorkspaceValue(residual);
         var tensor = (try metal_runtime.decoderRuntimeApplyLinear(self.provider_impl, .{
             .prepared_output = destination,
             .slot = request.slot,
@@ -41509,9 +41502,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .in_dim = request.in_dim,
             .out_dim = request.out_dim,
             .use_transformed_lm_head = request.use_transformed_lm_head,
-            .glide_geglu_exact = request.glide_geglu_exact,
-            .glide_down_slot = request.glide_down_slot,
-            .glide_residual = glide_residual,
         })) orelse return null;
         errdefer self.retireTemporaryWorkspaceValue(&tensor);
         return self.ctFromOwnedMetalTensor(tensor);

@@ -25,10 +25,9 @@ const device_weights = @import("../models/device_weights.zig");
 const host_weights = @import("../models/host_weights.zig");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
-const glide_mod = @import("../models/glide.zig");
+const decider_mod = @import("../models/decider.zig");
 const built = @import("../architectures/built.zig");
-const glide_encoder = @import("../architectures/glide_encoder.zig");
-const glide_decoder = @import("../architectures/glide_decoder.zig");
+const decider_decoder = @import("../architectures/decider_decoder.zig");
 
 const Session = @import("../backends/session.zig").Session;
 const ResidentOutputs = @import("../backends/session.zig").ResidentOutputs;
@@ -275,8 +274,8 @@ pub fn isPackedLayaModel(allocator: std.mem.Allocator, model_path: []const u8) b
 /// coexist only during preparation. No request workspace is retained here.
 pub fn layaResidentLoadAmounts(mf: manifest_mod.ModelManifest, source_bytes: usize) !?GlinerBoundaryResidentLoadAmounts {
     if (comptime !build_options.enable_metal) return null;
-    // GLiDE checkpoints also grant typed_decisions but are never Laya.
-    if (!@import("../ops/metal/families/laya.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.glide_declared) return null;
+    // Decider checkpoints also grant typed_decisions but are never Laya.
+    if (!@import("../ops/metal/families/laya.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.decider_declared) return null;
     if (!modern_bert_arch.isModernBertModel(mf.config_model_arch)) return error.UnsupportedLayaArtifact;
     const metadata: usize = 8 * 1024 * 1024;
     const resident = runtime.tier.memory.AdmissionAmounts{
@@ -437,7 +436,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
         // semantic frontend. Loading may fall back only before publication.
         const selected_task = sessionTaskForModelType(loaded_model.manifest.model_type, override);
         const boundary_extraction = selected_task == .extractor and loaded_model.architecture == .gliner_boundary and loaded_model.architecture.gliner_boundary.encoder.family == .deberta;
-        if ((selected_task != .generic and !boundary_extraction and !(selected_task == .extractor and decisionProgramEncoder(loaded_model.architecture, loaded_model.manifest.gliner_span_encoder_family) != null)) or loaded_model.manifest.glide_declared) return error.UnsupportedModelProgram;
+        if ((selected_task != .generic and !boundary_extraction and !(selected_task == .extractor and decisionProgramEncoder(loaded_model.architecture, loaded_model.manifest.gliner_span_encoder_family) != null)) or loaded_model.manifest.decider_declared) return error.UnsupportedModelProgram;
         if (loaded_model.architecture == .modern_bert and loaded_model.architecture.modern_bert.laya != null) return error.UnsupportedModelProgram;
         switch (loaded_model.architecture) {
             .bert, .modern_bert, .nomic_bert, .embedding_gemma2, .whisper, .gpt, .deberta, .gliner, .gliner_modern_bert => {},
@@ -455,15 +454,15 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     const boundary_identity = prepared.boundary_identity;
     const gliner_decision_identity = prepared.decision_identity;
     const task = sessionTaskForModelType(mf.model_type, override);
-    const glide_head = try loadGlideHead(allocator, mf, model_path, arch_config, if (preparation.weights.intent == .device_upload) .cuda else .native);
-    var glide_head_owned = true;
-    errdefer if (glide_head_owned) if (glide_head) |head| destroyGlideHead(allocator, head);
+    const decider_head = try loadDeciderHead(allocator, mf, model_path, arch_config, if (preparation.weights.intent == .device_upload) .cuda else .native);
+    var decider_head_owned = true;
+    errdefer if (decider_head_owned) if (decider_head) |head| destroyDeciderHead(allocator, head);
     const impl = try allocator.create(ArchSession);
     impl.* = .{
         .allocator = allocator,
         .arch_config = arch_config,
         .task = task,
-        .glide_head = glide_head,
+        .decider_head = decider_head,
         .gliner_span_encoder_family = mf.gliner_span_encoder_family,
         .deberta_reranker_weight_mirrors = sessionEnablesDebertaRerankerWeightMirrors(
             mf.model_type,
@@ -481,7 +480,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
             .pjrt => .{ .pjrt = .{ .native = prepared.takeWeights(), .precision = preparation.pjrt_precision, .gemm = preparation.pjrt_gemm } },
         },
     };
-    glide_head_owned = false;
+    decider_head_owned = false;
     errdefer archClose(impl);
     try impl.model_lifetime.prepareFinalResources();
     if (impl.backend_type == .native and arch_config == .gpt and mf.hasLightOnOcr3GgufProjector()) {
@@ -755,23 +754,22 @@ pub fn createCudaSession(allocator: std.mem.Allocator, model_path: []const u8) !
     return createCudaSessionWithKernelJit(allocator, model_path, .{});
 }
 
-pub fn createGlideNf4TrainingSession(a: std.mem.Allocator, model_path: []const u8) !Session {
-    return createGlideTrainingSession(a, model_path, true);
+pub fn createDeciderNf4TrainingSession(a: std.mem.Allocator, model_path: []const u8) !Session {
+    return createDeciderTrainingSession(a, model_path, true);
 }
 
-pub fn createGlideTrainingSession(a: std.mem.Allocator, model_path: []const u8, nf4: bool) !Session {
-    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = nf4 });
+pub fn createDeciderTrainingSession(a: std.mem.Allocator, model_path: []const u8, nf4: bool) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .decider_nf4 = nf4 });
 }
 
-pub const GlideTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
+pub const DeciderTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
 
-pub fn glideTailShape(session: Session) !GlideTailShape {
-    _ = getGlideHead(session) orelse return error.ExpectedGlideModel;
+pub fn deciderTailShape(session: Session) !DeciderTailShape {
+    _ = getDeciderHead(session) orelse return error.ExpectedDeciderModel;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     return switch (self.arch_config) {
-        .modern_bert => |cfg| .{ .layer = @intCast(cfg.num_hidden_layers - 1), .hidden = @intCast(cfg.hidden_size), .intermediate = @intCast(cfg.intermediate_size), .eps = cfg.layer_norm_eps },
         .gpt => |cfg| .{ .layer = @intCast(cfg.num_hidden_layers - 1), .hidden = @intCast(cfg.hidden_size), .intermediate = @intCast(cfg.intermediate_size), .eps = cfg.norm_eps },
-        else => error.UnsupportedGlideBackbone,
+        else => error.UnsupportedDeciderBackbone,
     };
 }
 
@@ -964,7 +962,7 @@ fn createCudaSessionWithRequiredProfileAndOptions(
         .memorilla_profile = prepared.memorilla_profile,
         .recurrent_execution = prepared.recurrent_execution,
         .task = prepared.task,
-        .glide_head = prepared.takeGlideHead(),
+        .decider_head = prepared.takeDeciderHead(),
         .gliner_span_encoder_family = prepared.span_encoder_family,
         .gliner_decision_identity = prepared.decision_identity,
         .gliner_decision_identity_sealed = false,
@@ -1220,7 +1218,7 @@ fn createGpuHostedSessionWithTaskOverride(
         .allocator = allocator,
         .arch_config = prepared.architecture,
         .task = prepared.task,
-        .glide_head = prepared.takeGlideHead(),
+        .decider_head = prepared.takeDeciderHead(),
         .gliner_span_encoder_family = prepared.span_family,
         .boundary_identity = prepared.boundary_identity,
         .gliner_decision_identity = prepared.decision_identity,
@@ -3037,10 +3035,10 @@ const ArchSession = struct {
     gliner_decision_identity: ?gliner_decide_qualification.Identity = null,
     gliner_decision_identity_sealed: bool = false,
     task: SessionTask = .generic,
-    /// GLiDE decision readout (decision config + f32 readout). When present,
+    /// Decider decision readout (decision config + f32 readout). When present,
     /// `run` takes `input_ids`, `attention_mask` and `readout_index` and returns
-    /// `logits` [B, 255]; see models/glide.zig.
-    glide_head: ?*glide_mod.Head = null,
+    /// `logits` [B, 255]; see models/decider.zig.
+    decider_head: ?*decider_mod.Head = null,
     /// A ModernBERT extractor is a GLiNER span session only when its manifest
     /// declared the SpanExtractor wrapper and nested ModernBERT encoder.
     gliner_span_encoder_family: manifest_mod.GlinerSpanEncoderFamily = .unknown,
@@ -7561,11 +7559,11 @@ test "gliner boundary persistent Metal owner observation rejects foreign cold an
     }
 }
 
-/// The GLiDE decision head (decision config + readout) of a GLiDE session.
-pub fn getGlideHead(session: Session) ?*const glide_mod.Head {
+/// The Decider decision head (decision config + readout) of a Decider session.
+pub fn getDeciderHead(session: Session) ?*const decider_mod.Head {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return self.glide_head;
+    return self.decider_head;
 }
 
 pub fn getLayaConfig(session: Session) ?@import("../models/laya.zig").Config {
@@ -8526,39 +8524,30 @@ fn archRunWithControl(
     return archRunAdmitted(ptr, inputs, allocator, control, null);
 }
 
-/// The Qwen3.5 GLiDE decoder (bidirectional full attention + packed
+/// The Qwen3.5 Decider decoder (bidirectional full attention + packed
 /// Gated-DeltaNet) is implemented for Metal and CUDA. Constructors call this
 /// before loading weights so backend selection moves on cheaply, instead of
-/// loading a checkpoint (or publishing a session whose every run fails). The
-/// ModernBERT encoder runs on every backend.
-const requireGlideBackend = host_weights.requireGlideBackend;
+/// loading a checkpoint (or publishing a session whose every run fails).
+const requireDeciderBackend = host_weights.requireDeciderBackend;
 
-const loadGlideHead = host_weights.loadGlideHead;
+const loadDeciderHead = host_weights.loadDeciderHead;
 
-const destroyGlideHead = host_weights.destroyGlideHead;
+const destroyDeciderHead = host_weights.destroyDeciderHead;
 
-/// GLiDE readout run: right-padded `input_ids`/`attention_mask` [B, T] and a
-/// row-local `readout_index` [B] -> `logits` [B, 255]. The backbone returns
-/// only the B readout rows for GLiDE. Joint Decider consumes [B,Q] marker
-/// positions and returns [B*Q,255] CUDA-projected logits in item-major order.
-fn runGlideReadout(
+/// Decider readout run: right-padded `input_ids`/`attention_mask` [B, T] and
+/// row-local marker positions `readout_index` [B, Q] -> `logits` [B*Q, 255]
+/// in item-major order.
+fn runDeciderReadout(
     self: *ArchSession,
     cb: *ops.ComputeBackend,
     allocator: std.mem.Allocator,
-    head: *const glide_mod.Head,
+    head: *const decider_mod.Head,
     inputs: []const Tensor,
 ) ![]Tensor {
     var ids_input: ?Tensor = null;
     var mask_input: ?Tensor = null;
     var index_input: ?Tensor = null;
-    var images: [glide_decoder.image_names.len]Tensor = undefined;
-    var image_count: usize = 0;
     for (inputs) |input| {
-        if (image_count < images.len and std.mem.eql(u8, input.name, glide_decoder.image_names[image_count])) {
-            images[image_count] = input;
-            image_count += 1;
-            continue;
-        }
         const slot: *?Tensor = if (std.mem.eql(u8, input.name, "input_ids"))
             &ids_input
         else if (std.mem.eql(u8, input.name, "attention_mask"))
@@ -8566,7 +8555,7 @@ fn runGlideReadout(
         else if (std.mem.eql(u8, input.name, "readout_index"))
             &index_input
         else
-            return error.UnexpectedGlideInput;
+            return error.UnexpectedDeciderInput;
         if (slot.* != null) return error.DuplicateInputs;
         slot.* = input;
     }
@@ -8575,54 +8564,46 @@ fn runGlideReadout(
     const index_tensor = index_input orelse return error.MissingInputs;
     if (ids_tensor.dtype != .i64 or mask_tensor.dtype != .i64 or index_tensor.dtype != .i64 or
         ids_tensor.shape.len != 2 or !std.mem.eql(i64, ids_tensor.shape, mask_tensor.shape) or
-        index_tensor.shape.len != @as(usize, if (head.config.joint) 2 else 1) or index_tensor.shape[0] != ids_tensor.shape[0] or
+        index_tensor.shape.len != 2 or index_tensor.shape[0] != ids_tensor.shape[0] or
         ids_tensor.shape[0] <= 0 or ids_tensor.shape[1] <= 0)
         return error.InvalidInputShape;
     const batch: usize = @intCast(ids_tensor.shape[0]);
     const seq_len: usize = @intCast(ids_tensor.shape[1]);
     const token_count = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
-    if (head.config.joint and (image_count != 0 or index_tensor.shape[1] <= 0 or index_tensor.shape[1] > seq_len))
+    if (index_tensor.shape[1] <= 0 or index_tensor.shape[1] > seq_len)
         return error.InvalidInputShape;
-    const questions: usize = if (head.config.joint) @intCast(index_tensor.shape[1]) else 1;
+    const questions: usize = @intCast(index_tensor.shape[1]);
     const rows = batch * questions;
     if (token_count > std.math.maxInt(usize) / @sizeOf(i64) or ids_tensor.data.len != token_count * @sizeOf(i64) or mask_tensor.data.len != token_count * @sizeOf(i64) or
         index_tensor.data.len != rows * @sizeOf(i64) or !ids_tensor.isAlignedFor(i64) or
         !mask_tensor.isAlignedFor(i64) or !index_tensor.isAlignedFor(i64))
         return error.InvalidInputShape;
-    if (seq_len > head.config.max_len) return error.GlidePromptTooLong;
+    if (seq_len > head.config.max_len) return error.DeciderPromptTooLong;
     const input_ids = ids_tensor.asInt64();
     const attention_mask = mask_tensor.asInt64();
     const readout_index = index_tensor.asInt64();
-    const real_tokens = try countRightPaddedTokens(attention_mask, batch, seq_len);
+    _ = try countRightPaddedTokens(attention_mask, batch, seq_len);
     for (readout_index, 0..) |index, row| {
-        if (index < 0 or index >= @as(i64, @intCast(seq_len))) return error.InvalidGlideReadoutIndex;
+        if (index < 0 or index >= @as(i64, @intCast(seq_len))) return error.InvalidDeciderReadoutIndex;
         const at = (row / questions) * seq_len + @as(usize, @intCast(index));
-        if (attention_mask[at] != 1 or (head.config.joint and input_ids[at] != glide_mod.marker_id)) return error.InvalidGlideReadoutIndex;
+        if (attention_mask[at] != 1 or input_ids[at] != decider_mod.marker_id) return error.InvalidDeciderReadoutIndex;
     }
 
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
-    const logits = if (head.config.joint) blk: {
-        if (std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedGlideBackbone;
+    const logits = blk: {
+        if (std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedDeciderBackbone;
         if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
-    } else blk: {
-        const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
-        defer allocator.free(hidden_rows);
-        glide_mod.trace.mark("backbone forward");
-        const values = try allocator.alloc(f32, batch * glide_mod.max_options);
-        errdefer allocator.free(values);
-        try head.apply(hidden_rows, batch, values);
-        break :blk values;
+        break :blk try decider_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     };
     errdefer allocator.free(logits);
-    glide_mod.trace.mark("readout head");
-    result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(glide_mod.max_options) }, logits);
+    decider_mod.trace.mark("readout head");
+    result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(decider_mod.max_options) }, logits);
     return result;
 }
 
-/// A GLiDE or Decider decoder forward through a plan kept between requests
+/// A Decider decoder forward through a plan kept between requests
 /// (one per input shape): every call is a backend op, the plan defers them
 /// into segments and replays a shape's device allocations from its arena
 /// once it has seen that shape; its temporaries otherwise stay cached under
@@ -8632,14 +8613,14 @@ fn runGlideReadout(
 fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) !?[]f32 {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
     const cache = try planCache(self);
-    glide_mod.trace.mark("plan cache");
+    decider_mod.trace.mark("plan cache");
     // The decoder's projections read immutable checkpoint-mapped weights:
     // their Metal slots outlive the request.
     MetalCompute.keepMappedModelSlotsOnProvider(cb, true);
     // A long forward gains nothing from CUDA graphs, and its chunked
     // recurrence and staged projections run outside captures.
     if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
-        glide_mod.trace.mark("planned forward");
+        decider_mod.trace.mark("planned forward");
         if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
         return result;
     }
@@ -8648,7 +8629,7 @@ fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std
     return null;
 }
 
-fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const decider_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
     const batch, const seq_len, const rows = shape;
     const Forward = struct {
         config: @import("../models/gpt.zig").Config,
@@ -8661,7 +8642,7 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
         readout: []const f32,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
-            return glide_decoder.jointLogits(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.markers, f.readout);
+            return decider_decoder.jointLogits(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.markers, f.readout);
         }
 
         pub fn discard(f: @This(), result: []f32) void {
@@ -8674,40 +8655,40 @@ fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.m
 }
 
 /// Extract one frozen feature per decision with the same padded layout and
-/// checkpoint-specific pooling positions as a batched serving request.
-pub fn glideTrainingFeatures(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
-    return glideTrainingFeatureRows(session, cb, a, rows, pad, &.{}, false);
+/// marker positions as a batched serving request.
+pub fn deciderTrainingFeatures(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
+    return deciderTrainingFeatureRows(session, cb, a, rows, pad, false);
 }
 
-pub fn glideTrainingFfnInputs(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
-    return glideTrainingFeatureRows(session, cb, a, rows, pad, &.{}, true);
+pub fn deciderTrainingFfnInputs(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
+    return deciderTrainingFeatureRows(session, cb, a, rows, pad, true);
 }
 
-pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
-    const head = getGlideHead(session) orelse return error.ExpectedGlideModel;
+pub fn deciderTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64, last_ffn_input: bool) ![]f32 {
+    const head = getDeciderHead(session) orelse return error.ExpectedDeciderModel;
     var seq_len: usize = 0;
     for (rows) |row| seq_len = @max(seq_len, row.len);
-    if (seq_len == 0 or seq_len > head.config.max_len) return error.InvalidGlidePromptLength;
+    if (seq_len == 0 or seq_len > head.config.max_len) return error.InvalidDeciderPromptLength;
     const count = try std.math.mul(usize, rows.len, seq_len);
     const ids = try a.alloc(i64, count);
     defer a.free(ids);
     const mask = try a.alloc(i64, count);
     defer a.free(mask);
-    const prompt = @import("../pipelines/glide_prompt.zig");
-    const markers = if (head.config.joint) std.mem.countScalar(i32, rows[0], glide_mod.marker_id) else 1;
+    const prompt = @import("../pipelines/decider_prompt.zig");
+    const markers = std.mem.countScalar(i32, rows[0], decider_mod.marker_id);
     const readout = try a.alloc(i64, try std.math.mul(usize, rows.len, markers));
     defer a.free(readout);
     var real_tokens: usize = 0;
     for (rows, 0..) |row, b| {
         try prompt.packRow(&head.config, row, pad, ids[b * seq_len ..][0..seq_len], mask[b * seq_len ..][0..seq_len]);
-        try prompt.readoutIndices(&head.config, row, readout[b * markers ..][0..markers]);
+        try prompt.readoutIndices(row, readout[b * markers ..][0..markers]);
         real_tokens += row.len;
     }
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return glideReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, images, last_ffn_input);
+    return deciderReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, last_ffn_input);
 }
 
-fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
+fn deciderReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, last_ffn_input: bool) ![]f32 {
     // The readout's geometry selects GB10's long-request cache budget and
     // retires idle buffers of another geometry; the request's temporaries
     // stay under its in-use peak whether or not a plan runs the forward.
@@ -8717,15 +8698,8 @@ fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.
         cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
 
     const batch, const seq_len, _ = shape;
-    if (images.len > 0) {
-        if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
-        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
-    }
     switch (self.arch_config) {
-        .modern_bert => |cfg| return glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
         .gpt => |cfg| {
-            const midloop = self.glide_head.?.config.midloop;
             const Forward = struct {
                 config: @import("../models/gpt.zig").Config,
                 allocator: std.mem.Allocator,
@@ -8735,22 +8709,21 @@ fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.
                 seq_len: usize,
                 readout: []const i64,
                 last_ffn_input: bool,
-                midloop: bool,
 
                 pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
-                    return glide_decoder.featureRows(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.readout, f.last_ffn_input, f.midloop);
+                    return decider_decoder.featureRows(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.readout, f.last_ffn_input);
                 }
 
                 pub fn discard(f: @This(), result: []f32) void {
                     f.allocator.free(result);
                 }
             };
-            const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input, .midloop = midloop };
-            const key = plan_mod.key("glide-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input), @intFromBool(midloop) });
+            const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input };
+            const key = plan_mod.key("decider-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input) });
             if (try runPlannedDecoder(self, cb, allocator, key, Forward, forward)) |rows| return rows;
             return forward.run(cb);
         },
-        else => return error.UnsupportedGlideBackbone,
+        else => return error.UnsupportedDeciderBackbone,
     }
 }
 
@@ -8996,7 +8969,7 @@ fn resolveArchModelProgram(ptr: *anyopaque, stage: @import("model_frontend.zig")
         else => null,
     };
     if (stage == .readout and self.arch_config == .gliner_boundary) return @import("../architectures/frontends/boundary_head.zig").resolve(&self.arch_config.gliner_boundary);
-    if ((self.task != .generic and !(self.task == .extractor and self.arch_config == .gliner_boundary)) or self.glide_head != null) return null;
+    if ((self.task != .generic and !(self.task == .extractor and self.arch_config == .gliner_boundary)) or self.decider_head != null) return null;
     if (self.arch_config == .whisper) return @import("../architectures/frontends/whisper.zig").resolve(&self.arch_config.whisper, stage);
     if (stage == .audio_projection and self.arch_config == .gpt) {
         if (auxiliaryProjectorStore(self)) |metadata| return @import("../architectures/frontends/projector.zig").audio(metadata);
@@ -9296,9 +9269,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
     if (debug_cuda_session) std.log.info("arch-run: compute backend made kind={s}", .{@tagName(cb.kind())});
 
     if (preentry) |marker| marker.* = false;
-    if (self.glide_head) |head| {
-        glide_mod.trace.mark("session compute backend");
-        return runGlideReadout(self, &cb, allocator, head, inputs);
+    if (self.decider_head) |head| {
+        decider_mod.trace.mark("session compute backend");
+        return runDeciderReadout(self, &cb, allocator, head, inputs);
     }
 
     if (self.task == .generic and (self.arch_config == .gliner or (self.arch_config == .gliner_boundary and self.arch_config.gliner_boundary.encoder.family == .deberta))) {
@@ -10695,27 +10668,13 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
     var sequence = input_seq;
     var output_seq = input_seq;
     var workspace_bytes: usize = 0;
-    if (self.glide_head != null) {
-        var geometry = try glideRunGeometry(self, batch, input_seq);
-        if (self.glide_head.?.config.joint) {
-            const indices = inputs.named("readout_index") orelse return error.MissingInputs;
-            if (indices.shape.len != 2 or indices.shape[0] != batch or indices.shape[1] <= 0 or indices.shape[1] > input_seq)
-                return error.InvalidInputShape;
-            const count = try std.math.mul(usize, batch, @intCast(indices.shape[1]));
-            geometry.output_bytes = try std.math.add(usize, try std.math.mul(usize, count, glide_mod.max_options * @sizeOf(f32)), 2 * @sizeOf(i64));
-        }
-        for (glide_decoder.image_names) |name| {
-            const image = inputs.named(name) orelse break;
-            if (self.backend_type != .cuda or std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedGlideImages;
-            if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-            const cfg = self.arch_config.gpt;
-            const grid = try glide_decoder.imageGeometry(cfg, image.dtype, image.shape);
-            const rows = grid.patchCount();
-            const gb10 = build_options.enable_cuda and self.backend_data.cuda.compute.glide.gb10_vision_attention;
-            const tower = try glideImageTowerWorkspace(cfg, rows, gb10);
-            const assembly = try std.math.mul(usize, try std.math.mul(usize, batch, input_seq), @as(usize, cfg.hidden_size) * @sizeOf(f32));
-            geometry.workspace_bytes = @max(geometry.workspace_bytes, try std.math.add(usize, assembly, tower));
-        }
+    if (self.decider_head != null) {
+        var geometry = try deciderRunGeometry(self, batch, input_seq);
+        const indices = inputs.named("readout_index") orelse return error.MissingInputs;
+        if (indices.shape.len != 2 or indices.shape[0] != batch or indices.shape[1] <= 0 or indices.shape[1] > input_seq)
+            return error.InvalidInputShape;
+        const count = try std.math.mul(usize, batch, @intCast(indices.shape[1]));
+        geometry.output_bytes = try std.math.add(usize, try std.math.mul(usize, count, decider_mod.max_options * @sizeOf(f32)), 2 * @sizeOf(i64));
         return geometry;
     }
     const width: usize = switch (self.arch_config) {
@@ -10834,97 +10793,39 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
     return .{ .sequence = sequence, .output_bytes = std.math.add(usize, bytes, shape_elements * @sizeOf(i64)) catch return error.ResourceLimitExceeded, .workspace_bytes = workspace_bytes };
 }
 
-fn glideImageTowerWorkspace(cfg: gpt_mod.Config, rows: usize, gb10: bool) !usize {
-    const hidden: usize = cfg.vision_hidden_size;
-    const heads: usize = cfg.vision_num_attention_heads;
-    const ffn: usize = cfg.vision_intermediate_size;
-    const block = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, hidden);
-    // The qualified tower's cuDNN workspace is capped in the dispatcher.
-    // Ordered CUDA attention adds one bounded score tile; if either path
-    // declines, sdpaLaunch's token-major kernel streams scores on chip.
-    if (gb10 and hidden == 1152 and heads == 16 and ffn == 4304 and
-        cfg.vision_patch_size == 16 and cfg.vision_spatial_merge_size == 2 and cfg.vision_temporal_patch_size == 2 and
-        cfg.hidden_size == 5120 and cfg.vision_out_hidden_size == cfg.hidden_size and
-        @import("../ops/cuda/cudnn_sdpa.zig").singleImageHd72Shape(1, rows, heads, hidden / heads))
-    {
-        const tile = try @import("../ops/kernel_geometry.zig").UnmaskedAttentionTile.cudaF32(1, rows, heads, hidden / heads);
-        // encodeNamedPatchTensorResident keeps the uploaded spatial patches,
-        // their reshape, the two-frame expansion, and the embedded and
-        // positional rows alive while encoderBlock runs.
-        const area: usize = cfg.vision_patch_size * cfg.vision_patch_size;
-        const staging = try std.math.mul(usize, rows, (12 * area + 2 * hidden) * @sizeOf(f32));
-        return std.math.add(usize, try std.math.add(usize, block, staging), tile.score_bytes);
-    }
-    return @max(block, try attentionFfnWorkspace(1, rows, rows, hidden, heads, ffn));
-}
-
-test "GLiDE CUDA image workspace includes the actual score tile and retains the generic bound outside the qualified route" {
-    const cfg = gpt_mod.Config{
-        .hidden_size = 5120,
-        .vision_out_hidden_size = 5120,
-        .vision_hidden_size = 1152,
-        .vision_num_attention_heads = 16,
-        .vision_intermediate_size = 4304,
-        .vision_patch_size = 16,
-        .vision_spatial_merge_size = 2,
-        .vision_temporal_patch_size = 2,
-    };
-    const rows = 4096;
-    const linear = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, cfg.vision_hidden_size);
-    const bounded = try glideImageTowerWorkspace(cfg, rows, true);
-    const staging = rows * (4 * 3 * 16 * 16 + 2 * 1152) * @sizeOf(f32);
-    try std.testing.expectEqual(linear + staging + 64 * 1024 * 1024, bounded);
-    try std.testing.expect(bounded < 2 * 1024 * 1024 * 1024);
-    const generic = try attentionFfnWorkspace(1, rows, rows, 1152, 16, 4304);
-    try std.testing.expectEqual(generic, try glideImageTowerWorkspace(cfg, rows, false));
-    var different_tower = cfg;
-    different_tower.vision_patch_size = 32;
-    try std.testing.expectEqual(generic, try glideImageTowerWorkspace(different_tower, rows, true));
-    different_tower = cfg;
-    different_tower.vision_num_attention_heads = 18;
-    try std.testing.expectEqual(try attentionFfnWorkspace(1, rows, rows, 1152, 18, 4304), try glideImageTowerWorkspace(different_tower, rows, true));
-}
-
-/// GLiDE runs return only [B, 255] readout logits. The backbone's activation
+/// Decider runs return only [B*Q, 255] readout logits. The backbone's activation
 /// peak (the larger of the attention and FFN phases per token) is reserved
 /// as planned workspace; it never materializes [B, T, hidden] outputs.
 /// The Qwen3.5 decoder's gated-DeltaNet layers peak near 20 hidden widths per
 /// token (mixed QKV, conv scratch, z/core/out, residual) and its full
 /// attention adds a bounded workspace (256 MiB on CUDA, the GEMM route's
 /// bound on Metal).
-fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@import("../backends/session.zig").RunGeometry {
-    const Dims = struct { hidden: usize, intermediate: usize, decoder: bool, heads: usize = 0, kv_heads: usize = 0, head_dim: usize = 0 };
+fn deciderRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@import("../backends/session.zig").RunGeometry {
+    const Dims = struct { hidden: usize, intermediate: usize, heads: usize, kv_heads: usize, head_dim: usize };
     const dims: Dims = switch (self.arch_config) {
-        .modern_bert => |cfg| .{ .hidden = @intCast(cfg.hidden_size), .intermediate = @intCast(cfg.intermediate_size), .decoder = false },
         .gpt => |cfg| .{
             .hidden = @intCast(cfg.hidden_size),
             .intermediate = @intCast(cfg.intermediate_size),
-            .decoder = true,
             .heads = cfg.num_attention_heads,
             .kv_heads = cfg.effectiveKVHeads(),
             .head_dim = cfg.headDim(),
         },
-        else => return error.UnsupportedGlideBackbone,
+        else => return error.UnsupportedDeciderBackbone,
     };
     const mul = std.math.mul;
     const tokens = mul(usize, batch, sequence) catch return error.ResourceLimitExceeded;
-    // Encoder: attention-phase tensors (normed input, q/k/v, rotated Q/K,
-    // attention output, residual) stay live until the layer finishes, on top
-    // of the FFN peak; the F32 fallback MLP is the larger case (~17.7 H/token
-    // at the 0.4B geometry).
-    const encoder_floats = dims.hidden * 8 + @max(dims.hidden * 6, dims.hidden * 2 + dims.intermediate * 3);
-    const floats = if (dims.decoder) @max(dims.hidden * 6, dims.hidden * 2 + dims.intermediate * 3, dims.hidden * 20, if (self.backend_type == .cuda) @as(usize, 32768) else 0) else encoder_floats;
+    const floats = @max(dims.hidden * 6, dims.hidden * 2 + dims.intermediate * 3, dims.hidden * 20, if (self.backend_type == .cuda) @as(usize, 32768) else 0);
     const activations = mul(usize, mul(usize, tokens, floats) catch return error.ResourceLimitExceeded, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
-    // Decoder: bounded dense-attention workspace plus a per-row quadratic term.
+    // Bounded dense-attention workspace plus a per-row quadratic term.
     // Measured peak footprints on Metal (single row): 1.26 GB @ 10k tokens,
     // 2.45 GB @ 20k, 6.25 GB @ 40k, which fit ~0.54 GB + 48 KB*T + 2.4 B*T^2.
     // 3 B*T^2 per row (batch * sequence^2 bounds the sum over rows) keeps the
     // estimate above every measurement: 1.39 / 3.1 / 8.35 GB.
     // The dense attention planner's workspace (one query tile of scores over
     // the widest row plus packed K/V and Q/O tiles) is capped at 256 MiB on
-    // CUDA and at `glide_decoder.gemm_attention_workspace_cap` on Metal, but
+    // CUDA and at `decider_decoder.gemm_attention_workspace_cap` on Metal, but
     // short rows need only a few MiB, so they are not charged the cap.
-    const attention: usize = if (dims.decoder and self.backend_type == .cuda) blk: {
+    const attention: usize = if (self.backend_type == .cuda) blk: {
         // Bound both tile sizes: a shorter row in a mixed batch can use a
         // larger query tile than its longest row.
         const tile = @min(tokens, 256);
@@ -10934,8 +10835,7 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
         const scores = mul(usize, mul(usize, tile, padded_sequence) catch return error.ResourceLimitExceeded, dims.heads * 6) catch return error.ResourceLimitExceeded;
         const dense = std.math.add(usize, std.math.add(usize, packed_kv, query_and_output) catch return error.ResourceLimitExceeded, scores) catch return error.ResourceLimitExceeded;
         // Each linear layer retains its own state and side weights through the
-        // end of the forward. The 27B checkpoint has 48 such layers, each
-        // with 48 recurrent heads. Leave room for staging and vendor scratch.
+        // end of the forward. Leave room for staging and vendor scratch.
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         const cfg = self.arch_config.gpt;
         var state_bytes: usize = 0;
@@ -10952,18 +10852,18 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
         }
         const fixed = @max(64 * 1024 * 1024, std.math.add(usize, state_bytes, 32 * 1024 * 1024) catch return error.ResourceLimitExceeded);
         break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, 256 * 1024 * 1024)) catch return error.ResourceLimitExceeded;
-    } else if (dims.decoder) blk: {
+    } else blk: {
         const square = mul(usize, sequence, sequence) catch return error.ResourceLimitExceeded;
         const tile = @min(tokens, 512);
-        const scores = if (sequence > 1 << 20) glide_decoder.gemm_attention_workspace_cap else @min(
-            glide_decoder.gemm_attention_workspace_cap,
-            glide_decoder.gemmAttentionWorkspace(tile, sequence, tokens, dims.heads, dims.kv_heads, dims.head_dim),
+        const scores = if (sequence > 1 << 20) decider_decoder.gemm_attention_workspace_cap else @min(
+            decider_decoder.gemm_attention_workspace_cap,
+            decider_decoder.gemmAttentionWorkspace(tile, sequence, tokens, dims.heads, dims.kv_heads, dims.head_dim),
         );
         const quadratic = mul(usize, mul(usize, batch, square) catch return error.ResourceLimitExceeded, 3) catch return error.ResourceLimitExceeded;
         break :blk std.math.add(usize, scores, quadratic) catch return error.ResourceLimitExceeded;
-    } else 0;
+    };
     const workspace = std.math.add(usize, activations, attention) catch return error.ResourceLimitExceeded;
-    const logits = mul(usize, batch, glide_mod.max_options * @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+    const logits = mul(usize, batch, decider_mod.max_options * @sizeOf(f32)) catch return error.ResourceLimitExceeded;
     return .{ .sequence = sequence, .output_bytes = logits + 2 * @sizeOf(i64), .workspace_bytes = workspace };
 }
 
@@ -11122,11 +11022,10 @@ test "native CLIP and CLAP expose separate text invocation and modality discover
 
 fn archInputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.glide_head) |head| {
+    if (self.decider_head != null) {
         const ids = TensorInfo{ .name = "input_ids", .dtype = .i64, .shape = &.{ -1, -1 } };
         const mask = TensorInfo{ .name = "attention_mask", .dtype = .i64, .shape = &.{ -1, -1 } };
-        if (head.config.joint) return &.{ ids, mask, .{ .name = "readout_index", .dtype = .i64, .shape = &.{ -1, -1 } } };
-        return &.{ ids, mask, .{ .name = "readout_index", .dtype = .i64, .shape = &.{-1} } };
+        return &.{ ids, mask, .{ .name = "readout_index", .dtype = .i64, .shape = &.{ -1, -1 } } };
     }
     if (isPackedLaya(self)) return &@import("../architectures/laya_packed.zig").inputs_info;
     if (self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null) return &.{
@@ -11165,8 +11064,8 @@ const bert_pair_inputs = text_encoder_inputs ++ [_]TensorInfo{
 
 fn archOutputInfo(ptr: *anyopaque) []const TensorInfo {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.glide_head != null) return &.{
-        .{ .name = "logits", .dtype = .f32, .shape = &.{ -1, glide_mod.max_options } },
+    if (self.decider_head != null) return &.{
+        .{ .name = "logits", .dtype = .f32, .shape = &.{ -1, decider_mod.max_options } },
     };
     if (self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null) return &.{
         .{ .name = "logits", .dtype = .f32, .shape = &.{ -1, -1 } },
@@ -11273,9 +11172,9 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
         self.allocator.destroy(cache);
         self.laya_trunk_cache = null;
     }
-    if (self.glide_head) |head| {
-        destroyGlideHead(self.allocator, head);
-        self.glide_head = null;
+    if (self.decider_head) |head| {
+        destroyDeciderHead(self.allocator, head);
+        self.decider_head = null;
     }
     // Before the backend: idle plans may keep persistent results bound to
     // it (`getGlinerBoundaryPlanCache`).
@@ -14495,7 +14394,7 @@ test "native media geometry protects actual projected rows for both text and ima
     var owner: ArchSession = undefined;
     owner.task = .generic;
     owner.backend_type = .native;
-    owner.glide_head = null;
+    owner.decider_head = null;
     const info = [_]TensorInfo{
         .{ .name = "input_ids", .dtype = .i64, .shape = &.{ 2, 4 } },
         .{ .name = "pixel_values", .dtype = .f32, .shape = &.{ 2, 3, 16, 16 } },
@@ -22901,13 +22800,13 @@ test "supplemental request policy preserves actual Model primary and zero-unset 
 
 const applyGlinerDecideMetalExecutionPolicy = device_weights.applyGlinerDecideMetalExecutionPolicy;
 
-pub fn glideDecoderResidentLoadAmounts(mf: manifest_mod.ModelManifest, source_bytes: usize) !?GlinerBoundaryResidentLoadAmounts {
+pub fn deciderDecoderResidentLoadAmounts(mf: manifest_mod.ModelManifest, source_bytes: usize) !?GlinerBoundaryResidentLoadAmounts {
     if (comptime !build_options.enable_metal) return null;
-    if (!mf.glide_declared or mf.glide_unsupported or mf.glide_backbone != .decoder or mf.usesGgufWeights()) return null;
+    if (!mf.decider_declared or mf.decider_unsupported or mf.usesGgufWeights()) return null;
     const metadata: usize = 64 * 1024 * 1024;
     const resident = runtime.tier.memory.AdmissionAmounts{
         .host_weight_bytes = metadata,
-        .backend_weight_bytes = try std.math.add(usize, source_bytes, glide_decoder_prepared_bytes),
+        .backend_weight_bytes = try std.math.add(usize, source_bytes, decider_decoder_prepared_bytes),
     };
     var peak = resident;
     peak.host_scratch_bytes = 4 * 1024 * 1024;
@@ -22919,8 +22818,7 @@ fn usesQwen35TunedMetalGeometry(self: *const ArchSession) bool {
         .gpt => |cfg| blk: {
             const lighton = (cfg.hidden_size == 1024 and cfg.intermediate_size == 3584 and cfg.num_hidden_layers == 24) or
                 (cfg.hidden_size == 2560 and cfg.intermediate_size == 9216 and cfg.num_hidden_layers == 32);
-            if (self.glide_head != null and cfg.isQwen35())
-                break :blk lighton or (cfg.hidden_size == 2048 and cfg.intermediate_size == 6144 and cfg.num_hidden_layers == 24);
+            if (self.decider_head != null and cfg.isQwen35()) break :blk lighton;
             break :blk cfg.hasQwen35VisionArchitectureContract() and lighton;
         },
         else => false,
@@ -22929,16 +22827,16 @@ fn usesQwen35TunedMetalGeometry(self: *const ArchSession) bool {
 
 fn sharedCacheBaseline(self: *const ArchSession, resident: runtime.tier.memory.AdmissionAmounts) runtime.tier.cache.Budget {
     var baseline = sharedCacheWeightBaseline(resident, self.memorilla_metal_bf16 or self.memorilla_metal_q4);
-    if (self.glide_head != null and self.backend_type == .metal and self.arch_config == .gpt) {
-        const mapped = resident.backend_weight_bytes -| glide_decoder_prepared_bytes;
+    if (self.decider_head != null and self.backend_type == .metal and self.arch_config == .gpt) {
+        const mapped = resident.backend_weight_bytes -| decider_decoder_prepared_bytes;
         baseline.host_limit_bytes +|= mapped;
         baseline.backend_limit_bytes -= mapped;
     }
     return baseline;
 }
 
-const glide_decoder_prepared_bytes = device_weights.glide_decoder_prepared_bytes;
-const glideDecoderBudgetPolicy = device_weights.glideDecoderBudgetPolicy;
+const decider_decoder_prepared_bytes = device_weights.decider_decoder_prepared_bytes;
+const deciderDecoderBudgetPolicy = device_weights.deciderDecoderBudgetPolicy;
 
 test "GLiNER Decide Metal admission covers the authenticated execution policy" {
     const identity = gliner_decide_qualification.pinned_legacy_fp32_identity;
@@ -23027,110 +22925,107 @@ pub fn getGlinerMetalRuntimeStats(session: Session) ?GlinerMetalRuntimeStats {
     };
 }
 
-test "GLiDE decoder budget charges the checkpoint's resident weights" {
+test "Decider decoder budget charges the checkpoint's resident weights" {
     const cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     const manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
         .model_type = .classifier,
         .config_model_arch = "qwen3_5",
-        .glide_declared = true,
-        .glide_backbone = .decoder,
+        .decider_declared = true,
     };
-    // GLiDE-2B: above the generic 16 GB-machine weight cache.
+    // Above the generic 16 GB-machine weight cache.
     const weight_bytes = 3_763_000_000;
-    const policy = glideDecoderBudgetPolicy(weight_bytes, manifest, .{ .gpt = cfg }).?;
+    const policy = deciderDecoderBudgetPolicy(weight_bytes, manifest, .{ .gpt = cfg }).?;
     try std.testing.expect(policy.shared_cache_floor.host_limit_bytes > weight_bytes);
     try std.testing.expect(policy.shared_cache_floor.backend_limit_bytes > weight_bytes);
     // Backend-resident weights keep forward-workspace headroom beside them.
     try std.testing.expect(policy.budget_floor.backend_limit_bytes >= weight_bytes + 1024 * 1024 * 1024);
     try std.testing.expect(!policy.prefer_f32_dense_tensors);
-    var encoder = manifest;
-    encoder.glide_backbone = .encoder;
-    try std.testing.expect(glideDecoderBudgetPolicy(weight_bytes, encoder, .{ .gpt = cfg }) == null);
     var unsupported = manifest;
-    unsupported.glide_unsupported = true;
-    try std.testing.expect(glideDecoderBudgetPolicy(weight_bytes, unsupported, .{ .gpt = cfg }) == null);
+    unsupported.decider_unsupported = true;
+    try std.testing.expect(deciderDecoderBudgetPolicy(weight_bytes, unsupported, .{ .gpt = cfg }) == null);
     var plain = manifest;
-    plain.glide_declared = false;
-    try std.testing.expect(glideDecoderBudgetPolicy(weight_bytes, plain, .{ .gpt = cfg }) == null);
+    plain.decider_declared = false;
+    try std.testing.expect(deciderDecoderBudgetPolicy(weight_bytes, plain, .{ .gpt = cfg }) == null);
 }
 
-test "GLiDE decoder load owns its mapped weights once, as backend bytes" {
+test "Decider decoder load owns its mapped weights once, as backend bytes" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
         .model_type = .classifier,
         .config_model_arch = "qwen3_5",
-        .glide_declared = true,
-        .glide_backbone = .decoder,
+        .decider_declared = true,
     };
     const source_bytes: usize = 3_763_000_000;
-    const amounts = (try glideDecoderResidentLoadAmounts(manifest, source_bytes)).?;
+    const amounts = (try deciderDecoderResidentLoadAmounts(manifest, source_bytes)).?;
     // The GPU domain owns the mapped projections (plus the prepared
     // allowance); the host tier holds only metadata, so a resident encoder's
     // host weights and a decoder fit side by side.
     try std.testing.expect(amounts.resident.backend_weight_bytes >= source_bytes);
     try std.testing.expect(amounts.resident.host_weight_bytes < source_bytes / 16);
     try std.testing.expect(amounts.peak.backend_weight_bytes >= amounts.resident.backend_weight_bytes);
-    var encoder = manifest;
-    encoder.glide_backbone = .encoder;
-    try std.testing.expect((try glideDecoderResidentLoadAmounts(encoder, source_bytes)) == null);
     var unsupported = manifest;
-    unsupported.glide_unsupported = true;
-    try std.testing.expect((try glideDecoderResidentLoadAmounts(unsupported, source_bytes)) == null);
+    unsupported.decider_unsupported = true;
+    try std.testing.expect((try deciderDecoderResidentLoadAmounts(unsupported, source_bytes)) == null);
 }
 
-test "GLiDE CUDA qualification admits supported decoder sizes and rejects incompatible heads" {
+test "Decider CUDA qualification admits the supported decoder geometry and rejects incompatible heads" {
     var manifest = manifest_mod.ModelManifest{
         .allocator = std.testing.allocator,
-        .glide_declared = true,
-        .glide_backbone = .decoder,
+        .decider_declared = true,
     };
     var cfg = gpt_mod.Config{
         .family = .qwen3_5,
-        .hidden_size = 1024,
-        .intermediate_size = 3584,
-        .num_hidden_layers = 24,
-        .num_attention_heads = 8,
-        .num_key_value_heads = 2,
+        .hidden_size = 2560,
+        .intermediate_size = 9216,
+        .num_hidden_layers = 32,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
         .attention_head_dim = 256,
+        .qwen35_has_linear_attention = true,
+        .qwen35_full_attention_interval = 4,
         .qwen35_linear_key_head_dim = 128,
         .qwen35_linear_value_head_dim = 128,
         .qwen35_linear_num_key_heads = 16,
-        .qwen35_linear_num_value_heads = 16,
+        .qwen35_linear_num_value_heads = 32,
         .qwen35_linear_conv_kernel_dim = 4,
     };
-    try requireGlideBackend(manifest, .cuda);
-    try requireGlideBackend(manifest, .metal);
-    try std.testing.expectError(error.GlideDecoderRequiresGpu, requireGlideBackend(manifest, .native));
-    try std.testing.expectEqual(CudaCapabilityProfile.lightonocr3, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
-    cfg.hidden_size = 2048;
-    cfg.intermediate_size = 6144;
+    try requireDeciderBackend(manifest, .cuda);
+    try requireDeciderBackend(manifest, .metal);
+    try std.testing.expectError(error.DeciderRequiresGpu, requireDeciderBackend(manifest, .native));
     try std.testing.expectEqual(CudaCapabilityProfile.lightonocr3, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     cfg.attention_head_dim = 128;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     cfg.attention_head_dim = 256;
+    cfg.qwen35_linear_num_value_heads = 48;
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    cfg.qwen35_linear_num_value_heads = 32;
+    cfg.hidden_size = 1024;
+    cfg.intermediate_size = 3584;
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    // Decider v1.2: 64 layers of 5,120 with 24 query and 48 linear value heads.
+    const flash = cfg;
     cfg.hidden_size = 5120;
     cfg.intermediate_size = 17408;
     cfg.num_hidden_layers = 64;
     cfg.num_attention_heads = 24;
-    cfg.num_key_value_heads = 4;
-    cfg.qwen35_has_linear_attention = true;
-    cfg.qwen35_full_attention_interval = 4;
     cfg.qwen35_linear_num_value_heads = 48;
     try std.testing.expectEqual(CudaCapabilityProfile.lightonocr3, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     cfg.qwen35_linear_num_value_heads = 32;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
-    cfg.qwen35_linear_num_value_heads = 48;
-    manifest.glide_unsupported = true;
-    try std.testing.expectError(error.UnsupportedGlideCheckpoint, requireGlideBackend(manifest, .cuda));
+    cfg = flash;
+    cfg.hidden_size = 2560;
+    cfg.intermediate_size = 9216;
+    manifest.decider_unsupported = true;
+    try std.testing.expectError(error.UnsupportedDeciderCheckpoint, requireDeciderBackend(manifest, .cuda));
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
-    manifest.glide_unsupported = false;
-    manifest.glide_declared = false;
+    manifest.decider_unsupported = false;
+    manifest.decider_declared = false;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
 }
 
-test "GLiDE CUDA admission covers chunk scratch and bounds long attention" {
+test "Decider CUDA admission covers chunk scratch and bounds long attention" {
     var session: ArchSession = undefined;
     session.backend_type = .cuda;
     session.arch_config = .{ .gpt = .{
@@ -23143,14 +23038,14 @@ test "GLiDE CUDA admission covers chunk scratch and bounds long attention" {
         .attention_head_dim = 256,
     } };
     for ([_]usize{ 1, 257, 5129, 40000 }) |sequence| {
-        const geometry = try glideRunGeometry(&session, 2, sequence);
-        const chunk = try @import("../ops/cuda/families/qwen35/glide/delta.zig").layout(sequence, 16);
+        const geometry = try deciderRunGeometry(&session, 2, sequence);
+        const chunk = try @import("../ops/cuda/families/qwen35/decider/delta.zig").layout(sequence, 16);
         const ordinary = 2 * sequence * 20 * 1024 * @sizeOf(f32);
         try std.testing.expect(geometry.workspace_bytes >= ordinary + (if (sequence >= 256) chunk.total else 0) + 64 * 1024 * 1024);
         try std.testing.expect(geometry.workspace_bytes <= 2 * sequence * 128 * 1024 + 320 * 1024 * 1024);
-        try std.testing.expectEqual(@as(usize, 2 * glide_mod.max_options * @sizeOf(f32) + 2 * @sizeOf(i64)), geometry.output_bytes);
+        try std.testing.expectEqual(@as(usize, 2 * decider_mod.max_options * @sizeOf(f32) + 2 * @sizeOf(i64)), geometry.output_bytes);
     }
-    try std.testing.expectError(error.ResourceLimitExceeded, glideRunGeometry(&session, std.math.maxInt(usize), 2));
+    try std.testing.expectError(error.ResourceLimitExceeded, deciderRunGeometry(&session, std.math.maxInt(usize), 2));
 }
 
 test "GLiNER Decide Metal policy leaves native CUDA and changed artifacts untouched" {

@@ -3379,11 +3379,8 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.hasIncompleteClipclapGgufBundle()),
         @intFromBool(man.hasIncompleteFlorence2GgufBundle()),
         @intFromBool(man.isClipclapGgufBundle()),
-        @intFromBool(man.glide_declared),
-        @intFromBool(man.glide_unsupported),
-        @intFromBool(man.glide_midloop),
-        @intFromBool(man.decider_joint),
-        @backingInt(man.glide_backbone),
+        @intFromBool(man.decider_declared),
+        @intFromBool(man.decider_unsupported),
     });
 }
 
@@ -14304,19 +14301,18 @@ pub const Node = struct {
         // listing validation. Execution still requires the live artifact identity.
         resolved_path: []const u8,
     };
-    /// GLiDE decisions reuse the extraction admission, lease and bounded
+    /// Decider decisions reuse the extraction admission, lease and bounded
     /// request heap; only decideJsonWithAdmission creates this after model
     /// resolution and listing validation.
-    const DecideGlideInput = struct {
+    const DecideDeciderInput = struct {
         request: @import("antfly_decisions").Request,
         selected: ResolvedModel,
         max_input_tokens: ?usize,
-        max_decoded_pixels: ?u64,
     };
     const ExtractionV2Input = union(enum) {
         json: []const u8,
         decide_span: DecideSpanInput,
-        decide_glide: DecideGlideInput,
+        decide_decider: DecideDeciderInput,
         // An origin marker owned by the legacy HTTP upgrade; never a wire field.
         legacy_classification_json: []const u8,
         typed: struct {
@@ -14392,7 +14388,7 @@ pub const Node = struct {
         const control: ?InferenceExecutionControl = self.extractionExecutionControl(supplied_control);
         if (control) |active| try active.check();
         const serialized: ?[]u8 = switch (input) {
-            .json, .legacy_classification_json, .decide_span, .decide_glide => null,
+            .json, .legacy_classification_json, .decide_span, .decide_decider => null,
             .typed => |typed| blk: {
                 observer.emit(.{ .phase = .parsing });
                 if (typed.request.attachments.len != 0) return error.UnsupportedExtractionInput;
@@ -14404,7 +14400,7 @@ pub const Node = struct {
             .json => |bytes| bytes,
             .legacy_classification_json => |bytes| bytes,
             .typed => serialized.?,
-            .decide_span, .decide_glide => "",
+            .decide_span, .decide_decider => "",
         };
         observer.emit(.{ .phase = .admission });
         switch (admission_owner) {
@@ -14435,17 +14431,17 @@ pub const Node = struct {
         const scratch = allocation_failure.allocator(&bounded);
         defer std.debug.assert(bounded.live == 0);
         const resolved_span_selection = switch (input) {
-            .json, .legacy_classification_json, .decide_span, .decide_glide => null,
+            .json, .legacy_classification_json, .decide_span, .decide_decider => null,
             .typed => |typed| typed.resolved_span_selection,
         };
         const classification_compatibility: ClassificationCompatibility = switch (input) {
-            .json, .decide_span, .decide_glide => .none,
+            .json, .decide_span, .decide_decider => .none,
             .legacy_classification_json => .legacy_extraction,
             .typed => |typed| typed.classification_compatibility,
         };
         const json = (switch (input) {
             .decide_span => |decision| self.extractDecideSpanInMemory(scratch, decision, control, failure, response_limit, observer, &budget, working_bytes, &allocation_failure),
-            .decide_glide => |decision| self.decideGlideInMemory(scratch, decision, control, failure, observer, working_bytes),
+            .decide_decider => |decision| self.decideDeciderInMemory(scratch, decision, control, failure, observer, working_bytes),
             else => self.extractV2InMemory(scratch, request_json, resolved_span_selection, classification_compatibility, control, failure, response_limit, observer, &budget, working_bytes, &allocation_failure, decision_execution),
         }) catch |err| return allocation_failure.translate(err);
         defer scratch.free(json);
@@ -14510,27 +14506,27 @@ pub const Node = struct {
         return error.UnsupportedExtractionModel;
     }
 
-    /// GLiDE: one readout forward per (input, question) prompt, batched under
-    /// the reference padded-token budget (pipelines/glide.zig), presented with
-    /// the shared typed-decision response.
-    fn decideGlideInMemory(
+    /// Decider: one readout forward per input's joint prompt, batched under
+    /// the reference padded-token budget (pipelines/decider.zig), presented
+    /// with the shared typed-decision response.
+    fn decideDeciderInMemory(
         self: *Node,
         scratch: std.mem.Allocator,
-        decision: DecideGlideInput,
+        decision: DecideDeciderInput,
         control: ?InferenceExecutionControl,
         failure: *extraction_v2.FailureContext,
         observer: metrics_mod.extraction.observation.Observer,
         working_bytes: usize,
     ) ![]u8 {
-        const glide_pipeline = @import("../pipelines/glide.zig");
+        const decider_pipeline = @import("../pipelines/decider.zig");
         const decision_api = @import("antfly_decisions");
-        glide_pipeline.trace.mark("extraction admission+lease");
+        decider_pipeline.trace.mark("extraction admission+lease");
         observer.emit(.{ .phase = .parsing });
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
         const request = decision.request;
-        const questions = try glide_pipeline.prompt.questionsFromPublic(a, request);
+        const questions = try decider_pipeline.prompt.questionsFromPublic(a, request);
         const states = try a.alloc([]const u8, request.items.len);
         var input_bytes: usize = 0;
         for (states, request.items) |*state, item| {
@@ -14545,12 +14541,9 @@ pub const Node = struct {
         var handle = try self.model_manager.acquireFromDirWithControl(decision.selected.path, effective);
         defer handle.release();
         const loaded = handle.get();
-        const head = session_factory.getGlideHead(loaded.session) orelse return error.UnsupportedDecideModel;
-        glide_pipeline.trace.mark("acquire model");
-        var media = try @import("../pipelines/glide_images.zig").prepare(a, scratch, loaded.session, session_factory.getGptConfig(loaded.session), request.items, states, decision.max_decoded_pixels, effective);
-        defer media.deinit();
-        const options = glide_pipeline.Options{
-            .images = media.rows,
+        const head = session_factory.getDeciderHead(loaded.session) orelse return error.UnsupportedDecideModel;
+        decider_pipeline.trace.mark("acquire model");
+        const options = decider_pipeline.Options{
             .max_input_tokens = decision.max_input_tokens,
             // Native forwards allocate their activations on the bounded
             // request heap. Leave half of it for prompts and results (as
@@ -14561,7 +14554,7 @@ pub const Node = struct {
         // forwards serialize on the model.
         failure.* = .{ .stage = "tokenizing" };
         observer.emit(.{ .phase = .tokenizing });
-        var plan = try glide_pipeline.prepare(a, scratch, loaded.session, loaded.getTokenizer(), &head.config, states, questions, effective, options);
+        var plan = try decider_pipeline.prepare(a, scratch, loaded.session, loaded.getTokenizer(), &head.config, states, questions, effective, options);
         defer plan.deinit();
         failure.* = .{ .stage = "execution" };
         observer.emit(.{ .phase = .execution });
@@ -14570,7 +14563,7 @@ pub const Node = struct {
             if (mutex) |lock| try effective.lock(lock);
             defer if (mutex) |lock| lock.unlock();
             while (true) {
-                break :blk glide_pipeline.run(a, scratch, loaded.session, &plan, &head.config, questions, effective, options) catch |err| {
+                break :blk decider_pipeline.run(a, scratch, loaded.session, &plan, &head.config, questions, effective, options) catch |err| {
                     // Run admission does not evict idle models; this model is
                     // pinned by `handle`, so reclaim another and retry.
                     if (err == error.ResourceTemporarilyUnavailable and self.model_manager.reclaimIdleForRun(loaded.session.backend())) continue;
@@ -14580,11 +14573,11 @@ pub const Node = struct {
         };
         failure.* = .{ .stage = "serializing" };
         observer.emit(.{ .phase = .serializing });
-        const json = try glide_pipeline.prompt.decisionsJson(a, questions, states.len, result.probabilities, result.prompt_tokens);
-        // GLiDE answers share Laya's complete-distribution `decisions` rows.
+        const json = try decider_pipeline.prompt.decisionsJson(a, questions, states.len, result.probabilities, result.prompt_tokens);
+        // Decider answers share Laya's complete-distribution `decisions` rows.
         const response = try decision_api.trainedResponse(a, request, json, .laya);
         try effective.check();
-        glide_pipeline.trace.mark("present");
+        decider_pipeline.trace.mark("present");
         return scratch.dupe(u8, response);
     }
 
@@ -29914,8 +29907,8 @@ pub const Node = struct {
     }
 
     fn decideJsonWithAdmission(self: *Node, allocator: std.mem.Allocator, request_json: []const u8, owner: ExtractionAdmissionOwner, control: ?InferenceExecutionControl, failure: *extraction_v2.FailureContext) ![]u8 {
-        const glide_trace = @import("../pipelines/glide.zig").trace;
-        glide_trace.begin();
+        const decider_trace = @import("../pipelines/decider.zig").trace;
+        decider_trace.begin();
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -29931,22 +29924,22 @@ pub const Node = struct {
         };
         const public_request = try decision_api.parseValueWithImageEvidence(a, envelope);
         const request = public_request.inner;
-        glide_trace.mark("parse");
+        decider_trace.mark("parse");
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*io_impl| io_impl.deinit();
         const io = self.inferenceIo(a, null, &owned_io);
         const selected = try self.resolveRequestModelSelection(a, io, request.model, "deciders");
         const path = selected.path;
         const selected_control = self.bindModelSelection(selected, control);
-        glide_trace.mark("resolve model");
-        // A warm GLiDE model already holds this generation's manifest.
-        var manifest = if (try self.model_manager.copyCachedGlideManifestWithControl(a, path, selected_control)) |cached|
+        decider_trace.mark("resolve model");
+        // A warm Decider model already holds this generation's manifest.
+        var manifest = if (try self.model_manager.copyCachedDeciderManifestWithControl(a, path, selected_control)) |cached|
             cached
         else
             try self.loadBoundManifest(a, path, true, selected_control);
         defer manifest.deinit();
-        glide_trace.mark("manifest");
-        try validateDecisionMessageEvidence(&manifest, public_request.items);
+        decider_trace.mark("manifest");
+        try validateDecisionMessageEvidence(public_request.items);
         if (manifest.embedding_style == .embedding_gemma2) {
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
             return self.decideEmbeddingSimilarity(allocator, a, path, public_request, owner, selected_control);
@@ -29954,10 +29947,10 @@ pub const Node = struct {
         if (request.model_identity != null) return error.UnsupportedDecideModel;
         for (public_request.policies) |policy| if (policy.embedding_configured or policy.kind == .multi_choice) return error.UnsupportedDecideModel;
         for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return if (owner == .http_route) error.UnsupportedDecideExamples else error.UnsupportedDecideModel;
-        if (manifest.glide_declared) {
-            // GLiDE truncates (encoder) or rejects (decoder) long prompts itself.
+        if (manifest.decider_declared) {
+            // Decider bisects or rejects long prompts itself.
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
-            const glide_input = try decision_api.extractionValue(a, public_request, .laya);
+            const decider_input = try decision_api.extractionValue(a, public_request, .laya);
             const contract = try resolvedInferenceExecutorContract(self, "decide", &manifest);
             var max_labels: usize = 0;
             for (request.questions) |question| max_labels = @max(max_labels, question.labels.len);
@@ -29977,17 +29970,16 @@ pub const Node = struct {
                 .has_text = true,
                 .has_image = max_images > 0,
                 .candidates_per_request = max_labels,
-                .schema_bytes = glide_input.schema_bytes,
+                .schema_bytes = decider_input.schema_bytes,
             });
-            glide_trace.mark("contract");
-            var extraction = try self.extractV2WithAdmission(a, .{ .decide_glide = .{
+            decider_trace.mark("contract");
+            var extraction = try self.extractV2WithAdmission(a, .{ .decide_decider = .{
                 .request = public_request,
                 .selected = selected,
                 .max_input_tokens = contract.batch.max_input_tokens_per_item,
-                .max_decoded_pixels = contract.batch.max_decoded_pixels,
             } }, owner, selected_control, failure, null, "decide");
             defer extraction.deinit();
-            glide_trace.mark("admission teardown");
+            decider_trace.mark("admission teardown");
             return allocator.dupe(u8, extraction.json);
         }
         const decision_contract = decideExecutionContract(manifest) orelse return error.UnsupportedDecideModel;
@@ -30927,7 +30919,7 @@ pub const Node = struct {
             error.DecideRequestLimitExceeded, error.DecisionLimitExceeded, error.VisionAdmissionExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
             error.ImageDecodeFailed, error.ImageTooLarge => readImageErrorResponse(ctx, err),
             error.InvalidDecisionSpecification,
-            error.UnsupportedGlideImages,
+            error.UnsupportedDeciderImages,
             error.ImagePlaceholderCountMismatch,
             error.ImageTokenCountMismatch,
             error.InvalidDecideRequest,
@@ -30951,23 +30943,23 @@ pub const Node = struct {
             error.AmbiguousModelIdentifier,
             => requestModelResolutionError(ctx, err),
             error.UnsupportedDecideModel => ctx.status(400).json(.{ .@"error" = "INVALID_MODEL", .message = @errorName(err) }),
-            // A GLiDE decoder prompt over the checkpoint's context (the
+            // A Decider decoder prompt over the checkpoint's context (the
             // reference's request error); encoder prompts are truncated.
-            error.GlidePromptTooLong => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = "prompt exceeds the model's maximum context length" }),
-            error.InvalidGlideQuestion, error.InvalidGlideRequest => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = @errorName(err) }),
-            error.UnsupportedGlideBackbone,
-            error.UnsupportedGlideDecisionConfig,
-            error.UnsupportedGlidePromptFormat,
-            error.UnsupportedGlideLoopedCheckpoint,
-            error.UnsupportedGlideAttentionMode,
-            error.UnsupportedGlidePooling,
-            error.InvalidGlideDecisionConfig,
-            error.InvalidGlideReadout,
-            error.GlideReadoutNotFound,
-            error.GlideDecisionConfigNotFound,
-            error.UnsupportedGlideCheckpoint,
-            error.GlideDecoderRequiresMetal,
-            error.GlideDecoderRequiresGpu,
+            error.DeciderPromptTooLong => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = "prompt exceeds the model's maximum context length" }),
+            error.InvalidDeciderQuestion, error.InvalidDeciderRequest => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = @errorName(err) }),
+            error.UnsupportedDeciderBackbone,
+            error.UnsupportedDeciderDecisionConfig,
+            error.UnsupportedDeciderPromptFormat,
+            error.UnsupportedDeciderLoopedCheckpoint,
+            error.UnsupportedDeciderAttentionMode,
+            error.UnsupportedDeciderPooling,
+            error.InvalidDeciderDecisionConfig,
+            error.InvalidDeciderReadout,
+            error.DeciderReadoutNotFound,
+            error.DeciderDecisionConfigNotFound,
+            error.UnsupportedDeciderCheckpoint,
+            error.DeciderDecoderRequiresMetal,
+            error.DeciderDecoderRequiresGpu,
             => ctx.status(400).json(.{ .@"error" = "INVALID_MODEL", .message = @errorName(err) }),
             else => extractionV2FailureResponse(ctx, err, .{}),
         };
@@ -35024,7 +35016,7 @@ fn manifestMatchesModelListingTask(
     }
     if (std.mem.eql(u8, task, "extractors") and (manifest.laya_declared or manifest.embedding_style == .embedding_gemma2)) return false;
     if (std.mem.eql(u8, task, "deciders") and manifest.embedding_style != .embedding_gemma2 and
-        !manifest.laya_declared and !manifest.glide_declared and
+        !manifest.laya_declared and !manifest.decider_declared and
         !(manifest.gliner_architecture == .span and manifest.gliner_span_declared)) return false;
     return taskMatchesModelListing(
         task,
@@ -35321,7 +35313,7 @@ pub fn resolvedExecutorModalities(
         .text = manifest_text,
         .image = executor_kind.scoresRerankImages(),
     };
-    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text, .image = manifest_image and executor_kind == .native_vision_decisions };
+    if (std.mem.eql(u8, resolved_task, "decide")) return .{ .text = manifest_text, .image = false };
     if (std.mem.eql(u8, resolved_task, "extract")) return .{
         .text = manifest_text,
         .image = manifest_image,
@@ -35981,7 +35973,6 @@ pub const ResolvedExecutorBatchImplementation = struct {
 /// loops cannot accidentally advertise native batching.
 pub const ResolvedExecutorKind = enum {
     native_generation,
-    native_vision_decisions,
     inkling2_generation,
     compatibility,
     /// Ordered groups are executed serially, with one vector per group.
@@ -36069,7 +36060,6 @@ fn resolvedExecutorKindForNode(node: *const Node, task: []const u8, manifest: *c
         platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true))
         return .native_lighton_reader;
     const kind = resolvedExecutorKind(task, manifest);
-    if (kind == .native_vision_decisions and node.session_manager.required_backend != null and node.session_manager.required_backend != .cuda) return .compatibility;
     return kind;
 }
 
@@ -36077,7 +36067,6 @@ pub fn resolvedExecutorKind(
     resolved_task: []const u8,
     manifest: *const manifest_mod.ModelManifest,
 ) ResolvedExecutorKind {
-    if (build_options.enable_cuda and manifest.glide_vision and std.mem.eql(u8, resolved_task, "decide")) return .native_vision_decisions;
     if (std.mem.eql(u8, resolved_task, "generate") and manifest.isInkling2())
         return .inkling2_generation;
     if (std.mem.eql(u8, resolved_task, "generate") and
@@ -36170,7 +36159,6 @@ pub fn resolvedExecutorBatchImplementation(
         .max_items = max_items,
         .per_item_failures = std.mem.eql(u8, resolved_task, "generate") or executor_kind == .grouped_dense_embedding,
         .max_media_parts_per_item = switch (executor_kind) {
-            .native_vision_decisions => @import("../architectures/glide_decoder.zig").image_names.len,
             .grouped_dense_embedding => 64,
             else => null,
         },
@@ -36673,7 +36661,6 @@ fn resolvedSelectedExecutorContract(node: *Node, allocator: std.mem.Allocator, s
 
 fn executorMaxImages(resolved_task: []const u8) usize {
     if (std.mem.eql(u8, resolved_task, "read")) return max_read_batch_images;
-    if (std.mem.eql(u8, resolved_task, "decide")) return resolvedTaskMaxItems(resolved_task) * @import("../architectures/glide_decoder.zig").image_names.len;
     if (std.mem.eql(u8, resolved_task, "generate"))
         return std.math.mul(usize, max_generate_batch_items, max_generate_media_parts_per_item) catch
             std.math.maxInt(usize);
@@ -36682,30 +36669,16 @@ fn executorMaxImages(resolved_task: []const u8) usize {
     return 1;
 }
 
-/// Direct typed decisions accept message evidence only with a vision-capable GLiDE model.
-fn validateDecisionMessageEvidence(manifest: *const manifest_mod.ModelManifest, items: []const @import("antfly_decisions").Item) !void {
-    for (items) |item| {
-        if (!item.from_messages) continue;
-        if (!manifest.glide_vision) return error.UnsupportedInferenceFeature;
-        for (item.images) |image| {
-            if (!manifestAcceptsExecutorMime(manifest, image.mime)) return error.UnsupportedInferenceMimeType;
-        }
-    }
+/// Direct typed decisions accept no message evidence: no local decision
+/// model reads images.
+fn validateDecisionMessageEvidence(items: []const @import("antfly_decisions").Item) !void {
+    for (items) |item| if (item.from_messages) return error.UnsupportedInferenceFeature;
 }
 
-test "direct GLiDE decision messages require the appropriate model and media capabilities" {
-    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier };
+test "direct decision messages are unsupported by local decision models" {
     const Item = @import("antfly_decisions").Item;
-    const text_messages = Item{ .input = "hello", .from_messages = true };
-    try validateDecisionMessageEvidence(&manifest, &.{.{ .input = "hello" }});
-    try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&manifest, &.{text_messages}));
-    manifest.glide_vision = true;
-    try validateDecisionMessageEvidence(&manifest, &.{text_messages});
-    const gif = Item{ .input = "", .images = &.{.{ .mime = "image/gif", .encoded = "AA==" }}, .from_messages = true };
-    try std.testing.expectError(error.UnsupportedInferenceMimeType, validateDecisionMessageEvidence(&manifest, &.{gif}));
-    var caps = [_][]const u8{"inference.mime_type=image/gif"};
-    manifest.capabilities = &caps;
-    try validateDecisionMessageEvidence(&manifest, &.{gif});
+    try validateDecisionMessageEvidence(&[_]Item{.{ .input = "hello" }});
+    try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&[_]Item{.{ .input = "hello", .from_messages = true }}));
 }
 
 fn manifestAcceptsExecutorMime(
@@ -43488,7 +43461,7 @@ test "decider listing requires a registered decision architecture" {
     try std.testing.expect(manifestMatchesModelListingTask("deciders", "extractor", &manifest));
 }
 
-test "GLiDE checkpoints list only as deciders" {
+test "Decider checkpoints list only as deciders" {
     var tasks = [_][]const u8{"decide"};
     var capabilities = [_][]const u8{"typed_decisions"};
     const manifest = manifest_mod.ModelManifest{
@@ -43496,13 +43469,12 @@ test "GLiDE checkpoints list only as deciders" {
         .model_type = .classifier,
         .tasks = &tasks,
         .capabilities = &capabilities,
-        .glide_declared = true,
-        .glide_backbone = .encoder,
+        .decider_declared = true,
     };
     try std.testing.expect(manifestMatchesModelListingTask("deciders", "classifier", &manifest));
     try std.testing.expect(!manifestMatchesModelListingTask("extractors", "classifier", &manifest));
     try std.testing.expect(!manifestMatchesModelListingTask("classifiers", "classifier", &manifest));
-    // GLiDE routes before the typed-span/boundary/Laya execution contracts.
+    // Decider routes before the typed-span/boundary/Laya execution contracts.
     try std.testing.expect(decideExecutionContract(manifest) == null);
 }
 
@@ -43840,7 +43812,7 @@ test "decide maps model resolution and invalid image evidence errors to client r
         .{ error.InvalidDecisionSpecification, 400, "INVALID_REQUEST" },
         .{ error.ImagePlaceholderCountMismatch, 400, "INVALID_REQUEST" },
         .{ error.ImageTokenCountMismatch, 400, "INVALID_REQUEST" },
-        .{ error.UnsupportedGlideImages, 400, "INVALID_REQUEST" },
+        .{ error.UnsupportedDeciderImages, 400, "INVALID_REQUEST" },
         .{ error.ImageDecodeFailed, 400, "INVALID_IMAGE" },
         .{ error.ImageTooLarge, 413, "IMAGE_TOO_LARGE" },
         .{ error.DecisionLimitExceeded, 413, "REQUEST_TOO_LARGE" },

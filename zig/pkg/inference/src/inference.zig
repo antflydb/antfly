@@ -266,11 +266,10 @@ test {
     _ = @import("pipelines/laya_packed_test.zig");
     _ = @import("pipelines/laya_packed_parity_test.zig");
     _ = @import("pipelines/laya_parity_test.zig");
-    _ = @import("models/glide.zig");
-    _ = @import("pipelines/glide.zig");
-    _ = @import("pipelines/glide_prompt.zig");
-    _ = @import("pipelines/glide_parity_test.zig");
-    _ = @import("architectures/glide_decoder.zig");
+    _ = @import("models/decider.zig");
+    _ = @import("pipelines/decider.zig");
+    _ = @import("pipelines/decider_prompt.zig");
+    _ = @import("architectures/decider_decoder.zig");
     _ = @import("pipelines/gliner_decide_parity_test.zig");
     _ = @import("pipelines/laya_quantized_test.zig");
     _ = @import("pipelines/laya_cuda_test.zig");

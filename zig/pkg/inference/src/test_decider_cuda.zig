@@ -13,14 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-test "GLiDE CUDA focused test closure" {
+test "Decider CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
     _ = @import("models/load_plan.zig");
-    _ = @import("finetune/glide_training.zig");
     _ = @import("finetune/decider_training.zig");
-    _ = @import("pipelines/glide_images.zig");
+    _ = @import("finetune/decider_features.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
-    _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
+    _ = @import("ops/cuda/families/qwen35/decider/delta.zig");
 }
 
 // The suite's filters drop the closure above, and with it the imports'
@@ -33,7 +32,7 @@ test "LightOnOCR3 focused test closure" {
     _ = @import("ops/cuda/cuda_compute.zig");
 }
 
-test "GLiDE CUDA decoder training row sums retain the small residual in the reference warp order" {
+test "Decider CUDA decoder training row sums retain the small residual in the reference warp order" {
     const std = @import("std");
     const program = @import("ops/resident_program_ops.zig");
     const allocator = std.testing.allocator;
@@ -71,7 +70,7 @@ test "GLiDE CUDA decoder training row sums retain the small residual in the refe
     }
 }
 
-test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host decoder" {
+test "Decider CUDA offloaded NF4 expansion and adapter widening match the host decoder" {
     const std = @import("std");
     const nf4 = @import("finetune/qlora_nf4.zig");
     const Tensor = @import("backends/tensor.zig").Tensor;
@@ -124,7 +123,7 @@ test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host dec
     }
 }
 
-test "GLiDE CUDA NF4 uses host conversion with a CUDA 12 driver" {
+test "Decider CUDA NF4 uses host conversion with a CUDA 12 driver" {
     const std = @import("std");
     const a = std.testing.allocator;
     var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
@@ -154,60 +153,6 @@ test "GLiDE CUDA NF4 uses host conversion with a CUDA 12 driver" {
     try std.testing.expectEqualSlices(f32, &.{ -1, 0, 1 }, actual);
 }
 
-test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal weights" {
-    const std = @import("std");
-    const a = std.testing.allocator;
-    var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
-    defer device.deinit();
-    if (device.backend.ctx.info.compute_major != 12 or device.backend.ctx.info.compute_minor != 1) return error.SkipZigTest;
-    device.backend.glide.gb10_vision_attention = true;
-    const cb = device.backend.computeBackend();
-    const rows = 288;
-    const heads = 16;
-    const dim = 72;
-    const count = rows * heads * dim;
-    const source = try a.alloc(f32, 3 * count);
-    defer a.free(source);
-    const q = source[0..count];
-    const k = source[count .. 2 * count];
-    const v = source[2 * count ..];
-    for (0..rows) |row| for (0..heads) |head| for (0..dim) |lane| {
-        const at = (row * heads + head) * dim + lane;
-        q[at] = @as(f32, @floatFromInt((row * 7 + head * 3 + lane * 11) % 19)) / 8 - 1;
-        k[at] = @as(f32, @floatFromInt((row * 13 + head + lane * 5) % 17)) / 8 - 1;
-        v[at] = @as(f32, @floatFromInt(((row + lane) * (head + 3) + row / 9) % 23)) / 8 - 1;
-    };
-    const tq = try cb.fromFloat32Shape(q, &.{ rows, heads * dim });
-    defer cb.free(tq);
-    const tk = try cb.fromFloat32Shape(k, &.{ rows, heads * dim });
-    defer cb.free(tk);
-    const tv = try cb.fromFloat32Shape(v, &.{ rows, heads * dim });
-    defer cb.free(tv);
-    const out = try cb.scaledDotProductAttentionQwen3VlVision(tq, tk, tv, 1, rows, heads, dim);
-    defer cb.free(out);
-    const vendor = device.backend.embedding_gemma2.cudnn orelse {
-        if (@import("antfly_platform").env.getenv("ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY") != null) return error.CudnnUnavailable;
-        return error.SkipZigTest;
-    };
-    try std.testing.expectEqual(1, vendor.stats().vision_executes);
-    const actual = try cb.toFloat32(out, a);
-    defer a.free(actual);
-    for ([_]usize{ 0, 135, rows - 1 }) |row| for ([_]usize{ 0, 7, heads - 1 }) |head| {
-        const first = (row * heads + head) * dim;
-        var result: [dim]f64 = @splat(0);
-        var total: f64 = 0;
-        for (0..rows) |other| {
-            const next = (other * heads + head) * dim;
-            var score: f64 = 0;
-            for (0..dim) |lane| score += @as(f64, q[first + lane]) * k[next + lane];
-            const weight = @exp(score / @sqrt(@as(f64, dim)));
-            total += weight;
-            for (0..dim) |lane| result[lane] += weight * v[next + lane];
-        }
-        for (result, actual[first..][0..dim]) |expected, value| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected / total)), value, 0.004);
-    };
-}
-
 test "Decider CUDA v1.2 joint token and probability parity" {
     try deciderParity(.cuda);
 }
@@ -228,9 +173,9 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
     const std = @import("std");
     const env = @import("antfly_platform").env;
     const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
-    const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingGlideFixture;
-    const pipeline = @import("pipelines/glide.zig");
-    const glide = @import("models/glide.zig");
+    const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingDeciderFixture;
+    const pipeline = @import("pipelines/decider.zig");
+    const decider = @import("models/decider.zig");
     const files = @import("util/c_file.zig");
     const backends = @import("backends/backends.zig");
     const gpa = std.heap.c_allocator;
@@ -240,9 +185,8 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
     const Case = struct { request: std.json.Value, ids: []const i32, markers: []const usize, logits: []const []const f32 };
     const cases = try std.json.parseFromSliceLeaky([]Case, a, try files.readFileMax(a, fixture, 1 << 24), .{});
     try std.testing.expect(cases.len > 0);
-    var config = try glide.loadDecisionConfig(a, dir);
+    var config = try decider.loadDecisionConfig(a, dir);
     defer config.deinit(a);
-    try std.testing.expect(config.joint);
     const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(gpa, try files.readFileFromDir(a, dir, "tokenizer.json"));
     const tok = tokenizer.tokenizer();
     defer tok.deinitTokenizer();
@@ -256,7 +200,7 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
         const ids = try tok.encode(a, text.items);
         try std.testing.expectEqualSlices(i32, case.ids, ids);
         try std.testing.expectEqual(questions.len, case.markers.len);
-        for (case.markers) |marker| try std.testing.expectEqual(glide.marker_id, ids[marker]);
+        for (case.markers) |marker| try std.testing.expectEqual(decider.marker_id, ids[marker]);
     }
     var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
     const preferred = [_]@TypeOf(backend){backend};
@@ -281,7 +225,7 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
             try std.testing.expectEqual(case.ids.len, result.item_tokens[i]);
             for (case.logits, questions, 0..) |values, question, j| {
                 const expected = try a.alloc(f64, values.len);
-                try glide.optionProbabilities(values, values.len, config.temperature, expected);
+                try decider.optionProbabilities(values, values.len, config.temperature, expected);
                 if (question.kind == .noul) std.mem.reverse(f64, expected);
                 const got = result.probabilities[i * questions.len + j];
                 for (expected, got) |want, actual| max_error = @max(max_error, @abs(want - actual));
@@ -310,8 +254,8 @@ fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
             for (0..runs + 3) |iteration| {
                 var output = std.heap.ArenaAllocator.init(gpa);
                 defer output.deinit();
-                // `ANTFLY_GLIDE_TRACE=1` prints each request's host stages.
-                glide.trace.begin();
+                // `ANTFLY_DECIDER_TRACE=1` prints each request's host stages.
+                decider.trace.begin();
                 const start = std.Io.Timestamp.now(std.testing.io, .awake);
                 const result = try pipeline.execute(output.allocator(), gpa, session, tok, &config, batch, questions, null, .{});
                 const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;

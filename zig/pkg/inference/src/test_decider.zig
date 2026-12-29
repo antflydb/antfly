@@ -13,13 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Focused GLiDE decision-config, prompt, token and contract tests that build
-//! without the model runtime (`zig build test-glide`).
+//! Focused Decider decision-config, prompt, token and contract tests that build
+//! without the model runtime (`zig build test-decider`).
 
 test {
-    _ = @import("models/glide.zig");
-    _ = @import("finetune/glide_merge.zig");
-    _ = @import("architectures/glide_residual.zig");
-    _ = @import("pipelines/glide_prompt.zig");
-    _ = @import("pipelines/glide_parity_test.zig");
+    _ = @import("models/decider.zig");
+    _ = @import("finetune/decider_merge.zig");
+    _ = @import("architectures/decider_residual.zig");
+    _ = @import("pipelines/decider_prompt.zig");
 }

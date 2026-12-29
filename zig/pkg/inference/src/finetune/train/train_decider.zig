@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const internal = @import("inference_internal");
-const job = internal.finetune.glide_training;
+const job = internal.finetune.decider_training;
 
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
@@ -45,15 +45,10 @@ fn usage() error{InvalidArguments} {
 
 fn help() void {
     std.debug.print(
-        \\usage: antfly inference finetune train glide <job.json>
-        \\       antfly inference finetune train glide --teacher <decider-dir> <input.jsonl> <output-dir>
+        \\usage: antfly inference finetune train decider <job.json>
+        \\       antfly inference finetune train decider --teacher <decider-dir> <input.jsonl> <output-dir>
         \\Perplexity Decider uses text and a questions array with target and/or teacher_probs.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
-        \\GLiDE-27B examples can include image_paths alongside text.
-        \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
-        \\vision_layers selects the last block (default) or all blocks. vision_modules lists
-        \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
-        \\merger.linear_fc1 and merger.linear_fc2.
         \\Requires model_dir, train_file, eval_file and a fresh output_dir.
         \\
     , .{});

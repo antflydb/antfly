@@ -49,7 +49,7 @@ pub const DenseParams = extern struct {
 comptime {
     if (@sizeOf(Params) != 56 or @offsetOf(Params, "queries") != 40 or
         @sizeOf(DenseParams) != 112 or @offsetOf(DenseParams, "query_start") != 80)
-        @compileError("GLiDE attention CUDA parameter ABI changed");
+        @compileError("Decider attention CUDA parameter ABI changed");
 }
 pub const Module = struct {
     module: driver.CUmodule = null,

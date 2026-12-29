@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const glide_merge = @import("inference_internal").finetune.glide_merge;
+const decider_merge = @import("inference_internal").finetune.decider_merge;
 
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
     const run = args.next() orelse return usage();
     const output = args.next() orelse return usage();
     if (args.next() != null) return usage();
-    try glide_merge.merge(init.gpa, init.io, base, run, output);
+    try decider_merge.merge(init.gpa, init.io, base, run, output);
 }
 
 fn usage() error{InvalidArguments} {
@@ -35,8 +35,8 @@ fn usage() error{InvalidArguments} {
 
 fn help() void {
     std.debug.print(
-        \\usage: antfly inference finetune adapter merge glide <base> <adapter-dir> <output>
-        \\Merge a GLiDE or Decider adapter run (report.json and adapter_model.safetensors)
+        \\usage: antfly inference finetune adapter merge decider <base> <adapter-dir> <output>
+        \\Merge a Decider adapter run (report.json and adapter_model.safetensors)
         \\into a new standalone checkpoint directory on CPU. Output must not exist.
         \\
     , .{});

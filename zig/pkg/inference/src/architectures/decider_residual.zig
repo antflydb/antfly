@@ -51,13 +51,13 @@ const Probe = struct {
     }
 };
 
-test "GLiDE residual frees attention when the pruned gather fails" {
+test "Decider residual frees attention when the pruned gather fails" {
     var probe = Probe{ .fail_gather = true };
     try std.testing.expectError(error.InjectedGatherFailure, add(&probe, Probe.Tensor.mixed, .hidden, true, &probe));
     try std.testing.expectEqualSlices(usize, &.{ 0, 1, 0, 0 }, &probe.freed);
 }
 
-test "GLiDE residual releases inputs on addition failure and before feed-forward work" {
+test "Decider residual releases inputs on addition failure and before feed-forward work" {
     for ([_]bool{ false, true }) |prune| {
         for ([_]bool{ false, true }) |fail| {
             var probe = Probe{ .fail_add = fail };

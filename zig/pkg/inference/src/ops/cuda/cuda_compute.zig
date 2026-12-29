@@ -35,7 +35,7 @@ fn copyReleasingMappedPages(dest: []u8, source: []const u8, release: bool) void 
         offset += len;
     }
 }
-const glide_family = @import("families/qwen35/glide/compute.zig");
+const decider_family = @import("families/qwen35/decider/compute.zig");
 const request_high_water = @import("request_high_water.zig");
 const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
@@ -46,7 +46,7 @@ test {
     _ = florence_family;
     _ = gated_delta_core;
     _ = gemma4_family;
-    _ = glide_family;
+    _ = decider_family;
     _ = gliner_family;
     _ = lightonocr_family;
     _ = request_high_water;
@@ -71,9 +71,8 @@ const PleGatePrefillProfile = gemma4_family.PleGatePrefillProfile;
 const gemma4MtpPreproject = gemma4_family.gemma4MtpPreproject;
 const gemma4MtpVerifyCommitDeviceResult = gemma4_family.gemma4MtpVerifyCommitDeviceResult;
 const gemma4VisionNormRope = gemma4_family.gemma4VisionNormRope;
-const glideGatedFfnNoBias = glide_family.glideGatedFfnNoBias;
-const glideEncoderSegmentAttention = glide_family.glideEncoderSegmentAttention;
-const glideSegmentAttentionGrouped = glide_family.glideSegmentAttentionGrouped;
+const deciderGatedFfnNoBias = decider_family.deciderGatedFfnNoBias;
+const deciderSegmentAttentionGrouped = decider_family.deciderSegmentAttentionGrouped;
 const glinerWordEmbeddings = gliner_family.glinerWordEmbeddings;
 const glinerLabelGruCombined = gliner_family.glinerLabelGruCombined;
 const glinerGatherConcatRelu = gliner_family.glinerGatherConcatRelu;
@@ -5058,7 +5057,7 @@ pub const CudaCompute = struct {
     tf32_projections: bool = false,
     fused_residual_layer_norm: bool = false,
     gliner: gliner_family.State = .{},
-    glide: glide_family.State = .{},
+    decider: decider_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
     /// when global diagnostic environment switches request reduced precision.
     qualified_span_fp32: bool = false,
@@ -7012,16 +7011,16 @@ pub const CudaCompute = struct {
     pub fn prepareReadoutBatch(cb: *const ops.ComputeBackend, shape: [3]usize) !void {
         if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReadoutBackend;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (!self.glide.cuda or self.resident_training_cache or self.execution_scope != null or
+        if (!self.decider.cuda or self.resident_training_cache or self.execution_scope != null or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
             self.temp_arena_planner.active or self.temp_arena_planner.ready_for_capture or
             cudaEffectiveTempSlotPeriod(self) != 0) return;
         defer beginHighWaterRequest(self);
-        if (platform.env.getenvBool("ANTFLY_GLIDE_CUDA_RETAIN_SHAPES")) {
-            self.glide.request_shape = shape;
+        if (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_RETAIN_SHAPES")) {
+            self.decider.request_shape = shape;
             return;
         }
-        if (self.glide.request_shape) |previous| {
+        if (self.decider.request_shape) |previous| {
             if (std.mem.eql(usize, &previous, &shape)) return;
             while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
             defer self.temp_buffer_mutex.unlock();
@@ -7034,7 +7033,7 @@ pub const CudaCompute = struct {
             self.temp_buffers.clearRetainingCapacity();
             self.stats.temp_buffer_cached_bytes = 0;
         }
-        self.glide.request_shape = shape;
+        self.decider.request_shape = shape;
     }
 
     /// After a readout request: idle temporaries kept under the request's
@@ -7624,10 +7623,10 @@ pub const CudaCompute = struct {
         self.lighton.activation.deinit(&self.ctx);
         self.lighton.vision_bf16.deinit(&self.ctx);
         self.lighton.attention_inputs.deinit(&self.ctx);
-        self.glide.attention.deinit(&self.ctx);
-        self.glide.flash.deinit(&self.ctx);
-        self.glide.delta.deinit(&self.ctx);
-        self.glide.activation.deinit(&self.ctx);
+        self.decider.attention.deinit(&self.ctx);
+        self.decider.flash.deinit(&self.ctx);
+        self.decider.delta.deinit(&self.ctx);
+        self.decider.activation.deinit(&self.ctx);
         self.lighton.vision_fused.deinit(&self.ctx);
         self.lighton.head.deinit(&self.ctx);
         self.lighton.vision_up.deinit(&self.ctx);
@@ -9402,7 +9401,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, flag, std.mem.asBytes(&zero));
         for (uploads, layout) |upload, part| {
             const raw = try backing.borrowRange(part.src, upload.tensor.data.len);
-            try self.copyGlideUpload(raw, upload.tensor, true);
+            try self.copyDeciderUpload(raw, upload.tensor, true);
         }
         for (uploads, layout) |upload, part| {
             const dst = entries.get(upload.key).?.buffer;
@@ -9427,24 +9426,24 @@ pub const CudaCompute = struct {
         return true;
     }
 
-    /// GLiDE owns one dense device copy and no training/decode mirrors. Consume
+    /// Decider owns one dense device copy and no training/decode mirrors. Consume
     /// the key on every path, including allocation failures before upload.
-    pub fn insertGlideWeightFromTensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
+    pub fn insertDeciderWeightFromTensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
         self.invalidateLightOnNormCatalog();
-        return self.insertOwnedWeight(owned_key, tensor, insertGlideWeightFromTensorBorrowedKey);
+        return self.insertOwnedWeight(owned_key, tensor, insertDeciderWeightFromTensorBorrowedKey);
     }
 
-    fn copyGlideUpload(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, tensor: *const tensor_mod.Tensor, prefetch: bool) !void {
+    fn copyDeciderUpload(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, tensor: *const tensor_mod.Tensor, prefetch: bool) !void {
         var scan = c_file.MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
         defer scan.deinit();
-        if (self.glide.stream_mapped_upload and scan.bytes.len != 0)
+        if (self.decider.stream_mapped_upload and scan.bytes.len != 0)
             return copyMappedWeightChunks(self, destination, scan.bytes, true);
         if (prefetch and scan.bytes.len >= 64 * 1024) scan.populateForRead();
         return copyFromHostTracked(self, destination, tensor.data);
     }
 
-    fn insertGlideWeightFromTensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
-        if (!self.glide.cuda or (tensor.dtype != .f32 and tensor.dtype != .f16 and tensor.dtype != .bf16)) return error.UnsupportedTensorType;
+    fn insertDeciderWeightFromTensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
+        if (!self.decider.cuda or (tensor.dtype != .f32 and tensor.dtype != .f16 and tensor.dtype != .bf16)) return error.UnsupportedTensorType;
         const count = try elementCountFromShape(tensor.shape);
         if (tensor.data.len != try checkedMul(count, tensor.dtype.byteSize())) return error.InvalidShape;
         const shape = try self.allocator.dupe(i64, tensor.shape);
@@ -9453,7 +9452,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         errdefer if (upload_pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        try self.copyGlideUpload(device, tensor, false);
+        try self.copyDeciderUpload(device, tensor, false);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
         try self.resident_weights.put(self.allocator, owned_key, .{
@@ -9964,7 +9963,7 @@ pub const CudaCompute = struct {
     pub const loadA4bResidentSourcesPipeline = gemma4_family.loadA4bResidentSourcesPipeline;
     pub const loadA4bResidentSources = gemma4_family.loadA4bResidentSources;
     pub const loadA4bResidentFromHostStore = gemma4_family.loadA4bResidentFromHostStore;
-    pub const glideDeltaProjections = glide_family.glideDeltaProjections;
+    pub const deciderDeltaProjections = decider_family.deciderDeltaProjections;
     pub const publishLightOnNormCatalog = lightonocr_family.publishLightOnNormCatalog;
     pub const snapshotLightOnNormFunding = lightonocr_family.snapshotLightOnNormFunding;
     pub const validateLightOnNormFundingForEpoch = lightonocr_family.validateLightOnNormFundingForEpoch;
@@ -13236,7 +13235,7 @@ fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, b
         const view = buffer_mod.DeviceBuffer{ .ptr = device.ptr + offset, .len = count, .borrowed = true };
         try copyFromHostTracked(self, view, slice);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        if (self.glide.stream_mapped_upload) {
+        if (self.decider.stream_mapped_upload) {
             try c_file.MmapRegion.releaseMappedPages(slice);
         } else {
             c_file.MmapRegion.adviseBytesDontNeed(slice);
@@ -16026,24 +16025,10 @@ fn cudaTempCacheConfiguredBytes(self: *const CudaCompute) usize {
 
 pub fn cudaTempCacheBudgetBytes(self: *const CudaCompute) usize {
     var configured = cudaTempCacheConfiguredBytes(self);
-    if (self.glide.gb10_long_temp_cache and (self.resident_training_cache or self.glide.request_shape == null or self.glide.request_shape.?[2] <= 4096))
-        configured = (@import("runtime_policy.zig").Policy{}).cacheBytes(self.resident_training_cache);
     if (self.capability_profile == .gemma4 and self.gemma4.projector_cache_enabled and
         self.gemma4.projector_weight_bytes != 0 and self.runtime_policy.temp_cache_mb == null)
         configured = @min(configured, 512 * 1024 * 1024);
     return if (self.ocr_temp_cache_budget_bytes) |ceiling| @min(configured, ceiling) else configured;
-}
-
-test "GLiDE CUDA long packed requests reuse the admitted GB10 working set" {
-    var compute = metadataOnlyTestCompute();
-    compute.glide.gb10_long_temp_cache = true;
-    compute.runtime_policy.temp_cache_mb = 4096;
-    compute.glide.request_shape = .{ 1, 4096, 4096 };
-    try std.testing.expectEqual(@as(usize, 1024) << 20, cudaTempCacheBudgetBytes(&compute));
-    compute.glide.request_shape = .{ 1, 5129, 5129 };
-    try std.testing.expectEqual(@as(usize, 4096) << 20, cudaTempCacheBudgetBytes(&compute));
-    compute.ocr_temp_cache_budget_bytes = 1500 << 20;
-    try std.testing.expectEqual(@as(usize, 1500) << 20, cudaTempCacheBudgetBytes(&compute));
 }
 
 fn cudaConfiguredTempArenaAdmissionBudgetBytes() ?usize {
@@ -17841,7 +17826,7 @@ fn deferredBufferIndex(buffers: []const buffer_mod.DeviceBuffer, len: usize, exa
 }
 
 pub fn takeLightOnDeferredBufferUnlocked(self: *CudaCompute, len: usize, exact: bool) ?buffer_mod.DeviceBuffer {
-    if (len == 0 or self.deferred_device_frees.items.len == 0 or (self.capability_profile != .lightonocr3 and !(self.capability_profile == .gliner25_modern_bert and self.glide.cuda)) or self.lazy_host_store != null or self.resident_training_cache or self.execution_scope != null or
+    if (len == 0 or self.deferred_device_frees.items.len == 0 or self.capability_profile != .lightonocr3 or self.lazy_host_store != null or self.resident_training_cache or self.execution_scope != null or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         !cudaDeferredFreeEnabled()) return null;
     const deferred_budget = cudaDeferredFreeBudgetBytes(self);
@@ -17926,7 +17911,7 @@ pub fn endHighWaterRequest(self: *CudaCompute) void {
     defer self.temp_buffer_mutex.unlock();
     if (!self.request_high_water.active) {
         if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER"))
-            std.debug.print("request_high_water: inactive enabled={} glide={}\n", .{ self.request_high_water.enabled, self.glide.cuda });
+            std.debug.print("request_high_water: inactive enabled={} decider={}\n", .{ self.request_high_water.enabled, self.decider.cuda });
         return;
     }
     if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER")) std.debug.print(
@@ -24701,10 +24686,10 @@ fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionReque
     return output.intoTensor();
 }
 
-/// `ComputeBackend.segmentAttentionGrouped`: GLiDE's packed global ranges,
+/// `ComputeBackend.segmentAttentionGrouped`: Decider's packed global ranges,
 /// else per-row key intervals through the grouped flash kernels.
 fn segmentAttentionGroupedOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
-    if (try glideSegmentAttentionGrouped(ctx, q, k, v, request)) |out| return out;
+    if (try deciderSegmentAttentionGrouped(ctx, q, k, v, request)) |out| return out;
     return rangedSegmentFlashAttention(ctx, q, k, v, request);
 }
 
@@ -29289,7 +29274,7 @@ fn gemma4MtpVerifyCommit(ctx: *anyopaque, request: *const ops.Gemma4MtpVerifyCom
 fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?ops.LinearNoBiasTripleResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (cudaDisableFusedQkv()) return null;
-    if (try glide_family.linearNoBiasQkvShared(self, input, q_weight, k_weight, v_weight, rows, in_dim, q_out_dim, kv_out_dim)) |shared| return shared;
+    if (try decider_family.linearNoBiasQkvShared(self, input, q_weight, k_weight, v_weight, rows, in_dim, q_out_dim, kv_out_dim)) |shared| return shared;
     const input_tensor = tensorFromCt(input);
     const q_weight_tensor = tensorFromCt(q_weight);
     const k_weight_tensor = tensorFromCt(k_weight);
@@ -34643,7 +34628,6 @@ fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, b
     try ensureCount(k_tensor, count);
     try ensureCount(v_tensor, count);
 
-    if (try glide_family.tryVisionAttention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim)) |result| return result;
     // Qwen3.5 OCR vision uses the same noncausal BSHD/64-head-dimension
     // contract as the existing cuDNN BF16 vision route. Keep it opt-in until
     // full-checkpoint quality and throughput have both been qualified.
@@ -40205,7 +40189,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .enableRuntimeObservation = &enableRuntimeObservationOp,
     .registerRuntimeObservation = &registerRuntimeObservationOp,
     .kernels = &kernel_backend_impl,
-    .segmentAttention = &glideEncoderSegmentAttention,
     .segmentAttentionGrouped = &segmentAttentionGroupedOp,
     .backendKind = &backendKind,
     .modelConstant = &modelConstantOp,
@@ -40447,7 +40430,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .cacheWrite = &cacheWriteOp,
     .gatedDeltaStep = &gated_delta_core.gatedDeltaStepOp,
     .depthwiseGatedDelta = &gated_delta_core.depthwiseGatedDeltaOp,
-    .linearNoBiasQuad = &glide_family.linearNoBiasQuadOp,
+    .linearNoBiasQuad = &decider_family.linearNoBiasQuadOp,
     .headNormMrope = &@import("gated_projection.zig").headNormMropeOp,
     .interleavedGateProjection = &@import("gated_projection.zig").interleavedGateProjectionOp,
     .kvCacheWrite = &kvCacheWriteOp,
@@ -45704,7 +45687,7 @@ test "CUDA recurrent prefix convolution past 65,535 tokens matches the same rows
         try buffers[8].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(weights[channels * 4 + vh ..][0..vh]));
         var pointers: [14]driver_mod.CUdeviceptr = undefined;
         for (&pointers, buffers) |*pointer, buffer| pointer.* = buffer.ptr;
-        try compute.lighton.recurrent.prepareGlide(&compute.ctx, pointers, n, kh, vh);
+        try compute.lighton.recurrent.prepareDecider(&compute.ctx, pointers, n, kh, vh);
         outputs[i] = try a.alloc(f32, short * channels);
         cached[i] = try a.alloc(f32, short * vh * 128);
         const row = n - short;
@@ -66273,7 +66256,7 @@ test "source bias workspace policy isolates audio warm and arena plan identities
     try std.testing.expectEqualDeep(new_arena, CudaCompute.audioArenaRequest(compute.audioPlanFor(candidate).?.executableFor(candidate).?));
 }
 
-test "GLiDE CUDA packed allocation declines when only the individual weight fits" {
+test "Decider CUDA packed allocation declines when only the individual weight fits" {
     var compute = metadataOnlyTestCompute();
     compute.ctx.ctx = @ptrFromInt(1);
     compute.ctx.driver.fns.cuCtxSetCurrent = struct {
@@ -66290,7 +66273,7 @@ test "GLiDE CUDA packed allocation declines when only the individual weight fits
     try std.testing.expectEqual(@as(usize, 0), compute.resident_weights.count());
 }
 
-test "GLiDE CUDA packed BF16 weights roll back errors and preserve each storage dtype" {
+test "Decider CUDA packed BF16 weights roll back errors and preserve each storage dtype" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
@@ -66339,7 +66322,7 @@ test "GLiDE CUDA packed BF16 weights roll back errors and preserve each storage 
     }
 }
 
-test "GLiDE CUDA weight upload consumes keys on early allocation failure" {
+test "Decider CUDA weight upload consumes keys on early allocation failure" {
     const a = std.testing.allocator;
     var tensor = try tensor_mod.Tensor.initFloat32(a, "norm.weight", &.{2}, &.{ 1, 1 });
     defer tensor.deinit();
@@ -66347,20 +66330,20 @@ test "GLiDE CUDA weight upload consumes keys on early allocation failure" {
     var compute = metadataOnlyTestCompute();
     compute.allocator = failing.allocator();
     compute.resident_weights = .empty;
-    compute.glide.cuda = true;
+    compute.decider.cuda = true;
     // Key allocation succeeds; shape allocation fails before any CUDA access.
     const key = try compute.allocator.dupe(u8, "norm.weight");
-    try std.testing.expectError(error.OutOfMemory, compute.insertGlideWeightFromTensor(key, &tensor));
+    try std.testing.expectError(error.OutOfMemory, compute.insertDeciderWeightFromTensor(key, &tensor));
     compute.allocator = a;
-    compute.glide.cuda = false;
-    try std.testing.expectError(error.UnsupportedTensorType, compute.insertGlideWeightFromTensor(try a.dupe(u8, "norm.weight"), &tensor));
+    compute.decider.cuda = false;
+    try std.testing.expectError(error.UnsupportedTensorType, compute.insertDeciderWeightFromTensor(try a.dupe(u8, "norm.weight"), &tensor));
 }
 
-test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors" {
+test "Decider CUDA geometry changes retire idle buffers and preserve live tensors" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    compute.glide.cuda = true;
+    compute.decider.cuda = true;
     const backend = compute.computeBackend();
     var foreign = backend;
     var table = backend.vtable.*;
@@ -66382,20 +66365,20 @@ test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors"
     var values: [32]f32 = undefined;
     try active.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&values));
     for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-    // Other model families never adopt GLiDE's geometry policy.
-    compute.glide.cuda = false;
+    // Other model families never adopt Decider's geometry policy.
+    compute.decider.cuda = false;
     try CudaCompute.prepareReadoutBatch(&backend, .{ 2, 64, 128 });
-    try std.testing.expectEqual([3]usize{ 1, 33, 33 }, compute.glide.request_shape.?);
+    try std.testing.expectEqual([3]usize{ 1, 33, 33 }, compute.decider.request_shape.?);
 }
 
-test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
+test "Decider CUDA tiled FFN matches separate operations across tile tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    compute.glide.cuda = true;
+    compute.decider.cuda = true;
     const cb = compute.computeBackend();
-    for ([_]usize{ 1024, 2048 }, [_]usize{ 3584, 6144 }) |hidden, intermediate| {
+    for ([_]usize{2560}, [_]usize{9216}) |hidden, intermediate| {
         var weights: [3]CT = undefined;
         var loaded: usize = 0;
         defer for (weights[0..loaded]) |weight| cb.free(weight);
@@ -66404,10 +66387,10 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
             defer a.free(values);
             for (values, 0..) |*value, i| value.* = @floatCast(@sin(@as(f32, @floatFromInt(i * 7 % 997 + index * 23)) * 0.71) * 0.025);
             var name_buf: [64]u8 = undefined;
-            const name = try std.fmt.bufPrint(&name_buf, "glide-test-{d}-{d}", .{ hidden, index });
+            const name = try std.fmt.bufPrint(&name_buf, "decider-test-{d}-{d}", .{ hidden, index });
             const shape = [_]i64{ @intCast(if (index == 2) hidden else intermediate), @intCast(if (index == 2) intermediate else hidden) };
             const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(values), .dtype = .f16, .shape = &shape, .name = name, .allocator = a, .owns_data = false, .owns_shape = false };
-            try compute.insertGlideWeightFromTensor(try a.dupe(u8, name), &tensor);
+            try compute.insertDeciderWeightFromTensor(try a.dupe(u8, name), &tensor);
             weight.* = try cb.getWeight(name);
             loaded += 1;
         }
@@ -66441,12 +66424,12 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
                 break :observed result;
             };
             defer cb.free(actual);
-            if (hidden == 2048 and rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
-                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS") == null)
+            if (rows == 2048 and @import("gated_projection.zig").supported(&compute.ctx, &compute.cublaslt.?) and
+                compute.runtime_policy.workspace_bytes == 0 and platform.env.getenvUsize("ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS") == null)
             {
                 // The separate path is numerically equivalent. Verify that
-                // the intended 12 panel epilogues actually ran.
-                try std.testing.expectEqual(panel_calls + 12, compute.lighton.activation.calls);
+                // the intended 18 panel epilogues actually ran.
+                try std.testing.expectEqual(panel_calls + 18, compute.lighton.activation.calls);
             }
             const want = try cb.toFloat32(expected, a);
             defer a.free(want);
@@ -66502,34 +66485,6 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
     }
-}
-
-test "GLiDE CUDA encoder reuses deferred storage without crossing model scope" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (!cudaDeferredFreeEnabled() or cudaDeferredFreeConfiguredBytes() == 0) return error.SkipZigTest;
-    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
-    defer compute.deinit();
-    compute.capability_profile = .gliner25_modern_bert;
-    compute.runtime_policy.max_temp_buffers = 1;
-    compute.runtime_policy.temp_cache_mb = 1;
-    var idle = try allocDeviceBufferOrdinary(&compute, 64);
-    releaseDeviceBuffer(&compute, &idle);
-    var original = try allocDeviceBufferOrdinary(&compute, 4096);
-    const pointer = original.ptr;
-    try compute.kernels.launchFillF32(&compute.ctx, original, 1024, 1.25);
-    releaseDeviceBuffer(&compute, &original);
-    try std.testing.expectEqual(@as(usize, 1), compute.deferred_device_frees.items.len);
-    try std.testing.expect(takeLightOnDeferredBufferUnlocked(&compute, 4096, true) == null);
-    compute.glide.cuda = true;
-    const allocations = compute.stats.device_alloc_calls;
-    var reused = try allocDeviceBufferOrdinary(&compute, 4096);
-    defer releaseDeviceBuffer(&compute, &reused);
-    try std.testing.expectEqual(pointer, reused.ptr);
-    try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
-    var values: [1024]f32 = undefined;
-    try reused.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&values));
-    try compute.ctx.synchronize();
-    for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
 }
 
 test "admitted BF16 singleton mirrors bypass quantized fused gate-up before submission" {

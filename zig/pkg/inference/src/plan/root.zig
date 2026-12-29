@@ -2330,7 +2330,7 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
     const a = std.testing.allocator;
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
-    device.glide.cuda = true;
+    device.decider.cuda = true;
     const eager = device.computeBackend();
     defer eager.deinit();
     const planner = try PlanCompute.create(a, eager, .{ .capture_listing = true });
@@ -2374,7 +2374,7 @@ test "plan compute CUDA defers packed gated delta and head norm M-RoPE with the 
     const a = std.testing.allocator;
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
-    device.glide.cuda = true;
+    device.decider.cuda = true;
     device.lighton.cached_recurrent_gates = true;
     const eager = device.computeBackend();
     defer eager.deinit();
