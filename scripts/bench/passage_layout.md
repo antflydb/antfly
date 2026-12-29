@@ -774,6 +774,54 @@ python3 "$probe" "$binary" zig-out/controlled-metadata.json \
   --enable COMPACT_METADATA_READS
 ```
 
+#### Exact rerank experiments
+
+Keep construction, route and storage comparisons separate. A 65,536-row
+live control at 768 MiB previously switched from HBC to scanning 6,554
+eligible rows after a cold query. Compare automatic routing alone with
+`--io-aware` on a fresh load. This uses the measured external cost per
+miss as a floor for an unobserved broad scan. A comparable exact scan
+keeps its own observation. This experiment can change recall. The driver
+rejects combining it with a pinned scorer or the older guard.
+
+For storage comparisons use a single controlled baseline per binary.
+Keep `--rows`, `--queries`, resource caps and scheduling identical.
+For example, after the controlled run above, run each arm separately.
+
+```sh
+for arm in EXACT_LOCALITY EXACT_CACHE COORDINATE_EXACT FLOAT16
+do
+  python3 "$probe" "$binary" "zig-out/controlled-$arm.json" \
+    --schedule controlled --rows 65536 --route hbc --limit-mib 896 \
+    --control zig-out/controlled.json --enable "$arm"
+done
+```
+
+* `EXACT_LOCALITY` orders resolved float32 reads by file and offset and
+  restores their original scoring positions. Check for backward jumps
+  before ordering and their removal after ordering.
+* `EXACT_CACHE` uses the bounded, reclaimable second-touch payload cache.
+  Check hits on the **first** pass. A warm-only hit is insufficient.
+* `COORDINATE_EXACT` shares a fixed hint table across cold serving reads
+  using file identity, page and an eight-millisecond bucket. It can
+  suppress a redundant hint. It cannot satisfy a read or authorize a hit.
+  Sequential callers can miss this opportunity entirely. Use the eight
+  caller test in `exact_io.zig` to exercise concurrent hint admission.
+* `FLOAT16` builds the existing bounded projection with exact residuals.
+  Run it alone. Require both projection and completion reads, and the
+  same ordered IDs and scores. Charge it for changed build and write costs.
+
+Every arm enables identical read profiling. `locality` counts requested
+payloads after cache hits, including overlapping file pages and their
+union in windows of at most 256 requests. These counts exclude WAL rows
+and never imply a device access. Use the cgroup totals to measure disk
+traffic. `hints` counts candidate hints before contiguous merging.
+`hints_avoided` counts suppressed hints, including cache-resident bytes.
+A missing activation signal fails the comparison even if p95 falls.
+Compare per-phase reads, transferred bytes, first query and tails alongside
+the time through convergence, load writes and skipped serving arrivals.
+Keep ordinary live replay as a separate scheduling and convergence check.
+
 Repeat `--enable` to combine treatments. The driver checks the control
 before starting a treatment and requires the same executable, image,
 device, schedule, load size, query count, memory and IOPS limits. Pressure

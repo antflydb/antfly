@@ -20377,6 +20377,21 @@ fn guardSpeculativeExact(route: *DenseSearchRoute, cost: hbc_mod.HBCIndex.DenseR
     route.reason = "hbc_unproven_exact_amplification";
 }
 
+test "dense search route does not assume thousands of cheap lookups after observing cold reranks" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .artifact_read_decode_ns_per_vector = 3_000_000,
+        .last_route = .hbc,
+        .hbc_observations = 1,
+    };
+    const automatic = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(automatic.exact_native_filter);
+    @import("../../exact_io.zig").priceExternalMisses(&costs, 6554, 100);
+    const corrected = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(!corrected.exact_native_filter);
+    try std.testing.expectEqual(automatic.estimated_hbc_work_ns, corrected.estimated_hbc_work_ns);
+    try std.testing.expect(corrected.estimated_exact_work_ns >= 6554 * @as(u64, 3_000_000));
+}
+
 test "dense search route avoids speculative broad reads after a cold HBC pause" {
     var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
         .quantized_score_ns_per_candidate = 100_000,

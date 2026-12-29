@@ -1084,6 +1084,9 @@ test "projection page cache exact probation protects hot offsets and replaces st
     try std.testing.expectEqual(.miss, cache.copyExact(1, other, &out));
     try std.testing.expectEqual(.admit, cache.copyExact(1, 0, &out));
     cache.putExact(1, 0, "a");
+    try std.testing.expect(cache.hasExact(1, 0, 1));
+    try std.testing.expect(!cache.hasExact(2, 0, 1));
+    try std.testing.expect(!cache.hasExact(1, 0, 2));
     for (0..4) |_| {
         try std.testing.expectEqual(.miss, cache.copyExact(1, other, &out));
         try std.testing.expectEqual(.hit, cache.copyExact(1, 0, &out));
