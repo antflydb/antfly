@@ -296,6 +296,27 @@ const VisibilityChunk = struct {
         return chunk;
     }
 
+    /// Adds live ordinals created by `generation` and returns the number of live
+    /// entries, whatever their generation.
+    fn addVisibleFromEncoded(raw: []const u8, chunk_id: u32, generation: ?u64, out: *roaring.RoaringBitmap) !u64 {
+        const stats = try encodedStats(raw);
+        var pending: [256]DocOrdinal = undefined;
+        var used: usize = 0;
+        var pos: usize = visibility_chunk_header_len;
+        while (pos < raw.len) : (pos += visibility_chunk_entry_len) {
+            if (raw[pos + 2] != 0) continue;
+            if (generation) |at| if (std.mem.readInt(u64, raw[pos + 4 ..][0..8], .big) > at) continue;
+            pending[used] = ordinalFromChunkOffset(chunk_id, std.mem.readInt(u16, raw[pos..][0..2], .big));
+            used += 1;
+            if (used == pending.len) {
+                try out.addSortedAscending(&pending);
+                used = 0;
+            }
+        }
+        try out.addSortedAscending(pending[0..used]);
+        return stats.entries - stats.deleted;
+    }
+
     fn encodedStats(raw: []const u8) !struct { entries: u64, deleted: u64 } {
         if (raw.len < visibility_chunk_header_len) return error.InvalidVisibilityChunk;
         if (raw[0] != visibility_chunk_version) return error.InvalidVisibilityChunk;
@@ -1911,6 +1932,47 @@ fn nonVisibleDocSetFromVisibilityChunksAlloc(
         if (overflow) return null;
     }
     return try doc_set.fromOrdinalsAlloc(alloc, ordinals.items);
+}
+
+/// Live ordinals at `generation`, read from the visibility chunks instead of the
+/// identity and document rows. Like the primary scan, it omits documents deleted
+/// after `generation`. Returns null unless the chunks account for every live
+/// ordinal in the summary, because a gap would hide documents.
+pub fn visibleDocSetFromVisibilityChunksAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    generation: ?u64,
+    control: ExecutionControl,
+) !?doc_set.ResolvedDocSet {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const summary = (try readVisibilitySummaryTxn(&txn)) orelse return null;
+    const next_ordinal = try readNextOrdinalTxn(&txn);
+
+    var visible = roaring.RoaringBitmap.init(alloc);
+    errdefer visible.deinit();
+    var live: u64 = 0;
+    if (next_ordinal > 1) for (0..visibilityChunkId(next_ordinal - 1) + 1) |chunk| {
+        try control.check();
+        const chunk_id: u32 = @intCast(chunk);
+        const key = internal_keys.identityVisibilityChunkKey(chunk_id);
+        const raw = txn.get(key[0..]) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return err,
+        };
+        live += VisibilityChunk.addVisibleFromEncoded(raw, chunk_id, generation, &visible) catch |err| switch (err) {
+            error.InvalidVisibilityChunk => {
+                visible.deinit();
+                return null;
+            },
+            else => return err,
+        };
+    };
+    if (live != summary.live_ordinals) {
+        visible.deinit();
+        return null;
+    }
+    return .{ .ordinal_bitmap = visible };
 }
 
 fn rebuildVisibilityChunkFromIdentityStatesAlloc(
@@ -4220,6 +4282,98 @@ test "non-visible doc set complements visibility per generation" {
         @as(?doc_set.ResolvedDocSet, null),
         try nonVisibleDocSetFromStoreAlloc(alloc, &store, 12, 0),
     );
+}
+
+test "visible doc set from chunks matches the primary scan and rejects gaps" {
+    const mem_backend = @import("../mem_backend.zig");
+    const alloc = std.testing.allocator;
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    const runtime_store = try backend.runtimeStore(alloc, .{});
+    var store = try docstore_mod.DocStore.openRuntime(alloc, runtime_store);
+    defer store.close();
+
+    const Step = struct { generation: u64, upserts: []const []const u8 = &.{}, deletes: []const []const u8 = &.{} };
+    for ([_]Step{
+        .{ .generation = 10, .upserts = &.{ "doc:a", "doc:b", "doc:c" } },
+        .{ .generation = 12, .deletes = &.{ "doc:b", "doc:c" } },
+        .{ .generation = 13, .upserts = &.{"doc:d"} },
+        .{ .generation = 14, .upserts = &.{"doc:c"} },
+    }) |step| {
+        var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+        defer freeIdentityWrites(alloc, &writes);
+        var deletes = std.ArrayListUnmanaged([]u8).empty;
+        defer freeIdentityDeleteKeys(alloc, &deletes);
+        try appendBatchIdentityMetadataAlloc(alloc, &store, 0, 0, step.generation, &writes, step.upserts, step.deletes, &deletes);
+        try store.putBatchWithReplay(null, writes.items, deletes.items, null);
+    }
+
+    var txn = try store.beginWriteTxn();
+    var open = true;
+    defer if (open) txn.abort();
+    const ordinal_a = (try lookupOrdinalTxn(alloc, &txn, "doc:a")).?;
+    const ordinal_b = (try lookupOrdinalTxn(alloc, &txn, "doc:b")).?;
+    const ordinal_c = (try lookupOrdinalTxn(alloc, &txn, "doc:c")).?;
+    const ordinal_d = (try lookupOrdinalTxn(alloc, &txn, "doc:d")).?;
+    for ([_][]const u8{ "doc:a", "doc:c", "doc:d" }) |doc_id| {
+        const key = try internal_keys.documentKeyAlloc(alloc, doc_id);
+        defer alloc.free(key);
+        try txn.put(key, "{}");
+    }
+    try txn.commit();
+    open = false;
+
+    for ([_]?u64{ null, 14, 13, 11, 9 }) |generation| {
+        var from_chunks = (try visibleDocSetFromVisibilityChunksAlloc(alloc, &store, generation, .{})).?;
+        defer from_chunks.deinit(alloc);
+        const at = generation orelse std.math.maxInt(u64);
+        try std.testing.expectEqual(at >= 10, from_chunks.containsOrdinal(ordinal_a));
+        // Deleted after generation 11, and still omitted there.
+        try std.testing.expect(!from_chunks.containsOrdinal(ordinal_b));
+        try std.testing.expectEqual(at >= 14, from_chunks.containsOrdinal(ordinal_c));
+        try std.testing.expectEqual(at >= 13, from_chunks.containsOrdinal(ordinal_d));
+
+        var complement = (try nonVisibleDocSetFromStoreAlloc(alloc, &store, generation, 16)).?;
+        defer complement.deinit(alloc);
+        for ([_]DocOrdinal{ ordinal_a, ordinal_b, ordinal_c, ordinal_d }) |ordinal|
+            try std.testing.expect(from_chunks.containsOrdinal(ordinal) != complement.containsOrdinal(ordinal));
+
+        // The primary scan is inconclusive when a stored document is newer.
+        if (try visiblePrimaryDocSetIfCompleteFromStoreAlloc(alloc, &store, generation)) |scanned| {
+            var owned = scanned;
+            defer owned.deinit(alloc);
+            for ([_]DocOrdinal{ ordinal_a, ordinal_b, ordinal_c, ordinal_d }) |ordinal|
+                try std.testing.expectEqual(owned.containsOrdinal(ordinal), from_chunks.containsOrdinal(ordinal));
+        } else try std.testing.expect(at < 14);
+    }
+
+    // A write after a lost chunk recreates it with only its own entry.
+    {
+        var damage = try store.beginWriteTxn();
+        errdefer damage.abort();
+        var partial = VisibilityChunk{};
+        defer partial.deinit(alloc);
+        try partial.put(alloc, visibilityChunkOffset(ordinal_a), .{ .canonical_doc_id = 1, .created_generation = 10 });
+        try writeVisibilityChunkTxn(alloc, &damage, 0, &partial);
+        try damage.commit();
+    }
+    try std.testing.expect((try visibleDocSetFromVisibilityChunksAlloc(alloc, &store, null, .{})) == null);
+    {
+        var damage = try store.beginWriteTxn();
+        errdefer damage.abort();
+        const key = internal_keys.identityVisibilityChunkKey(0);
+        try damage.put(key[0..], "bad");
+        try damage.commit();
+    }
+    try std.testing.expect((try visibleDocSetFromVisibilityChunksAlloc(alloc, &store, null, .{})) == null);
+    {
+        var damage = try store.beginWriteTxn();
+        errdefer damage.abort();
+        const key = internal_keys.identityVisibilityChunkKey(0);
+        try damage.delete(key[0..]);
+        try damage.commit();
+    }
+    try std.testing.expect((try visibleDocSetFromVisibilityChunksAlloc(alloc, &store, null, .{})) == null);
 }
 
 test "visibility deleted side index removes stale live chunks" {
