@@ -552,6 +552,63 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
     assert report[0]["reason"] == "incomplete_quepaxa_inventory"
 
 
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        "node-1-quepaxa-epoch-6/" + SNAPSHOT_NAME,
+        "node-1-quepaxa-epoch-7/quepaxa-voter-snapshot.partial",
+        "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
+        "node-1-learner.partial",
+    ],
+)
+def test_voter_walk_covers_overlapping_quepaxa_epochs(compacted, tmp_path, transfer):
+    from recovery.envelope_rotation import require_voter_roots
+    from verify_retained_backup_keys import (
+        directory_envelope_members,
+        reconcile_directory_envelopes,
+    )
+
+    item, audit, selector, _ = compacted
+    base = tmp_path.resolve()
+    group = selector.parent.parent
+    prior = group / "node-1-quepaxa-epoch-6"
+    wal = prior / "wal"
+    wal.mkdir(parents=True)
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"previous WAL")
+    old = dict(
+        ref="old",
+        format="directory_key",
+        path=str(envelope.relative_to(base)),
+        sha256=digest(envelope.read_bytes()),
+        owner=item["owner"].replace("/42/7/1", "/42/6/1"),
+    )
+    copies = [old, item]
+    # A WAL walk misses inherited packages. A selected-generation walk
+    # also misses the voter-level selector and pending transfers.
+    for copy, root in (
+        (old, wal),
+        (item, (base / item["path"]).parents[1]),
+        (dict(old, owner="opaque"), wal),
+    ):
+        with pytest.raises(ValueError, match="covering directory root"):
+            require_voter_roots([copy], base, [root])
+    require_voter_roots(copies, base, [prior, selector.parent])
+
+    def walk():
+        scans = {group: directory_envelope_members(group)}
+        require_voter_roots(copies, base, scans)
+        return reconcile_directory_envelopes(
+            scans, copies, [dict(ref="old", status="verified_other_key"), audit], base
+        )[0]
+
+    assert walk()["status"] == "verified"
+    incoming = group / transfer
+    incoming.parent.mkdir(exist_ok=True)
+    incoming.write_bytes(b"unverified transfer")
+    assert walk()["reason"] == "incomplete_quepaxa_inventory"
+
+
 @pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])
 def test_restart_data_checkpoints_follow_selected_generation(
     compacted, tmp_path, magic, monkeypatch

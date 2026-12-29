@@ -50,6 +50,7 @@ from .replica_directories import (
     managed_wal_path,
     raft_catalog_location,
     replica_wal_path,
+    voter_walk_root,
 )
 from .key_dependency import (
     DIRECTORY_POLICY_FIELDS,
@@ -617,7 +618,8 @@ def require_voter_roots(items, base, roots):
         if voter_control_family(base, item) is None:
             continue
         store = Path(os.path.abspath(base / item["path"])).parent
-        if store not in roots and roots.isdisjoint(store.parents):
+        required = voter_walk_root(store)
+        if required not in roots and roots.isdisjoint(required.parents):
             raise ValueError("voter WAL inventory requires a covering directory root")
 
 

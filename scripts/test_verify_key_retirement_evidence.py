@@ -19709,6 +19709,14 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
     scope["scope"]["directory_envelope_roots"].append(str(disk))
     coverage = dict(path=str(disk), status="verified", envelope_count=1)
     reports["local"]["directory_envelope_coverage"].append(coverage)
+    if backend == "quepaxa":
+        # A WAL-only walk cannot cover snapshot packages beside the WAL.
+        roots = scope["scope"]["directory_envelope_roots"]
+        roots[-1] = coverage["path"] = str(disk / "wal")
+        assert (
+            evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
+        )
+        roots[-1] = coverage["path"] = str(disk)
     if backend in ("raft", "catalog_wal"):
         assert (
             evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED

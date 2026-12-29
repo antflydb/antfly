@@ -178,6 +178,7 @@ from recovery.replica_directories import (
     live_table_root,
     managed_wal_path,
     replica_wal_path,
+    voter_walk_root,
 )
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
@@ -2328,12 +2329,14 @@ def audited_directory_stores(entry, report, scan):
         path = entry["inventory"].parent / scan.directory_paths[ref]
         if path.name != "directory.key" or ".." in path.parts:
             continue
+        required = voter_walk_root(path.parent)
         for parent in path.parents:
             if parent in members:
                 if path in members[parent]:
                     raise ValueError("duplicate voter directory path")
                 members[parent].add(path)
-                by_ref[ref] = copy
+                if required.is_relative_to(parent):
+                    by_ref[ref] = copy
     for root, count in roots.items():
         if type(count) is not int or count <= 0 or count != len(members[root]):
             raise ValueError("voter directory coverage differs from inventory")

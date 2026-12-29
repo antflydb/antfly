@@ -62,6 +62,17 @@ def replica_wal_path(directory):
     return _WAL_PATH.search(str(directory))
 
 
+def voter_walk_root(store):
+    """Minimum physical walk needed for a voter store to represent its replica."""
+    wal = replica_wal_path(store)
+    if wal and not wal["raft"]:
+        # The generation selector and partial transfers are at the voter
+        # root. A successor can also retain a separately wrapped snapshot
+        # beside its initial WAL, before it has a selector.
+        return store.parents[1] if wal["generation"] else store.parent
+    return store
+
+
 # The incoming learner and pre-publication successor are never serving roots.
 # Promotion moves the successor into the selected cohort directory.
 PRIVATE_HANDOFF_DIRS = {"managed-incoming", "managed-successors"}
