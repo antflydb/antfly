@@ -12937,6 +12937,11 @@ pub fn applyAttentionResidualWithCleanup(
     // positions. Qwen3-VL must route through applyAttentionWithSink so both Q
     // and K consume the explicit three-axis position tensor.
     if (config.isQwen3Vl()) return null;
+    // A row-batched plain-KV step (a speculative verify) attends each row
+    // through its own cache view (`plainKvBatchAttention`); the fused path
+    // reads only the decode context, whose lengths stand for one row, and
+    // would attend a row to itself and write no cache rows.
+    if (decode_context) |dc| if (dc.plain_kv_batch != null) return null;
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
@@ -13032,6 +13037,9 @@ pub fn applyPreparedAttentionResidual(
     post_linear_rms_norm_slot: ?usize,
     decode_context: ?*const DecodeContext,
 ) !?CT {
+    // As `applyAttentionResidualWithCleanup`: a row-batched plain-KV step
+    // attends through its rows' own cache views.
+    if (decode_context) |dc| if (dc.plain_kv_batch != null) return null;
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
