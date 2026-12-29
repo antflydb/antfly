@@ -14743,13 +14743,13 @@ const SharedPdfWindowScheduler = struct {
     // Only the foreground worker can settle a partial seed, a refused or
     // in-flight append, or a staged generation awaiting publication.
     fn speculativeAdmission(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, mode: Speculation) !TextAdmission {
-        if (try OcrContinuation.hasAttempt(runtime, request)) return .defer_to_owner;
         const a = runtime.alloc;
         const name = requestArtifactName(request);
         const document = request.doc_key;
         {
             var read = try runtime.store.beginProbe();
             defer read.abort();
+            if (try OcrContinuation.hasAttempt(runtime, request, &read)) return .defer_to_owner;
             if (mode == .lookahead) {
                 const key = try internal_keys.artifactNamedPrefixAlloc(a, document, "asset", name);
                 defer a.free(key);
@@ -35551,7 +35551,8 @@ const RuntimeDocumentReplaySegmentLease = struct {
 /// starts work, and a persisted warning alone cannot create a ticket.
 const OcrContinuation = struct {
     const prefix = internal_keys.globalReplayPrefix(.ocr_recovery);
-    const Key = [prefix.len + 8 + 8 + 32]u8;
+    const Scope = [prefix.len + 8 + 8]u8;
+    const Key = [@sizeOf(Scope) + 32]u8;
     const max_waits = 5;
     const Seal = struct {
         waits: u8,
@@ -35570,8 +35571,8 @@ const OcrContinuation = struct {
         self.pending.deinit(a);
     }
 
-    fn scopePrefix(request: enrichment_types.GeneratedEnrichmentRequest) [prefix.len + 16]u8 {
-        var buf: [prefix.len + 16]u8 = undefined;
+    fn scopePrefix(request: enrichment_types.GeneratedEnrichmentRequest) Scope {
+        var buf: Scope = undefined;
         buf[0..prefix.len].* = prefix;
         std.mem.writeInt(u64, buf[prefix.len..][0..8], request.sequence, .big);
         std.mem.writeInt(u64, buf[prefix.len + 8 ..][0..8], logicalRequestFingerprint(request), .big);
@@ -35608,16 +35609,13 @@ const OcrContinuation = struct {
 
     // Lookahead cannot validate a continuation until after source fetch.
     // Let its owner do that before allowing a speculative primary read.
-    fn hasAttempt(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest) !bool {
+    fn hasAttempt(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, probe: ?*backend_erased.ProbeTxn) !bool {
         if (!possible(runtime, request.sequence)) return false;
         const scope = scopePrefix(request);
-        var read = try runtime.store.beginRead();
+        if (probe) |read| return read.contains(&scope);
+        var read = try runtime.store.beginProbe();
         defer read.abort();
-        var cur = try read.openCursor();
-        defer cur.close();
-        cur.setKeysOnly();
-        const row = try cur.seekAtOrAfter(&scope) orelse return false;
-        return std.mem.startsWith(u8, row.key, &scope);
+        return read.contains(&scope);
     }
 
     fn open(self: *@This(), runtime: *EnrichmentRuntime, a: Allocator, spool: *RuntimeDocumentUnitSpool) !void {
@@ -35665,10 +35663,13 @@ const OcrContinuation = struct {
         const seal = Seal{ .waits = self.waits() + 1, .pages = spool.unit_count, .pending = self.pending.items };
         const raw = try std.json.Stringify.valueAlloc(spool.alloc, seal, .{});
         defer spool.alloc.free(raw);
-        // The short final batch and seal are one fenced transaction.
-        const writes = try spool.alloc.alloc(KVPair, spool.writes.items.len + 1);
+        // Keep an exact presence key in the same fenced batch as the seal.
+        // Lookahead can check it without copying the mutable store or loading
+        // pages. Only the full identity can authorize reading a sealed slot.
+        const writes = try spool.alloc.alloc(KVPair, spool.writes.items.len + 2);
         defer spool.alloc.free(writes);
         @memcpy(writes[0..spool.writes.items.len], spool.writes.items);
+        writes[writes.len - 2] = .{ .key = self.key[0..@sizeOf(Scope)], .value = "1" };
         writes[writes.len - 1] = .{ .key = &self.key, .value = raw };
         try storePutPrivateBatchWithRetry(runtime, &runtime.store, writes, &.{});
         runtime.next_ocr_retirement.store(0, .monotonic);
@@ -35699,7 +35700,7 @@ const OcrContinuation = struct {
                 count += 1;
             }
             if (count != 0) try storePutPrivateBatchWithRetry(runtime, &runtime.store, &.{}, page.keys[0..count]);
-            if (count == 0 or count < page.keys.len) {
+            if (!page.has_more or count < page.keys.len) {
                 runtime.next_ocr_retirement.store(next, .monotonic);
                 return;
             }
@@ -35720,6 +35721,7 @@ const RuntimeDocumentUnitSpool = struct {
     alloc: Allocator,
     root: []u8,
     writes: std.ArrayListUnmanaged(KVPair) = .empty,
+    pending_bytes: usize = 0,
     unit_count: u64 = 0,
     spilled: bool = false,
     cleanup_pending: bool = true,
@@ -35751,15 +35753,20 @@ const RuntimeDocumentUnitSpool = struct {
     }
 
     fn append(self: *@This(), unit: document_extraction_mod.Unit) !void {
-        const key = try internal_keys.documentExtractionUnitSpoolKeyAlloc(self.alloc, self.root, self.unit_count);
-        errdefer self.alloc.free(key);
-        const value = try std.json.Stringify.valueAlloc(self.alloc, unit, .{});
-        errdefer self.alloc.free(value);
-        try self.writes.append(self.alloc, .{ .key = key, .value = value });
-        self.unit_count = std.math.add(u64, self.unit_count, 1) catch
+        const next = std.math.add(u64, self.unit_count, 1) catch
             return error.DocumentExtractionOffsetOverflow;
+        {
+            const key = try internal_keys.documentExtractionUnitSpoolKeyAlloc(self.alloc, self.root, self.unit_count);
+            errdefer self.alloc.free(key);
+            const value = try std.json.Stringify.valueAlloc(self.alloc, unit, .{});
+            errdefer self.alloc.free(value);
+            try self.writes.append(self.alloc, .{ .key = key, .value = value });
+            self.pending_bytes +|= key.len +| value.len;
+        }
+        // A failed flush leaves the complete batch owned by the spool for retry or cleanup.
+        self.unit_count = next;
         if (self.writes.items.len >= runtime_document_extraction_flush_write_count or
-            runtimeDocumentExtractionWriteBytes(self.writes.items) >= runtime_document_extraction_flush_write_bytes)
+            self.pending_bytes >= runtime_document_extraction_flush_write_bytes)
         {
             try self.flush();
         }
@@ -35886,6 +35893,7 @@ const RuntimeDocumentUnitSpool = struct {
             self.alloc.free(@constCast(write.value));
         }
         self.writes.clearRetainingCapacity();
+        self.pending_bytes = 0;
     }
 
     fn cleanup(self: *@This()) !void {
@@ -36503,7 +36511,7 @@ test "content aware OCR reopens sealed recovery, validates siblings and retires 
     try std.testing.expect(!std.meta.eql(root, OcrContinuation.identity(request, &.{ "recipe", "model", &digest }, &.{ 3, 8 }, &.{})));
     try std.testing.expect(!std.meta.eql(root, OcrContinuation.identity(request, &.{ "recipe", "model", "changed" }, &.{ 3, 7 }, &.{})));
     try OcrContinuation.scavenge(&runtime, 16);
-    try std.testing.expect(!try OcrContinuation.hasAttempt(&runtime, request));
+    try std.testing.expect(!try OcrContinuation.hasAttempt(&runtime, request, null));
     var second = saved;
     second.page_number = 2;
     second.unit_id = @constCast("page:000002");
@@ -36523,7 +36531,14 @@ test "content aware OCR reopens sealed recovery, validates siblings and retires 
         try first.save(&runtime, &spool);
     }
     try OcrContinuation.scavenge(&runtime, 16);
-    try std.testing.expect(try OcrContinuation.hasAttempt(&runtime, request));
+    {
+        var probe = try runtime.store.beginProbe();
+        defer probe.abort();
+        try std.testing.expect(try OcrContinuation.hasAttempt(&runtime, request, &probe));
+        var sibling = request;
+        sibling.doc_key = "other";
+        try std.testing.expect(!try OcrContinuation.hasAttempt(&runtime, sibling, &probe));
+    }
     {
         // Simulate a process lost after a spill, before switching seals.
         var partial = try RuntimeDocumentUnitSpool.init(&runtime, &runtime.store, a, a, "doc", "pages", "crash");
@@ -36590,6 +36605,54 @@ test "content aware OCR reopens sealed recovery, validates siblings and retires 
     var rows = try backend_scan.scanPrefixKeysPage(a, &runtime.store, &OcrContinuation.prefix, 1);
     defer rows.deinit(a);
     try std.testing.expectEqual(0, rows.keys.len);
+}
+
+test "content aware OCR unit spool owns its batch when a spill fails" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "docs" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(a, store);
+    defer erased.deinit();
+    var spool = try RuntimeDocumentUnitSpool.init(null, &erased, a, a, "doc", "pages", "retry");
+    defer spool.deinit();
+    const page = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("first"),
+        .method = @constCast("ocr"),
+        .page_number = 1,
+        .char_start = 0,
+        .char_end = 5,
+    };
+    for (1..runtime_document_extraction_flush_write_count) |_| try spool.append(page);
+    {
+        const original = erased.vtable;
+        var failing = original.*;
+        failing.begin_batch = struct {
+            fn fail(_: Allocator, _: *anyopaque) anyerror!backend_erased.Batch {
+                return error.TestWriteFailure;
+            }
+        }.fail;
+        erased.vtable = &failing;
+        defer erased.vtable = original;
+        try std.testing.expectError(error.TestWriteFailure, spool.append(page));
+    }
+    try std.testing.expectEqual(runtime_document_extraction_flush_write_count, spool.writes.items.len);
+    try std.testing.expect(!spool.spilled);
+    try std.testing.expectEqual(runtimeDocumentExtractionWriteBytes(spool.writes.items), spool.pending_bytes);
+    try spool.flush();
+    try std.testing.expectEqual(0, spool.writes.items.len);
+    try std.testing.expectEqual(0, spool.pending_bytes);
+    const stored = try backend_scan.scanPrefix(a, &erased, spool.root);
+    defer backend_scan.freeResults(a, stored);
+    try std.testing.expectEqual(runtime_document_extraction_flush_write_count, stored.len);
+    for (stored) |row| try std.testing.expectEqualStrings(stored[0].value, row.value);
+
+    spool.unit_count = std.math.maxInt(u64);
+    try std.testing.expectError(error.DocumentExtractionOffsetOverflow, spool.append(page));
+    try std.testing.expectEqual(0, spool.writes.items.len);
 }
 
 test "resolved document unit spool replays in order and cleans its attempt prefix" {
@@ -53349,7 +53412,7 @@ test "enrichment point reads avoid mutable backlog snapshots and return owned cu
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
     const lsm = @import("../../lsm_backend.zig");
-    var backend = lsm.Backend.init(alloc, .{ .read_snapshot_rotate_mutable_bytes = std.math.maxInt(usize) });
+    var backend = lsm.Backend.init(alloc, .{ .flush_threshold = 1024, .read_snapshot_rotate_mutable_bytes = std.math.maxInt(usize) });
     defer backend.close();
     var store = try backend.runtimeStore(alloc, .{ .name = "docs" });
     defer store.deinit();
@@ -53382,6 +53445,13 @@ test "enrichment point reads avoid mutable backlog snapshots and return owned cu
     };
     var reader = AllocatedStoreReader{ .runtime = &runtime, .alloc = alloc };
     const before = backend.snapshotMaintenanceStats().mutable_snapshot_clone_calls;
+    try std.testing.expectEqual(512, backend.snapshotMaintenanceStats().mutable_entries);
+    // One parked continuation must not make each lookahead request copy
+    // the entire mutable backlog just to test ownership.
+    const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .asset, .index_name = "pages", .artifact_name = "pages", .source_field = "url", .doc_key = "doc:1", .sequence = 19 };
+    runtime.next_ocr_retirement.store(17, .monotonic);
+    try std.testing.expect(!try OcrContinuation.hasAttempt(&runtime, request, null));
+    try std.testing.expectEqual(before, backend.snapshotMaintenanceStats().mutable_snapshot_clone_calls);
     const before_read = backend.snapshotReadStats();
     const owned = try reader.read("doc:0");
     defer alloc.free(owned);
