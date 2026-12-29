@@ -96,6 +96,7 @@ REMOTE_DOCUMENT_STATUS = {
     "join_unfiltered": 200,
     "ranked_reply": 200,
     "ranked_reply_unfiltered": 200,
+    "graph_reply": 200,
 }
 
 
@@ -4278,6 +4279,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             local.REMOTE_DOCUMENT_FOCUS,
             "remote_document_grant_revocation[quepaxa]",
             "ranked-filter",
+            [403, 200, 200],
+        ),
+        (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "remote_document_grant_revocation[raft]",
+            "graph-filter",
             [403, 200, 200],
         ),
         *(

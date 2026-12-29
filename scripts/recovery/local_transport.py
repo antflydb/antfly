@@ -327,6 +327,7 @@ REMOTE_DOCUMENT_STATUS = {
     "join_unfiltered": 200,
     "ranked_reply": 200,
     "ranked_reply_unfiltered": 200,
+    "graph_reply": 200,
 }
 DERIVED_FOCUS = "encrypted-derived-grants"
 SELECTOR_FOCUS = "statement-selector-grants"
@@ -1619,6 +1620,7 @@ def query_revocation_steps(test):
         return {
             "point-filter": ("403:404:200:200",),
             "ranked-filter": ("403:200:200",),
+            "graph-filter": ("403:200:200",),
         }
     if name == "test_shuffle_join_rechecks_right_row_grants":
         return {

@@ -31,6 +31,7 @@ from test_auth import AuthApi
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
+    _create_graph_index,
     _encrypted_frozen_cluster,
     _placement_rosters,
     _quepaxa_session_keys,
@@ -161,16 +162,7 @@ def test_remote_document_grant_revocation(
             ),
             timeout_s=90,
         )
-        _seed_cluster_docs_when_writable(
-            cluster,
-            seed,
-            orders,
-            {
-                "order-a": {"customer_tier": "gold", "body": "shipment"},
-                "order-b": {"customer_tier": "silver", "body": "shipment"},
-            },
-            sync_level="full_text",
-        )
+        _create_graph_index(seed, cluster.data_api_urls[0], orders)
         _create_cluster_table_when_admitted(cluster, seed, table, {"num_shards": 1})
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(
@@ -189,6 +181,27 @@ def test_remote_document_grant_revocation(
             table,
             {"doc-a": visible, "doc-b": hidden},
             sync_level="full_text",
+        )
+        # The gateway may own the source, but never the foreign documents.
+        # Keep both targets on one owner page and publish the graph and text
+        # projections before the first reader request.
+        edges = [
+            {"target": key, "metadata": {"target_table": table}}
+            for key in ("doc-a", "doc-b")
+        ]
+        _seed_cluster_docs_when_writable(
+            cluster,
+            seed,
+            orders,
+            {
+                "order-a": {
+                    "customer_tier": "gold",
+                    "body": "shipment",
+                    "_edges": {"links": {"cites": edges}},
+                },
+                "order-b": {"customer_tier": "silver", "body": "shipment"},
+            },
+            sync_level="full_index",
         )
 
     # Basic accounts and their derived keys are scoped to the serving listener.
@@ -231,6 +244,22 @@ def test_remote_document_grant_revocation(
         "limit": 5,
     }
 
+    graph_query = {
+        "fields": ["body"],
+        "graph_queries": {
+            "walk": {
+                "index": "links",
+                "traverse": {
+                    "start": {"keys": ["order-a"]},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                    "include_documents": True,
+                    "fields": ["title"],
+                },
+            }
+        },
+    }
+
     def check(surface, *, key=None, expected=200, filtered=True):
         # Short unfiltered keys still take the GET transport during upgrades.
         # A credential alone must fence both the body and the absence result.
@@ -238,7 +267,8 @@ def test_remote_document_grant_revocation(
         projected = surface == "join_left_reply"
         joining = projected or surface in ("join_source", "join_unfiltered")
         ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
-        at_reply = ranked or projected
+        graph = surface == "graph_reply"
+        at_reply = ranked or projected or graph
         join_query = joined
         if projected:
             # Both join keys are execution inputs only. Even when row policy
@@ -272,6 +302,21 @@ def test_remote_document_grant_revocation(
         ):
             if not path.startswith(prefix):
                 return False
+            if graph:
+                # Existence probes also return successful hits. Hold only
+                # the completed foreign document batch, before projection
+                # is released to the reader.
+                if not path.endswith("/graph-hydrate"):
+                    return False
+                hits = json.loads(body)["hits"]
+                if len(hits) != len(owner_rows):
+                    return False
+                observed = {
+                    h["id"]: json.loads(h["stored_data"]).get("title")
+                    for h in hits
+                    if h.get("stored_data")
+                }
+                return observed == {k: row["title"] for k, row in owner_rows.items()}
             if at_reply:
                 # Hold the completed owner result, including an empty right
                 # projection. A dispatch alone cannot prove late revocation.
@@ -309,10 +354,12 @@ def test_remote_document_grant_revocation(
                 if as_owner
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
-            if joining or ranked:
-                target, query = (
-                    (orders, join_query) if joining else (table, ranked_query)
-                )
+            if joining or ranked or graph:
+                target, query = table, ranked_query
+                if joining:
+                    target, query = orders, join_query
+                elif graph:
+                    target, query = orders, graph_query
                 return requests.post(
                     f"{api.url}/tables/{target}/query", json=query, timeout=30, **creds
                 )
@@ -334,7 +381,14 @@ def test_remote_document_grant_revocation(
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
-            if ranked:
+            if graph:
+                result = response.json()["responses"][0]
+                nodes = result["graph_results"]["walk"]["nodes"]
+                assert len(nodes) == len(owner_rows)
+                assert {node["key"]: node["document"] for node in nodes} == {
+                    k: {"title": row["title"]} for k, row in owner_rows.items()
+                }
+            elif ranked:
                 result = response.json()["responses"][0]
                 hits = result["hits"]["hits"]
                 assert int(result["hits"]["total"]["value"]) == len(owner_rows)
@@ -415,6 +469,9 @@ def test_remote_document_grant_revocation(
                 "bronze",
                 '"_score"',
                 '"doc_count"',
+                '"nodes"',
+                '"edges"',
+                '"document"',
                 "gold",
                 "silver",
             )
@@ -430,10 +487,10 @@ def test_remote_document_grant_revocation(
         current_rows = {} if projected else sources
         allowed(fetch(), owner_rows=current_rows)
 
-        if surface == "ranked_reply_unfiltered":
+        if surface == "ranked_reply_unfiltered" or graph:
             # Hold the completed two-hit owner page while narrowing the
             # reader's grant. The same bearer must obtain a fresh, one-hit
-            # owner page, including its snippets and aggregation counts.
+            # page. For a traversal only the foreign target policy changes.
             changed = reads.during(
                 match,
                 lambda: api.put(policy, {"term": {"tier": "silver"}}),
@@ -460,7 +517,8 @@ def test_remote_document_grant_revocation(
                 match, lambda: None, fetch, 200, "POST", at_reply=True
             )
             allowed(restored)
-            _record_revocation(request, "ranked-filter", changed, restricted, restored)
+            step = "graph-filter" if graph else "ranked-filter"
+            _record_revocation(request, step, changed, restricted, restored)
 
         if surface == "get_present":
             # Leave the new filter active after a successful owner GET.
@@ -523,6 +581,11 @@ def test_remote_document_grant_revocation(
         # Authentication must stop the retry before any owner dispatch,
         # including a different transport or a dropped credential filter.
         def is_owner_read(path, _body):
+            if graph and path.startswith("/internal/v1/groups/") and "/tables/" in path:
+                # The graph source and its targets can have different owners.
+                return (
+                    "/graph-" in path or path.endswith("/query") or "/document" in path
+                )
             return path.startswith(prefix) and (
                 "/document" in path or path.endswith("/query")
             )
@@ -557,3 +620,4 @@ def test_remote_document_grant_revocation(
     check("get_present", key="doc-a", filtered=False)
     check("get_missing", key="doc-missing", expected=404, filtered=False)
     check("join_unfiltered", filtered=False)
+    check("graph_reply", filtered=False)
