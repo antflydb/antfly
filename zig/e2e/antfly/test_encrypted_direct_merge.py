@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recover strict field vectors and full-text segments after an online merge."""
+"""Recover strict field vectors and full-text segments after a two-parent statement merge."""
 
 import os
 import secrets
@@ -88,6 +88,7 @@ def _merge_and_recover(cluster, session):
     # sparse embeddings require a different source in the public API.
     table = backups._exercise_online_document_merge(
         cluster,
+        expect_statement=True,
         indexes={
             "dense": {
                 "type": "embeddings",
@@ -106,11 +107,26 @@ def _merge_and_recover(cluster, session):
 
     merged = wait_until(topology, timeout_s=90)
     assert merged, cluster.debug_logs()
+    floor = backups._restored_split_statement(
+        session, cluster.data_api_urls[0], table, merged[1], documents
+    )
 
     def check(active):
         assert wait_until(topology, timeout_s=90) == merged, cluster.debug_logs()
         backups._assert_group_local_rows(cluster, merged, documents, voters=active)
         rankings(table, active)
+        for voter in active:
+            backups._restored_split_statement(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                merged[1],
+                documents,
+                floor=floor,
+            )
+        backups._wait_for_index_publication(
+            cluster, merged[1], "indexes/full_text_index_v0/segments/*.seg"
+        )
 
     check(voters)
     stores = []

@@ -1342,11 +1342,20 @@ The metadata cluster must support the entire statement protocol before
 accepting a fresh reservation. Both backends require the exact same
 ordered entry decoder from `common/data_raft_protocol.zig`. Raft reports
 it through `statement_v1` and QuePaxa through `statement_decoder`.
-Neither infers support from a numeric batch ceiling. Each backend also
-checks its own activation floor. Installation, resolution and retirement
-are part of that one decoder. Check the decoder, floor and authoritative lineage
-at admission, apply and snapshot import. An unsupported process advertises
-zero. Reject a missing clock proof even if all replacement replicas omit it.
+Both engines persist the same exact `statement_version` barrier before
+draining a document group. A peer must also advertise a compatible batch
+decoder. Raft requires every applying peer to match the group's ordinary
+or portable batch format. QuePaxa checks each enrolled peer with its
+dedicated statement probe. A split destination can stage a copy under
+the split protocol alone. It must install the statement barrier before
+publishing the successor.
+
+Installation, resolution, backup and retirement share this decoder.
+Check the exact version and authoritative lineage at admission, apply,
+cold reopen and snapshot import. A batch ceiling, an older draft, a
+future version or a snapshot capability alone cannot authorize the
+group. Reject a missing clock proof even if all replacement replicas
+omit it.
 
 Fresh groups may lack a numeric native snapshot floor. Keep inspection
 read-only. After verifying the durable preparation, placement and replica
@@ -2138,13 +2147,18 @@ a decision is already durable. Check leadership before and after this
 read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
-The data-plane statement version is 134. A single exact version covers
+The named data-plane `statement_version` covers schema and index changes,
 drain, installation, persistent routes, ordered copies and successor
 publication on Raft and QuePaxa. An ordinary decoder vote cannot prove
 statement support. Each mounted peer answers a dedicated probe and the
 resulting barrier survives recovery. A voter verifies the same version
-on restart. Versions 127 through 133 are invalid barriers. This protocol
-change leaves existing Lite roots unchanged.
+on restart. Earlier drafts are invalid barriers. Existing Lite roots keep
+their on-disk format. Raft voters agree on a transport before installing
+the statement marker. A protected checkpoint still needs a live roster
+probe and explicit pins. A new leader cannot infer that permission from
+the durable marker. A private split daughter verifies its imported prefix
+before ordering the marker. Only a stable placement, primary identity and
+copy sequence may sign the resulting cut.
 
 Every applying replica checks the daughter checkpoint position and
 narrows the range atomically. Rollback restores the raw source range.

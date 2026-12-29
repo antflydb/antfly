@@ -20,7 +20,7 @@ to look up prior results and superseded designs.
 | Capability | Main implementation | Evidence still required |
 | --- | --- | --- |
 | Simplification | Main uses one decoder vote, durable format and decision path. One operation identifies the required installation action. There is no query publication archive or cross-shard migration round. CREATE publishes one complete, signed cover. | Test direct Raft install, QuePaxa prefix handoff and both engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
-| Topology | Merge uses the split successor protocol with two parents. The receiver persists a private copy cursor and verifies both parent keys. Only the signed successor replaces both parents. Reconciliation preserves signed placements during handoff, including hidden destinations. | Recheck queued placement proposals, split-child recovery and lost quorum. Require exact donor and receiver inventories on every voter, no partial publication, donor retirement, full recovery after interruption and safe rollback on incompatible rows. |
+| Topology | Merge uses the split successor protocol with two parents. The receiver persists a private copy cursor and verifies both parent keys. Only the signed successor replaces both parents. Reconciliation preserves signed placements during handoff, including hidden destinations. | Recheck queued placement proposals, split-child recovery and lost quorum. Require exact donor and receiver inventories on every voter, including timestamps, vectors and their source evidence, no partial publication, donor retirement, full recovery after interruption and safe rollback on incompatible rows. |
 | Native visibility | Raft and QuePaxa initialize a durable timeline on CREATE. Lite keeps its existing native path. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
 | Statement execution | Primary, index and temporal readers belong to one statement. Sorted first pages and exact fallback keep the same cut. Explicit replay validates the original leased cover before executing at the retained cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
@@ -46,43 +46,23 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m38](published-search-reads-evidence.md#main-run-2127m38)
-passed both sorted first pages, the original retained-page matrix and both
-split-receiver recoveries. Keep cold-quorum admission, retained relation
-metrics and deterministic replay open. Require the following on both branches.
+[Main run 2127m39](published-search-reads-evidence.md#main-run-2127m39)
+passed 19 public cases on an earlier candidate. The
+[merged build](published-search-reads-evidence.md#main-run-2127m40)
+passed owner and placement checks but stopped during server compilation.
+Repeat the full matrix with the exact ordered decoder, including encrypted
+Raft, the narrow reranker window, generated vector transfer and deterministic
+replay. Keep the following gates open on both branches.
 
-- [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote or an incomplete split receipt.
+- [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.
 - [ ] Admit a donor image only if it fits the receiver’s replay capacity. Publish both parent cuts and every donor key together. Recover the same receipt after owner loss and before publication, then verify the old donor retires. Require zero stranded charges, mixed reads or timeouts.
 - [ ] Verify clock ownership, replay, split, membership and WAL recovery. Include a restart after CREATE and before a table has installed its timeline.
 
-The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
-are reference results. Requalify the native build with the standard test
-runner, including cold replacement of a voting majority, recovery between
-CREATE and PREPARE, ordered WAL dispatch and independent Lite reopen.
-Missing timeline proofs must fail the distributed fixture.
-
-[Upstream integration and protocol cleanup](published-search-reads-evidence.md#main-run-2127m5)
-cover the merge through `5edcd14af2`. Rerun the post-commit receipt and
-QuePaxa enrollment failures alongside the consolidated decoder,
-cold recovery and split tests. A successful build alone cannot clear these gates.
-
-[Run 2127k4](published-search-reads-evidence.md#main-run-2127k4)
-exercises the merged upstream `dc690a91c2` at `2c8729ab89`. Both
-consensus engines passed cold restore, split, feed replay and cross-owner
-join checks. Enrollment recovered during a parked apply but still reported
-ambiguous metadata outcomes. Earlier failures, including the medium 504,
-remain in the evidence. Reproduce or explain each failure before clearing
-its gate. Qualify the revised password, control and clock paths together.
-
-The [next candidate](published-search-reads-evidence.md#main-run-2127m1)
-includes the upstream encryption and worker authorization changes at
-`ff15a3270c`. Repeat the native checks and verify revocation through the
-last delivery boundary on both buffered and typed responses.
-
-[Merged component checks](published-search-reads-evidence.md#main-runs-2127m3-and-2127m4)
-now cover both temporal declines and the request cleanup budget. Repeat
-the public and retained-owner checks together with the distributed tests.
+Earlier [recovery experiments](published-search-reads-evidence.md#main-run-2127k4)
+found a medium 504 and ambiguous metadata outcomes. Require a causal
+explanation and regression before clearing either gate. Recheck both
+buffered and typed delivery after revocation.
 
 **Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)

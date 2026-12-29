@@ -8893,7 +8893,7 @@ def _exercise_encrypted_document_merge(cluster):
         else:
             assert observed == stores
 
-    def cold_reopen(voters):
+    def cold_reopen(voters, floor):
         _wait_for_index_publication(
             cluster, merged[1], "indexes/full_text_index_v0/segments/*.seg"
         )
@@ -8902,6 +8902,17 @@ def _exercise_encrypted_document_merge(cluster):
         )
         _assert_group_local_rows(cluster, merged, documents, voters=voters)
         verify_index(voters)
+        # Each new voter must serve the full post-merge cover at or above
+        # the revision obtained before killing the previous majority.
+        for voter in voters:
+            _restored_split_statement(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                merged[1],
+                documents,
+                floor=floor,
+            )
 
     def verify_index(voters):
         _assert_document_terms(cluster, session, table, voters, terms, documents)
@@ -8909,7 +8920,11 @@ def _exercise_encrypted_document_merge(cluster):
     with requests.Session() as session:
         verify_index(all_voters)
         cluster.assert_processes_alive()
-        cold_reopen(first)
+        floor = _restored_split_statement(
+            session, cluster.data_api_urls[0], table, merged[1], documents
+        )
+        cold_reopen(first, floor)
+        previous = documents.copy()
         # Rewrite a former donor row and the untouched range in one batch.
         # Retired terms must stay absent even after reopening old generations.
         updates = {}
@@ -8921,13 +8936,22 @@ def _exercise_encrypted_document_merge(cluster):
         )
         documents.update(updates)
         verify_index(first)
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            merged[1],
+            documents,
+            floor=floor,
+            previous=previous,
+        )
         cluster.assert_processes_alive(offline_data=laggards)
         if laggards:
             # Only one voter overlaps the committing majority. Require both
             # laggards to catch up locally before the full roster restarts.
-            cold_reopen((first[-1], *laggards))
+            cold_reopen((first[-1], *laggards), floor)
             cluster.assert_processes_alive(offline_data=first[:-1])
-        cold_reopen(all_voters)
+        cold_reopen(all_voters, floor)
 
 
 def _assert_group_local_rows(
@@ -23040,9 +23064,11 @@ def test_encrypted_lost_volume_recovery(
     indirect=True,
 )
 @pytest.mark.parametrize("scope", ["table", "cluster", "forwarded-table"])
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_quepaxa_first_backup_requires_decoder_activation(
     three_by_three_backup_cluster,
     scope,
+    storage_mode,
 ):
     cluster = three_by_three_backup_cluster
     table = "first_backup"
@@ -23053,7 +23079,10 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         "location": _file_location(repository),
     }
     with requests.Session() as session, ExitStack() as stack:
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        definition = {"num_shards": 1}
+        if storage_mode == "relational":
+            definition["schema"] = _indexed_body_schema()
+        _create_cluster_table_when_admitted(cluster, session, table, definition)
         topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
@@ -23062,8 +23091,14 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         docs = {"row": {"body": "first backup"}}
         _seed_cluster_docs_when_writable(cluster, session, table, docs)
         _assert_group_local_rows(cluster, topology, docs)
-        # A gateway outside the placement must preserve the owner's
-        # explicit pre-proposal refusal, even after a forwarding hop.
+        # Document CREATE has already installed the ordered backup decoder.
+        # The relational control still needs its first all-voter barrier.
+        installed = storage_mode == "document"
+        if installed:
+            _restored_split_statement(
+                session, cluster.data_api_urls[0], table, topology[1], docs, previous={}
+            )
+        # A gateway outside the placement must preserve the owner's result.
         base = cluster.data_api_urls[0]
         if scope == "forwarded-table":
             base, _, _ = stack.enter_context(cluster.additional_data_frontend())
@@ -23073,31 +23108,35 @@ def test_quepaxa_first_backup_requires_decoder_activation(
         url = (
             f"{base}/backup" if scope == "cluster" else f"{base}/tables/{table}/backup"
         )
-        payload = {**connection, "backup_id": "unactivated", "format": "portable"}
+        payload = {**connection, "backup_id": "first", "format": "portable"}
         if scope == "cluster":
             payload["table_names"] = [table]
         response = session.post(url, json=payload, timeout=30)
-        assert response.status_code == 503, (
+        expected = 200 if scope == "cluster" else 201
+        assert response.status_code == (expected if installed else 503), (
             response.status_code,
             response.text[:180],
             cluster.debug_logs(),
         )
-        assert response.json()["code"] == "backup_decoder_unavailable"
-        listed = _check_response(
-            session.get(f"{base}/backups", params=connection, timeout=10)
-        )
-        assert listed["backups"] == []
+        if installed:
+            if scope == "cluster":
+                assert response.json()["status"] == "completed"
+            payload["backup_id"] = "second"
+        else:
+            assert response.json()["code"] == "backup_decoder_unavailable"
+            listed = _check_response(
+                session.get(f"{base}/backups", params=connection, timeout=10)
+            )
+            assert listed["backups"] == []
         cluster.restart_crashed_node(metadata=False, index=2)
         _assert_group_local_rows(cluster, topology, docs)
-        # The first attempt must leave the table writable and release its
-        # reservation before a fresh request can activate the decoder.
+        # Reuse a rejected reservation only. Exercise a new backup after
+        # a successful first cut, and require writes on both paths.
         _batch_cluster_docs_when_writable(
             cluster, session, table, inserts={"another": {"body": "recovered"}}
         )
         completed = session.post(url, json=payload, timeout=45)
-        assert completed.status_code == (200 if scope == "cluster" else 201), (
-            completed.text[:180]
-        )
+        assert completed.status_code == expected, completed.text[:180]
         if scope == "cluster":
             assert completed.json()["status"] == "completed"
 
@@ -23113,7 +23152,7 @@ def test_quepaxa_first_backup_requires_decoder_activation(
 def test_released_plaintext_raft_rolling_upgrade(
     monkeypatch, storage_mode, roll_order, shard_count
 ):
-    """Require the original plaintext roster to recover before migrating bytes."""
+    """Verify the original roster and migrate released documents by backup."""
     from encrypted_volumes import encrypted_image
 
     released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
@@ -23246,6 +23285,85 @@ def test_released_plaintext_raft_verifier_upgrade(
     record_volume_evidence(request)
 
 
+def _released_document_archive(work, released, session, table, shard_count):
+    # The released catalog has no statement lineage. Keep it on its own
+    # binary and hand off only its archive to the upgraded roster.
+    directory = work / "released-document-backup"
+    directory.mkdir()
+    repository = {
+        "backup_id": "released-documents",
+        "connection": BACKUP_CONNECTION,
+        "location": _file_location(directory),
+    }
+    source = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
+    try:
+        _create_cluster_table_when_admitted(
+            source, session, table, {"num_shards": shard_count}
+        )
+        topology = wait_until(
+            lambda: source.fully_replicated_topology(table, shard_count=shard_count),
+            timeout_s=90,
+        )
+        assert topology, source.debug_logs()
+        prefixes = ("",) if shard_count == 1 else ("0:", "8:", "z:")
+        rows = {
+            prefix + name: {"body": "released_" + secrets.token_hex(24)}
+            for prefix in prefixes
+            for name in ("before", "released")
+        }
+        _seed_cluster_docs_when_writable(source, session, table, rows)
+        _assert_group_local_rows(source, topology, rows)
+        backup = _create_native_archive(
+            source,
+            session,
+            {**repository, "table_names": [table], "format": "native"},
+        )
+        assert backup["status"] == "completed", backup
+    finally:
+        source.stop()
+    assert not source.root.exists()
+    return repository, rows
+
+
+def _restore_documents_after_roll(
+    cluster, session, table, control, archive, changes, rejected
+):
+    repository, original = archive
+    completed = _restore_fresh_tables(
+        cluster, session, repository, request_key="released-documents"
+    )
+    assert completed["result"]["committed_table_count"] == 1, completed
+    assert wait_until(lambda: cluster.refresh_table_identity(table), timeout_s=30)
+
+    def restored():
+        return cluster.fully_replicated_topology(table, shard_count=len(control[1]))
+
+    topology = wait_until(restored, timeout_s=90)
+    assert topology, cluster.debug_logs()
+    assert topology[0] != control[0] and topology[1].isdisjoint(control[1])
+    _assert_group_local_rows(cluster, topology, original)
+    endpoint = cluster.data_api_urls[0]
+    floor = _restored_split_statement(session, endpoint, table, topology[1], original)
+    # Preserve one release value per shard and replace the other with the
+    # exact progress made by the relational control during the roll.
+    assert len(original.keys() & changes.keys()) == len(topology[1])
+    _seed_cluster_docs_when_writable(cluster, session, table, changes)
+    rows = {**original, **changes}
+    floor = _restored_split_statement(
+        session, endpoint, table, topology[1], rows, floor=floor, previous=original
+    )
+    _cold_restart_raft_roster(cluster)
+    assert wait_until(restored, timeout_s=90) == topology, cluster.debug_logs()
+    _assert_group_local_rows(
+        cluster, topology, {**rows, **dict.fromkeys(rejected)}, consistency="read_index"
+    )
+    for endpoint in cluster.data_api_urls:
+        _restored_split_statement(
+            session, endpoint, table, topology[1], rows, floor=floor
+        )
+    return rows
+
+
 @contextmanager
 def _rolled_plaintext_raft(
     work,
@@ -23260,12 +23378,20 @@ def _rolled_plaintext_raft(
     observe_release=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
+    assert storage_mode in ("document", "relational")
     with requests.Session() as session:
+        # Mixed-version writes require a schema supported by every voter.
+        # Admit document rows only when the whole new roster is available.
+        requested = table
+        archive = None
+        if storage_mode == "document":
+            archive = _released_document_archive(
+                work, released, session, requested, shard_count
+            )
+            table = f"{requested}_control"
         cluster = ThreeByThreeBackupCluster(released, backend="raft", root_parent=work)
         try:
-            definition = {"num_shards": shard_count}
-            if storage_mode == "relational":
-                definition["schema"] = _indexed_body_schema()
+            definition = {"num_shards": shard_count, "schema": _indexed_body_schema()}
             _create_cluster_table_when_admitted(cluster, session, table, definition)
 
             def topology():
@@ -23453,15 +23579,14 @@ def _rolled_plaintext_raft(
                 _assert_group_local_rows(
                     cluster, original, {**retained, **dict.fromkeys(rejected_rows)}
                 )
-                if storage_mode == "relational":
-                    version = _check_response(
-                        session.get(
-                            f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
-                        )
-                    )["schema"]["version"]
-                    _assert_indexed_relational_rows(
-                        cluster, session, table, version, retained, fields=("body",)
+                version = _check_response(
+                    session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}", timeout=10
                     )
+                )["schema"]["version"]
+                _assert_indexed_relational_rows(
+                    cluster, session, table, version, retained, fields=("body",)
+                )
 
             verify_roll()
             # Remove every in-memory copy at once. Only the original
@@ -23481,6 +23606,16 @@ def _rolled_plaintext_raft(
                 path.is_dir() and not (path / "directory.key").exists()
                 for path in primaries
             )
+            if archive is not None:
+                retained = _restore_documents_after_roll(
+                    cluster,
+                    session,
+                    requested,
+                    original,
+                    archive,
+                    retained,
+                    rejected_rows,
+                )
             yield cluster, retained, rejected_rows
         except pytest.fail.Exception as exc:
             exc.add_note(cluster.debug_logs())
@@ -24490,10 +24625,10 @@ def _cross_backend_table_recovery(
                     indexes.backfill(source, source_topology[1])
                 _assert_group_local_rows(source, source_topology, documents)
             if lose_source_volume:
-                if source_backend == "quepaxa":
-                    # The first backup may require an all-voter decoder
-                    # barrier. Activate it before losing a member, then remove
-                    # that export so only a new quorum cut can recover.
+                if source_backend == "quepaxa" and storage_mode == "relational":
+                    # Only the relational control needs a first backup barrier.
+                    # A document table must use the decoder installed at CREATE
+                    # to back up with a voter missing and no prior export.
                     with tempfile.TemporaryDirectory(dir=work) as warm:
                         warm_root = Path(warm)
                         repo = warm_root / "repo"
@@ -24574,8 +24709,26 @@ def _cross_backend_table_recovery(
                     source, source_topology, documents, voters=(0, 1)
                 )
             source_primaries = list(source.root.rglob("table-db"))
+            source_groups = shard_count
+            if roll_order and storage_mode == "document":
+                # The control and the restored table must have distinct stores.
+                groups = {
+                    int(row["group_id"])
+                    for row in source.last_metadata_snapshots[0]["ranges"]
+                    if int(row["table_id"])
+                    in {source.table_ids[table], source.table_ids[f"{table}_control"]}
+                }
+                assert len(groups) == 2 * shard_count
+                source_groups = len(groups)
+                assert set(source_primaries) == {
+                    source._data_volume(node)
+                    / f"data-{node}-replicas/group-{group}/table-db"
+                    for node in source.data_node_ids
+                    for group in groups
+                }
             assert (
-                len(source_primaries) == (2 if lose_source_volume else 3) * shard_count
+                len(source_primaries)
+                == (2 if lose_source_volume else 3) * source_groups
             ), source.debug_logs()
             assert all(
                 (path / "directory.key").is_file() == source_encrypted

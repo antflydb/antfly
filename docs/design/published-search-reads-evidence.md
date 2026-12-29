@@ -7,6 +7,46 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m40
+
+The integration branch merged upstream main at f433cd56dd. On e88c14575d,
+the stripped Debug plan, range and frontier worker checks passed. The
+ranked test selection audit rejected a consumer test on an implementation
+root. Keep that check on the HTTP consumer target. The server build also
+rejected a local parent callback that still took a raw deadline. Local
+preparation now forwards the same budget as the remote path, including
+cancellation and the issuing clock. Run the public and simulated cases
+again on the corrected revision.
+
+## Main run 2127m39
+
+The stripped Debug server at 47162a266d passed the 19-case loopback
+matrix with both consensus implementations. It covered two sorted first
+pages, four retained-page and aggregate cases, two split-receiver cases,
+four metadata interruptions during copy, four cold quorum replacements,
+two reversible failures and a single-shard hourly control. The previously
+intermittent right-donor Raft quorum case also passed three repetitions.
+Election rejections remained visible internally. Requiring a one-row
+reranker candidate budget then reproduced four retained 422 failures
+and four ordinary sorted failures. Count and aggregate the entire filtered
+input independently of the coordinator's scoring window.
+
+Eight document merge checks passed. Protected QuePaxa passed the
+five-voter merge and two relational controls. Six first-backup checks
+used the original server with a revised fixture. Document groups backed
+up on the surviving quorum. The relational control rejected the first
+attempt, then accepted it after every voter returned. Protected Raft
+failed at the first document write. Installation allowed a private split
+decoder, then an ordinary transfer barrier hit the sealed command fence.
+
+The ranked, Lake, SQL and schema submission, consensus ticker, restore
+staging and frontier checks passed. The worker ran 33 of 34 and simulation
+ran 24 of 25. Choice 27145 diverged on replay. Public simulation exposed
+a post-DDL write rejection, rebuilding reads, a leaked reply buffer and
+a stalled metadata restart. Qualify the fixed paths independently of the
+successful loopback run. Keep cold transfer, cancellation, replay and
+memory gates open.
+
 ## Main run 2127m38
 
 At `a1a49a7c45` the stripped Debug build passed the statement frontier,

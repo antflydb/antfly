@@ -332,6 +332,7 @@ for required in \
     "membership reducer rejects acquire plus configuration in either batch order" \
     "membership reducer fences new transactions through pending and applied statement drain" \
     "local raft admission leaves global metadata refresh to control" \
+    "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
     "table topology mutation rejects obsolete unfenced create and explicit-list drop" \
@@ -453,7 +454,6 @@ for required in \
     "metadata service can apply reconciliation plan proposals" \
     "api query contract ordered aggregates retain hidden inputs without a reranker" \
     "ranked relation aggregates keep full ordered input separate from a scored page" \
-    "retained read client admission retries require an exact unpublished owner rejection" \
     "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" \
     "hosted retained local and remote carriers finalize short cursor windows once" \
     "retained relation aggregates use private rows without a current group reader" \
@@ -841,6 +841,12 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
+    if [[ "$stage" == release ]]; then
+        ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
+        ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
+    fi
     ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2

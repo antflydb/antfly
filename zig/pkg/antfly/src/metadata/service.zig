@@ -11779,7 +11779,6 @@ pub const MetadataHttpService = struct {
     const StatementBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
     // Keep the owner's clock through projection, consensus and RPC admission.
-    // Only in-process native callbacks still take absolute system deadlines.
     pub fn statementRound(io: std.Io, cancellation: api_operation.CancellationToken) api_operation.RequestContext {
         const clock = StatementBudget.initIo(null, io);
         return .{ .deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s, .deadline_io = clock.io, .cancellation = cancellation };
@@ -24440,9 +24439,9 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
             ack: migration.Ack,
             attempts: usize = 0,
 
-            fn deliver(ptr: *anyopaque, alloc: std.mem.Allocator, gid: u64, name: []const u8, tid: u64, id: [32]u8, until: u64, retire: bool) !@import("../api/distributed_txn.zig").ParentReply {
+            fn deliver(ptr: *anyopaque, alloc: std.mem.Allocator, gid: u64, name: []const u8, tid: u64, id: [32]u8, attempt: MetadataHttpService.StatementBudget, retire: bool) !@import("../api/distributed_txn.zig").ParentReply {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
-                const grant = try self.service.statementParentGrant(alloc, self.term, tid, name, gid, id, retire, .{ .deadline_ns = until });
+                const grant = try self.service.statementParentGrant(alloc, self.term, tid, name, gid, id, retire, .{ .deadline_ns = attempt.deadline_ns, .deadline_io = attempt.io, .cancellation = attempt.cancellation });
                 try std.testing.expectEqual(self.expected, grant.retirement.?);
                 const signed_route = grant.descriptor.cover().ranges[0];
                 self.attempts += 1;
