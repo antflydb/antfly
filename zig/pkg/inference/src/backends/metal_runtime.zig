@@ -14580,10 +14580,10 @@ test "resident sampling seed sequence is race-free" {
 test "metal prefill direct KV is selected-only, bounded, rollback-safe, and counted" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    const generated = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/metal/generated/attention_prefill_flash.metal", std.testing.allocator, .limited(1024 * 1024));
+    const generated = try quant_kernel_compiler.renderArtifactSourceAt(std.testing.allocator, quant_kernel_compiler.first_prefill_flash_metal_source_path);
     defer std.testing.allocator.free(generated);
 
-    // The checked-in renderer output and embedded hd256 source both start at
+    // The rendered artifact and embedded hd256 source both start at
     // the first 32-token tile that can intersect the live sliding window.
     const hd256_start = std.mem.indexOf(u8, source, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1(") orelse return error.TestUnexpectedResult;
     const hd256_end = std.mem.indexOf(u8, source[hd256_start..], "kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1(") orelse return error.TestUnexpectedResult;

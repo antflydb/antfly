@@ -80,7 +80,6 @@ pub const quant_dispatch = @import("quant_dispatch.zig");
 pub const quant_kernel_op = @import("quant_kernel_op.zig");
 pub const quant_kernel_schedule = @import("quant_kernel_schedule.zig");
 pub const kernel_reduction = @import("kernel_reduction.zig");
-pub const kernel_source_owner = @import("kernel_source_owner.zig");
 pub const cuda_execution_contract = @import("cuda_execution_contract.zig");
 pub const quant_cuda_renderer = @import("quant_cuda_renderer.zig");
 pub const quant_metal_renderer = @import("quant_metal_renderer.zig");

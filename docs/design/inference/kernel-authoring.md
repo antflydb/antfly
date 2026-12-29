@@ -71,7 +71,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | BF16 projection with top-1 reduction | `src/ops/cuda/projection_top1_bf16.zig` | Fixed K1024/N248320 schedule, suppression policy, two-stage reduction and 32768/16-byte shared memory |
 | Embedded CUDA program ownership | `src/ops/cuda/embedded_module.zig` | Transactional entry lookup, lazy per-image ownership and direct caller-owned launches |
 | Q4_0/Q8_1 singleton projections | `src/tile/families/native/cuda/projection_direct.cu`, `src/ops/cuda/kernels.zig` | Exact K/N geometry, single-row admission, column ownership, 4/5/8-warp schedules, F32 publication and immutable ordinary/prepared launch identity |
-| Q4_0 × q8_1 half-block dot helpers | `zig/lib/tile/src/q4_0_q8_1_dot.zig` (centered words and centered pairs; the packed-pair helper is the tile family `quant_cuda.q4_0_q8_1_pair_dot`, the centered-words form is emitted inside the quant generator's shared CUDA helper region) | Nibble unpacking per form, four `__dp4a` products in low/high order and the scale product |
+| Q4_0 × q8_1 half-block dot helpers | `zig/lib/tile/src/q4_0_q8_1_dot.zig` (centered words and centered pairs; the packed-pair helper is the tile family `quant_cuda.q4_0_q8_1_pair_dot`, the centered-words form is emitted inside the shared CUDA helper region) | Nibble unpacking per form, four `__dp4a` products in low/high order and the scale product |
 | Promoted Q4_0 CUDA gated down projection | `zig/lib/tile/src/q4_0_projection_rows.zig` (tile family `quant_cuda.q4_0_projection_rows`: `antfly_q4_0_down_q8_1_mmv_v1` over the q8_1 down schedule `ffn_schedules`, which it also writes to `zig/lib/tile/src/templates/cuda_q4_q8_projection.cuh`; the quant CUDA renderer reads its format and policy) | The q8_1 down schedule with the legacy zero-sum q8_1 policy: threads, columns per block, warp sums then the shared fold |
 | Runtime-wired Q4_0 CUDA candidate | `zig/lib/tile/src/q4_0_projection_rows.zig` (tile family `quant_cuda.q4_0_q8_1_candidates`: the one-row Q4_0 × q8_1 argmax stage) | Lowest-index argmax ties with suppressed tokens |
 | Metal small-batch quant projections | `zig/lib/tile/src/quant_metal_small_batch.zig` (per-format lane decoders from the shared `quant_recipe` in lib/tile, decode policies, kernel bodies, the `metal_projection_native.metal` schedules it writes, the production route schedules the tile family `quant_metal.small_batch_launch` launch table and the tile family `quant_metal.q4_0_small_batch`, which holds the Q4_0 kernel with its helpers and the native schedules ahead of the quant generator's Metal region; the quant Metal renderer and the runtime JIT call it through a writer) | Recipe arithmetic per format, reduction kind (simd sum, tree, hybrid, register tile, simdgroup matrix), threads/columns/rows per threadgroup and the always-inline decode policy |
@@ -308,19 +308,22 @@ Whisper logits hook is qualified separately from the production library.
 
 `families/native.zig` registers native source specializations. Extend an existing
 operation-named owner, preserving its layout, precision and static schedule.
-`native_program.zig` expands descriptions before native compilation. Every
-native region has one generator, tile-kernel-codegen; quant-kernel-codegen owns
-no region any more, only its standalone candidate copies and manifests.
-Regions whose text needs run-time formatting (zig fmt) are listed in
-`families/rendered.zig` and rendered when the generator runs.
-Both freshness checks are required. New Tile files must enter the generated
-`source_inputs.zig` manifest and the enabled backend qualification identities.
+`native_program.zig` expands descriptions before native compilation. There is
+one kernel generator, tile-kernel-codegen, and every native region belongs to
+it. Regions whose text needs run-time formatting (zig fmt) are listed in
+`families/rendered.zig` and rendered when the generator runs. Generated quant
+and attention artifacts have no checked-in copies: tests, tools and the runtime
+JIT render them in memory (`quant_kernel_compiler.renderArtifactSource`,
+`tile-kernel-codegen --emit-cuda-attention <kind> <path>` for candidate cubins).
+New Tile files must enter the generated `source_inputs.zig` manifest and the
+enabled backend qualification identities.
 
-Run `zig build tile-kernel-codegen quant-kernel-codegen test-tile-kernels` and
-`zig build check-tile-whisper` for host checks. The quant generator and the CUDA
-kernel benchmark are development commands (`antfly-inference-dev
-quant-kernel-codegen`, `antfly-inference-dev bench-cuda`); the production
-`antfly` CLI has neither. The latter compiles the prototype
+Run `zig build tile-kernel-codegen test-tile-kernels` and
+`zig build check-tile-whisper` for host checks; `zig build quant-kernel-metal-check`
+compiles every generated Metal artifact offline with `xcrun metal`. The CUDA
+kernel benchmark and the WebGPU quant fixtures are development commands
+(`antfly-inference-dev bench-cuda`, `antfly-inference-dev wgsl-quant-fixtures`);
+the production `antfly` CLI has neither. `check-tile-whisper` compiles the prototype
 CLI without requiring a model. `scripts/check_metal_tile_programs.m` compiles all
 prototype Metal kernels and checks the actual opt-in catalog hook against an
 independent logits reference, canaries and optional AA/AB/BA timing controls.
@@ -406,7 +409,7 @@ new producer names describe operations and physical schedules.
 
 ## Consumed ownership inventory
 
-`zig build check-kernel-ownership` runs both generator freshness checks, exports
+`zig build check-kernel-ownership` runs the generator freshness check, exports
 an inventory from their actual registries, and verifies every recorded region
 and generated file against the shipped source. CI runs this check and its
 negative controls. An absent, stale, duplicated, overlapping or unregistered
@@ -417,12 +420,12 @@ adding an implementation. Compatibility symbols can retain their historical ABI.
 For a retained report, run from the inference package:
 
 ```sh
-zig build quant-kernel-codegen -- --inventory /tmp/kernel-ownership-inputs.json
+zig build tile-kernel-codegen -- --inventory /tmp/kernel-ownership-inputs.json
 python3 -B scripts/kernel_ownership_inventory.py --root ../../.. \
   --inventory /tmp/kernel-ownership-inputs.json --output /tmp/kernel-ownership.json
 ```
 
-The report includes both registries' regions/files, standalone CUDA producers,
+The report includes the generator's regions and files, standalone CUDA producers,
 Tile source identities and the Q4/Q8 row schedule contracts. Canonical source
 surrounds and recursively included native leaves are hashed and classified as
 retained authored implementation. Include/template/macro references remain

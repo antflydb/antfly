@@ -67,8 +67,8 @@ STRICT_RUNTIME_ENVIRONMENT_SCHEMA = "antfly.cuda_candidate.runtime_environment.v
 ARTIFACT_FRESHNESS_SCHEMA = "antfly.gemma4_cuda_candidate.artifact_freshness.v1"
 RUNTIME_GUARD_SCHEMA = "antfly.gemma4_cuda_candidate.runtime_guard.v1"
 REQUIRED_CUDA_ARTIFACTS = (
-    "generated_manifest",
     "renderer_source",
+    "renderer_templates",
     "compiler_source",
     "runtime_bundle_source",
     "runtime_ptx",
@@ -1252,13 +1252,18 @@ def _valid_sha256(value: object) -> bool:
 
 def _required_file_provenance(path: pathlib.Path) -> dict:
     resolved = path.resolve()
-    if not resolved.is_file():
+    if not resolved.is_file() and not resolved.is_dir():
         return {"path": str(resolved), "exists": False}
     return {"exists": True, **input_path_provenance(resolved)}
 
 
 def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict:
-    """Hash the release-gate artifact set plus its generator sources."""
+    """Hash the release-gate artifact set plus its generator sources.
+
+    Generated kernels have no checked-in copies: they are rendered in memory
+    from the renderer, its templates and the compiler registry, and
+    `tile-kernel-codegen --check` proves the shipped regions match that render.
+    """
     repo = (
         pathlib.Path(__file__).resolve().parents[5] if repo is None else repo.resolve()
     )
@@ -1269,6 +1274,9 @@ def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict
         {
             "renderer_source": _required_file_provenance(
                 repo / "zig/lib/tile/src/quant_cuda_renderer.zig"
+            ),
+            "renderer_templates": _required_file_provenance(
+                repo / "zig/lib/tile/src/templates"
             ),
             "compiler_source": _required_file_provenance(
                 graph / "quant_kernel_compiler.zig"
@@ -1761,11 +1769,7 @@ def run_artifact_freshness_checks(
     source_command = [
         str(zig_path or "zig"),
         "build",
-        "quant-kernel-codegen",
-        "-Dcuda=true",
-        "-Dmetal=false",
-        "-Dcuda-artifacts=sm89",
-        "-Doptimize=fast",
+        "tile-kernel-codegen",
         "--",
         "--check",
     ]

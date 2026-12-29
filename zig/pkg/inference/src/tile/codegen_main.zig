@@ -17,6 +17,9 @@
 //! the checked-in sources rendered from tile kernels. Paths are relative to
 //! the inference package root.
 //!
+//! `-- --emit-cuda-attention <kind> <path>` writes one rendered CUDA attention
+//! artifact (an `AttentionKernelKind` tag) for candidate cubin builds.
+//!
 //! `-- --emit-opencl <path>` writes the OpenCL test dialect of the Whisper
 //! model kernels (not checked in) for scripts/tile/run_whisper_opencl.py.
 
@@ -144,7 +147,18 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--inventory") and i + 1 < args.len) {
             i += 1;
-            const data = try @import("inventory.zig").render(allocator, regions, &.{});
+            // Whole files this generator writes, then its regions: the one
+            // native ownership inventory check-kernel-ownership verifies.
+            const inventory = @import("inventory.zig");
+            const rendered = try renderedFiles(allocator);
+            var extra = std.ArrayListUnmanaged(inventory.Entry).empty;
+            for ([_][]const File{ &files, rendered }) |group| for (group) |file| {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
+                const hex = std.fmt.bytesToHex(digest, .lower);
+                try extra.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = try allocator.dupe(u8, &hex), .owner = .generated_file });
+            };
+            const data = try inventory.render(allocator, regions, extra.items);
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = data });
             return;
         } else if (std.mem.eql(u8, arg, "--emit-portable") and i + 1 < args.len) {
@@ -160,13 +174,21 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidArguments;
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = data });
             return;
+        } else if (std.mem.eql(u8, arg, "--emit-cuda-attention") and i + 2 < args.len) {
+            // One CUDA attention artifact rendered in memory, for tools that
+            // compile a candidate cubin (no checked-in copy).
+            const cuda = @import("antfly_tile").quant_cuda_renderer;
+            const kind = std.meta.stringToEnum(cuda.AttentionKernelKind, args[i + 1]) orelse return error.InvalidArguments;
+            const data = try cuda.renderAttentionKernel(allocator, cuda.attentionPlanFor(kind));
+            try cwd.writeFile(io, .{ .sub_path = args[i + 2], .data = data });
+            return;
         } else if (std.mem.eql(u8, arg, "--emit-opencl") and i + 1 < args.len) {
             i += 1;
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = opencl_source });
             std.debug.print("wrote {s}\n", .{args[i]});
             return;
         } else if (!std.mem.eql(u8, arg, "--check")) {
-            std.debug.print("usage: tile-kernel-codegen [--check|--write|--inventory <path>|--dump-regions <dir>|--emit-opencl <path>|--emit-portable <path.metal|cu|cl>]\n", .{});
+            std.debug.print("usage: tile-kernel-codegen [--check|--write|--inventory <path>|--dump-regions <dir>|--emit-cuda-attention <kind> <path>|--emit-opencl <path>|--emit-portable <path.metal|cu|cl>]\n", .{});
             return error.InvalidArguments;
         }
     }

@@ -1543,17 +1543,3 @@ test "metal renderer compatibility attention retains standalone ABI and legacy p
         }
     }
 }
-
-/// Compact stored AOT text; JIT and fingerprints keep the complete native body.
-pub fn compactNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("kernel_source_owner.zig").compact(allocator, source, &native_source_owners);
-}
-
-const native_source_owners = [_]@import("kernel_source_owner.zig").NativeOwner{
-    .{ .source = projection_native_source, .include_path = "../../../../../../lib/tile/src/templates/metal_projection_native.metal" },
-    .{ .source = helper_paged_decode_native.msl, .include_path = "../../../../../../lib/tile/src/templates/metal_paged_decode_native.metal" },
-};
-
-pub fn expandNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("kernel_source_owner.zig").expand(allocator, source, &native_source_owners);
-}

@@ -387,7 +387,6 @@ test {
     _ = native_export;
     _ = native_quantize;
     _ = kernel_jit_profile_output;
-    _ = native_quant_kernel_codegen;
     // Evidence serialization and policy tests also run without a CUDA device.
     _ = cuda_microbench;
     _ = native_export_gguf;

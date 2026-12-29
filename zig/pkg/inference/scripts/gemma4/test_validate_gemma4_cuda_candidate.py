@@ -835,7 +835,7 @@ class CandidateParityTest(unittest.TestCase):
         artifact_check.assert_called_once()
         source_command = source_check.call_args_list[0].args[0]
         self.assertEqual("/tools/zig", source_command[0])
-        self.assertIn("quant-kernel-codegen", source_command)
+        self.assertIn("tile-kernel-codegen", source_command)
         self.assertEqual("--check", source_command[-1])
         self.assertEqual(SCRIPTS.parents[1], source_check.call_args_list[0].args[-1])
         self.assertTrue(checks["generated_sources"]["passed"])
@@ -905,12 +905,9 @@ class CandidateParityTest(unittest.TestCase):
             root = pathlib.Path(temporary)
             graph = root / "zig/pkg/inference/src/graph"
             artifacts = root / "zig/pkg/inference/src/ops/cuda/artifacts"
-            generated = root / "zig/pkg/inference/src/ops/cuda/generated"
             graph.mkdir(parents=True)
             artifacts.mkdir(parents=True)
-            generated.mkdir(parents=True)
             paths = {
-                "generated_manifest": generated / "quant_kernel_artifacts.json",
                 "runtime_bundle_source": artifacts / "inference_cuda_kernels.cu",
                 "runtime_ptx": artifacts / "inference_cuda_kernels.ptx",
                 "runtime_fatbin": artifacts / "inference_cuda_kernels.fatbin",
@@ -921,6 +918,8 @@ class CandidateParityTest(unittest.TestCase):
             tile = root / "zig/lib/tile/src"
             tile.mkdir(parents=True)
             (tile / "quant_cuda_renderer.zig").write_bytes(b"renderer")
+            (tile / "templates").mkdir()
+            (tile / "templates/attention.cuh").write_bytes(b"template")
             (graph / "quant_kernel_compiler.zig").write_bytes(b"compiler")
             first = candidate_cuda_artifact_provenance(root)
             paths["runtime_ptx"].write_bytes(b"changed-ptx")
@@ -1131,7 +1130,7 @@ class CandidateParityTest(unittest.TestCase):
                 )
             self.assertEqual(2, run.call_count)
             source_command = run.call_args_list[0].args[0]
-            self.assertIn("quant-kernel-codegen", source_command)
+            self.assertIn("tile-kernel-codegen", source_command)
             self.assertEqual(1801, run.call_args_list[0].args[3])
             self.assertIn("--artifact-identity", run.call_args_list[1].args[0])
             self.assertEqual(1801, run.call_args_list[1].args[3])

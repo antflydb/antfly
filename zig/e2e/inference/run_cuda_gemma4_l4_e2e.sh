@@ -207,9 +207,7 @@ nvcc --version
 
 (
   cd "$inference_dir"
-  "$zig_bin" build quant-kernel-codegen \
-    -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
-    -Doptimize=fast -- --check
+  "$zig_bin" build tile-kernel-codegen -- --check
   bash scripts/regen-cuda-artifacts.sh --check --all
   "$zig_bin" build -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
     -Doptimize=fast -j4

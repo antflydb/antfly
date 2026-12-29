@@ -44,7 +44,6 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/grouped_q4_0_projection.zig",
     "../../lib/tile/src/head_norm.zig",
     "../../lib/tile/src/kernel_reduction.zig",
-    "../../lib/tile/src/kernel_source_owner.zig",
     "../../lib/tile/src/kquant_q8_1_gemv.zig",
     "../../lib/tile/src/layout.zig",
     "../../lib/tile/src/logit_softcap.zig",

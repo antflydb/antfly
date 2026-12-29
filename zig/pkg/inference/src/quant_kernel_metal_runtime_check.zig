@@ -3045,6 +3045,70 @@ test "quant kernel metal runtime enables qualified opt-in production routes" {
     try std.testing.expect(qualified_count > 0);
 }
 
+/// Compiles every generated Metal artifact and every production schedule's
+/// descriptor render with the offline toolchain (`xcrun metal`), from sources
+/// rendered in memory. No device is needed.
+fn offlineCompileArtifacts(allocator: std.mem.Allocator, io: std.Io) !void {
+    const cwd = std.Io.Dir.cwd();
+    const temp_dir = try std.fmt.allocPrint(allocator, "/tmp/antfly-metal-offline-compile-{d}", .{std.posix.system.getpid()});
+    defer allocator.free(temp_dir);
+    const module_cache_arg = try std.fmt.allocPrint(allocator, "-fmodules-cache-path={s}", .{temp_dir});
+    defer allocator.free(module_cache_arg);
+    cwd.deleteTree(io, temp_dir) catch {};
+    try cwd.createDirPath(io, temp_dir);
+    defer cwd.deleteTree(io, temp_dir) catch {};
+
+    var artifacts: usize = 0;
+    for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        const source = try quant_kernel_compiler.renderArtifactSource(allocator, artifact);
+        defer allocator.free(source);
+        try offlineCompile(allocator, io, temp_dir, module_cache_arg, artifact.kernel_id, source);
+        artifacts += 1;
+    }
+    var schedules: usize = 0;
+    for (quant_kernel_compiler.metal_production_schedules) |entry| {
+        const decoder = quant_kernel_metal_renderer.decoderFor(entry.format) orelse return error.MissingV2Decoder;
+        const suffix = switch (entry.epilogue) {
+            .none => "",
+            .bias => "_bias",
+            .bias_gelu => "_bias_gelu",
+            .relu => "_relu",
+            else => return error.UnsupportedV2Epilogue,
+        };
+        const kernel_id = try std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v2", .{ @tagName(entry.format), suffix });
+        defer allocator.free(kernel_id);
+        const body = try quant_kernel_metal_renderer.renderKernel(allocator, kernel_id, decoder, entry.schedule, entry.epilogue);
+        defer allocator.free(body);
+        const full = try std.fmt.allocPrint(allocator, "#include <metal_stdlib>\nusing namespace metal;\n{s}", .{body});
+        defer allocator.free(full);
+        try offlineCompile(allocator, io, temp_dir, module_cache_arg, kernel_id, full);
+        schedules += 1;
+    }
+    std.debug.print("Metal offline compile: {d} artifacts + {d} schedule renders\n", .{ artifacts, schedules });
+}
+
+fn offlineCompile(allocator: std.mem.Allocator, io: std.Io, temp_dir: []const u8, module_cache_arg: []const u8, kernel_id: []const u8, source: []const u8) !void {
+    const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}.metal", .{ temp_dir, kernel_id });
+    defer allocator.free(src_path);
+    const air_path = try std.fmt.allocPrint(allocator, "{s}/{s}.air", .{ temp_dir, kernel_id });
+    defer allocator.free(air_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = src_path, .data = source });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "xcrun", "--toolchain", "Metal", "metal", module_cache_arg, "-c", src_path, "-o", air_path },
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    switch (try child.wait(io)) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("Metal offline compile failed: {s}\n", .{kernel_id});
+            return error.MetalOfflineCompileFailed;
+        },
+        else => return error.MetalOfflineCompileFailed,
+    }
+}
+
 const Config = struct {
     evidence_out_path: ?[]const u8 = null,
     check_evidence_path: ?[]const u8 = null,
@@ -3063,6 +3127,7 @@ const Config = struct {
     runtime_route_all: bool = false,
     production_regression_check: bool = false,
     split_gqa_only: bool = false,
+    offline_compile: bool = false,
     v2_conformance: bool = false,
     sweep: bool = false,
     sweep_route: ?[]const u8 = null,
@@ -3204,6 +3269,11 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         printEvidenceSummary(path, "ok", summary);
+        return;
+    }
+
+    if (cfg.offline_compile) {
+        try offlineCompileArtifacts(allocator, init.io);
         return;
     }
 
@@ -3469,6 +3539,9 @@ fn parseArgs(args: []const [:0]const u8) !Config {
         } else if (std.mem.eql(u8, arg, "--split-gqa-only")) {
             if (cfg.split_gqa_only) return error.DuplicateSplitGqaOnly;
             cfg.split_gqa_only = true;
+        } else if (std.mem.eql(u8, arg, "--offline-compile")) {
+            if (cfg.offline_compile) return error.DuplicateOfflineCompile;
+            cfg.offline_compile = true;
         } else if (std.mem.eql(u8, arg, "--v2-conformance")) {
             if (cfg.v2_conformance) return error.DuplicateV2Conformance;
             cfg.v2_conformance = true;

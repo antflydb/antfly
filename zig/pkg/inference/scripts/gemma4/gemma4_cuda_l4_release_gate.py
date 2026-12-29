@@ -782,7 +782,6 @@ def diagnostic_mode_errors(require_l4: bool, skip_12b: bool) -> list[str]:
 def artifact_provenance(repo: pathlib.Path) -> dict[str, dict[str, Any]]:
     root = repo / "zig/pkg/inference/src/ops/cuda"
     paths = {
-        "generated_manifest": root / "generated/quant_kernel_artifacts.json",
         "runtime_bundle_source": root / "artifacts/inference_cuda_kernels.cu",
         "runtime_ptx": root / "artifacts/inference_cuda_kernels.ptx",
         "runtime_fatbin": root / "artifacts/inference_cuda_kernels.fatbin",

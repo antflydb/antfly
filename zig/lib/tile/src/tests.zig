@@ -336,7 +336,6 @@ test {
     _ = @import("quant_kernel_op.zig");
     _ = @import("quant_kernel_schedule.zig");
     _ = @import("kernel_reduction.zig");
-    _ = @import("kernel_source_owner.zig");
     _ = @import("cuda_execution_contract.zig");
     _ = @import("quant_cuda_renderer.zig");
     _ = @import("quant_metal_renderer.zig");

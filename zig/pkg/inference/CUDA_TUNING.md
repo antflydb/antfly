@@ -307,32 +307,8 @@ its CI floor and promotion threshold are under Server Batching.
 ## Model-Neutral Kernel Catalog
 
 The checked-in AOT catalog selects kernels by semantic operation signature,
-runtime shape, and target, not by model name or layer index. Inspect a GGUF from
-the inference package directory:
-
-```sh
-cd zig/pkg/inference
-ZIG=../../../.tools/zig-x86_64-linux-0.17.0/zig
-MODEL=../../../path/to/model.gguf
-
-$ZIG build quant-kernel-codegen -- --inspect-model "$MODEL"
-$ZIG build quant-kernel-codegen -- --check-model "$MODEL"
-```
-
-Both model commands are read-only and emit
-`antfly.quant_kernel.model_inventory.v1` JSON. `--inspect-model` always reports
-the inventory. `--check-model` also exits nonzero when `coverage.complete` is
-false, meaning a required quantized operation or attention topology is not
-represented by the compiler's semantic catalog. Backend route fields are
-reported separately.
-
-Exact AOT status is intentionally a second dimension. `aot_resolutions` records
-target-specific `aot_resolved`, `aot_missing`, or `semantic_unsupported` status,
-the kernel and source fingerprints, and `production_enabled`. An exact AOT miss
-is an optimization gap and does not fail the semantic model check. The
-`aot_targets` summary counts exact hits and misses; `all_signatures_resolved`
-means every emitted signature probe resolved, not that every possible runtime
-route is promoted.
+runtime shape, and target, not by model name or layer index. (The GGUF model
+inventory, `--inspect-model`/`--check-model`, went with quant-kernel-codegen.)
 
 The checked-in catalog currently records CUDA `sm_89` benchmark evidence. Its scope is
 selected Q4_0 and Q4_K row-1 matmuls, Q4_0 x Q8_1 fused FFN shapes, Q6_K x
@@ -575,13 +551,13 @@ full Gemma 4 12B Q4_K_M graph-replay run had exact token IDs, required route
 hits, and zero fallbacks, but only a marginal paired throughput ratio. Keep
 the gate off until a larger end-to-end improvement is demonstrated.
 
-Regenerate owned sources only after changing compiler or catalog inputs, then
+Regenerate owned regions only after changing compiler or catalog inputs, then
 check the result:
 
 ```sh
-$ZIG build quant-kernel-codegen -- --write
-$ZIG build quant-kernel-codegen -- --check
-$ZIG build quant-kernel-codegen -- --check-metal  # Requires the Metal toolchain.
+$ZIG build tile-kernel-codegen -- --write
+$ZIG build tile-kernel-codegen -- --check
+$ZIG build quant-kernel-metal-check  # Requires the Metal toolchain.
 ```
 
 ## Paired Comparison
@@ -744,10 +720,10 @@ unexpected process fail the qualification. The resulting guards are retained
 in `runtime_guards.json`, each raw pair, and the content-addressed summary
 provenance.
 
-The same preflight hashes the generated manifest, CUDA renderer and compiler
+The same preflight hashes the CUDA renderer, its templates and compiler
 sources, canonical runtime CU, PTX, fatbin, and SM89 cubin. It then runs exactly
 one untimed generated-source check
-(`zig build quant-kernel-codegen -- --check`) and one canonical CUDA artifact check
+(`zig build tile-kernel-codegen -- --check`) and one canonical CUDA artifact check
 (`regen-cuda-artifacts.sh --check --all`) before any benchmark pair. Hashes are
 compared before and after those checks and again after the complete
 qualification. This establishes freshness without recompiling inside measured

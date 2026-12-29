@@ -1702,34 +1702,6 @@ pub fn renderFlashPrefillKernel(
 
 const splitk_online_decode_sm89_template = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_decode_splitk_online_sm89.cuh"));
 
-/// Store standalone AOT instantiations as includes of the same native owner
-/// embedded by the JIT. Do not serialize a complete template per geometry.
-/// The relative paths are from src/ops/cuda/generated; runtime source is not
-/// passed through this function and retains its complete include-free body.
-pub fn compactAttentionSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("kernel_source_owner.zig").compact(allocator, source, &native_source_owners);
-}
-
-test "standalone CUDA attention includes reconstruct complete runtime templates" {
-    const templates = .{
-        .{ flash_prefill_f16_sm89_template, "cuda_gqa_flash_prefill_f16_sm89.cuh" },
-        .{ splitk_online_decode_sm89_template, "cuda_gqa_decode_splitk_online_sm89.cuh" },
-        .{ attention_split_source, "cuda_gqa_split_decode_f32.cuh" },
-        .{ attention_score_prework_source, "cuda_gqa_score_prework_f32.cuh" },
-    };
-    inline for (templates) |entry| {
-        const full = "// geometry prefix\n" ++ helper_attention_scalar_phases.source ++ entry[0] ++ "// ABI wrappers\n";
-        const compact = (try compactAttentionSourceFile(std.testing.allocator, full)).?;
-        defer std.testing.allocator.free(compact);
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, compact, "#include"));
-        const rebuilt = (try expandNativeSourceFile(std.testing.allocator, compact)).?;
-        defer std.testing.allocator.free(rebuilt);
-        try std.testing.expectEqualStrings(full, rebuilt);
-        try std.testing.expect(compact.len < 256);
-    }
-    try std.testing.expectEqual(null, try compactAttentionSourceFile(std.testing.allocator, "// ordinary source\n"));
-}
-
 pub fn splitkOnlineDecodePlanId(
     plan: SplitkOnlineDecodeRenderPlan,
     allocator: std.mem.Allocator,
@@ -3050,19 +3022,6 @@ test "E4B Flash bounds and plan identity keep E2B qualification separate" {
         defer std.testing.allocator.free(id);
         try std.testing.expect(std.mem.containsAtLeast(u8, id, 1, "e4b"));
     }
-}
-
-const native_source_owners = [_]@import("kernel_source_owner.zig").NativeOwner{
-    .{ .source = helper_attention_scalar_phases.source, .include_path = "../../../../../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh" },
-    .{ .source = flash_prefill_f16_sm89_template, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_flash_prefill_f16_sm89.cuh" },
-    .{ .source = splitk_online_decode_sm89_template, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_decode_splitk_online_sm89.cuh" },
-    .{ .source = attention_split_source, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_split_decode_f32.cuh" },
-    .{ .source = attention_score_prework_source, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh" },
-    .{ .source = q4_q8_projection_native.source, .include_path = "../../../../../../lib/tile/src/templates/cuda_q4_q8_projection.cuh" },
-};
-
-pub fn expandNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("kernel_source_owner.zig").expand(allocator, source, &native_source_owners);
 }
 
 // Execution requirements belong to the lowering; benchmark targets remain

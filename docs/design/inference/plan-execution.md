@@ -1367,7 +1367,7 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
-| `antfly inference quant-kernel-codegen ...` | `antfly-inference-dev quant-kernel-codegen ...` or `zig build quant-kernel-codegen -- ...` (architecture independent, in every dev build) |
+| `antfly inference quant-kernel-codegen ...` | Retired; `zig build tile-kernel-codegen -- ...` is the one kernel generator, and the WebGPU quant fixtures are `antfly-inference-dev wgsl-quant-fixtures <path>` |
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 | `antfly inference metal-info` | `antfly-inference-dev metal-info` (architecture independent, in every dev build) |
 | `antfly inference cuda-info --gguf-meta`, `--gemma4-parity`, `--gemma4-hf-parity`, `--gemma4-cross-parity`, `--gemma4-cross-rmse`, `--gemma4-cross-layer0` | `antfly-inference-dev cuda-check <same flags>` (architecture independent, in every dev build); the shipped `cuda-info` keeps the device probe, `--smoke` and `--artifact-identity` |

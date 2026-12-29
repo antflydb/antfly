@@ -354,12 +354,8 @@ pub fn build(b: *std.Build) void {
     kernel_jit_package_step.dependOn(&run_kernel_jit_package.step);
 
     const codegen = workflows_checks.createCodegen(workflow_ctx);
-    const quant_kernel_codegen_exe = codegen.quant_kernel_codegen_exe;
-    const quant_kernel_codegen_check = codegen.quant_kernel_codegen_check;
-    const quant_kernel_codegen_test_check = codegen.quant_kernel_codegen_test_check;
-
-    const quant_kernel_codegen_step = b.step("quant-kernel-codegen", "Verify dev-generated quant kernel sources are fresh");
-    quant_kernel_codegen_step.dependOn(&quant_kernel_codegen_check.step);
+    const tile_kernel_codegen_exe = codegen.tile_kernel_codegen_exe;
+    const tile_kernel_codegen_check = codegen.tile_kernel_codegen_check;
 
     // Shared Tile kernels (lib/tile), with inference adapters in src/tile:
     // one Zig description lowered to
@@ -384,27 +380,15 @@ pub fn build(b: *std.Build) void {
     const tile_tests_step = b.step("test-tile-kernels", "Check tile kernel lowerings against the scalar reference");
     tile_tests_step.dependOn(&b.addRunArtifact(tile_kernel_tests).step);
     tile_tests_step.dependOn(&shared_tile_tests_run.step);
-    const tile_kernel_codegen_exe = b.addExecutable(.{
-        .name = "antfly-tile-kernel-codegen",
-        .root_module = b.createModule(.{
-            .root_source_file = workflow_ctx.path("src/tile/codegen_main.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, b.graph.host, .debug));
     const tile_kernel_codegen_run = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     tile_kernel_codegen_run.addPassthruArgs();
     b.step("tile-kernel-codegen", "Verify (or --write) sources rendered from tile kernels").dependOn(&tile_kernel_codegen_run.step);
     // Keep ownership reporting a consumed contract, using the same registries
     // and the source freshness checks rather than another dispatch list.
-    const ownership_inventory = workflow_ctx.addRunArtifact(quant_kernel_codegen_exe);
+    const ownership_inventory = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     ownership_inventory.addArg("--inventory");
     const ownership_input = ownership_inventory.addOutputFileArg("kernel-ownership-inputs.json");
-    ownership_inventory.step.dependOn(&quant_kernel_codegen_test_check.step);
-    const ownership_tile_check = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
-    ownership_tile_check.addArg("--check");
-    ownership_inventory.step.dependOn(&ownership_tile_check.step);
+    ownership_inventory.step.dependOn(&tile_kernel_codegen_check.step);
     const ownership_verify = b.addSystemCommand(&.{ "python3", "-B" });
     ownership_verify.addFileArg(workflow_ctx.path("scripts/kernel_ownership_inventory.py"));
     ownership_verify.addArgs(&.{ "--root", "../../..", "--inventory" });
@@ -448,13 +432,9 @@ pub fn build(b: *std.Build) void {
     const quant_kernel_metal_check_step = b.step("quant-kernel-metal-check", "Compile generated and promoted Metal quant kernels");
     var quant_kernel_metal_artifact_check_step: ?*std.Build.Step = null;
     var quant_kernel_metal_unavailable_step: ?*std.Build.Step = null;
-    if (target.result.os.tag == .macos) {
-        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_codegen_exe);
-        quant_kernel_metal_artifact_check.addArg("--check-metal");
-        quant_kernel_metal_artifact_check.step.dependOn(&quant_kernel_codegen_test_check.step);
-        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
-        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
-    } else {
+    // The macOS offline compile check is attached where the Metal runtime
+    // check executable is defined.
+    if (target.result.os.tag != .macos) {
         const quant_kernel_metal_unavailable = b.addFail(metal_unavailable_message);
         quant_kernel_metal_unavailable_step = &quant_kernel_metal_unavailable.step;
         quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);
@@ -635,6 +615,11 @@ pub fn build(b: *std.Build) void {
         quant_kernel_metal_runtime_check_exe.root_module.addImport("antfly_tile", workflow_ctx.graph.tile_mod);
         configureMetal(b, quant_kernel_metal_runtime_check_exe.root_module, target, true);
         quant_kernel_metal_runtime_check_exe.root_module.link_libc = true;
+        // Offline xcrun compile of every generated Metal artifact, rendered in memory.
+        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
+        quant_kernel_metal_artifact_check.addArg("--offline-compile");
+        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
+        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
         const run_quant_kernel_metal_runtime_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_kernel_metal_runtime_check.addPassthruArgs();
         if (quant_kernel_metal_artifact_check_step) |metal_artifact_check_step| {
@@ -661,7 +646,6 @@ pub fn build(b: *std.Build) void {
         // exposing an independently reproducible device conformance target.
         const run_quant_recipe_runtime = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_recipe_runtime.addArg("--v2-conformance");
-        run_quant_recipe_runtime.step.dependOn(&quant_kernel_codegen_test_check.step);
         b.step("quant-kernel-metal-runtime-conformance", "Run generated Metal device conformance using runtime compilation").dependOn(&run_quant_recipe_runtime.step);
 
         const run_quant_kernel_metal_sweep = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
@@ -832,14 +816,18 @@ pub fn build(b: *std.Build) void {
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd256.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd256 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd256.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd256_f32" });
+        compile_score_prework_hd256.addFileArg2(emit_score_prework_hd256.addOutputFileArg("attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
         const score_prework_hd256_cubin = compile_score_prework_hd256.addOutputFileArg2("attention_decode_score_prework_hd256.sm89.cubin", .{ .make_absolute = true });
 
         const compile_score_prework_hd512 = b.addSystemCommand(&.{
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd512.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd512 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd512.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd512_f32" });
+        compile_score_prework_hd512.addFileArg2(emit_score_prework_hd512.addOutputFileArg("attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
         const score_prework_hd512_cubin = compile_score_prework_hd512.addOutputFileArg2("attention_decode_score_prework_hd512.sm89.cubin", .{ .make_absolute = true });
 
         const quant_kernel_cuda_paged_attention_diff_exe = b.addExecutable(.{
@@ -941,7 +929,7 @@ pub fn build(b: *std.Build) void {
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_production_regression_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_evidence_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_strict_step);
-    quant_kernel_local_check_step.dependOn(&quant_kernel_codegen_test_check.step);
+    quant_kernel_local_check_step.dependOn(&tile_kernel_codegen_check.step);
     quant_kernel_local_check_step.dependOn(&cuda_artifact_source_policy_check.step);
     if (enable_metal and target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
         quant_kernel_local_check_step.dependOn(quant_kernel_metal_local_check_step);
@@ -2103,7 +2091,7 @@ pub fn build(b: *std.Build) void {
         quant_kernel_local_check_step.dependOn(&run_quant_kernel_cuda_microbench_tests.step);
     }
     const default_test_step = workflows_tests.addDefault(workflow_ctx, suite, .{
-        .codegen = quant_kernel_codegen_test_check,
+        .codegen = tile_kernel_codegen_check,
         .cuda_source = cuda_artifact_source_policy_check,
         .metal_runtime = run_quant_kernel_metal_runtime_check_tests,
         .bge_benchmark = run_bge_m3_e2e_bench_tests,
