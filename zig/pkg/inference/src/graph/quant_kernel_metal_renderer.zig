@@ -825,9 +825,14 @@ pub fn renderFlorenceNr4Compatibility(allocator: std.mem.Allocator) ![]u8 {
 /// exactly once, in first-use order), followed by every kernel body. This is the
 /// single source of truth for both the `.metal` files and the metal_kernels.m
 /// runtime region — the renderer, not any frozen constant.
+/// `skip` holds names already written ahead of the region (the lib/tile Q4_0
+/// small-batch region); when it holds the native projection schedules too,
+/// they are not repeated.
 pub fn renderRuntimeRegion(
     allocator: std.mem.Allocator,
     kernels: []const RegionKernel,
+    skip: EmittedNames,
+    projection_native_written: bool,
 ) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
@@ -836,7 +841,7 @@ pub fn renderRuntimeRegion(
     // in the order they are first referenced across the routes. Microkernels
     // carry no dequant decoder; they share the same dedup set so any future
     // microkernel helper joins the matmul vocabulary without duplication.
-    var emitted_names = EmittedNames{};
+    var emitted_names = skip;
     for (kernels) |k| {
         switch (k.op_kind) {
             .small_batch_matmul => {
@@ -863,12 +868,12 @@ pub fn renderRuntimeRegion(
         }
     }
 
-    for (kernels) |k| {
+    if (!projection_native_written) for (kernels) |k| {
         if (k.op_kind == .small_batch_matmul) {
             try out.appendSlice(allocator, projection_native_source);
             break;
         }
-    }
+    };
 
     // Pass 2: emit every kernel body.
     for (kernels) |k| {
@@ -940,6 +945,14 @@ fn renderBody(
     _ = block_values;
     _ = block_bytes;
     try small_batch.emitKernel(ListWriter{ .allocator = allocator, .out = out }, kernel_id, decoder, smallBatchSchedule(schedule), try smallBatchEpilogue(epilogue));
+}
+
+/// One small-batch kernel's text exactly as a region writes it.
+pub fn renderSmallBatchBodyAlloc(allocator: std.mem.Allocator, kernel_id: []const u8, decoder: FormatDecoder, schedule: KernelSchedule, epilogue: Epilogue) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try renderBody(allocator, &out, kernel_id, decoder, schedule, epilogue, 0, 0);
+    return out.toOwnedSlice(allocator);
 }
 
 fn renderQkvBody(

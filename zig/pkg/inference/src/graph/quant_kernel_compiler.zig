@@ -29,6 +29,7 @@ const quant_codec = @import("../gguf/quant_codec.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const quant_kernel_op = @import("quant_kernel_op.zig");
 const kernel_jit = @import("kernel_jit.zig");
+const small_batch = @import("antfly_tile").quant_metal_small_batch;
 const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
 const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
 const metal_renderer = @import("quant_kernel_metal_renderer.zig");
@@ -5387,6 +5388,8 @@ pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
         if (artifact.backend != .metal) continue;
         switch (artifact.op) {
             .small_batch_matmul => |op| {
+                // The Q4_0 route is the lib/tile family quant_metal.q4_0_small_batch.
+                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
                 const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
                 const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse
                     return error.MissingMetalRouteSchedule;
@@ -5411,7 +5414,7 @@ pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
             }),
         }
     }
-    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items);
+    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items, small_batch.q4_0_region_names, true);
     const florence = try metal_renderer.renderFlorenceNr4Compatibility(arena);
     return encodeMetalRuntimeSource(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
 }
@@ -11925,7 +11928,10 @@ test "quant kernel compiler Metal runtime renderer covers the unified registry" 
         if (artifact.backend != .metal) continue;
         const declaration = try std.fmt.allocPrint(std.testing.allocator, "kernel void {s}(", .{artifact.kernel_id});
         defer std.testing.allocator.free(declaration);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, declaration));
+        // The Q4_0 small-batch kernel is the lib/tile region ahead of this one.
+        const in_tile_region = std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id);
+        try std.testing.expectEqual(@as(usize, if (in_tile_region) 0 else 1), std.mem.count(u8, region, declaration));
+        if (in_tile_region) try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, small_batch.q4_0_region, declaration));
     }
 }
 
@@ -12949,6 +12955,31 @@ fn metalRuntimeGeneratedEpilogueConstant(epilogue: Epilogue) ?[]const u8 {
         .relu => "ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU",
         else => null,
     };
+}
+
+test "quant kernel compiler Metal small-batch kernels keep their text by name across the quant and tile regions" {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
+    defer std.testing.allocator.free(contents);
+    var checked: usize = 0;
+    for (first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        const op = switch (artifact.op) {
+            .small_batch_matmul => |value| value,
+            else => continue,
+        };
+        const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
+        const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse return error.MissingMetalRouteSchedule;
+        const body = try metal_renderer.renderSmallBatchBodyAlloc(std.testing.allocator, artifact.kernel_id, decoder, schedule, op.epilogue);
+        defer std.testing.allocator.free(body);
+        const encoded = try encodeMetalRuntimeSource(std.testing.allocator, body);
+        defer std.testing.allocator.free(encoded);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, encoded));
+        const declaration = try std.fmt.allocPrint(std.testing.allocator, "\"kernel void {s}(", .{artifact.kernel_id});
+        defer std.testing.allocator.free(declaration);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, declaration));
+        checked += 1;
+    }
+    try std.testing.expectEqual(metal_production_schedules.len, checked);
 }
 
 test "quant kernel compiler production Metal source includes only runtime-wired generated kernels" {

@@ -508,6 +508,24 @@ pub fn emitKernel(w: anytype, kernel_id: []const u8, d: Decoder, schedule: Sched
     try w.writeAll("}\n");
 }
 
+/// The Q4_0 small-batch kernel, its helpers and the native projection
+/// schedules, written ahead of the quant generator's Metal region (which
+/// skips every name listed in `q4_0_region_names`).
+pub const q4_0_kernel_id = "antfly_q4_0_small_batch_msl_v1";
+const q4_0_render = blk: {
+    @setEvalBranchQuota(10_000_000);
+    const route = production_routes[0];
+    if (route.format != .q4_0 or route.epilogue != .none) @compileError("first production route must be Q4_0");
+    var w = ComptimeWriter{};
+    var names = EmittedNames{};
+    emitFormatPrelude(&w, &names, decoder(.q4_0)) catch unreachable;
+    w.writeAll(projection_native) catch unreachable;
+    emitKernel(&w, q4_0_kernel_id, decoder(.q4_0), route.schedule, route.epilogue) catch unreachable;
+    break :blk .{ .text = w.text, .names = names };
+};
+pub const q4_0_region = q4_0_render.text;
+pub const q4_0_region_names = q4_0_render.names;
+
 pub fn formatConstant(format: Format) ?[]const u8 {
     return switch (format) {
         .q2_k => "ANTFLY_METAL_QUANT_FORMAT_Q2_K",
@@ -588,6 +606,12 @@ pub const launch_table = blk: {
     }
     break :blk out ++ launch_tail;
 };
+
+test "Metal Q4_0 small-batch region holds its kernel once and the native schedules" {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, q4_0_region, "kernel void "));
+    try std.testing.expect(std.mem.indexOf(u8, q4_0_region, projection_native) != null);
+    try std.testing.expect(q4_0_region_names.contains("weight_q4_0"));
+}
 
 test "Metal small-batch launch table names every production route once" {
     try std.testing.expectEqual(production_routes.len, std.mem.count(u8, launch_table, "    { ANTFLY_METAL_QUANT_FORMAT_"));

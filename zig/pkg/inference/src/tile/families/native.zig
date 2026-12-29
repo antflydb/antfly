@@ -150,6 +150,10 @@ pub const regions = r.regions(&.{
     r.metalFamily("quant_metal.dense_bf16_multi_row", @import("native/metal_quant_metal_dense_bf16_multi_row.zig")),
     r.metalFamily("quant_metal.q4_0_mm_sg", @import("native/metal_quant_metal_q4_0_mm_sg.zig")),
     // The launch shape of every production Metal small-batch route (formerly the quant-kernel-codegen launch-shape table).
+    // The Q4_0 small-batch kernel with its helpers and the native projection schedules (formerly in the quant-kernel-codegen Metal region).
+    r.metalFamily("quant_metal.q4_0_small_batch", struct {
+        pub const source_0 = encodedRuntimeMetal(@import("antfly_tile").quant_metal_small_batch.q4_0_region);
+    }),
     r.nativeFamily(r.metal_kernels_m, "", "quant_metal.small_batch_launch", struct {
         pub const source_0 = @import("antfly_tile").quant_metal_small_batch.launch_table;
     }),
@@ -327,3 +331,17 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("reduce.rotary.pair_i32.bf16_source", @embedFile("native/cuda/rotary_pair_source.cu")),
     r.cudaSourceFamily("pool.spatial.gemm.f32_bf16", @embedFile("native/cuda/spatial_pool_gemm.cu")),
 });
+
+/// Metal runtime-region encoding: one string literal a line, blank lines skipped.
+fn encodedRuntimeMetal(comptime text: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000_000);
+        const encoding = @import("../source_boundary.zig");
+        const policy = encoding.MetalLines{ .skip_empty = true, .terminated_only = false };
+        const size = encoding.metalEncodedSize(text, r.metal_indent, policy);
+        var buffer: [size]u8 = undefined;
+        encoding.encodeMetal(&buffer, text, r.metal_indent, policy);
+        const result = buffer;
+        return &result;
+    }
+}

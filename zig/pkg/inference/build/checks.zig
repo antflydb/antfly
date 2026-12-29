@@ -27,13 +27,15 @@ pub fn createCodegen(ctx: Context) CreateCodegenResult {
     const b = ctx.b;
     const quant_kernel_codegen_exe = b.addExecutable(.{
         .name = "antfly-quant-kernel-codegen",
-        // Measured aarch64 compiler peaks: Linux 2,583,248,896 bytes and
-        // macOS 2,214,363,136 bytes. Reserve 10% headroom rounded up to
-        // 128 MiB. These declarations only bound compiler scheduling.
+        // Measured aarch64 compiler peaks: macOS 2,854,453,248 bytes since
+        // the Metal small-batch renderer moved to lib/tile (compile-time Q4_0
+        // region); Linux was 2,583,248,896 before it and is bounded the same
+        // way. Reserve 10% headroom rounded up to 128 MiB. These declarations
+        // only bound compiler scheduling.
         .max_rss = @as(usize, if (b.graph.host.result.cpu.arch == .aarch64)
             switch (b.graph.host.result.os.tag) {
-                .linux => 2816,
-                .macos => 2432,
+                .linux => 3328,
+                .macos => 3072,
                 else => 2048,
             }
         else
