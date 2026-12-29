@@ -756,6 +756,44 @@ def test_successor_snapshot_matches_installed_claim_without_raw_wal_markers(
             verify()
 
 
+def test_voter_snapshot_transfer_checks_the_durable_prefix_and_full_copy(tmp_path):
+    from hosted_catalog_recovery import verify_voter_snapshot_copy
+
+    source = tmp_path / "source"
+    copy = tmp_path / "copy"
+    image = b"a" * (1024 * 1024 + 3) + b"t" * 32
+    source.write_bytes(image)
+    synced = len(image) - 32
+    marker = bytearray(120)
+    marker[:8] = b"QPSPOOL1"
+    marker[40:72] = image[-32:]
+    marker[72:80] = len(image).to_bytes(8, "little")
+    marker[80:88] = synced.to_bytes(8, "little")
+
+    copy.write_bytes(image)
+    assert verify_voter_snapshot_copy(source, copy) == len(image)
+    with pytest.raises(AssertionError):
+        verify_voter_snapshot_copy(source, source)
+    for position in (0, 40, 72, 83):
+        invalid = marker.copy()
+        invalid[position] ^= 1
+        with pytest.raises(AssertionError):
+            verify_voter_snapshot_copy(source, copy, progress=invalid)
+
+    # An unfinished tail is legal only before the new selector is published.
+    copy.write_bytes(image[:synced] + b"x" * 32)
+    assert verify_voter_snapshot_copy(source, copy, progress=marker) == synced
+    with pytest.raises(AssertionError, match="differs"):
+        verify_voter_snapshot_copy(source, copy)
+    copy.write_bytes(image[: synced - 1])
+    with pytest.raises(AssertionError):
+        verify_voter_snapshot_copy(source, copy, progress=marker)
+    copy.write_bytes(image[: synced - 1] + b"x" + image[synced:])
+    for progress in (marker, None):
+        with pytest.raises(AssertionError, match="differs"):
+            verify_voter_snapshot_copy(source, copy, progress=progress)
+
+
 def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_path):
     from hosted_agent_recovery import _private_keyring, _verify_staged_voter
 

@@ -3340,8 +3340,13 @@ fresh write once a quorum is available.
 
 Add `--snapshot-repair-mib N` to write N MiB of distinct document fields
 while the receiver is offline. Each batch has its own idempotency key.
-The fixture compares the selected snapshot sizes and anchors, checks a
-lost-reply retry and a fresh write, then restarts the repaired voter. It
+If the server reports a retryable unknown outcome, the client reuses the
+original key and serialized bytes within the same 35-second budget. The
+retry counts distinguish uncertain writes from transaction conflicts.
+Unkeyed histories never replay an uncertain write.
+The fixture checks the snapshot anchors and compares every byte of the
+donor and receiver images in bounded reads. It checks a lost-reply
+retry and a fresh write, then restarts the repaired voter. It
 checks every document directly on that voter's group endpoint using the
 physical table name. A gateway could otherwise read from the donor.
 The fixture also queries the local full-text index for each group of up
@@ -3350,8 +3355,9 @@ to 64 documents and checks the exact matching IDs after cold restart.
 Add `--snapshot-repair-interrupt` with `--snapshot-repair-mib 129` or a
 larger workload to kill the receiver after it syncs part of the image.
 The fixture checks that the receiver has yet to publish a selector.
-It restarts on the same disk and checks the first resumed offset against
-the durable marker, verifies the installed checkpoint, and checks that
+The durable marker must name the donor image and every synced byte must
+match the donor. The receiver restarts on the same disk at the marked
+offset. The fixture verifies the installed checkpoint and checks that
 the staging files are gone. Combine this flag with
 `--snapshot-repair-relay` to have the restarted voter repair a second one.
 

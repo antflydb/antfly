@@ -185,7 +185,9 @@ def json_request(uri, method, body=None, *, headers=None, timeout=8):
 
 
 def json_response(uri, method, body=None, *, headers=None, timeout=8):
-    data = json.dumps(body).encode() if body is not None else None
+    data = body
+    if body is not None and not isinstance(body, bytes):
+        data = json.dumps(body).encode()
     outgoing = urllib.request.Request(
         uri,
         data=data,
@@ -349,6 +351,11 @@ def definite_write_rejection(status, body):
 
 def unknown_stateless_conflict(status, body):
     """Require the server to forbid replay of an unkeyed, uncertain write."""
+    return unknown_batch_conflict(status, body, identified=False)
+
+
+def unknown_batch_conflict(status, body, *, identified):
+    """Only a retained batch identity can reconcile an unknown outcome."""
     if status != 409:
         return False
     if body == b"write outcome unknown":
@@ -360,8 +367,9 @@ def unknown_stateless_conflict(status, body):
     return (
         isinstance(problem, dict)
         and problem.get("code") == "transaction_outcome_unknown"
-        and problem.get("retryable") is False
+        and problem.get("retryable") is identified
         and problem.get("status") is None
+        and (not identified or problem.get("transaction_id") is None)
     )
 
 
@@ -637,6 +645,41 @@ def verify_successor_snapshot(root, group, application, *, protected):
     return resident
 
 
+def verify_voter_snapshot_copy(source, destination, *, progress=None):
+    """Compare the synced prefix or the entire selected image in bounded reads."""
+    with source.open("rb") as donor, destination.open("rb") as receiver:
+        original = os.fstat(donor.fileno())
+        received = os.fstat(receiver.fileno())
+        assert not os.path.samestat(original, received)
+        size = original.st_size
+        assert size >= 32
+        if progress is None:
+            limit = size
+            assert received.st_size == size, (received.st_size, size)
+        else:
+            # The transfer identifies the immutable donor image by its final
+            # authentication tag. Bytes after the synced offset can be torn.
+            assert len(progress) == 120 and progress[:8] == b"QPSPOOL1"
+            donor.seek(-32, os.SEEK_END)
+            if donor.read(32) != progress[40:72]:
+                raise AssertionError("Snapshot marker names a different donor image")
+            donor.seek(0)
+            total = int.from_bytes(progress[72:80], "little")
+            limit = int.from_bytes(progress[80:88], "little")
+            assert 0 < limit < total == size, (limit, total, size)
+            assert received.st_size >= limit, (received.st_size, limit)
+        offset = 0
+        while offset < limit:
+            length = min(limit - offset, 1024 * 1024)
+            chunk = donor.read(length)
+            if len(chunk) != length or chunk != receiver.read(length):
+                raise AssertionError(
+                    f"Snapshot copy differs in block at offset {offset}"
+                )
+            offset += length
+        return limit
+
+
 def selected_checkpoint_dir(root):
     selector = root / "quepaxa-voter-wal.v1"
     if not selector.exists():
@@ -652,6 +695,7 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
     deadline = time.monotonic() + 35
     # Every retry retains the same public identity and exact request bytes.
     # Replaying an increment after a lost acknowledgement must apply once.
+    encoded = json.dumps(payload).encode()
     headers = {
         "Content-Type": "application/json",
         "Idempotency-Key": f"{group}:{key}-{count}",
@@ -664,7 +708,7 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
             status, body = json_request(
                 batch_url,
                 "POST",
-                payload,
+                encoded,
                 headers=headers,
                 timeout=min(8, remaining),
             )
@@ -677,12 +721,16 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
                 return result
             # Cutover can surface a batch conflict. Keep the key if
             # any earlier attempt had an ambiguous outcome.
-            assert status in (503, 504) or (status, body) in (
-                (409, b"batch transaction conflicted"),
-                (409, b"write outcome unknown"),
-                (429, b"write capacity exhausted"),
-            ), (key, count, status, body)
-            retries[str(status)] += 1
+            if unknown_batch_conflict(status, body, identified=True):
+                retries["outcome_unknown"] += 1
+            elif (
+                status in (503, 504)
+                or (status, body) == (409, b"batch transaction conflicted")
+                or definite_write_rejection(status, body) == "admission"
+            ):
+                retries[str(status)] += 1
+            else:
+                raise AssertionError((key, count, status, body))
         time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
 
@@ -7605,11 +7653,12 @@ def assert_initial_placement(
                         continue
                     selection = path.read_bytes()
                     if selection[:4] in checkpoint_kinds:
+                        assert len(selection) == 132, path
                         generation = (
                             path.parent / f"quepaxa-wal-{selection[4:20].hex()}"
                         )
                         image = generation / "quepaxa-compaction-snapshot.v1"
-                        return selection, image.stat().st_size
+                        return selection, image
                 time.sleep(0.2)
             raise AssertionError(
                 f"Voter {voter} did not select a checkpoint: {logs[voter].read_text()[-8192:]}"
@@ -7689,7 +7738,7 @@ def assert_initial_placement(
         processes[donor].wait(timeout=15)
         start_data(donor, compact_group=group)
         stores = await_data_restarts(stores, (donor,), read_path, 2)
-        donor_selection, donor_size = await_selector(
+        donor_selection, donor_image = await_selector(
             donor, (b"QWG1", b"QWG3"), ids[1:-1]
         )
 
@@ -7736,13 +7785,11 @@ def assert_initial_placement(
                     f"No resumable snapshot on voter {lagging}: "
                     f"{logs[lagging].read_text(errors='replace')[-8192:]}"
                 )
-            saved = marker.read_bytes()
-            assert len(saved) == 120 and saved[:8] == b"QPSPOOL1"
-            total = int.from_bytes(saved[72:80], "little")
-            offset = int.from_bytes(saved[80:88], "little")
-            assert 0 < offset < total == donor_size, (offset, total, donor_size)
             partial = marker.with_suffix("")
-            assert partial.stat().st_size >= offset
+            offset = verify_voter_snapshot_copy(
+                donor_image, partial, progress=marker.read_bytes()
+            )
+            total = donor_image.stat().st_size
             assert not (marker.parent / "quepaxa-voter-wal.v1").exists()
             interrupted = marker, partial, offset
             print(
@@ -7752,9 +7799,9 @@ def assert_initial_placement(
             start_data(lagging)
         stores = await_data_restarts(stores, (lagging,))
         receiver_pid = processes[lagging].pid
-        installed, installed_size = await_selector(lagging, (b"QWG2",), (donor,))
+        installed, installed_image = await_selector(lagging, (b"QWG2",), (donor,))
         assert installed[60:100] == donor_selection[60:100]
-        assert installed_size == donor_size > 0, (installed_size, donor_size)
+        installed_size = verify_voter_snapshot_copy(donor_image, installed_image)
         if interrupted is not None:
             marker, partial, offset = interrupted
             index = int.from_bytes(installed[60:68], "little")
@@ -7924,7 +7971,7 @@ def assert_initial_placement(
             processes[lagging].wait(timeout=15)
             start_data(lagging, compact_group=group)
             stores = await_data_restarts(stores, (lagging,), read_path, 4)
-            newer, newer_size = await_selector(
+            newer, newer_image = await_selector(
                 lagging, (b"QWG1", b"QWG3"), (donor, witness, spare)
             )
             assert int.from_bytes(newer[60:68], "little") > int.from_bytes(
@@ -7936,9 +7983,9 @@ def assert_initial_placement(
                 processes[voter].wait(timeout=15)
             start_data(downstream)
             stores = await_data_restarts(stores, (downstream,))
-            relayed, relayed_size = await_selector(downstream, (b"QWG2",), (lagging,))
+            relayed, relayed_image = await_selector(downstream, (b"QWG2",), (lagging,))
             assert relayed[60:100] == newer[60:100]
-            assert relayed_size == newer_size, (relayed_size, newer_size)
+            verify_voter_snapshot_copy(newer_image, relayed_image)
             start_data(witness)
             stores = await_data_restarts(
                 stores, (witness,), read_path, 4, rebuilding_index=True
@@ -10132,12 +10179,8 @@ def assert_initial_placement(
                 )
                 assert status == 409, (status, body)
                 problem = json.loads(body)
-                assert (
-                    problem["code"] == "transaction_outcome_unknown"
-                    and problem["retryable"] is True
-                    and "same Idempotency-Key" in problem["message"]
-                    and problem.get("status") != "aborted"
-                ), problem
+                assert unknown_batch_conflict(status, body, identified=True), problem
+                assert "same Idempotency-Key" in problem["message"], problem
                 print(
                     "The retired listener preserved the unknown receipt across total successor loss",
                     flush=True,
