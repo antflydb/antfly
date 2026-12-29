@@ -1017,6 +1017,12 @@ fn executeShouldClauses(
     }
 
     if (min_should_match <= 1) {
+        // The query compiler may already have folded the whole disjunction
+        // into one point set. Avoid regrouping it for every segment.
+        if (should.len == 1 and should[0] == .range) {
+            if (scope) |domain| return should[0].executeWithinScope(alloc, seg, doc_offset, domain, control);
+            return should[0].withControl(control).executeWithOffset(alloc, seg, doc_offset);
+        }
         var result = roaring.RoaringBitmap.init(alloc);
         errdefer result.deinit();
         // Ranges over one column share a single scan instead of one per clause.
@@ -1935,7 +1941,8 @@ pub const RangeFilter = struct {
         disjoint: bool = false,
 
         fn sortDisjoint(ranges: []RangeFilter) bool {
-            for (ranges) |range| if (range.exact_bounds == null) return false;
+            // A point set's first original bound does not describe its extent.
+            for (ranges) |range| if (range.exact_bounds == null or range.points.len != 0) return false;
             std.mem.sort(RangeFilter, ranges, {}, startsBefore);
             for (ranges[0 .. ranges.len - 1], ranges[1..]) |range, next| {
                 const max = range.exact_bounds.?.max orelse return false;
