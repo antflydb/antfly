@@ -1386,6 +1386,7 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     /// Captured from the authorized original request before transformations.
     client_receipt: ?types.ClientReceipt = null,
+    receipt_only: bool = false,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     /// Local scheduling context, never supplied by a client or the log.
     ordered_worker: bool = false,

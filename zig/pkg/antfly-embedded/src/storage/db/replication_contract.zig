@@ -89,8 +89,8 @@ pub const AsyncEffectMirror = struct {
     }
 };
 
-/// Standalone compiled owners publish ordinary batches via the host. Only
-/// generated context assets need a local transactional publisher and outbox.
+/// Compiled owners use the same role gate and publisher for locally
+/// committed batches and generated assets. The database owns the outbox.
 /// Validate the native layouts before copying either borrowed callback view.
 pub const ContextAssetReplication = struct {
     mirror: ?AsyncEffectMirror = null,

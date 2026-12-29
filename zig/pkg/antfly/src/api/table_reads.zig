@@ -6837,7 +6837,62 @@ pub const ProvisionedTableReadSource = struct {
         // native graph consumer validates its own complete binding relation.
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try validateDecisionRequest(alloc, req, self.decision_registry);
-        try self.ensureHotStandbyReadAllowed(consistency);
+        if (self.hot_standby_read_gate) |gate| {
+            const primary = try gate.admitStatement(consistency) orelse {
+                // Explicit stale admission preserves the existing standby
+                // path. Only a primary may acquire a standalone cohort.
+                var stale = self.*;
+                if (stale.local_read_source) |*local| local.standalone_statement_owner = false;
+                return stale.queryAdmitted(alloc, table_name, req, consistency, requested_delivery);
+            };
+            var handoff = PrimaryHandoff{ .primary = primary };
+            const response = try self.queryAdmitted(alloc, table_name, req, consistency, handoff.wrap(requested_delivery));
+            return handoff.finish(alloc, response);
+        }
+        return self.queryAdmitted(alloc, table_name, req, consistency, requested_delivery);
+    }
+
+    const PrimaryHandoff = struct {
+        const Delivery = @import("antfly_local_sources").api_query_response.Delivery;
+        primary: HotStandbyReadGate.PrimaryStatement,
+        parent: ?Delivery.Authorization = null,
+
+        fn wrap(self: *@This(), requested: ?Delivery) ?Delivery {
+            var sink = requested orelse return null;
+            self.parent = sink.authorization;
+            sink.authorization = Delivery.Authorization.init(self, check);
+            return sink;
+        }
+
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.primary.validate();
+            if (self.parent) |parent| {
+                try parent.revalidate();
+                try self.primary.validate();
+            }
+        }
+
+        fn finish(self: *@This(), alloc: std.mem.Allocator, response: ?query_api.QueryResponse) !?query_api.QueryResponse {
+            var page = response orelse {
+                try self.primary.validate();
+                return null;
+            };
+            errdefer page.deinit(alloc);
+            // Synchronous consumers validated before their first byte.
+            if (page.delivered_bytes == null) try self.primary.validate();
+            return page;
+        }
+    };
+
+    fn queryAdmitted(
+        self: *ProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        req: db_mod.types.SearchRequest,
+        consistency: raft_mod.ReadConsistency,
+        requested_delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !?query_api.QueryResponse {
         if (self.distributed_router != null) {
             var hosted = self.routedHostedSource();
             return runDistributedQuery(&hosted, alloc, table_name, req, consistency, requested_delivery);
@@ -6901,9 +6956,11 @@ pub const ProvisionedTableReadSource = struct {
         // own frozen fence through the existing ranked-pin protocol.
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
         const remote_only = if (comptime hosted) origin.router.localNodeId() == 0 else false;
+        var standalone = false;
         if (!remote_only) {
             const local = origin.local_read_source orelse return null;
-            if (!local.remote_statement_fences_safe and (!local.standalone_statement_owner or
+            standalone = local.standalone_statement_owner and !local.remote_statement_fences_safe;
+            if (!local.remote_statement_fences_safe and (!standalone or
                 (span.group_ids.len < 2 and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
         }
         if (((req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit) and
@@ -6938,7 +6995,9 @@ pub const ProvisionedTableReadSource = struct {
         }
         const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
         const projected = statementRetrievalInput(input);
-        const primary = tables_api.activePrimaryRows(span.statement_timeline != null, projected);
+        // A local owner can freeze primary rows without a replicated
+        // timeline. The cohort still checks the actual lineage and floors.
+        const primary = tables_api.activePrimaryRows(span.statement_timeline != null or standalone, projected);
         const page = (reachable or joining) and local_query_contract.primaryMembershipPage(projected);
         const text_count = !primary and requiresStatementCount(span.statement_timeline != null, projected);
         var shard = if (text_count)
@@ -12421,6 +12480,69 @@ test "retained read client search cohort forwards published pins only from a cap
             try std.testing.expectEqual(fences and published, exposed.remote_published_prefix);
         }
     }
+}
+
+test "retained read client search cohort verifies the hot standby primary at delivery" {
+    const State = @import("../storage/hot_standby/public_gate_state.zig").State;
+    const Primary = @import("../replication/hot_standby/primary.zig").Primary;
+    const Handoff = ProvisionedTableReadSource.PrimaryHandoff;
+    const Test = struct {
+        state: *State,
+        deny: bool = true,
+
+        fn parent(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.deny) return error.Forbidden;
+            self.state.publishPrimaryFence(true);
+        }
+        fn start(_: *anyopaque, _: usize) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn rows(_: *anyopaque, _: @import("antfly_local_sources").api_query_response.ResultView) !void {
+            return error.UnexpectedDelivery;
+        }
+    };
+    const a = std.testing.allocator;
+    var state = State{};
+    const gate = HotStandbyReadGate{ .shared = &state };
+    state.configureStandby(.{ .received_lsn = 7, .applied_lsn = 7, .safe_read_lsn = 7 });
+    try std.testing.expect(try gate.admitStatement(.stale) == null);
+    try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.read_index));
+
+    var primary: Primary = undefined; // The read gate never dereferences a mutable primary.
+    state.beginPromotion();
+    try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.stale));
+    state.publishPrimary(&primary, false);
+    var prior = Handoff{ .primary = (try gate.admitStatement(.read_index)).? };
+    try prior.primary.validate();
+    state.beginPromotion();
+    state.publishPrimary(&primary, false);
+    try std.testing.expectError(error.HAReadRequiresPrimary, prior.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+
+    state.requireExternalAuthority();
+    state.publishExternalAuthority(true);
+    const checked = (try gate.admitStatement(.read_index)).?;
+    state.publishExternalAuthority(false);
+    try std.testing.expectError(error.HAReadRequiresPrimary, checked.validate());
+    state.publishExternalAuthority(true);
+    var current = Handoff{ .primary = (try gate.admitStatement(.read_index)).? };
+    var fixture = Test{ .state = &state };
+    const delivery = current.wrap(.{
+        .ptr = &fixture,
+        .start_fn = Test.start,
+        .write_fn = Test.write,
+        .authorization = Handoff.Delivery.Authorization.init(&fixture, Test.parent),
+        .typed_result = .{ .ptr = &fixture, .consume = Test.rows },
+    });
+    const result = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    try std.testing.expectError(error.Forbidden, query_api.encodeValidatedQueryResponses(a, "docs", .{}, .{}, result, delivery, null));
+    fixture.deny = false;
+    try std.testing.expectError(error.HAReadRequiresPrimary, query_api.encodeValidatedQueryResponses(a, "docs", .{}, .{}, result, delivery, null));
+    try std.testing.expect(try gate.admitStatement(.stale) == null);
+    try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.leader_lease));
 }
 
 test "retained read client search cohort revalidates caller authority before cross-runtime row and graph delivery" {

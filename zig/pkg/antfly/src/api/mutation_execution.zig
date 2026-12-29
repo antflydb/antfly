@@ -40,6 +40,15 @@ pub fn execute(
     if (key != null and (mode != .multi_batch or sync != .write or tables.len != 1))
         return error.IdentifiedBatchUnsupported;
 
+    // HA can retain a durable decision when it cannot safely accept a new
+    // write. This local-only operation can never create a graph reservation,
+    // begin a transaction, or fall back to an unkeyed batch.
+    if (key) |identity| if (identity.receipt_only) {
+        if (identity.windowed_incarnation != null or server.cfg.deployment_mode != .standalone)
+            return error.IdentifiedReceiptAbsent;
+        return try writer.commitIdentifiedBatch(a, tables, sync, context.deadlineCancellation(), identity);
+    };
+
     // Windowed keys belong to an exact shard history. They cannot be
     // exchanged for a long-lived reservation in the transaction registry.
     const windowed = if (key) |id| id.windowed_incarnation != null else false;

@@ -9675,18 +9675,35 @@ pub const DB = struct {
     /// The caller owns authorization. The receipt was derived from the
     /// original document request, before evaluating transforms or defaults.
     pub fn batchIdentified(self: *DB, req: types.BatchRequest, receipt: types.ClientReceipt, cancellation: types.CancellationToken) anyerror!void {
-        if (req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
-        try self.batchInternal(req, null, .{ .client_receipt = receipt, .visibility_cancellation = cancellation });
+        try self.applyDocumentBatch(req, null, receipt, false, cancellation);
     }
 
     pub fn batch(self: *DB, req: types.BatchRequest) anyerror!void {
-        if (benchMetricsEnabled()) {
-            var profile = BatchProfile{};
-            try self.batchInternal(req, &profile, .{});
-            logBatchProfile(req, profile);
-        } else {
-            try self.batchInternal(req, null, .{});
-        }
+        try self.applyDocumentBatch(req, null, null, false, .none);
+    }
+
+    /// One local apply boundary for direct and linked owners. A replay-only
+    /// admission is checked inside the same identity stripe as a new write.
+    pub fn applyDocumentBatch(
+        self: *DB,
+        req: types.BatchRequest,
+        dispatcher: ?DocumentArtifactChildRangeDispatcher,
+        receipt: ?types.ClientReceipt,
+        receipt_only: bool,
+        cancellation: types.CancellationToken,
+    ) anyerror!void {
+        if (receipt != null and (req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()))
+            return error.IdentifiedBatchUnsupported;
+        if (receipt_only and receipt == null) return error.InvalidRequestIdentity;
+        var profile = BatchProfile{};
+        const profiled = benchMetricsEnabled();
+        try self.batchInternal(req, if (profiled) &profile else null, .{
+            .document_child_range_dispatcher = dispatcher,
+            .client_receipt = receipt,
+            .receipt_only = receipt_only,
+            .visibility_cancellation = cancellation,
+        });
+        if (profiled) logBatchProfile(req, profile);
     }
 
     /// Regression-B test hook: like `batch`, but also reports the commit
@@ -10163,34 +10180,7 @@ pub const DB = struct {
         req: types.BatchRequest,
         dispatcher: DocumentArtifactChildRangeDispatcher,
     ) anyerror!void {
-        if (benchMetricsEnabled()) {
-            var profile = BatchProfile{};
-            try self.batchInternal(req, &profile, .{ .document_child_range_dispatcher = dispatcher });
-            logBatchProfile(req, profile);
-        } else {
-            try self.batchInternal(req, null, .{ .document_child_range_dispatcher = dispatcher });
-        }
-    }
-
-    pub fn batchWithDocumentArtifactChildRangeDispatcherAndCommittedEffectsObserver(
-        self: *DB,
-        req: types.BatchRequest,
-        dispatcher: ?DocumentArtifactChildRangeDispatcher,
-        observer: CommittedBatchEffectsObserver,
-    ) anyerror!void {
-        if (benchMetricsEnabled()) {
-            var profile = BatchProfile{};
-            try self.batchInternal(req, &profile, .{
-                .document_child_range_dispatcher = dispatcher,
-                .committed_batch_effects_observer = observer,
-            });
-            logBatchProfile(req, profile);
-        } else {
-            try self.batchInternal(req, null, .{
-                .document_child_range_dispatcher = dispatcher,
-                .committed_batch_effects_observer = observer,
-            });
-        }
+        try self.applyDocumentBatch(req, dispatcher, null, false, .none);
     }
 
     pub const projectedBatchLsmAdmissionBytes = local_mutation.projectedBatchLsmAdmissionBytes;
@@ -14554,6 +14544,9 @@ pub const DB = struct {
             else => return error.CommitDecisionUnknown,
         }
         if (opts.ordered_apply_receipt == null and opts.replication_applied_lsn_marker == null) {
+            // The persisted obligation survives a restart even if the new
+            // role has a different policy. Absence of a publisher is not proof.
+            try self.ensureDurableReplicationStartupBarrier();
             // A failed synchronous publish can leave a committed local row.
             // Recover its durability obligation before reporting success.
             if (self.local_execution.replication_async_batch_mirror) |mirror| {
@@ -14611,6 +14604,7 @@ pub const DB = struct {
             try opts.visibility_cancellation.check();
             if (try self.replayClientReceipt(receipt, opts)) return;
         }
+        if (opts.receipt_only) return error.IdentifiedReceiptAbsent;
         const profile_span = write_stage_profile.begin(.write);
         defer profile_span.end();
         if (self.text_merge_runtime) |runtime| runtime.mergeAtCapBeforeWrite();
@@ -57915,6 +57909,14 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         return @import("restore_generation_admissions.zig").loadReceipt(&read);
+    }
+
+    /// Only for a private owner opened without workers. Authoritative
+    /// catalog installation can precede admission of the replicated prefix.
+    /// A role change retires this owner, never mutates a resident gate.
+    pub fn installReplicatedOwnerAdmission(self: *DB, gate: ReplicationWriteGate) void {
+        std.debug.assert(self.local_execution.replication_write_gate == null);
+        self.local_execution.replication_write_gate = gate.pinned();
     }
 
     /// Private provisioners call this before cache adoption, after installing
@@ -201880,7 +201882,7 @@ test "db graph endpoint cleanup pages full index completion covers every local w
             },
             2 => try db.batchWithDocumentArtifactChildRangeDispatcher(req, dispatcher),
             3 => {
-                try db.batchWithDocumentArtifactChildRangeDispatcherAndCommittedEffectsObserver(req, dispatcher, .{ .ptr = &capture, .apply = Capture.observe });
+                try db.batchInternal(req, null, .{ .document_child_range_dispatcher = dispatcher, .committed_batch_effects_observer = .{ .ptr = &capture, .apply = Capture.observe } });
                 // The observer sees both the primary delete and its cleanup.
                 try std.testing.expect(capture.calls >= 2);
             },
@@ -202053,7 +202055,7 @@ test "db graph endpoint cleanup pages weak sync has one page budget and full ind
         }
         try db.core.store.putBatch(jobs, &.{});
         var capture = Capture{};
-        try db.batchWithDocumentArtifactChildRangeDispatcherAndCommittedEffectsObserver(.{ .writes = &.{.{ .key = "unrelated", .value = "{}" }}, .sync_level = level }, .{ .ptr = &capture, .select_destination = testChildRangeDestination, .apply = Capture.dispatch }, .{ .ptr = &capture, .apply = Capture.observe });
+        try db.batchInternal(.{ .writes = &.{.{ .key = "unrelated", .value = "{}" }}, .sync_level = level }, null, .{ .document_child_range_dispatcher = .{ .ptr = &capture, .select_destination = testChildRangeDestination, .apply = Capture.dispatch }, .committed_batch_effects_observer = .{ .ptr = &capture, .apply = Capture.observe } });
         const pending = try db.core.store.scanPrefix(alloc, internal_keys.graph_endpoint_cleanup_prefix);
         defer docstore_mod.DocStore.freeResults(alloc, pending);
         if (level == .full_index) {
@@ -219985,11 +219987,13 @@ test "db ordered timeline client receipts survive leader loss including graph re
         _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, Time.tick(1), bounds);
         var seed = C.seed;
         seed.source_producer = .ordinary;
+        seed.timestamp_ns = 2;
         try db.applyOrderedTimelineMutation(seed, .{ .term = 1, .index = 2 }, .{ .lineage = lineage, .physical = 2 }, false);
         var old = try db.core.store.beginReadTxn();
         defer old.abort();
         var inc = C.increment;
         inc.source_producer = .ordinary;
+        inc.timestamp_ns = 3;
         const receipt = OrderedApplyReceipt{ .term = 1, .index = 3 };
         const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };
         _ = try db.applyOrderedTimelineMutationWithAdmission(inc, receipt, clock, true, .{ .client = client });
@@ -220150,7 +220154,12 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         try ingress.applyRecord(&standby, first);
         try t.expectEqual(@as(u64, 1), try standby.replicationAppliedSequence());
         try C.expectCounter(&standby, 2, false);
-        try t.expectEqualDeep(types.mutation_admission.History{ .committed = receipt.digest }, try apply_receipts.clientHistory(a, standby.core.store, receipt));
+        const history = try apply_receipts.clientHistory(a, standby.core.store, receipt);
+        try t.expectEqualDeep(types.mutation_admission.History{ .committed = receipt.digest }, history);
+        for ([_]bool{ false, true }) |graph| {
+            try t.expect(types.mutation_admission.decide(receipt.digest, history, .{ .graph = graph }) == .replay);
+            try t.expect(types.mutation_admission.decide(changed.digest, history, .{ .graph = graph }) == .conflict);
+        }
         try t.expectError(error.NotLeader, standby.batchIdentified(C.increment, receipt, .none));
         // The primary still owes the acknowledgement even after standby apply.
         try t.expectError(error.TestAcknowledgementFailed, primary.batchIdentified(C.increment, receipt, .none));
@@ -220191,6 +220200,15 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     var promoted = try DB.open(a, standby_dir.path(), C.options);
     defer promoted.close();
     try t.expectEqual(@as(u64, 4), try promoted.replicationAppliedSequence());
+    const recovered = try apply_receipts.clientHistory(a, promoted.core.store, receipt);
+    for ([_]bool{ false, true }) |graph| {
+        try t.expect(types.mutation_admission.decide(receipt.digest, recovered, .{ .graph = graph }) == .replay);
+        try t.expect(types.mutation_admission.decide(changed.digest, recovered, .{ .graph = graph }) == .conflict);
+    }
+    try promoted.applyDocumentBatch(C.increment, null, receipt, true, .none);
+    try t.expectError(error.IdentifiedReceiptAbsent, promoted.applyDocumentBatch(C.increment, null, fresh, true, .none));
+    try t.expectError(error.RequestConflict, promoted.applyDocumentBatch(C.changed, null, changed, true, .none));
+    try t.expectError(error.InvalidRequestIdentity, promoted.applyDocumentBatch(C.increment, null, null, true, .none));
     try promoted.batchIdentified(C.increment, receipt, .none);
     try t.expectError(error.RequestConflict, promoted.batchIdentified(C.changed, changed, .none));
     try C.expectCounter(&promoted, 2, true);

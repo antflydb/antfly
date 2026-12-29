@@ -6862,6 +6862,19 @@ fn storageOwnerOpenImpl(
         lifetime_open_reserved = true;
     } else if (request.sql_persistence_context_json.len != 0 or request.persistence_boot_json.len != 0)
         return .invalid_argument;
+    // Pin the host authority once for the lifetime of the physical owner.
+    // SQL lifetime relations never publish into the replicated history.
+    const replication = @import("antfly_local_sources").storage_db_replication_contract.ContextAssetReplication.receiveNative(
+        runtime_hooks_config.context_replication.slice(),
+        runtime_hooks_config.context_replication_contract.slice(),
+    ) catch return .invalid_abi;
+    const logged = lifetime == null;
+    // A cold standby prepares its catalog before installing the client
+    // gate. Staged restores must first install their reservation. Neither
+    // preparation may publish an application mutation or start a worker.
+    const private_bootstrap = logged and replication.gate != null and
+        (replication.mirror == null or restore_bootstrap != null);
+    const replicate = logged and !private_bootstrap and restore_bootstrap == null;
     var open_options = db_mod.OpenOptions{
         .require_existing_catalog = durable_catalog,
         .sql_persistence = if (lifetime) |parsed| parsed.value else null,
@@ -6889,10 +6902,11 @@ fn storageOwnerOpenImpl(
         .transaction_recovery = if (recovery) |value| value.dbConfig() else .{},
         .resolution_candidate_source = if (runtime_hooks) |value| value.candidateSource() catch |err| return storageOwnerStatusFromError(err) else null,
         .artifact_publication_dispatcher = if (runtime_hooks) |value| value.artifactPublicationDispatcher() else null,
-        .context_replication = @import("antfly_local_sources").storage_db_replication_contract.ContextAssetReplication.receiveNative(
-            runtime_hooks_config.context_replication.slice(),
-            runtime_hooks_config.context_replication_contract.slice(),
-        ) catch return .invalid_abi,
+        .context_replication = if (logged) replication else .{},
+        .replication_async_batch_mirror = if (replicate) replication.mirror else null,
+        .replication_async_effect_mirror = if (replicate) replication.mirror else null,
+        .replication_async_metadata_mirror = if (replicate) replication.mirror else null,
+        .replication_write_gate = if (replicate) replication.gate else null,
         .entity_sink = if (runtime_hooks) |value| value.entitySink() else null,
         .promotion_owner = if (runtime_hooks) |value| value.promotionOwner() else null,
         // Reconcile the authoritative resolver catalog before autonomous
@@ -6905,9 +6919,9 @@ fn storageOwnerOpenImpl(
         .load_sql_preparation_from_secret_store = false,
         .secret_store = if (owner_context) |context| context.secret_store else null,
         .remote_content = if (owner_context) |context| context.remoteContent() else null,
-        .start_optional_runtimes = !durable_catalog and restore_bootstrap == null and initial_child_bootstrap == null,
-        .start_index_workers = !durable_catalog and restore_bootstrap == null and initial_child_bootstrap == null,
-        .background_derived_replay_on_open = owner_context != null and owner_context.?.lite_backend == null and
+        .start_optional_runtimes = !durable_catalog and !private_bootstrap and restore_bootstrap == null and initial_child_bootstrap == null,
+        .start_index_workers = !durable_catalog and !private_bootstrap and restore_bootstrap == null and initial_child_bootstrap == null,
+        .background_derived_replay_on_open = !private_bootstrap and owner_context != null and owner_context.?.lite_backend == null and
             restore_bootstrap == null and initial_child_bootstrap == null and request.historical_raft_apply == 0,
     };
     if (request.initial_range_control.version != kernel_owner_abi.query_abi_version) return .invalid_abi;
@@ -7116,6 +7130,12 @@ fn storageOwnerOpenImpl(
         };
         if (request.owner_catalog_deferred_out) |out| out.* = @intFromBool(deferred);
         if (request.missing_graph_index_out) |out| out.* = @intFromBool(handle.storage_owner_managed_config.missing_graph_index);
+    }
+    if (private_bootstrap) {
+        handle.db.installReplicatedOwnerAdmission(replication.gate.?);
+    }
+    if (logged and restore_bootstrap != null and request.restore_ha_replay == 0 and replication.mirror != null) {
+        handle.db.attachRestoreStagingReplicationMirror(replication.mirror) catch |err| return storageOwnerStatusFromError(err);
     }
     handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},
@@ -7622,23 +7642,6 @@ pub const StorageOwnerDocumentChildRangeDispatch = struct {
     }
 };
 
-pub const StorageOwnerCommittedBatchEffects = struct {
-    callback_ctx: ?*anyopaque,
-    callback_fn: kernel_owner_abi.CommittedBatchEffectsFn,
-
-    pub fn observer(self: *@This()) db_mod.CommittedBatchEffectsObserver {
-        return .{ .ptr = self, .apply = apply };
-    }
-
-    pub fn apply(ptr: *anyopaque, replay_payload: []const u8) !void {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        try storageOwnerCallbackStatusToError(self.callback_fn(
-            self.callback_ctx,
-            .fromSlice(replay_payload),
-        ));
-    }
-};
-
 pub fn storageOwnerCallbackStatusToError(status: kernel_owner_abi.Status) !void {
     return kernel_error_identity.statusToError(status);
 }
@@ -7669,18 +7672,10 @@ pub fn storageOwnerBatchJson(
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
     if ((request.document_child_range_dispatch_ctx == null) !=
         (request.document_child_range_dispatch_fn == null)) return .invalid_argument;
-    if ((request.committed_batch_effects_ctx == null) !=
-        (request.committed_batch_effects_fn == null)) return .invalid_argument;
+    if (request.receipt_only > 1 or (request.receipt_only != 0 and request.client == null)) return .invalid_argument;
     var dispatch = if (request.document_child_range_dispatch_fn) |callback_fn|
         StorageOwnerDocumentChildRangeDispatch{
             .callback_ctx = request.document_child_range_dispatch_ctx,
-            .callback_fn = callback_fn,
-        }
-    else
-        null;
-    var committed_effects = if (request.committed_batch_effects_fn) |callback_fn|
-        StorageOwnerCommittedBatchEffects{
-            .callback_ctx = request.committed_batch_effects_ctx,
             .callback_fn = callback_fn,
         }
     else
@@ -7689,7 +7684,10 @@ pub fn storageOwnerBatchJson(
     const status = batchStorageKernelJson(handle, .{
         .ptr = request.request_json.ptr,
         .len = @intCast(request.request_json.len),
-    }, if (dispatch) |*value| value.dispatcher() else null, if (committed_effects) |*value| value.observer() else null, &response);
+    }, if (dispatch) |*value| value.dispatcher() else null, if (request.client) |receipt|
+        .{ .key = receipt.key, .digest = receipt.digest }
+    else
+        null, request.receipt_only != 0, &response);
     if (status != .ok) return status;
     out_response.* = .{
         .ptr = response.ptr,
@@ -11405,7 +11403,8 @@ pub fn batchStorageKernelJson(
     handle: *Handle,
     request_json: capi.Slice,
     document_child_range_dispatcher: ?db_mod.DocumentArtifactChildRangeDispatcher,
-    committed_batch_effects_observer: ?db_mod.CommittedBatchEffectsObserver,
+    receipt: ?db_mod.types.ClientReceipt,
+    receipt_only: bool,
     out_buf: *capi.Buffer,
 ) kernel_owner_abi.Status {
     // The group-local owner accepts the internal batch dialect so split
@@ -11424,17 +11423,8 @@ pub fn batchStorageKernelJson(
     if (owned.req.row_policy_publication != null) return .invalid_argument;
     if (owned.req.relational_index_maintenance) |command| if (command.owner_group_id != handle.storage_owner_group_id) return storageOwnerStatusFromError(error.PreparedGenerationChanged);
 
-    if (committed_batch_effects_observer) |observer|
-        handle.db.batchWithDocumentArtifactChildRangeDispatcherAndCommittedEffectsObserver(
-            owned.req,
-            document_child_range_dispatcher,
-            observer,
-        ) catch |err| return storageOwnerStatusFromError(err)
-    else if (document_child_range_dispatcher) |dispatcher|
-        handle.db.batchWithDocumentArtifactChildRangeDispatcher(owned.req, dispatcher) catch |err|
-            return storageOwnerStatusFromError(err)
-    else
-        handle.db.batch(owned.req) catch |err| return storageOwnerStatusFromError(err);
+    handle.db.applyDocumentBatch(owned.req, document_child_range_dispatcher, receipt, receipt_only, .none) catch |err|
+        return storageOwnerStatusFromError(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
         return storageOwnerStatusFromError(err);
     out_buf.* = .{

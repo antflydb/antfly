@@ -114,6 +114,26 @@ QuePaxa proves a configuration and quorum prefix. A change of leader cannot
 authorize a new command using a stale proof of absence. Windowed keys stay
 bound to their issuing history. They cannot silently become registry keys.
 
+## Replication conformance
+
+The [shared workload](../../zig/e2e/antfly/test_replication_conformance.py)
+uses the public HTTP interface. The fixture starts a database, discovers
+the real shard group, waits for a writable authority and drives recovery.
+The assertions belong to the workload. Every backend must pass each row.
+
+| Contract | Observable result |
+| --- | --- |
+| Acknowledged increment and lost response | Two keys produce two increments. Replaying either key returns its original response without changing the document version. Changing its payload returns 409. |
+| Constraint change | A committed key retains its result. A fresh key obeys the current schema and admission rules. |
+| Concurrent statement | A sorted page, projected fields, full aggregation and page aggregation all come from the same replacement. Every successful full-index replacement becomes visible. |
+
+For standalone recovery, reopen the local files. For hot standby, verify
+remote apply, restart the standby and promote it with a verified fence.
+For both consensus protocols, restart a majority without the original
+serving voter. A backend that cannot install a DAG must reject that DDL
+explicitly and preserve the same receipt contract. Only a backend with
+DAG support must also reject a new cyclic edge after activation.
+
 Use the same public assertions on fresh Raft and QuePaxa groups. Discard
 the reply to an increment, install a DAG, retry from a different voter,
 then retry a changed payload. Repeat with a DAG mutation and a rejected

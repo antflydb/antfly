@@ -36,7 +36,6 @@ const runtime_callbacks = @import("antfly_local_sources").storage_db_runtime_cal
 const replication_contract = @import("antfly_local_sources").storage_db_replication_contract;
 const document_artifact_child_range = @import("antfly_local_sources").storage_db_document_artifact_child_range;
 const text_memory = @import("antfly_local_sources").storage_db_text_memory_stats;
-const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
 const hot_standby_replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const runtime_preflight = @import("antfly_local_sources").storage_db_runtime_preflight;
 const metadata_api = @import("../metadata/api.zig");
@@ -47,6 +46,7 @@ const query_response = @import("antfly_local_sources").api_query_response;
 const runtime_status = @import("antfly_local_sources").api_runtime_status;
 const restore_state_contract = @import("../storage/restore_state_contract.zig");
 const read_gate = @import("../raft/read_gate.zig");
+const HotStandbyReadGate = @import("../replication/read_admission.zig").HotStandbyReadGate;
 const feature_reads = @import("../raft/feature_reads.zig");
 const table_catalog = @import("table_catalog.zig");
 const table_read_source = @import("antfly_local_sources").api_table_read_source;
@@ -2527,6 +2527,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     require_backup_seal_replay: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
+    /// A local topology is static. The right to serve its statement is not.
+    statement_read_gate: ?HotStandbyReadGate = null,
     /// Selected once by the hosting runtime before any owner is opened.
     raft_directory_keys: bool = false,
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
@@ -2796,6 +2798,8 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ContextCallback = struct {
         source: *ProvisionedKernelOwnerSource,
+        // Owned copy for the entire open, including time outside the mutex.
+        replication: ?replication_contract.ContextAssetReplication = null,
         // Opening and closing both prevent ordered apply from borrowing the
         // owner. Keep the signal alive until the kernel joins its workers.
         proposals_paused: std.atomic.Value(bool) = .init(true),
@@ -3459,19 +3463,33 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self;
     }
 
-    /// HA policy stays in distributed control. The compiled owner performs the
-    /// physical commit; this adapter fences before it and appends the exact
-    /// coarse batch plus its provider-produced derived effect only after that
-    /// commit succeeds.
+    /// Publish a new binding under the same lock used to capture an open.
+    /// Leases retain their original authority until release. A generation
+    /// change invalidates that authority even when publisher pointers match.
     pub fn withHotStandbyControls(
         self: *ProvisionedKernelOwnerSource,
         gate: ?replication_contract.WriteGate,
         mirror: ?replication_contract.AsyncEffectMirror,
     ) *ProvisionedKernelOwnerSource {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
         self.replication_write_gate = gate;
         self.hot_standby_async_mirror = mirror;
         self.context_replication = if (mirror != null or gate != null) .{ .mirror = mirror, .gate = gate } else null;
+        for (self.entries.items) |entry| {
+            if (entry.sql_persistence == null and !self.bindingCurrent(entry)) entry.retired = true;
+        }
+        self.drainRetiredLocked(null, null);
         return self;
+    }
+
+    fn bindingCurrent(self: *const ProvisionedKernelOwnerSource, entry: *const Entry) bool {
+        const captured = entry.context_callback.replication orelse return self.context_replication == null;
+        const current = self.context_replication orelse return false;
+        if ((captured.gate == null) != (current.gate == null) or (captured.mirror == null) != (current.mirror == null)) return false;
+        if (captured.gate) |gate| if (!gate.eql(current.gate.?.pinned())) return false;
+        if (captured.mirror) |mirror| if (!mirror.eql(current.mirror.?)) return false;
+        return true;
     }
 
     pub fn withSecretStore(self: *ProvisionedKernelOwnerSource, store: ?*anyopaque) *ProvisionedKernelOwnerSource {
@@ -3697,6 +3715,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .validates_local_decision_route = true,
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
+                .commit_identified_batch = commitIdentifiedBatch,
                 .concurrent_document_batches = concurrentDocumentBatches,
                 .foreground_document_batch = foregroundDocumentBatch,
                 .batch_group_local = batchGroupLocal,
@@ -9181,8 +9200,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             } else .{},
             .promotion_owner_ctx = if (self.promotion_leadership_source != null) self else null,
             .promotion_owner_fn = if (self.promotion_leadership_source != null) promotionOwner else null,
-            .context_replication = if (self.context_replication) |*binding| .fromSlice(std.mem.asBytes(binding)) else .{},
-            .context_replication_contract = if (self.context_replication != null) .fromSlice(replication_contract.ContextAssetReplication.nativeContractBytes()) else .{},
+            .context_replication = if (callback.replication) |*binding| .fromSlice(std.mem.asBytes(binding)) else .{},
+            .context_replication_contract = if (callback.replication != null) .fromSlice(replication_contract.ContextAssetReplication.nativeContractBytes()) else .{},
             .context = if (self.context_host != null) .{ .callback_ctx = callback, .call_fn = contextCall } else .{},
         };
     }
@@ -14074,6 +14093,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 return error.StorageKernelOwnerStaleDescriptor;
             }
             if (entry.close_failure_reported and entry.close_retry_at_ns > platform_time.monotonicNs()) return error.SqlRelationOwnerUnavailable;
+            if (entry.sql_persistence == null and !self.bindingCurrent(entry)) entry.retired = true;
             if (entry.retired or entry.generation != descriptor.lsm_root_generation or !entry.identity.eql(descriptor.identity) or !restore_matches) {
                 if (!entry.retired and self.applyHandoffProtectedLocked(entry, controls))
                     return error.StorageReadTemporarilyUnavailable;
@@ -14297,7 +14317,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The kernel may call back before open returns. Initialize the
         // callback at its final address and never overwrite it while live.
         entry.* = .{
-            .context_callback = .{ .source = self },
+            .context_callback = .{
+                .source = self,
+                .replication = if (self.context_replication) |binding| .{
+                    .mirror = binding.mirror,
+                    .gate = if (binding.gate) |gate| gate.pinned() else null,
+                } else null,
+            },
             .group_id = group_id,
             .table_name = owned_table_name,
             .generation = descriptor.lsm_root_generation,
@@ -14395,14 +14421,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             .background_inspection = !shared_query and controls.startup_shared_open and raw_descriptor.sql_persistence == null and OpeningLookup.ordinary(raw_descriptor),
         };
         self.mutex.unlock();
-        var owner = opened: {
+        const owner = opened: {
             // Reacquire on success and error before releasing the reserved
             // insertion slot or unwinding any registry-owned state.
             defer {
-                lock(&self.mutex.state);
                 std.debug.assert(reservation.*.?.group == group_id);
                 reservation.* = null;
             }
+            errdefer lock(&self.mutex.state);
             if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
                 if (hooks.in_recovery) |pause| pause(hooks.ptr, group_id);
             };
@@ -14412,9 +14438,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                 controls.historical_raft_apply, OpeningLookup.ordinary(raw_descriptor), platform_time.monotonicNs(),
             });
             defer if (trace_open) std.log.info("antfly_stall_owner_open group={d} phase=end at_ns={d}", .{ group_id, platform_time.monotonicNs() });
-            break :opened try client.Owner.open(open_request);
+            var fresh = try client.Owner.open(open_request);
+            lock(&self.mutex.state);
+            if (entry.sql_persistence == null and !self.bindingCurrent(entry)) {
+                // A role or mirror changed while recovery ran outside the
+                // registry lock. Keep the path reserved until close finishes.
+                self.mutex.unlock();
+                fresh.deinit();
+                return error.TopologyChanged;
+            }
+            break :opened fresh;
         };
-        errdefer owner.deinit();
         // Early point reads return without acquiring a normal resident lease.
         // Carry their demand across the first startup inspection so its release
         // cannot close a serving primary. This only affects residency. Subsequent
@@ -14967,6 +15001,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         trace: if (FenceTrace.enabled) ?FenceTrace else void = if (FenceTrace.enabled) null else {},
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
+        primary_statement: ?HotStandbyReadGate.PrimaryStatement = null,
         published: bool = false,
         graph_capture: ?*GraphCaptureState = null,
         graph_capture_mutex: std.atomic.Mutex = .unlocked,
@@ -15030,6 +15065,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn validateLocal(self: *@This()) !void {
             try self.native.validate();
             try self.source.validateAdmittedRoutedRead(self.alloc, self.route, self.group, self.table);
+            if (self.primary_statement) |proof| try proof.validate();
         }
         fn release(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -15129,8 +15165,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
             if (self.published) return error.SqlStatementSnapshotRequired;
             if (self.frozen_proof) |proof| return .{ .certified = proof };
-            if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
-                return .standalone;
+            if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local) {
+                if (self.source.statement_read_gate != null and self.primary_statement == null)
+                    return error.SqlStatementSnapshotRequired;
+                return .{ .standalone = self.primary_statement };
+            }
             return error.SqlStatementSnapshotRequired;
         }
 
@@ -15393,7 +15432,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         authority: Authority,
         validation_ticket: u64 = 0,
 
-        const Authority = union(enum) { standalone, published: read_gate.ReadSafetyBarrier.FrozenProof, certified: read_gate.ReadSafetyBarrier.FrozenProof };
+        const Authority = union(enum) {
+            standalone: ?HotStandbyReadGate.PrimaryStatement,
+            published: read_gate.ReadSafetyBarrier.FrozenProof,
+            certified: read_gate.ReadSafetyBarrier.FrozenProof,
+        };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
             // A later retained prefix cannot substitute for the cohort's
@@ -15418,7 +15461,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             // The owner lease pins the immutable local root. Recheck the
             // catalog fence before each use so replacement invalidates it.
             const proof = switch (self.authority) {
-                .standalone => return self.source.validateRoutedRead(scratch, route, self.group, self.table),
+                .standalone => |primary| {
+                    try self.source.validateRoutedRead(scratch, route, self.group, self.table);
+                    if (primary) |live| try live.validate();
+                    return;
+                },
                 .published => |prior| {
                     if (position != .prefix) return error.SqlStatementSnapshotRequired;
                     const barrier = self.source.read_safety_barrier;
@@ -15690,6 +15737,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             t.enter(t.phase);
             t.emit();
         };
+        // Bind the generation before acquiring the owner. Promotion can
+        // replace an active root without changing its catalog route.
+        const primary = if (self.statement_read_gate) |gate| try gate.admitStatement(consistency) else null;
         try self.validateRoutedRead(alloc, route, group, table);
         if (trace) |*t| t.enter(.prepare);
         if (route.route.execution == .native_local) try self.validateNativeRoute(route) else try self.prepareRetainedScanRead(group, "", "", opts, consistency);
@@ -15788,6 +15838,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!descriptor.eql(route.route.execution.native_local)) return error.SqlRelationOwnerChanged;
             retained.frozen_proof = try read_gate.ReadSafetyBarrier.FrozenProof.fromNative(descriptor, try self.nativeExecutionInstance(), try native.nativeSequence());
         } else retained.frozen_proof = proof;
+        retained.primary_statement = primary;
         retained.published = opts.published_statement;
         if (trace) |*t| t.enter(.validate);
         try retained.validateCapture();
@@ -16842,6 +16893,31 @@ pub const ProvisionedKernelOwnerSource = struct {
         });
     }
 
+    const LocalRows = @import("antfly_local_sources").api_local_table_writes;
+    const LocalReceipt = struct {
+        value: abi.StatementAtRaftEntryRequest.ClientReceipt,
+        receipt_only: bool,
+    };
+
+    fn commitIdentifiedBatch(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const LocalRows.distributed_txn.TableCommitRequest,
+        sync: db_types.SyncLevel,
+        cancellation: db_types.CancellationToken,
+        identity: request_operation.ShardWriteIdentity,
+    ) !LocalRows.distributed_txn.CommitOutcome {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        try cancellation.check();
+        const batch = try LocalRows.identifyDocument(alloc, tables, sync, identity);
+        const receipt = batch.receipt;
+        _ = try self.applyLocalRows(alloc, identity.group, tables[0].table_name, batch.rows, null, .{ .cancellation = cancellation }, .{
+            .value = .{ .key = receipt.key, .digest = receipt.digest },
+            .receipt_only = identity.receipt_only,
+        });
+        return .{ .committed = .{ .participant_count = 1 } };
+    }
+
     fn batchGroupLocalWithDescriptorAndControls(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -16851,13 +16927,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         descriptor: ?descriptor_contract.Descriptor,
         input_controls: ReadControls,
     ) !?void {
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, null);
+        return self.applyLocalRows(alloc, group_id, table_name, req, descriptor, input_controls, null);
+    }
+
+    fn applyLocalRows(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.BatchRequest,
+        descriptor: ?descriptor_contract.Descriptor,
+        input_controls: ReadControls,
+        identified: ?LocalReceipt,
+    ) !?void {
         if (self.replication_write_gate) |gate| try gate.check();
-        var replication_mutation = if (self.hot_standby_async_mirror) |mirror|
-            if (mirror.mutation_barrier) |barrier| barrier.acquireShared() else null
-        else
-            null;
-        defer if (replication_mutation) |*lease| lease.release();
         const request_json = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(request_json);
         const private_path = if (descriptor != null) try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id }) else null;
@@ -16879,8 +16962,18 @@ pub const ProvisionedKernelOwnerSource = struct {
                 else => return err,
             };
         defer lease.deinit();
-        const logged = lease.entry.sql_persistence == null;
-        if (logged) try self.preflightHotStandbyMirrorSyncCommit();
+        if (identified) |id| {
+            if (lease.entry.sql_persistence != null or descriptor != null) return error.IdentifiedBatchUnsupported;
+            try input_controls.cancellation.check();
+            // Look up the original decision before preflighting current
+            // indexes. The actual write rechecks absence under its stripe.
+            if (lease.owner().applyDocumentBatch(table_name, request_json, null, null, &id.value, true)) |answer| {
+                var outcome = answer;
+                defer outcome.deinit();
+                return {};
+            } else |err| if (err != error.IdentifiedReceiptAbsent or id.receipt_only) return err;
+        }
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req, null);
         if (descriptor == null and (req.writes.len != 0 or req.transforms.len != 0)) _ = try lease.owner().preflightWriteAdmissionJson(table_name, request_json);
         if (req.transaction != null and req.restore_staging_scope != null) {
             // Private activation uses the batch route to retain exact Plan
@@ -16894,13 +16987,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer response.deinit();
             return {};
         }
-        var callback_error_relay: kernel_error_identity.CallbackErrorRelay = .{};
-        var committed_effects_context = CommittedBatchEffectsContext{
-            .source = self,
-            .request = req,
-            .identity = lease.entry.identity,
-            .error_relay = &callback_error_relay,
-        };
         var dispatch_context = if (self.document_child_range_dispatch_source) |source|
             DocumentChildRangeDispatchContext{
                 .alloc = alloc,
@@ -16909,127 +16995,17 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
         else
             null;
-        var response: client.Response = .{};
-        const callback_status = lease.owner().batchJsonWithCallbacksStatus(
+        try input_controls.cancellation.check();
+        var response = try lease.owner().applyDocumentBatch(
             table_name,
             request_json,
             if (dispatch_context) |*context| context else null,
             if (dispatch_context != null) dispatchDocumentChildRange else null,
-            if (logged) &committed_effects_context else null,
-            if (logged) committedBatchEffects else null,
-            &response,
+            if (identified) |*id| &id.value else null,
+            false,
         );
         defer response.deinit();
-        try callback_error_relay.finish(callback_status);
         return {};
-    }
-
-    fn preflightHotStandbyMirrorSyncCommit(self: *ProvisionedKernelOwnerSource) !void {
-        const mirror = self.hot_standby_async_mirror orelse return;
-        try mirror.publisher.preflightRecordingDecision(mirror);
-    }
-
-    const CommittedBatchEffectsContext = struct {
-        source: *ProvisionedKernelOwnerSource,
-        request: db_types.BatchRequest,
-        identity: Identity,
-        error_relay: *kernel_error_identity.CallbackErrorRelay,
-    };
-
-    fn committedBatchEffects(
-        ptr: ?*anyopaque,
-        replay_payload: abi.BorrowedBytes,
-    ) callconv(.c) abi.Status {
-        const context: *CommittedBatchEffectsContext = @ptrCast(@alignCast(ptr orelse
-            return .invalid_argument));
-        context.source.mirrorReplicationBatchMutationCommit(context.request, context.identity) catch |err|
-            return context.error_relay.capture(err);
-        if (replay_payload.len != 0) {
-            context.source.mirrorReplicationReplayPayloadCommit(replay_payload.slice(), context.identity) catch |err|
-                return context.error_relay.capture(err);
-        }
-        return .ok;
-    }
-
-    fn mirrorReplicationBatchMutationCommit(
-        self: *ProvisionedKernelOwnerSource,
-        req: db_types.BatchRequest,
-        identity: Identity,
-    ) !void {
-        const mirror = self.hot_standby_async_mirror orelse return;
-        const transition_mutex = mirror.transition_mutex;
-        if (transition_mutex) |mutex| lock(mutex);
-        var transition_locked = transition_mutex != null;
-        defer if (transition_locked) transition_mutex.?.unlock();
-
-        const payload = replication_effects.encodeBatchMutationRequestAlloc(self.alloc, req) catch |err| {
-            noteReplicationMirrorFailure(mirror, err);
-            if (mirror.requirements.synchronous) return err;
-            return;
-        };
-        defer self.alloc.free(payload);
-        const lsn = mirror.publisher.publish(mirror, .batch, payload, .{
-            .shard_id = identity.shard_id,
-            .table_id = identity.table_id,
-        }) catch |err| {
-            noteReplicationMirrorFailure(mirror, err);
-            if (mirror.requirements.synchronous) return err;
-            return;
-        };
-        mirror.notePublished(lsn);
-
-        if (transition_mutex) |mutex| {
-            mutex.unlock();
-            transition_locked = false;
-        }
-        try evaluateReplicationMirrorCommitGate(mirror, lsn);
-        if (transition_mutex) |mutex| {
-            lock(mutex);
-            transition_locked = true;
-        }
-        if (self.replication_write_gate) |gate| try gate.check();
-    }
-
-    fn mirrorReplicationReplayPayloadCommit(
-        self: *ProvisionedKernelOwnerSource,
-        replay_payload: []const u8,
-        identity: Identity,
-    ) !void {
-        const mirror = self.hot_standby_async_mirror orelse return;
-        const transition_mutex = mirror.transition_mutex;
-        if (transition_mutex) |mutex| lock(mutex);
-        var transition_locked = transition_mutex != null;
-        defer if (transition_locked) transition_mutex.?.unlock();
-
-        const lsn = mirror.publisher.publish(mirror, .replay, replay_payload, .{
-            .shard_id = identity.shard_id,
-            .table_id = identity.table_id,
-        }) catch |err| {
-            noteReplicationMirrorFailure(mirror, err);
-            if (mirror.requirements.synchronous) return err;
-            return;
-        };
-        mirror.notePublished(lsn);
-
-        if (transition_mutex) |mutex| {
-            mutex.unlock();
-            transition_locked = false;
-        }
-        try evaluateReplicationMirrorCommitGate(mirror, lsn);
-        if (transition_mutex) |mutex| {
-            lock(mutex);
-            transition_locked = true;
-        }
-        if (self.replication_write_gate) |gate| try gate.check();
-    }
-
-    fn evaluateReplicationMirrorCommitGate(mirror: replication_contract.AsyncEffectMirror, lsn: u64) !void {
-        try mirror.publisher.complete(mirror, lsn);
-    }
-
-    fn noteReplicationMirrorFailure(mirror: replication_contract.AsyncEffectMirror, err: anyerror) void {
-        mirror.noteFailure();
-        std.log.warn("failed to mirror compiled-owner commit into HA stream: {s}", .{@errorName(err)});
     }
 
     const DocumentChildRangeDispatchContext = struct {

@@ -23861,6 +23861,15 @@ pub const ProvisionedTableWriteSource = struct {
         };
         if (group_id_opt == null) return if (table_req.commit_requires == .direct_enrichments) null else .{ .committed = .{ .participant_count = 0 } };
 
+        // Keep the same table activity lease through owner selection and
+        // delivery. A mismatched key must never migrate to a different shard.
+        if (context.batch_identity) |identity| {
+            try enforceReplicationWriteGateOptional(self.replication_write_gate);
+            if (identity.group != group_id_opt.?) return error.TopologyChanged;
+            const writer = self.groupLocalWriteSource() orelse return error.IdentifiedBatchUnsupported;
+            return try writer.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
+        }
+
         // The outer table request prevents a topology publication between the
         // one-participant proof above and the ordinary atomic batch admission.
         // `batch` retains the established schema, cache, coalescing, HA, and
@@ -23920,7 +23929,9 @@ pub const ProvisionedTableWriteSource = struct {
         if (sync_level != .write or tables.len != 1 or
             (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
             return error.IdentifiedBatchUnsupported;
-        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, context)) orelse
+        if (self.replicated_batcher != null and context.batch_identity.?.receipt_only)
+            return error.IdentifiedReceiptAbsent;
+        return (try self.commitSingleGroupBatch(alloc, tables, sync_level, context)) orelse
             error.IdentifiedBatchUnsupported;
     }
 

@@ -84,6 +84,7 @@ pub const TableApi = struct {
         RelationalIndexKeyTooLarge,
         InvalidBatchRequest,
         IdentifiedBatchUnsupported,
+        IdentifiedReceiptAbsent,
         IdentifiedGraphIndexRemoved,
         RequestConflict,
         RequestExpired,
@@ -1955,6 +1956,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     caller.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (batchFailureForRequest(api.request, err)) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
+        error.IdentifiedReceiptAbsent => return .{ .status = 503, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"mutation is not continuously replicated while HA is active\",\"code\":\"ha_mutation_not_replicated\",\"surface\":\"document_batch\"}") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
         error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
         error.RequestExpired => return .{ .status = 410, .body = try alloc.dupe(u8, "windowed Idempotency-Key expired") },

@@ -949,6 +949,15 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        # One public contract. Do not allow backend selection or a skip to
+        # turn a partial matrix into passing release evidence.
+        unset ANTFLY_STATEFUL_URL
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_statement_consistency concurrent-statements test_replication_conformance 4
+        run_case test_standalone_identified_increment_recovers_after_restart local-reopen test_standalone_identified_batch
+        run_case test_standby_promotion_recovers_lost_identified_increment_reply standby-fenced test_standby_identified_batch
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_reservation_rejects_after_index_removal graph-reservation-recovery test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_batch_replays_across_dag_index_activation graph-idempotent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_receipt_survives_source_shard_split graph-receipt-split test_graph 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore

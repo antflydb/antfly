@@ -112,7 +112,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 167 binds external statement votes to the prepared-registry owner.
 // Version 168 binds optional client receipt lookup and publication to the
 // exact probed progress or ordered command.
-pub const abi_version: u32 = 168;
+// Version 169 binds local document receipts to the provider commit.
+// Publication uses the pinned replication contract and the storage outbox.
+pub const abi_version: u32 = 169;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2317,23 +2319,14 @@ pub const DocumentChildRangeDispatchFn = *const fn (
     BorrowedBytes,
 ) callconv(.c) Status;
 
-/// Invoked synchronously after the provider has durably committed a batch.
-/// The borrowed payload is the exact binary derived-change record committed
-/// with that batch, or empty when derived replay was intentionally elided.
-pub const CommittedBatchEffectsFn = *const fn (
-    ?*anyopaque,
-    BorrowedBytes,
-) callconv(.c) Status;
-
 pub const BatchJsonOperationRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    receipt_only: u32 = 0,
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
     document_child_range_dispatch_ctx: ?*anyopaque = null,
     document_child_range_dispatch_fn: ?DocumentChildRangeDispatchFn = null,
-    committed_batch_effects_ctx: ?*anyopaque = null,
-    committed_batch_effects_fn: ?CommittedBatchEffectsFn = null,
+    client: ?*const StatementAtRaftEntryRequest.ClientReceipt = null,
 };
 
 /// Synchronous ordinary-document transport. Payload bytes stay with the

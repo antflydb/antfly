@@ -145,6 +145,9 @@ pub const ShardWriteIdentity = struct {
     group: u64,
     id: u128,
     windowed_incarnation: ?[32]u8 = null,
+    /// Trusted ingress can restrict a request to a prior terminal outcome.
+    /// Never forwarded or encoded as part of a replicated mutation.
+    receipt_only: bool = false,
 };
 
 /// Borrowed by one synchronous public batch. Both the coordinator and the

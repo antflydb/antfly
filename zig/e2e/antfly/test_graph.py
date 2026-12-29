@@ -46,6 +46,7 @@ from replication_recovery_workload import assert_workload_state, withhold_batch_
 
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _admit_table_split,
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _create_full_roster_table,
@@ -1671,7 +1672,7 @@ def test_identified_batch_replays_across_dag_index_activation(
         assert target.status_code == 200 and target.json() == {}, target.text
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024)
+@both_replication_backends
 @pytest.mark.parametrize("touch_both_ranges", [False, True], ids=["moved", "spanning"])
 def test_identified_dag_receipt_survives_source_shard_split(
     three_by_three_backup_cluster,
@@ -1729,6 +1730,18 @@ def test_identified_dag_receipt_survives_source_shard_split(
                 }
                 for i in range(96)
             },
+        )
+        # The initial DAG and its receipts can already exceed a size trigger.
+        # Start this split only after the original commit and intervening writes.
+        owner = cluster.wait_for_metadata_work_owner()
+        _admit_table_split(
+            session,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            cluster.metadata_snapshot(owner, request_timeout_s=5),
+            table_id,
+            "doc:048",
+            route=owner,
         )
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=2),

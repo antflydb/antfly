@@ -17873,6 +17873,7 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
             error.RequestConflict => return error.RequestConflict,
+            error.IdentifiedReceiptAbsent => return error.IdentifiedReceiptAbsent,
             error.RequestExpired => return error.RequestExpired,
             error.WrongRequestScope => return error.WrongRequestScope,
             error.RequestFromFuture => return error.RequestFromFuture,
@@ -31081,7 +31082,7 @@ pub const ApiHttpServer = struct {
             if (hint.storage.engine != .object or hint.table_id != expected.table_id or hint.object_storage_generation != expected.generation) return error.TableGenerationChanged;
         }
         if (hint.storage.engine != .object) return null;
-        if (context.batch_identity != null) return try contextual_operations.textAlloc(self.alloc, 400, "Idempotency-Key requires a QuePaxa document shard");
+        if (context.batch_identity != null) return try contextual_operations.textAlloc(self.alloc, 400, "Idempotency-Key requires a single document shard");
         // Public controls must be rejected before a trusted alias envelope is
         // produced or an object runtime can consume it. Native requests retain
         // their normal parser admission and never bind during this engine probe.

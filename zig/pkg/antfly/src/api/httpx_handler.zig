@@ -1990,6 +1990,17 @@ pub const AntflyApiHandler = struct {
             return null;
         }
 
+        // Permit the authenticated batch handler to *look up* an ordinary
+        // durable key. Recheck this policy before any other delivery path.
+        if (mutation.surface == .document_batch and ctx.request.method == .POST) {
+            if (ctx.header("Idempotency-Key")) |key| {
+                if (!std.mem.startsWith(u8, key, "issue:") and !std.mem.startsWith(u8, key, @import("windowed_batch_token.zig").prefix)) return null;
+            }
+        }
+        return rejectUnreplicatedMutation(ctx, mutation);
+    }
+
+    fn rejectUnreplicatedMutation(ctx: *httpx.Context, mutation: hot_standby_mutation_inventory.Classification) !httpx.Response {
         _ = ctx.status(503);
         return try rejectBeforeSQLExecution(ctx, try ctx.json(.{
             .@"error" = "mutation is not continuously replicated while HA is active",
@@ -14330,6 +14341,21 @@ pub const AntflyApiHandler = struct {
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
+        const ha = self.api_server.hotStandbyMutationPolicy();
+        if (ha.failover_safe_mutations_only and !ha.remote_apply_mutations_enabled) {
+            const blocked: hot_standby_mutation_inventory.Classification = .{ .surface = .document_batch, .disposition = .remote_apply };
+            if (selection != .ordinary) return rejectUnreplicatedMutation(ctx, blocked);
+            const raw = ctx.header("Idempotency-Key") orelse return rejectUnreplicatedMutation(ctx, blocked);
+            if (std.mem.startsWith(u8, raw, "issue:") or std.mem.startsWith(u8, raw, @import("windowed_batch_token.zig").prefix))
+                return rejectUnreplicatedMutation(ctx, blocked);
+            var identity = parseBatchIdentity(raw, authenticated_identity) catch return rejectUnreplicatedMutation(ctx, blocked);
+            identity.receipt_only = true;
+            var request = tableMutationContext(ctx, &authenticated_identity);
+            request.batch_identity = identity;
+            // Never dispatch encrypted/object writes, token issuance, or seed
+            // planning from the HA lookup-only path.
+            return try handleTableBatchOffEventLoop(ctx, http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg), selection.ordinary.physical, body_data, self.api_server.tableApi(request), public_table_http.handleTableBatch);
+        }
         const decoded_table_name = switch (selection) {
             .ordinary => |binding| binding.physical,
             .encrypted_batch => |batch| {

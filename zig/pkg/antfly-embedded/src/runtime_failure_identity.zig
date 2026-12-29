@@ -1229,6 +1229,8 @@ const mappings = [_]Mapping{
     .{ .status = .request_conflict, .err = error.RequestConflict },
     .{ .status = .identified_graph_reservation, .err = error.IdentifiedGraphReservation },
     .{ .status = .identified_receipt_absent, .err = error.IdentifiedReceiptAbsent },
+    .{ .status = .sync_policy_unsatisfied, .err = error.SyncPolicyUnsatisfied },
+    .{ .status = .identified_batch_unsupported, .err = error.IdentifiedBatchUnsupported },
     .{ .status = .schema_in_use, .err = error.SchemaInUse },
     .{ .status = .sql_array_subscript_error, .err = error.SqlArraySubscriptError },
     .{ .status = .sql_invalid_text_representation, .err = error.SqlInvalidTextRepresentation },

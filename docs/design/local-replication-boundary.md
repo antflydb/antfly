@@ -75,9 +75,21 @@ position without overwriting later edits. A different payload cannot
 reuse that identity. A synchronous write still owes any unfulfilled
 replication acknowledgement even if the primary can already read its row.
 
+Compiled owners receive a copy of the publisher and the pinned role gate
+alongside the physical owner configuration. Storage commits the mutation,
+its original receipt and required outgoing records together. A second
+host callback must never append those records. Inbound replication advances
+the applied LSN without publishing the same row back to its source.
+
 A role change fences the former primary and checks the promoted prefix.
 If the standby received the mutation and receipt, retry returns the stored
 outcome even if a graph constraint became active or replay still lags.
+When a promoted primary has no synchronous peer, the authenticated document
+route can look up a previously committed key. That operation cannot create
+an intent, claim, row or new log position. It returns a conflict for a
+different payload and the normal HA rejection for an unknown key. Revoked
+principals and fenced primaries cannot redeem a receipt.
+
 A minimum-revision read must independently satisfy its requested floor.
 An asynchronous promotion across a missing suffix may lose a committed
 write and its receipt. No local retry protocol can reconstruct that missing

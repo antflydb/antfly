@@ -746,16 +746,12 @@ pub const BoundTableWriteSource = struct {
         identity: @import("operation.zig").ShardWriteIdentity,
     ) !distributed_txn.CommitOutcome {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
-        const rows = try identifiedDocument(tables, sync);
-        if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+        const identified = try identifyDocument(alloc, tables, sync, identity);
         if (!std.mem.eql(u8, self.table_name, tables[0].table_name) or
             identity.group != (self.owner_group_id orelse return error.IdentifiedBatchUnsupported)) return error.TopologyChanged;
-        const bytes = try @import("batch_internal.zig").encodeIdentifiedRows(alloc, self.table_name, rows);
-        defer alloc.free(bytes);
-        const receipt = try db_mod.types.ClientReceipt.init(self.table_name, identity.group, identity.id, db_mod.types.mutation_admission.fingerprintOf(bytes));
         const db = try self.activeDb();
-        if (comptime !@hasDecl(db_mod.DB, "batchIdentified")) return error.IdentifiedBatchUnsupported;
-        db.batchIdentified(rows, receipt, cancellation) catch |err| switch (err) {
+        if (comptime !@hasDecl(db_mod.DB, "applyDocumentBatch")) return error.IdentifiedBatchUnsupported;
+        db.applyDocumentBatch(identified.rows, null, identified.receipt, identity.receipt_only, cancellation) catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(tables[0], err) },
             else => return err,
         };
@@ -1552,6 +1548,28 @@ pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sy
     rows.seed_report = null;
     if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
     return rows;
+}
+
+/// Derive exactly the same identity for linked and in-process owners.
+pub const IdentifiedDocument = struct {
+    rows: db_mod.types.BatchRequest,
+    receipt: db_mod.types.ClientReceipt,
+};
+pub fn identifyDocument(
+    alloc: std.mem.Allocator,
+    tables: []const distributed_txn.TableCommitRequest,
+    sync: db_mod.types.SyncLevel,
+    identity: @import("operation.zig").ShardWriteIdentity,
+) !IdentifiedDocument {
+    const rows = try identifiedDocument(tables, sync);
+    if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+    const table = tables[0].table_name;
+    const bytes = try @import("batch_internal.zig").encodeIdentifiedRows(alloc, table, rows);
+    defer alloc.free(bytes);
+    return .{
+        .rows = rows,
+        .receipt = try db_mod.types.ClientReceipt.init(table, identity.group, identity.id, db_mod.types.mutation_admission.fingerprintOf(bytes)),
+    };
 }
 
 pub fn boundFastBatchRequest(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) ?db_mod.types.BatchRequest {

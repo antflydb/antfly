@@ -21352,7 +21352,8 @@ pub const DataServer = struct {
             const owner_source = try self.ensureKernelOwnerSource();
             owner_source.require_schema_replay = self.data_raft != null or self.quepaxa_shards != null;
             owner_source.require_backup_seal_replay = self.quepaxa_shards != null;
-            owner_source.standalone_snapshot_owner = self.data_raft == null and api_server_cfg.deployment_mode == .standalone and self.hotStandbyReadGate() == null;
+            owner_source.standalone_snapshot_owner = self.data_raft == null and self.quepaxa_shards == null and api_server_cfg.deployment_mode == .standalone;
+            owner_source.statement_read_gate = if (owner_source.standalone_snapshot_owner) self.hotStandbyReadGate() else null;
             _ = owner_source.withReadSafetyBarrier(self.read_source.read_safety_barrier);
             // TableReadSource snapshots its remote-fence capability when it
             // is constructed. The owner was first created before startup
@@ -39427,7 +39428,13 @@ pub const DataServer = struct {
                 resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
                 const remaining = deadline_ns -| self.dataRaftMonotonicNs();
-                if (remaining <= admission_backoff) return error.ReadUnavailable;
+                // Resampling occurs strictly before proposal. A cold prefix
+                // can run out of admission time without ever accepting a row.
+                // Preserve that fact when the verified writer is remote.
+                if (remaining <= admission_backoff) return if (route.write_identity != null)
+                    error.StorageReadTemporarilyUnavailable
+                else
+                    error.ReadUnavailable;
                 try self.sleepDataRaftRetry(admission_backoff);
                 admission_backoff = @min(16 * std.time.ns_per_ms, admission_backoff * 2);
             }
@@ -40275,7 +40282,10 @@ pub const DataServer = struct {
                             };
                             const apply = self.data_raft_apply orelse return error.NotLeader;
                             if (apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != self.kernel_owner_source or
-                                status.conf_state.voters_outgoing.len != 0) return error.ReadUnavailable;
+                                status.conf_state.voters_outgoing.len != 0) return if (route.write_identity != null)
+                                error.StorageReadTemporarilyUnavailable
+                            else
+                                error.ReadUnavailable;
                             const fence = proposal_fence.?;
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
