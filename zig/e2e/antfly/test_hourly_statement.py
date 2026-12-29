@@ -3290,6 +3290,7 @@ def hourly_config(shards, mode):
             )
             # A cold owner and a recently active owner must both serve reads.
             for cadence, width in (
+                ("activation", 1),
                 ("activation_paced", 4),
                 ("activation", 4),
                 ("activation", 16),
@@ -3415,7 +3416,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         pytest.skip("requires an isolated, restartable fixture")
     requested = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
     if requested:
-        assert re.fullmatch(r"hourly_[a-z0-9_]+", requested) and shards > 1
+        assert re.fullmatch(r"hourly_[a-z0-9_]+", requested)
         assert not os.getenv("ANTFLY_STATEFUL_URL")
         assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
@@ -3426,10 +3427,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     finish_create_table(api, name, api._request("POST", table, config))
     # Derive the expected protocol from the fixture. A missing readiness
     # marker must fail qualification before the first write.
-    owns_raft = api.uses_stateful_raft
-    if owns_raft:
+    qualified = api.uses_stateful_raft
+    if qualified:
         assert api.get_table(name).get("statement_ready") is True
-    qualified = shards > 1 and owns_raft
+    # A single replicated range also returns the logical instant and owner proof.
+    check_proofs = qualified or shards > 1
     # Index replacement and coordinator restart preserve these ranges.
     # Establish the expected participants before any data is written.
     initial_groups = None
@@ -3548,7 +3550,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     decisions = seed_decisions + rounds + int(mode == "bounded_scan")
 
     def check_retirement():
-        if qualified and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
+        if qualified and shards > 1 and os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1":
             require_retirement(api, decisions)
 
     # Idle closes may advance logical time without changing any rows.
@@ -3597,14 +3599,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         if offset:
             assert not result["hits"].get("hits")
         errors = []
-        if shards > 1:
+        if check_proofs:
             if qualified:
                 instant = result.get("profile", {}).get("statement_read_time")
                 if not valid_instant(instant):
                     errors.append("missing_logical_read_time")
                 else:
                     token = result["revision_token"]
-                    assert token.startswith("rev3_")
+                    assert token.startswith("rev3_") and token[5:]
                     if minimum is not None:
                         assert int(instant) >= issued_times[minimum["token"]]
                     if proof is not None:
@@ -3700,7 +3702,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             errors.append(f"unexpected_{route}")
         return tuple(errors) or (route,)
 
-    if (distributed_indexed or mode in ("indexed", "empty_ranges")) and shards > 1:
+    if check_proofs and (distributed_indexed or mode in ("indexed", "empty_ranges")):
         accelerated, scanned = {}, {}
         initial_times = []
         accelerated_stats, scan_stats = {}, {}
@@ -4172,7 +4174,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     final_times = []
     final = read(api.s, proof=final_cut, observed_times=final_times)
     assert successful(final), final
-    if shards > 1 and (distributed_indexed or mode == "indexed"):
+    if check_proofs and (distributed_indexed or mode == "indexed"):
         if qualified and rounds:
             assert final_times[0] > initial_times[0], (initial_times, final_times)
         # A balanced histogram is identical after every complete rotation.
@@ -4781,6 +4783,7 @@ def test_hourly_index_activation_write(stateful_api, create_late):
             result, issue = hourly_query_result(api._check(response))
             assert issue is None, issue
             assert result["status"] == 200
+            statement_read_time(result, 1, "published")
             assert exact_hourly_total(result, total)
             buckets = result["aggregations"]["h"]["buckets"]
             assert not list(histogram_errors("h", buckets, {hours[0]: 1}))

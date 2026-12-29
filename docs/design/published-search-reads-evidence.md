@@ -7,6 +7,38 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m28
+
+The stripped build at `449de37174` passed the frontier, lineage, data,
+focused admission, QuePaxa metadata and delivery, retained query, join,
+ranked cohort and Lite reclamation groups. Rebuilding a frozen follower
+and the parent RPC deadline regression passed. The live cold restart
+and rollback suites failed on both engines.
+
+Code review identified three defects on these paths. The owner projection
+lost the second parent key when forwarding the decision. The coordinator
+required the previous owner count plus one for every publication, including
+merges. QuePaxa nominated a merge without the mounted decoder authorization
+that its apply routine requires. These hypotheses require a new cold run
+through actual publication, followed by a read from each restarted owner.
+
+## Main run 2127m27
+
+At `98b2ddfcc0`, the stripped server, retained snapshot and join suites,
+and focused service and admission checks passed. Sorted first-page
+queries passed against both three-node backends. The two Raft cold
+merge cases reached successor delivery and failed there. The metadata
+client treated the receiver as a new split daughter and tried to
+verify the donor proof with the receiver key. Both QuePaxa cases
+reported an unknown admission outcome before publication. A broad
+leader hint alone does not establish whether a mutation was committed.
+
+The metadata fixture also attempted to notify an unowned apply outcome.
+The data suite found two different deadline errors at the same parent
+admission boundary. Replay qualification stopped at incompatible
+simulation and linked-owner types. These are failures of this candidate
+and remain open until rerun.
+
 ## Main runs 2127m15 through 2127m25
 
 All component builds used `python3 tools/run_bounded_zig_build.py -- build`

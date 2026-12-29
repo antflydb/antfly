@@ -30,6 +30,7 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
     "${!ANTFLY_HOURLY_@}" "${!ANTFLY_COMPARISON_@}"; do
     unset "$key"
 done
+unset ANTFLY_E2E_DATA_CONTROL_TICK_MS
 unset ANTFLY_TEST_HOLD_MERGE_PAGE ANTFLY_TEST_INELIGIBLE_MERGE_PAGE
 unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
@@ -433,7 +434,7 @@ for required in \
     "io threaded dense completion yields a durable prefix without breaking source capture" \
     "source vector payloads published readers and WAL suffix progress obey extent limits" \
     "io threaded replay keeps the target sampled before source capture" \
-    "interactive replay yields only after publication and advances under continuous foreground demand" \
+    "io threaded replay advances without delay under foreground demand" \
     "db dense checkpoint persistence serializes with index apply" \
     "data raft apply completion notifications fence reuse deadlines and bounded ownership" \
     "data runtime hosted FK retirement shares one metadata deadline and cancellation" \
@@ -805,6 +806,7 @@ ANTFLY_TEST_PARK_ORDERED_CONTROL=1 run_case test_changefeed_control_apply_allows
 ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test_ordered_storage_managed_isolation isolation-projection
 # Probe empty tables immediately after CREATE and after a short idle period.
 # Both paths must serve a consistent first read without retries.
+run_profile activation-0-1-0
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0
 # Verify actual structured records, including delivery checks which run
@@ -841,8 +843,7 @@ ANTFLY_HOURLY_PENDING=1 run_profile distributed_fallback-960-16-20 pending-delta
 # Exercise idle ranges and confirm ordinary seed and rotation decisions
 # retire on both indexed and scan routes. Include replacement through DDL.
 # Reproduce the single-shard backfill before comparing distributed reads.
-# The fixed timeline fixture is valid only for multi-shard tables.
-ANTFLY_HOURLY_TIMELINE_TABLE= run_profile backfill-8192-1-0
+run_profile backfill-8192-1-0
 for profile in tagged-960-16-10 empty_ranges-960-4-0 backfill-8192-4-0 \
     indexed-8192-4-40 bounded_scan-8192-4-40 plain-8192-4-40; do
     run_profile "$profile"
@@ -937,7 +938,7 @@ run_convergence release-drain release concurrent 100
 # Reproduce the single-range controls from #2164 before the 16-shard soak.
 # A seed write with an ambiguous outcome fails both profiles immediately.
 for profile in plain-32000-1-80 indexed-32000-1-80; do
-    ANTFLY_HOURLY_TIMELINE_TABLE= run_profile "$profile"
+    run_profile "$profile"
 done
 # With no temporal index, the bounded histogram must stream beyond the
 # flat candidate budget and exclude rows outside the requested window.

@@ -9073,7 +9073,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "lsm merge cursor ",
             "lsm length-only forward cursor uses spilled lengths",
             "io threaded replay keeps the target sampled",
-            "interactive replay yields only after publication",
+            "io threaded replay advances without delay under foreground demand",
             "source vector payloads published readers and WAL suffix progress obey extent limits",
             "io threaded forced persist errors",
             "io threaded visibility waits ",

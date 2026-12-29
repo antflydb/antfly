@@ -1891,6 +1891,29 @@ It retires the old donor placement and publishes the enlarged receiver
 atomically. A cold metadata install must validate both parents, including
 the donor absent from the successor cover.
 
+The delivery RPC addresses the retained parent first. The receiver
+maps that identity and the donor to their original positions before
+checking the ordered proofs. Only a newly split daughter inherits
+the source as its single predecessor. A frozen merge image keeps
+its full published interval and its native seal. A split image with
+a shortened interval needs its separate split journal.
+
+Publication reserves the retired group ID with the decision digest
+in the same metadata transaction that removes its placements. This
+record survives table deletion. An incoming snapshot cannot erase
+or change an existing reservation, revive a donor as an active range,
+or attach a new replica to it. A later split at the same boundary
+derives a fresh group ID from the new topology epoch. A retry of an
+outstanding split reuses that attempt. Metadata and data projections
+bound their retained successor histories to 4,095 transitions.
+Metadata checks the remaining byte and transition budgets before
+sealing the parents, including when a merge reduces the range count.
+
+A standalone image with unmarked document tables is local to
+standalone storage. Its bytes cannot authorize a first distributed
+install. The destination must already have standalone authority on
+the main metadata group.
+
 Raft and QuePaxa record the same native statement format in the metadata
 incarnation at the first reservation. Extension 14 has a fixed two-byte
 marker. Apply, recovery and snapshot installation reject partial extensions

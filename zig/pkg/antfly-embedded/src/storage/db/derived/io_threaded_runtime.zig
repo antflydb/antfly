@@ -52,7 +52,6 @@ const Worker = struct {
     stop: bool = false,
     // Accessed only by this worker's serial dispatch.
     dense_apply_budget: @import("replay_quantum.zig").DenseApplyBudget = .{},
-    test_interactive_replay: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_dense_apply_ns: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {},
     test_record_boundaries: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
     paused: bool = false,
@@ -1327,7 +1326,6 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "begin_catch_up_session", err);
             return;
         };
-        const pace_start = if (interactiveReplay(runtime, worker, window)) platform_time.monotonicNs() else null;
         var stats = catchUpWorker(runtime, worker, window) catch |err| {
             if (err == error.WorkerStopping) close_success = false;
             runtime.mutex.lockUncancelable(io);
@@ -1541,15 +1539,6 @@ fn workerMain(worker: *Worker) void {
         worker.recoverable_retry_backoff.reset();
         worker.checkpoint_wait_backoff.reset();
         worker.retry_not_before_ns = 0;
-        if (pace_start) |start| {
-            if (applied_sequence_advanced and interactiveReplay(runtime, worker, window)) {
-                // Return the scheduler slot after publication. Notifications
-                // remain able to expedite a newly requested forced barrier.
-                runtime.mutex.lockUncancelable(io);
-                defer runtime.mutex.unlock(io);
-                worker.next_delay_ms = @import("replay_quantum.zig").delayMs(platform_time.monotonicNs() -| start, true, @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence) > worker.applied_sequence, worker.target_sequence > worker.applied_sequence and worker.notification_epoch == worker.dispatch_notification_epoch);
-            }
-        }
     }
 }
 
@@ -1983,8 +1972,8 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
         // Shutdown can arrive during the coalescing wait.
         if (runtime.shutdown or worker.stop) return error.WorkerStopping;
         const manager = runtime.backlog.resource_manager;
-        // For legacy scheduling, pressure retains its old force semantics.
-        // A real visibility request always overrides cooperative slicing.
+        // With an apply budget or checkpoint yield, only a visibility request
+        // forces replay. Otherwise backlog pressure can force it too.
         const yield_on_completion = worker.kind.kind == .dense_vector and manager != null and manager.?.dense_checkpoint_yield;
         const forced_through = if (apply_budget_ns != null or yield_on_completion) runtime.force_catch_up_sequence else @max(runtime.force_catch_up_sequence, runtime.backlog_pressure_sequence);
         break :blk .{
@@ -2016,13 +2005,6 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
     return window;
 }
 
-fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) bool {
-    if (comptime !builtin.is_test) return false;
-    return worker.test_interactive_replay and worker.kind.kind == .dense_vector and !window.forced and
-        runtime.backlog.resource_manager != null and
-        runtime.backlog.resource_manager.?.foreground_query_sessions.load(.acquire) != 0;
-}
-
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
     var span = @import("../operation_trace.zig").Span.begin(.replay);
     defer span.finish(null);
@@ -2040,10 +2022,8 @@ fn replayWorkerWindow(runtime: *DerivedRuntime, worker: *Worker, window: WorkerR
     });
     defer saved_origin.leave();
     const policy = window.policy;
-    const interactive = interactiveReplay(runtime, worker, window);
-    const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
-    const adaptive = window.apply_budget_ns != null and !window.forced and quantum.windows == 1;
+    const adaptive = window.apply_budget_ns != null and !window.forced and window.max_windows == 1;
     const item_limit = if (adaptive) worker.dense_apply_budget.limit(policy.max_items_per_window) else policy.max_items_per_window;
     // Checkpoint completion cannot invalidate the pinned mutation base
     // midway through an apply. Offer a fenced handoff between complete
@@ -2060,8 +2040,8 @@ fn replayWorkerWindow(runtime: *DerivedRuntime, worker: *Worker, window: WorkerR
         runtime.backlog.resource_manager != null and runtime.backlog.resource_manager.?.dense_replay_slices;
     const max_slices: usize = if (adaptive) 32 else if (split_replay) 16 else 8;
     const items_per_slice: usize = if (adaptive) 768 else if (split_replay) 1536 else 2048;
-    const slices: usize = if ((adaptive or split_replay or window.checkpoint_epoch != null) and !window.forced and quantum.windows == 1 and
-        item_limit > 2048 and quantum.bytes >= max_slices and
+    const slices: usize = if ((adaptive or split_replay or window.checkpoint_epoch != null) and !window.forced and window.max_windows == 1 and
+        item_limit > 2048 and policy.max_chunk_bytes >= max_slices and
         (policy.max_work_chunk_bytes == 0 or policy.max_work_chunk_bytes >= max_slices))
         @min(max_slices, 1 + (item_limit - 1) / items_per_slice)
     else
@@ -2102,15 +2082,15 @@ fn replayWorkerWindow(runtime: *DerivedRuntime, worker: *Worker, window: WorkerR
             .resource_manager = runtime.backlog.resource_manager,
             .window_ctx = worker,
             .begin_window_fn = if (deferred_capture) beginCollectedWindowCapture else null,
-            .max_windows_per_call = if (slices > 1) slices else quantum.windows,
+            .max_windows_per_call = if (slices > 1) slices else window.max_windows,
             .dense_checkpoint_epoch = if (slices > 1) window.checkpoint_epoch else null,
             .dense_apply_ns = apply_limit_ns,
             .bounded_dense_slices = slices > 1,
             .dense_record_boundaries = window.separate_records,
             .max_call_ns = policy.max_call_ns,
-            .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) quantum.bytes else policy.max_call_bytes,
+            .max_call_bytes = if (slices > 1 and policy.max_call_bytes == 0) policy.max_chunk_bytes else policy.max_call_bytes,
             .max_items_per_window = item_limit / slices,
-            .max_chunk_bytes = quantum.bytes / slices,
+            .max_chunk_bytes = policy.max_chunk_bytes / slices,
             .estimated_dense_vector_bytes = policy.estimated_dense_vector_bytes,
             .max_work_chunk_bytes = policy.max_work_chunk_bytes / slices,
             .dense_replay_working_set_factor = policy.dense_replay_working_set_factor,
@@ -2346,15 +2326,14 @@ fn appendTestThreadedRuntimeRecord(log: *change_journal_mod.Journal, alloc: Allo
 
 test "io threaded replay keeps the target sampled before source capture" {
     // Allow both records in the forced dispatch if the target fence is lost.
-    try exerciseInteractiveReplay(true, true);
+    try exerciseReplayTarget(true);
 }
 
-test "interactive replay yields only after publication and advances under continuous foreground demand" {
-    try exerciseInteractiveReplay(false, false);
-    try exerciseInteractiveReplay(false, true);
+test "io threaded replay advances without delay under foreground demand" {
+    try exerciseReplayTarget(false);
 }
 
-fn exerciseInteractiveReplay(forced: bool, paced: bool) !void {
+fn exerciseReplayTarget(forced: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2393,14 +2372,11 @@ fn exerciseInteractiveReplay(forced: bool, paced: bool) !void {
     var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
     manager.foreground_query_sessions.store(1, .release);
     defer manager.foreground_query_sessions.store(0, .release);
-    worker.test_interactive_replay = paced;
     runtime.force_catch_up_sequence = if (forced) 2 else 0;
     capture.require_capture_worker = &worker;
     defer _ = closeWorkerCatchUpState(&runtime, &worker, 0, false) catch {};
     const delay = workerStep(&worker) orelse return error.MissingReplayWake;
-    if (!forced and paced) {
-        try std.testing.expect(delay > 0 and delay <= 50);
-    } else try std.testing.expectEqual(0, delay);
+    try std.testing.expectEqual(0, delay);
     try std.testing.expect(!worker.catch_up_open and worker.replay_cursor == null);
     try std.testing.expectEqual(@as(u64, 1), worker.applied_sequence);
     _ = workerStep(&worker);
