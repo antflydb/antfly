@@ -7941,6 +7941,27 @@ pub const HostedProvisionedTableReadSource = struct {
         return self.lookupReplicatedGroup(alloc, group_id, table_name, key, scoped_opts, consistency);
     }
 
+    /// Every candidate must honor the original route and obtain a fresh read
+    /// proof. Only availability failures permit changing the endpoint. The
+    /// compiled storage owner can report ReadIndexTimeout as Timeout.
+    fn retryReadIndexLookup(opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency, err: anyerror) !void {
+        if (!opts.retry_remote_read_index or consistency != .read_index) return err;
+        switch (err) {
+            error.Timeout,
+            // The catalog already selected this group. A voter that has
+            // unmounted it cannot establish either a result or absence.
+            error.UnknownGroup,
+            error.ReadUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.ReadIndexTimeout,
+            => try checkLookupOptionsActive(opts),
+            else => return err,
+        }
+    }
+
     fn lookupReplicatedGroup(
         self: *HostedProvisionedTableReadSource,
         alloc: std.mem.Allocator,
@@ -7967,17 +7988,10 @@ pub const HostedProvisionedTableReadSource = struct {
         defer route.deinit(alloc);
         try checkLookupOptionsActive(scoped_opts);
 
-        const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
-            error.AuthoritativeLookupMissing => return null,
-            // The preferred replica can be local or remote during failover.
-            // Only opt-in idempotent reads can try another active replica.
-            // Keep the same catalog cut, proof, deadline and consistency.
-            error.Timeout, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                if (!scoped_opts.retry_remote_read_index or consistency != .read_index) return err;
-                try checkLookupOptionsActive(scoped_opts);
-                return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
-            },
-            else => return err,
+        const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| {
+            if (err == error.AuthoritativeLookupMissing) return null;
+            try retryReadIndexLookup(scoped_opts, consistency, err);
+            return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
         };
         if (initial) |result| return result;
         // A successful native read-index lookup has already proved absence
@@ -8175,15 +8189,11 @@ pub const HostedProvisionedTableReadSource = struct {
                     const deadline = opts.executionNowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
                     attempt.execution_deadline_ns = @min(opts.execution_deadline_ns orelse deadline, deadline);
                 }
-                const local = lookupViaRoute(self, alloc, .local, group_id, table_name, key, attempt, consistency) catch |err| switch (err) {
-                    // The compiled owner maps ReadIndexTimeout to Timeout.
-                    // Check the parent budget before starting another attempt.
-                    error.Timeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                        if (!retryable) return err;
-                        try checkLookupOptionsActive(opts);
-                        continue;
-                    },
-                    else => return err,
+                const local = lookupViaRoute(self, alloc, .local, group_id, table_name, key, attempt, consistency) catch |err| {
+                    // A short per-voter deadline may have expired. The next
+                    // attempt is governed by the original request budget.
+                    try retryReadIndexLookup(opts, consistency, err);
+                    continue;
                 };
                 if (local) |result| return result;
                 if (retryable and self.source().strict_read_index_absence) return null;
@@ -8201,12 +8211,7 @@ pub const HostedProvisionedTableReadSource = struct {
             } else |err| switch (err) {
                 error.AuthoritativeLookupMissing => return null,
                 error.UnexpectedHttpStatus => continue,
-                error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                    if (!opts.retry_remote_read_index or consistency != .read_index) return err;
-                    try checkLookupOptionsActive(opts);
-                    continue;
-                },
-                else => return err,
+                else => try retryReadIndexLookup(opts, consistency, err),
             }
         }
         try router.budget.check();
@@ -20593,14 +20598,24 @@ fn consumerTests() type {
             bounded_vtable.resolve_group_routes = Fixture.resolveRoutes;
             fixture.route_unavailable = false;
             fixture.timeouts = 0;
-            fixture.failure = error.ReadIndexTimeout;
+            for ([_]anyerror{ error.ReadIndexTimeout, error.ReadUnavailable, error.UnknownGroup }) |failure| {
+                fixture.failure = failure;
+                fixture.absence = "1";
+                fixture.reads = 0;
+                try std.testing.expectError(failure, hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index));
+                try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+                fixture.reads = 0;
+                try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+                try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                fixture.absence = "";
+                fixture.reads = 0;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+                try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            }
+            fixture.failure = error.TopologyChanged;
             fixture.reads = 0;
-            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
-            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
-            fixture.absence = "";
-            fixture.reads = 0;
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
-            try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            try std.testing.expectError(error.TopologyChanged, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), fixture.reads);
             fixture.failure = null;
             fixture.absence = "1";
             hosted.router = router;

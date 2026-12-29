@@ -1731,7 +1731,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The compiled owner opens cold writers on its control worker.
                 // Let the public read path retry with a fresh route and proof.
                 error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ConcurrencyUnavailable => return error.StorageReadTemporarilyUnavailable,
-                error.ConfigurationSealed => return error.TopologyChanged,
+                // This voter has relinquished read authority. The successor
+                // can serve the same range only after its own quorum barrier
+                // and catalog checks below. A changed range stays terminal.
+                error.ConfigurationSealed => return error.ReadUnavailable,
                 else => return replicaStorageAvailabilityError(err),
             };
             var routing = (catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline) catch |err| switch (err) {
