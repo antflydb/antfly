@@ -6040,6 +6040,10 @@ def interrupt_staging_after_rename(patch, dest):
     "case",
     [
         "bounded_copy",
+        "pending_truncate",
+        "pending_replace",
+        "pending_cancelled",
+        "pending_first_cancelled",
         "cancel_pending",
         "cancel_planned",
         "cancel_published",
@@ -6574,6 +6578,54 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         return
     if case == "invalid_budget":
         arguments.extend(["--max-copy-bytes", "0"])
+    if case.startswith("pending_"):
+        first = case == "pending_first_cancelled"
+        if not first:
+            assert staging.main([*arguments, "--max-copy-bytes", "2"]) == 3
+            assert json.loads(capsys.readouterr().out)["copied_blob_bytes"] == 2
+        catalog, shard = reports
+        completed = dest / "blobs/sha256" / catalog.name
+        partial = dest / "blobs/sha256" / shard.name
+        validate = staging.current_generations
+        changed = []
+
+        def replace_during_validation(observed):
+            valid = validate(observed)
+            if partial.is_file() and not changed:
+                assert partial.read_bytes() == shard.read_bytes()[:3]
+                if case == "pending_truncate":
+                    partial.write_bytes(partial.read_bytes()[:1])
+                elif case == "pending_replace":
+                    # The same budget finished the catalog and started the
+                    # shard. Both must still name the synced files.
+                    replacement = tmp_path / "replacement"
+                    replacement.write_bytes(completed.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(completed)
+                else:
+                    marker = next(dest.glob(".antfly-stage-v1-*"))
+                    (marker / "cancelled").mkdir(mode=0o700)
+                changed.append(case)
+            return valid
+
+        retry = [*arguments, "--resume"]
+        command = arguments if first else retry
+        budget = str(catalog.stat().st_size + (3 if first else 1))
+        with monkeypatch.context() as patch:
+            patch.setattr(staging, "current_generations", replace_during_validation)
+            assert staging.main([*command, "--max-copy-bytes", budget]) == 2
+        assert changed == [case] and not capsys.readouterr().out
+        assert not (dest / "refs").exists()
+        assert (dest / "refs.pending/daily").read_bytes() == original
+        if case.endswith("_cancelled"):
+            assert partial.read_bytes() == shard.read_bytes()[:3]
+            assert staging.main(retry) == 2 and not capsys.readouterr().out
+        else:
+            # Resume uses actual lengths and authenticates the full selection.
+            assert staging.main(retry) == 0
+            assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+            assert partial.read_bytes() == shard.read_bytes()
+        return
     if case == "bounded_copy":
         total = sum(path.stat().st_size for path in reports)
         arguments.extend(["--max-copy-bytes", "4"])

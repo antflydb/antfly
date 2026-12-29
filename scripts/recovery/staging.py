@@ -57,6 +57,7 @@ class NativeStage:
         self.directories = {}
         self.files = set()
         self.references = {}
+        self._written_blobs = []
         self._buffer = None
 
     def transfer_buffer(self):
@@ -78,25 +79,22 @@ class NativeStage:
     def locked(self):
         return self._locked(cancelling=False)
 
+    def _check_unpublished(self, validate):
+        if not validate() or not path_absent(self.root / "refs"):
+            raise ValueError("recovery inputs changed or refs already published")
+        for path, inode in self.directories.items():
+            if self.check(path, stat.S_ISDIR).st_ino != inode:
+                raise ValueError("staging directory changed")
+
     def cancel(self, validate):
         """Close an unpublished plan without deleting partial recovery data."""
         if not self.resume or self.limit is not None or self.verify_published:
             raise ValueError("expected an existing, unbudgeted staging plan")
         with self._locked(cancelling=True):
-
-            def check():
-                if not validate() or not path_absent(self.root / "refs"):
-                    raise ValueError(
-                        "recovery inputs changed or refs already published"
-                    )
-                for path, inode in self.directories.items():
-                    if self.check(path, stat.S_ISDIR).st_ino != inode:
-                        raise ValueError("staging directory changed")
-
             # An empty directory gives us an atomic, plan-bound terminal
             # marker. A lost reply can repeat the sync without opening any
             # donor blob or removing work from another restore attempt.
-            check()
+            self._check_unpublished(validate)
             fd = os.open(self.marker, os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 if not os.path.samestat(
@@ -117,7 +115,7 @@ class NativeStage:
                                 )
 
                 check_members()
-                check()
+                self._check_unpublished(validate)
                 try:
                     os.mkdir("cancelled", mode=0o700, dir_fd=fd)
                 except FileExistsError:
@@ -125,7 +123,7 @@ class NativeStage:
                 self.directories[terminal] = self.check(terminal, stat.S_ISDIR).st_ino
                 check_members()
                 os.fsync(fd)
-                check()
+                self._check_unpublished(validate)
                 # The parent and terminal inodes can survive a namespace
                 # change during sync or final inventory validation.
                 check_members()
@@ -185,8 +183,9 @@ class NativeStage:
                     creating
                     and not interrupted
                     and not self.published
-                    and not (self.root / "refs").exists()
                     and os.path.samestat(info, self.root.lstat())
+                    and path_absent(self.root / "refs")
+                    and path_absent(self.marker / "cancelled")
                 ):
                     shutil.rmtree(self.root)
                 raise
@@ -225,11 +224,20 @@ class NativeStage:
                 raise ValueError("invalid staged file")
             fd = os.open(path, flags | (os.O_RDONLY if self.published else os.O_RDWR))
         with os.fdopen(fd, "rb" if self.published else "r+b") as stream:
-            if not os.path.samestat(os.fstat(fd), self.check(path, stat.S_ISREG)):
+            opened = os.fstat(fd)
+            if not os.path.samestat(opened, self.check(path, stat.S_ISREG)):
                 raise ValueError("staged file replaced")
+            before = self.copied
             yield stream
             if not self.published:
                 stream.flush()
+            if self.limit is not None and self.copied > before:
+                # Only blobs appended by this budget contribute to the
+                # pending byte count. Pin the flushed descriptor before sync.
+                flushed = os.fstat(fd)
+                if flushed.st_size != opened.st_size + (self.copied - before):
+                    raise ValueError("staged blob length changed")
+                self._written_blobs.append((path, file_generation(flushed)))
             if path.parent == self.root / self.refs:
                 # The enclosing directory will move from refs.pending to
                 # refs. Pin the file by name relative to that inode.
@@ -308,6 +316,21 @@ class NativeStage:
         for path in reversed(self.directories):
             sync_directory(path)
         self.check_references()
+
+    def pending_bytes(self, validate):
+        """Confirm this call's durable copy progress without trusting its payload."""
+        self.sync()
+        self._check_unpublished(validate)
+        # Sync and source validation can both block. Recheck the current
+        # paths, including completed blobs from the same bounded transfer.
+        for path, expected in self._written_blobs:
+            info = self.check(path, stat.S_ISREG)
+            if info.st_nlink != 1 or file_generation(info) != expected:
+                raise ValueError("staged blob changed before progress receipt")
+        self.check_references()
+        if not path_absent(self.marker / "cancelled"):
+            raise ValueError("native staging cancelled")
+        return self.copied
 
     def check_references(self):
         refs = self.root / self.refs

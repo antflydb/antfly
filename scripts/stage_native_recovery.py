@@ -254,15 +254,15 @@ def stage(args):
         for ref in refs:
             result = copy_generation(args, copies[ref], workspace, observed, copied)
             if result is None:
-                workspace.sync()
-                if not current_generations(observed):
-                    raise ValueError("recovery inputs changed")
+                transferred = workspace.pending_bytes(
+                    lambda: current_generations(observed)
+                )
                 return {
                     "version": 1,
                     "status": "pending",
                     "inventory_sha256": args.inventory_sha256,
                     "ref": ref,
-                    "copied_blob_bytes": workspace.copied,
+                    "copied_blob_bytes": transferred,
                 }
             prepared.append(result)
         # No trust survives a restart. Authenticate only when the full set
