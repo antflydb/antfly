@@ -175,6 +175,14 @@ pub const Catalog = struct {
     /// Snapshot only the immutable requirements already authorized for this
     /// owner. A source still draining producer debt cannot certify a cut.
     pub fn capture(a: Allocator, manager: anytype, txn: anytype, namespace: publication.Namespace, donor: bool) !Catalog {
+        // A cold or quarantined definition is still a live consumer. Without
+        // its loaded identity, the sidecar would be classified as historical
+        // and could pass the byte digest without the required local receipt.
+        // This replica's missing handle cannot vote to roll back the donor.
+        for (manager.status_only_index_configs) |cfg| switch (cfg.kind) {
+            .dense_vector, .sparse_vector => return error.StorageOwnerAdmissionPending,
+            else => {},
+        };
         const has_generated = for (manager.dense_indexes.items) |entry| {
             if (!entry.external and !entry.managed_direct_field) break true;
         } else false;

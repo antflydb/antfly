@@ -132,7 +132,8 @@ pub const graph_errors = std.StaticStringMap(anyerror).initComptime(.{
 pub fn errorStatus(err: anyerror) u16 {
     if (graph_errors.has(@errorName(err))) return @import("graph_execution.zig").httpStatus(err);
     return switch (err) {
-        error.InvalidRetainedReadLease, error.InvalidRetainedReadToken, error.InvalidRetainedReadQuery, error.InvalidRetainedReadPageLimit => 400,
+        error.UnsupportedQueryRequest => 422,
+        error.InvalidQueryRequest, error.InvalidRetainedReadLease, error.InvalidRetainedReadToken, error.InvalidRetainedReadQuery, error.InvalidRetainedReadPageLimit => 400,
         error.RetainedReadAdmissionExceeded, error.RetainedReadBusy => 429,
         error.RetainedReadNotFound, error.RetainedReadExpired, error.RetainedReadScopeChanged, error.RetainedReadSequenceMismatch, error.SqlRangeTrackingRequired, error.VersionConflict => 409,
         else => 503,

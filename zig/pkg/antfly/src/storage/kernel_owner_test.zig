@@ -2741,7 +2741,7 @@ test "selected owner readiness compiled internal LEANN query stays bounded acros
         ),
     };
     const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("a", "m");
-    const instant = imports.storage_statement_timeline.Time.tick(4);
+    const instant = @FieldType(imports.storage_db_apply_receipts.visibility.Progress, "closed").tick(4);
     var entry: imports.storage_db_apply_receipts.visibility.Entry = undefined;
     for ([_]bool{ false, true }) |reopened| {
         var owner = try client.Owner.open(open);

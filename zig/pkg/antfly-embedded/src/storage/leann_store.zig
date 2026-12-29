@@ -1517,30 +1517,64 @@ pub const LeannStore = struct {
         }
     };
 
+    pub const StatementDecline = enum {
+        leann_transient,
+        leann_busy,
+        leann_ahead,
+        leann_behind,
+        leann_identity,
+        leann_unsealed,
+        leann_bindings,
+        leann_file,
+    };
+
     /// Capture is under the index apply guard. Never flush, deserialize or
     /// wait for a graph mutation while the caller holds that guard.
     pub fn pinStatement(self: *LeannStore, expected: ?ReplaySeal, sequence: u64) !?StatementPin {
+        var decline: StatementDecline = undefined;
+        return self.pinStatementClassified(expected, sequence, &decline);
+    }
+
+    pub fn pinStatementClassified(self: *LeannStore, expected: ?ReplaySeal, sequence: u64, decline: *StatementDecline) !?StatementPin {
+        decline.* = .leann_transient;
         if (comptime @import("builtin").os.tag == .freestanding) return null;
-        if (self.opts.transient or !self.lock.tryLockShared(self.io)) return null;
+        if (self.opts.transient) return null;
+        decline.* = .leann_busy;
+        if (!self.lock.tryLockShared(self.io)) return null;
         defer self.lock.unlockShared(self.io);
         const actual = self.replaySeal().*;
         if (actual) |seal| {
-            if (seal.applied_sequence != sequence) return null;
-            if (expected) |cut| if (!seal.sameIdentity(cut)) return null;
-        } else if (expected != null and sequence != 0) return null;
+            if (seal.applied_sequence != sequence) {
+                decline.* = if (seal.applied_sequence > sequence) .leann_ahead else .leann_behind;
+                return null;
+            }
+            if (expected) |cut| if (!seal.sameIdentity(cut)) {
+                decline.* = .leann_identity;
+                return null;
+            };
+        } else if (expected != null and sequence != 0) {
+            decline.* = .leann_unsealed;
+            return null;
+        }
         var opts = self.opts;
         opts.storage = null;
         opts.directory_index = null;
         var pin = StatementPin{ .io = self.io, .opts = opts, .seal = actual, .count = self.statsLocked().live };
         if (self.replicated) |state| {
-            if (state.bindings.count() != state.key_of.count()) return null;
+            if (state.bindings.count() != state.key_of.count()) {
+                decline.* = .leann_bindings;
+                return null;
+            }
             pin.count = state.bindings.count();
             if (self.durable_raft_index != state.applied_raft_index or state.dirty.count() != 0 or
                 state.replica.liveCount() != pin.count) return pin;
         }
         if (self.dirty or actual == null) return pin;
         if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return pin;
-        const generation = self.published_graph orelse return null;
+        const generation = self.published_graph orelse {
+            decline.* = .leann_file;
+            return null;
+        };
         const file = try std.Io.Dir.cwd().openFile(self.io, self.path, .{ .follow_symlinks = false, .allow_directory = false });
         errdefer file.close(self.io);
         if (!generation.matches(try file.stat(self.io))) return error.DenseSnapshotNeedsPrimary;

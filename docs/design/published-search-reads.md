@@ -46,18 +46,18 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Runs 2127m46 and 2127m47](published-search-reads-evidence.md#main-runs-2127m46-and-2127m47)
-cover the transfer and public recovery work on main through `a41203f0dc`.
-Both encrypted direct-vector merges and online restored document merges
-passed. The mixed-vector, sorted member and single-shard lifecycle
-failures remain open until the unmodified cases pass on one build.
+[Runs 2127m50 and 2127m53](published-search-reads-evidence.md#main-runs-2127m50-and-2127m53)
+cover main through `a41203f0dc`. The frozen donor, sparse posting, lost
+participant reply and metadata recovery checks passed on `49b0cb6208`.
+Recheck LEANN reader lifetime, cold index repair, publication after
+QuePaxa handoff and every simulated HTTP response on the same build.
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.
 - [ ] Admit a donor image only if it fits the receiver’s replay capacity. Publish both parent cuts and every donor key together. Recover the same receipt after owner loss and before publication, then verify the old donor retires. Require zero stranded charges, mixed reads or timeouts.
-- [ ] Copy direct and generated vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication.
-- [ ] Verify clock ownership, replay, split, membership and WAL recovery. Require an unmerged single-shard profile and HTTP 404 for proven absence. Re-elect the source, destination and metadata leaders and replay after coordinator replacement. Include a restart after CREATE and before a table has installed its timeline.
+- [ ] Copy direct and generated vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication. A cold index must prove readiness before the receiver advances its cursor.
+- [ ] Verify clock ownership, replay, split, membership and WAL recovery. Require an unmerged single-shard profile and HTTP 404 for proven absence. Re-elect the source, destination and metadata leaders and replay after coordinator replacement. Lose an acknowledged two-parent install, move both leaders and require the new owner to return the original decision and log position. Include a restart after CREATE and before a table has installed its timeline.
 
 Earlier [recovery experiments](published-search-reads-evidence.md#main-run-2127k4)
 found a medium 504 and ambiguous metadata outcomes. Require a causal

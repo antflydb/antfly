@@ -6621,7 +6621,15 @@ const QuePaxaWorkHandoff = struct {
                 .clock = .{ .lineage = (try rebound.timeline()).lineage, .physical = 1234 },
                 .request_id = 4551,
             } };
-            // Local installation alone cannot open public writes.
+            // Local installation alone cannot open public writes. Distinguish
+            // admission before publication from a published, conflicting route.
+            try std.testing.expect(tables[0].requires_statement_timeline and tables[0].statement_timeline == null);
+            try std.testing.expectError(error.MountedOwnerPending, successor.submitStatement(request, installed, action));
+            try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
+            var different = rebound;
+            different.generation += 1;
+            tables[0].statement_timeline = try different.timeline();
+            catalog_fixture.revision += 1;
             try std.testing.expectError(error.TopologyChanged, successor.submitStatement(request, installed, action));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             tables[0].statement_timeline = try rebound.timeline();

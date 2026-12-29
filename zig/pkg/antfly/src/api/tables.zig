@@ -2331,15 +2331,15 @@ pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
     return liveDocumentStatement(active, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
 }
 
-// Filter-only member counts have an implicit match-all text list. When
-// the published default also indexes generated members, primary documents
-// alone cannot supply its cardinality. Use the same routes as source grants.
-fn defaultMemberCountIndex(
+// The implicit match-all list for a filtered member query includes every
+// opted-in producer. Counts and pages must select the same list before
+// collecting producer grants, including when the page orders by ID.
+fn filteredMemberIndex(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
     req: db_mod.types.SearchRequest,
 ) !?[]u8 {
-    if (req.return_mode != .member or (req.limit != 0 and !req.count_only) or req.order_by.len != 0 or
+    if (req.return_mode != .member or
         req.full_text == null or req.full_text.? != .match_all or table.indexes_json.len == 0 or
         (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and req.filter_text == null and req.exclusion_text == null) or
         try @import("distributed_reachable.zig").hasPredicate(alloc, req)) return null;
@@ -2374,7 +2374,7 @@ pub fn routeQueryRequestToActiveReadIndex(
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
 
     const active_name = if (primary)
-        (try defaultMemberCountIndex(alloc, table, req.*)) orelse return
+        (try filteredMemberIndex(alloc, table, req.*)) orelse return
     else
         (try selectActiveFullTextIndexName(alloc, table)) orelse {
             if (hybrid_background) return error.UnsupportedQueryRequest;
@@ -7205,9 +7205,20 @@ test "metadata.query filtered member counts bind only the published mixed defaul
     var page = parsed.req;
     page.count_only = false;
     page.limit = 10;
-    page.order_by = &.{.{ .field = "_id" }};
+    var ordered = page;
+    ordered.order_by = &.{.{ .field = "_id" }};
+    var replay = ordered;
+    replay.read_mode = .snapshot;
+    for ([_]*db_mod.types.SearchRequest{ &page, &ordered, &replay }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expectEqualStrings(filtered.index_name.?, req.index_name.?);
+        try std.testing.expectEqualStrings(filtered.primary_text_index_name.?, req.primary_text_index_name.?);
+        try std.testing.expectEqualStrings(filtered.filter_query_json, req.filter_query_json);
+        try std.testing.expect(!timelinePrimaryRows(&table, req.*));
+    }
+    var plain = db_mod.types.SearchRequest{ .return_mode = .member, .limit = 10, .order_by = ordered.order_by };
     var unfiltered = db_mod.types.SearchRequest{ .return_mode = .member, .limit = 0 };
-    for ([_]*db_mod.types.SearchRequest{ &parent, &page, &unfiltered }) |req| {
+    for ([_]*db_mod.types.SearchRequest{ &parent, &plain, &unfiltered }) |req| {
         try routeQueryRequestToActiveReadIndex(a, &table, req);
         try std.testing.expect(timelinePrimaryRows(&table, req.*));
     }

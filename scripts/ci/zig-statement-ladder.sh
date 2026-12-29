@@ -43,7 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
+    targets+=(grepaf sparse-incarnation-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
@@ -56,6 +56,21 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "db dense and sparse vector searches apply stored symbolic filters before final paging"
+        "db dense stored symbolic filter candidate window covers offset pagination"
+        "db dense algebraic doc facts feed native dense and sparse symbolic filters"
+        "db sparse vector index routes knn search"
+        "db sparse vector index routes knn search with durable lsm primary backend"
+        "sparse incarnation pinned search retains postings and ordinal bounds across update and delete"
+        "sparse incarnation pinned search reports failed posting and identity reads"
+        "LEANN statement reader keeps its primary across delete and releases the last file pin"
+        "storage.db snapshot admission retries a selected extraction field during a projection upgrade"
+        "statement repair LEANN record commits its position without publishing a document revision"
+        "storage.db snapshot admission sparse ranking keeps postings and rows together across replacement"
+        "QuePaxa installed maintenance admits only isolated LEANN under the selected mounted owner"
+        "Raft LEANN work requires the planned route, current marker and exclusive local dispatch"
+        "retained read client search cohort replaces both range leaders after lost completion replies"
+        "metadata route authority client preserves split barrier admission without misclassifying an unknown outcome"
         "shared network capacity wakes unrelated stream writers and rechecks disconnected peers"
         "metadata.query filtered member counts bind only the published mixed default list"
         "metadata.query routing preserves explicit text and retained reads on an active timeline"
@@ -63,6 +78,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps scoped member count authority on direct and routed pins"
         "retained read client search cohort direct sorted first page uses primary rows only on a live timeline"
         "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors"
+        "db ordered timeline merge keeps vector receipts across a quarantined cold owner and rollback"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
         "db ordered timeline merge charges both replay pages and recovers every donor row"
         "db ordered timeline merge rejects physical row keys before cleanup or copy can change retained documents"
@@ -87,6 +103,19 @@ if [[ "$stage" == release ]]; then
         "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport"
         "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport"
         "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition"
+        "metadata VOPR http cluster forwards public merge flow from a non-host node after public create"
+        "metadata VOPR http cluster forwards public table io after merge finalization from a non-host node"
+        "metadata VOPR http cluster forwards public table io after independent range merge under a follower link partition"
+        "metadata VOPR http cluster serves public traffic across automatic merge under delayed raft transport"
+        "metadata VOPR http cluster serves public traffic across automatic merge after leader restart under delayed raft transport"
+        "metadata VOPR http cluster serves public traffic across automatic merge after donor leader restart under delayed raft transport"
+        "metadata VOPR http cluster serves public traffic across automatic merge after leader partition under delayed raft transport"
+        "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader partition"
+        "metadata VOPR http cluster serves public traffic across automatic merge without an injected fault"
+        "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader restart"
+        "metadata VOPR http cluster serves public traffic across automatic merge after donor group leader restart"
+        "metadata VOPR http cluster serves public traffic across automatic merge after receiver group leader restart"
+        "metadata VOPR http cluster recovers automatic merge after a lost receipt and two leader transfers"
         "metadata VOPR http cluster forwards public table io from a non-host node"
         "metadata VOPR http cluster forwards public table io across split ranges from a non-host node"
         "distributed txn rewrite admission closes current and historical dependencies before any pin"
@@ -307,6 +336,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="data runtime repair " \
     -Dtest-filter="data runtime preserves causal repair handoff" \
     -Dtest-filter="graph endpoint cleanup routing" \
+    -Dtest-filter="Raft LEANN work requires the planned route" \
     -Dtest-filter="leann replication skips" \
     -Dtest-filter="data runtime ordered artifact upload handoff retains cursor and admission under pressure" \
     -Dtest-filter="data runtime background worker capacity" \
@@ -857,6 +887,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     unset ANTFLY_E2E_STATEFUL_RAFT
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then
+        run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
@@ -868,6 +899,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             if [[ -z "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then
                 export ANTFLY_E2E_INDEX_STORAGE_ONLY=1
             fi
+            run_case test_default_text_rechecks_generated_chunk_source_grants mixed-member-access test_context_sources_auth 2
+            run_case test_distributed_member_sort_cursor_keeps_both_identities sorted-members test_distributed_query_finalization 2
             run_case test_encrypted_direct_merge_cold_restart direct-vector-merge test_encrypted_direct_merge 2
             run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 3
             run_case test_encrypted_guarded_merge_adoption_restarts generated-vector-seal test_encrypted_mixed_merge

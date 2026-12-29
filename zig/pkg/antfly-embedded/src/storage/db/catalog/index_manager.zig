@@ -23187,7 +23187,8 @@ pub const IndexManager = struct {
                 .config_hash = config,
                 .applied_sequence = sequence,
             } else null;
-            const pin = try graph.pinStatement(seal, sequence) orelse return declineSnapshotCapture("leann_publication", sequence);
+            var decline: leann_store_mod.LeannStore.StatementDecline = undefined;
+            const pin = try graph.pinStatementClassified(seal, sequence, &decline) orelse return declineSnapshotCapture(@tagName(decline), sequence);
             break :leann try entry.index.captureLeannRead(sequence, pin, self.denseFileBudget()) orelse return declineSnapshotCapture("leann_root", sequence);
         } else try entry.index.captureNamespaceRead(sequence) orelse return declineSnapshotCapture("namespace_root", sequence);
         defer if (owned) root.release();
@@ -67114,6 +67115,10 @@ test "LEANN statement reader keeps its primary across delete and releases the la
         {
             var txn = try store.beginWriteTxn();
             errdefer txn.abort();
+            // The graph can be replicated while this fixture's document
+            // store is a local owner. Row writes and deletes after activation
+            // must advance the actual owner's source position.
+            try @import("../../source_authority.zig").bind(&txn, .native, @splat(1));
             try @import("../artifact_publication.zig").stageAuthority(&txn, .{
                 .mode = .activate,
                 .namespace = @splat(1),

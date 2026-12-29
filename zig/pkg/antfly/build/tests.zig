@@ -5380,7 +5380,55 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lib_db_enrichment_tests = db_tests_addTests_result.run_lib_db_enrichment_tests;
     const run_lib_db_result_shape_tests = db_tests_addTests_result.run_lib_db_result_shape_tests;
 
+    const production_cluster_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/production_cluster_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    test_imports.configureConsumer(b, production_cluster_mod);
+    production_cluster_mod.addImport("quepaxa", options.quepaxa);
+    production_cluster_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
+    production_cluster_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
+
+    const statement_vopr_runner = if (antfly_imports.statement_terminal_trace)
+        b.path("pkg/antfly-embedded/src/statement_test_runner.zig")
+    else
+        b.path("pkg/antfly-embedded/src/test_runner.zig");
+    const public_document_vopr_tests = b.addTest(.{
+        .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
+        .root_module = production_cluster_mod,
+        .filters = &.{
+            "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
+            "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
+            "metadata VOPR http cluster uses live median key for automatic split planning",
+            "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica",
+            "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition",
+            "metadata VOPR http cluster forwards public merge flow from a non-host node after public create",
+            "metadata VOPR http cluster forwards public table io after merge finalization from a non-host node",
+            "metadata VOPR http cluster forwards public table io after independent range merge under a follower link partition",
+            "metadata VOPR http cluster serves public traffic across automatic merge under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic merge after leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic merge after donor leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic merge after leader partition under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader partition",
+            "metadata VOPR http cluster serves public traffic across automatic merge without an injected fault",
+            "metadata VOPR http cluster serves public traffic across automatic merge after metadata leader restart",
+            "metadata VOPR http cluster serves public traffic across automatic merge after donor group leader restart",
+            "metadata VOPR http cluster serves public traffic across automatic merge after receiver group leader restart",
+            "metadata VOPR http cluster recovers automatic merge after a lost receipt and two leader transfers",
+            "metadata VOPR http cluster forwards public table io from a non-host node",
+            "metadata VOPR http cluster forwards public table io across split ranges from a non-host node",
+        },
+        .max_rss = production_vopr_compile_max_rss,
+    });
+
     const metadata_tests_addTests_result = metadata_tests.addTests(b, .{
+        .public_document_vopr_tests = public_document_vopr_tests,
         .stripped_native_arm64_linux_debug = stripped_native_arm64_linux_debug,
         .target = target,
         .antfly_test_mod = antfly_test_mod,
@@ -5395,7 +5443,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_metadata_vopr_transition_chaos_filters = metadata_tests_addTests_result.lib_metadata_vopr_transition_chaos_filters;
     const lib_metadata_vopr_public_chaos_filters = metadata_tests_addTests_result.lib_metadata_vopr_public_chaos_filters;
     const lib_metadata_vopr_placement_chaos_filters = metadata_tests_addTests_result.lib_metadata_vopr_placement_chaos_filters;
-    const run_lib_metadata_vopr_public_integration_tests = metadata_tests_addTests_result.run_lib_metadata_vopr_public_integration_tests;
+    const lib_metadata_vopr_public_integration_test_step = metadata_tests_addTests_result.lib_metadata_vopr_public_integration_test_step;
 
     const api_tests_addTests_result = api_tests.addTests(b, .{
         .api_http_runtime_test_mod = api_http_runtime_test_mod,
@@ -5433,15 +5481,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const openapi_root_check_step = b.step("openapi-root-check", "Check that the bundled root OpenAPI spec matches the modular Zig specs");
     openapi_root_check_step.dependOn(&openapi_root_check.step);
 
-    const lib_metadata_vopr_forwarding_integration_tests = b.addTest(.{
-        .root_module = antfly_test_mod,
-        .filters = &.{"forwards public table io"},
-        .test_runner = .{
-            .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
-            .mode = .simple,
-        },
-    });
-    const run_lib_metadata_vopr_forwarding_integration_tests = addFilteredTestRunArtifact(b, lib_metadata_vopr_forwarding_integration_tests);
+    const run_lib_metadata_vopr_forwarding_integration_tests = addFilteredTestRunArtifactWithRuntimeFilters(
+        b,
+        public_document_vopr_tests,
+        &.{"forwards public table io"},
+    );
     const lib_metadata_vopr_forwarding_integration_test_step = b.step("lib-metadata-vopr-forwarding-integration-test", "Run public table I/O forwarding integration tests only");
     lib_metadata_vopr_forwarding_integration_test_step.dependOn(&run_lib_metadata_vopr_forwarding_integration_tests.step);
 
@@ -5672,6 +5716,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http client forwards table create and drop to the internal route",
             "metadata http client takes one exact table ID from a committed create reply",
             "metadata http client round-trips server endpoints",
+            "metadata route authority client",
             "metadata http client does not replay schema mutations after ambiguous transport failures",
             "metadata http client preserves unrecognized server outcomes for forwarded table mutations",
             "metadata http client does not replay reallocation after ambiguous transport failures",
@@ -6764,17 +6809,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("full-cluster-resource-pressure-vopr-test", "Replay public admission denial and recovery under node memory pressure")
         .dependOn(&b.addRunArtifact(resource_pressure_vopr_tests).step);
 
-    const production_cluster_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/production_cluster_test_root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = options.strip,
-    });
-    test_imports.configureConsumer(b, production_cluster_mod);
-    production_cluster_mod.addImport("quepaxa", options.quepaxa);
-    production_cluster_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
-    production_cluster_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
-
     const production_cluster_service_rate_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = production_cluster_mod,
@@ -7072,10 +7106,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     production_cluster_global_query_owner_restart_vopr_test_step.dependOn(&run_production_cluster_global_query_owner_restart_vopr_tests.step);
 
-    const statement_vopr_runner = if (antfly_imports.statement_terminal_trace)
-        b.path("pkg/antfly-embedded/src/statement_test_runner.zig")
-    else
-        b.path("pkg/antfly-embedded/src/test_runner.zig");
     const production_cluster_baseline_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
         .root_module = production_cluster_mod,
@@ -7091,27 +7121,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_production_cluster_baseline_vopr_tests = b.addRunArtifact(production_cluster_baseline_vopr_tests);
     b.step("production-cluster-baseline-vopr-test", "Exact-replay the production DataServer baseline").dependOn(&run_production_cluster_baseline_vopr_tests.step);
-    const public_document_vopr_tests = b.addTest(.{
-        .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
-        .root_module = production_cluster_mod,
-        .filters = &.{
-            "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
-            "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
-            "metadata VOPR http cluster uses live median key for automatic split planning",
-            "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica",
-            "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport",
-            "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport",
-            "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport",
-            "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport",
-            "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition",
-            "metadata VOPR http cluster forwards public table io from a non-host node",
-            "metadata VOPR http cluster forwards public table io across split ranges from a non-host node",
-        },
-        .max_rss = full_cluster_vopr_max_rss,
-    });
     const run_public_document_vopr_tests = b.addRunArtifact(public_document_vopr_tests);
     run_public_document_vopr_tests.addPassthruArgs();
-    b.step("production-cluster-public-document-vopr-test", "Exercise native distributed CREATE, non-host IO and split recovery on production data servers").dependOn(&run_public_document_vopr_tests.step);
+    b.step("production-cluster-public-document-vopr-test", "Exercise native distributed CREATE, non-host IO, split and merge recovery on production data servers").dependOn(&run_public_document_vopr_tests.step);
 
     const production_cluster_bounded_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -7831,7 +7843,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vopr_test_step.dependOn(&run_vopr_cli_registry_tests.step);
 
     const integration_test_step = b.step("antfly-integration-test", "Run focused real HTTP and public API integration suites");
-    integration_test_step.dependOn(&run_lib_metadata_vopr_public_integration_tests.step);
+    integration_test_step.dependOn(lib_metadata_vopr_public_integration_test_step);
     integration_test_step.dependOn(&run_lib_metadata_vopr_forwarding_integration_tests.step);
     // Both aggregates share this run node, so the default test DAG executes
     // the stateful parity suite once. The focused alias remains independent.
@@ -7889,7 +7901,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Retain the existing broad differential coverage during consolidation.
     // Native HTTP/storage tests do not acquire exact replay by being in this tier.
     vopr_soak_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-transition-chaos-test", lib_metadata_vopr_transition_chaos_filters, vopr_soak_progress_tail);
-    vopr_soak_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-public-chaos-test", lib_metadata_vopr_public_chaos_filters, vopr_soak_progress_tail);
+    vopr_soak_progress_tail = metadata_tests.chainPublicChaosTests(b, public_document_vopr_tests, lib_metadata_vopr_public_chaos_filters, vopr_soak_progress_tail);
     vopr_soak_progress_tail = chainLabeledFilteredTests(b, antfly_test_mod, "lib-metadata-vopr-placement-chaos-test", lib_metadata_vopr_placement_chaos_filters, vopr_soak_progress_tail);
     vopr_soak_progress_tail = chainLabeledRun(b, lib_raft_chaos_tests, "lib-raft-chaos-test", vopr_soak_progress_tail);
     vopr_soak_test_step.dependOn(vopr_soak_progress_tail.?);
@@ -9176,6 +9188,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "dense query bundle ",
             "db ordered timeline merge ",
             "directory LEANN statement pin ",
+            "db dense and sparse vector searches apply stored symbolic filters before final paging",
+            "db dense stored symbolic filter candidate window covers offset pagination",
+            "db dense algebraic doc facts feed native dense and sparse symbolic filters",
+            "db sparse vector index routes knn search",
             "LEANN statement reader keeps its primary ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
             "cold algebraic schema reconciliation shares unchanged catalog",

@@ -69415,7 +69415,7 @@ pub const DB = struct {
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (reader.mixed_members) null else if (named.count() == 0) reader.primaryReader() else list_reader;
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
-                    error.UnsupportedQueryRequest => if (reader.mixed_members) try statement.mixedScope(arena, request) else return err,
+                    error.UnsupportedQueryRequest => if (reader.mixed_members) try statement.storedRowScope(arena, request) else return err,
                     else => return err,
                 };
                 statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named, null);
@@ -69429,8 +69429,8 @@ pub const DB = struct {
             request.doc_filter_bindings = &.{};
             // Both statistics and hits now consume the independently
             // authorized mask. Never change the original request's grant.
+            if (statement.scope_bound) request.authorization_filter_query_json = "";
             if (reader.mixed_members) {
-                if (statement.scope_bound) request.authorization_filter_query_json = "";
                 request.filter_text = null;
                 request.exclusion_text = null;
             }
@@ -69438,10 +69438,9 @@ pub const DB = struct {
             return request;
         }
 
-        // A default text index contains both primary and derived postings.
-        // A matching child must never satisfy a source predicate or grant.
-        // Key-only masks were resolved above without a scan.
-        fn mixedScope(statement: *@This(), a: Allocator, req: types.SearchRequest) !doc_set.ResolvedDocFilter {
+        // Sparse and mixed text postings cannot prove a stored source
+        // predicate or grant. Key-only masks resolve without scanning.
+        fn storedRowScope(statement: *@This(), a: Allocator, req: types.SearchRequest) !doc_set.ResolvedDocFilter {
             const reader = &statement.reader;
             var primary_scan = PrimaryScan{
                 .db = reader.db,
@@ -70334,7 +70333,10 @@ pub const DB = struct {
             const db = reader.db;
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
-            const filter = try RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, reader.request, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, try statement.namedPredicates());
+            const filter = RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, reader.request, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, try statement.namedPredicates()) catch |err| switch (err) {
+                error.UnsupportedQueryRequest => try statement.storedRowScope(scratch.allocator(), reader.request),
+                else => return err,
+            };
             if (filter.hasLegacy() or filter.include == .doc_keys or filter.exclude == .doc_keys) return error.UnsupportedQueryRequest;
             var selection = Selection{ .a = a, .pin = pin, .reader = reader, .filter = filter };
             var req = reader.request;
@@ -70348,6 +70350,9 @@ pub const DB = struct {
             req.parsed_filter = null;
             req.parsed_exclusion = null;
             req.parsed_filters = null;
+            // An expression may need fields omitted from the public source.
+            // Project only the winners, using the same primary as the mask.
+            if (statement.project) req.include_stored = false;
             req.native_key_predicate = .{ .ptr = &selection, .allows = Selection.allows };
             var result = try db_query_search.searchSparse(a, req, pin.query, .{
                 .ctx = &selection,
@@ -70363,7 +70368,10 @@ pub const DB = struct {
                 .postprocess = DenseSnapshotExecutor.postprocess,
             });
             errdefer result.deinit();
-            try statement.validateCurrent();
+            if (statement.project) try db.hydrateFieldProjection(a, reader.request, &result, .{ .txn = &reader.txn, .schema = reader.schema });
+            // Key-only and computed pages can skip the stored loader.
+            // The one-shot path has no coordinator to recheck delivery.
+            try statement.validateDelivery(a);
             result.read_revision = reader.revision;
             result.target_revision = reader.target;
             result.identity_read_generation = reader.generation;
@@ -185775,6 +185783,70 @@ const TimelineMergeTest = struct {
     }
 };
 
+test "db ordered timeline merge keeps vector receipts across a quarantined cold owner and rollback" {
+    const a = std.testing.allocator;
+    const F = TimelineMergeTest;
+    var dir = try TestDirectory.init("timeline-merge-vector-cold");
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var f = F.init(true);
+    const group = f.context.receiver_group_id;
+    const vector = TimelineVector{
+        .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(temp, f.doc, "dense"),
+        .value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(temp, &.{ 1, 0, 0 }),
+    };
+    const page = types.BatchRequest{
+        .sync_level = .write,
+        .timestamp_ns = 1,
+        .document_version_scheme = .revision_v1,
+        .timeline_merge_timestamps = &.{F.stamp},
+        .timeline_merge_vectors = &.{&.{vector}},
+        .merge_replication = f.context,
+        .writes = &.{.{ .key = f.doc, .value = F.payload }},
+    };
+    var hash = @import("merge_contract.zig").CopyHasher.init();
+    hash.update(page.timelineDocument(0));
+    f.proof = hash.final(f.version_floor);
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
+        _ = try f.start(&db);
+        try F.apply(&db, 2, f.control(.begin_copy));
+    }
+    defer index_manager_mod.test_inject_index_open_error = null;
+    for (0..2) |turn| {
+        index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        index_manager_mod.test_inject_index_open_error = null;
+        try std.testing.expect(db.core.index_manager.loadFailure("dense") != null);
+        try std.testing.expectError(error.StorageOwnerAdmissionPending, db.timelineMergeDigest(a, group, f.donor, f.version_floor, .atomic_only, std.math.maxInt(u64)));
+        if (turn == 0) {
+            // A cold owner cannot classify this live definition as historical.
+            try F.apply(&db, 2, f.control(.begin_copy));
+            try std.testing.expectError(error.StorageOwnerAdmissionPending, db.checkTimelineMergeVectors(a, group, &.{page.timelineDocument(0)}));
+            try std.testing.expectError(error.StorageOwnerAdmissionPending, F.apply(&db, 3, page));
+            try std.testing.expect((try db.timelineMergeProgress(temp, group)).?.last_key == null);
+            try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("dense", true)).recovered);
+            try db.checkTimelineMergeVectors(a, group, &.{page.timelineDocument(0)});
+            try F.apply(&db, 3, page);
+            try std.testing.expectEqual(f.proof, try db.timelineMergeDigest(a, group, f.donor, f.version_floor, .atomic_only, std.math.maxInt(u64)));
+        } else {
+            // A lost reply is still covered by its durable receipt. Rollback
+            // does not need to reopen or authorize a vector consumer.
+            try F.apply(&db, 3, page);
+            try std.testing.expectEqualStrings(f.doc, (try db.timelineMergeProgress(temp, group)).?.last_key.?);
+            try F.apply(&db, 4, f.control(.rollback));
+            try F.apply(&db, 4, f.control(.rollback));
+            try std.testing.expect(try db.timelineMergeProgress(temp, group) == null);
+            try std.testing.expect(byteRangesEqual(f.base, db.core.byteRange()));
+        }
+    }
+}
+
 test "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;
@@ -209481,9 +209553,35 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
             try std.testing.expect(!mask[0]);
             // Even an empty final rewrite cannot remove mandatory access.
             try denied.bindScope(.{});
-            var page = try denied.searchShard(a, &.{&.{}});
+            const stats = try denied.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            try std.testing.expectEqual(1, stats.len);
+            try std.testing.expect(stats[0].term_doc_freqs.len != 0);
+            try std.testing.expectEqual(0, stats[0].global_doc_count);
+            try std.testing.expectEqual(0, stats[0].term_doc_freqs[0].doc_freq);
+            var page = try denied.searchShard(a, &.{stats});
             defer page.result.deinit();
             try std.testing.expectEqual(0, page.result.hits.len);
+            try std.testing.expectEqualStrings(restricted.authorization_filter_query_json, denied.reader.request.authorization_filter_query_json);
+        }
+        if (!vector) {
+            var ordered = req;
+            ordered.order_by = &.{.{ .field = "_id" }};
+            ordered.authorization_filter_query_json = "{\"doc_id\":[\"a\"]}";
+            var granted = try Harness.capture(&db, ordered);
+            defer granted.deinit();
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, granted.componentStats(a, 0));
+            try granted.bindScope(.{ .filter_query_json = "{\"doc_id\":[\"a\",\"other\"]}" });
+            const stats = try granted.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            try std.testing.expectEqual(1, stats.len);
+            try std.testing.expect(stats[0].term_doc_freqs.len != 0);
+            try std.testing.expectEqual(1, stats[0].global_doc_count);
+            try std.testing.expectEqual(1, stats[0].term_doc_freqs[0].doc_freq);
+            var page = try granted.searchShard(a, &.{stats});
+            defer page.result.deinit();
+            try std.testing.expectEqual(1, page.result.hits.len);
+            try std.testing.expectEqualStrings("a", page.result.hits[0].id);
         }
         {
             var excluded = try Harness.capture(&db, req);
@@ -209610,7 +209708,33 @@ test "storage.db snapshot admission sparse ranking keeps postings and rows toget
             const window = (try shard.visibilityWindow()) orelse return error.TestUnexpectedResult;
             try t.expectEqual(2, window.applied_position);
 
-            // Change every posting before either pin executes. The primary
+            // The higher-scoring row is outside the grant. A rewrite must
+            // preserve that grant, and projection must use the old winner.
+            var projected = req;
+            projected.limit = 1;
+            projected.query.sparse_knn.k = 1;
+            projected.fields = &.{"title"};
+            projected.include_all_fields = false;
+            projected.defer_stored_projection = true;
+            projected.field_projection_json = "{\"fields\":[\"title\",{\"name\":\"copy\",\"expression\":{\"field\":\"title\"}}]}";
+            projected.authorization_filter_query_json = "{\"doc_id\":[\"a\"]}";
+            var scoped = try Harness.fenced(&db, projected);
+            defer scoped.deinit();
+            try t.expectError(error.RetainedReadSequenceMismatch, scoped.searchShard(a, &.{}));
+            projected.authorization_filter_query_json = "";
+            projected.filter_query_json = "{\"doc_id\":[\"a\",\"b\"]}";
+            try scoped.bindScope(projected);
+
+            // No primary text index. Evaluate the stored predicate before
+            // selecting the single winner, even across a later replacement.
+            var residual = req;
+            residual.limit = 1;
+            residual.query.sparse_knn.k = 1;
+            residual.filter_query_json = "{\"term\":{\"title\":\"before\"}}";
+            var symbolic = try Harness.fenced(&db, residual);
+            defer symbolic.deinit();
+
+            // Change every posting before the pins execute. The primary
             // commits first while the sparse replay worker remains stopped.
             try db.applyTimelineRows(&.{
                 .{ .key = "a", .value = "{\"title\":\"after\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[8]}}}" },
@@ -209631,12 +209755,30 @@ test "storage.db snapshot admission sparse ranking keeps postings and rows toget
             var current = try db.search(a, req);
             defer current.deinit();
             try Harness.expectPage(&current, target, &Harness.fresh);
+            var original = try symbolic.searchShard(a, &.{});
+            defer original.result.deinit();
+            try t.expectEqual(1, original.result.hits.len);
+            try t.expectEqualStrings("a", original.result.hits[0].id);
+            var no_longer = try db.search(a, residual);
+            defer no_longer.deinit();
+            try t.expectEqual(0, no_longer.hits.len);
             var old = try local.executeSearch(a, &.{}, .one_shot);
             defer old.result.deinit();
             try Harness.expectPage(&old.result, revision, &Harness.old);
             var retained = try shard.searchShard(a, &.{});
             defer retained.result.deinit();
             try Harness.expectPage(&retained.result, revision, &Harness.old);
+            var selected = try scoped.searchShard(a, &.{});
+            defer selected.result.deinit();
+            try t.expectEqual(1, selected.result.hits.len);
+            const winner = selected.result.hits[0];
+            try t.expectEqualStrings("a", winner.id);
+            try t.expect(winner.finalized_source != null and winner.stored_data != null);
+            try t.expect(winner.finalized_source.?.matches(winner.stored_data.?));
+            try t.expect(winner.computed_receipt != null);
+            const computed = try std.json.parseFromSlice(std.json.Value, a, winner.computed_json orelse return error.TestUnexpectedResult, .{});
+            defer computed.deinit();
+            try t.expectEqualStrings("before", computed.value.object.get("copy").?.string);
             for (first.hits, old.result.hits, retained.result.hits) |initial, one, pinned| {
                 try t.expectEqual(initial.doc_ordinal, one.doc_ordinal);
                 try t.expectEqual(initial.doc_ordinal, pinned.doc_ordinal);
@@ -209652,6 +209794,19 @@ test "storage.db snapshot admission sparse ranking keeps postings and rows toget
     var cold = try reopened.search(a, req);
     defer cold.deinit();
     try Harness.expectPage(&cold, reopened.core.nextDerivedSequence(), &Harness.fresh);
+
+    // Installing redaction after capture must withhold even an ID-only page.
+    var keys = req;
+    keys.include_stored = false;
+    keys.include_all_fields = false;
+    const before = reopened.publishedDenseSearchCount();
+    {
+        var pin = try reopened.captureRankedStatement(a, keys, null);
+        defer pin.deinit();
+        try addPrivacyAbsentFieldProducer(a, &reopened, "late sparse privacy");
+        try t.expectError(error.DenseSnapshotNeedsPrimary, pin.executeSearch(a, &.{}, .one_shot));
+    }
+    try t.expectEqual(before, reopened.publishedDenseSearchCount());
 }
 
 test "storage.db snapshot admission replays an ordered cursor from a retained timeline" {

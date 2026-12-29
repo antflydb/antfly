@@ -7,6 +7,36 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m50 and 2127m53
+
+These are intermediate results on the main branch. Use the targets in
+`scripts/ci/zig-statement-ladder.sh` with `-Dstrip=true -j1`. The linked
+public document cases use production storage and simulated transport.
+The physical metadata tests also cover relational transitions.
+
+- Run 50 on `89b544b5a1` passed the single-range public lifecycle and
+  the delayed source restart. The full public suite still failed two
+  partitioned split checks and two forwarded queries. After finalization,
+  reading each half separately could return stale metadata. Verify both
+  halves with one authoritative route snapshot. Preserve an explicit
+  pending admission at the source barrier across the metadata RPC.
+- The encrypted mixed merge passed on Raft. The two QuePaxa cases stalled
+  on artifact drain or timed out. QuePaxa was declining maintenance with
+  `TopologyChanged`. Order LEANN records under their mounted owner and
+  persist the receipt with graph work, preserving the document revision.
+  A separate schema-replay check exposed a projection upgrade reported
+  as an unsupported query. Retry only an identified rebuild.
+- Both sorted member cursor cases passed on the run 50 binary with the
+  corrected fixture. A 202 response can precede publication. Require a
+  confirmed write and every replay to serve on the first attempt.
+- Run 53 on `49b0cb6208` passed 161 ranked and 45 frontier checks,
+  all six sparse incarnation checks and the isolated Raft maintenance
+  test. Storage passed 248 of 249 with no leaks. The LEANN fixture wrote
+  activated rows without binding a source owner. QuePaxa passed 70 of 71,
+  including mounted LEANN admission. Before publication the owner reports
+  `MountedOwnerPending`. Test a conflicting published timeline separately
+  for `TopologyChanged` and require neither refusal to advance the log.
+
 ## Main runs 2127m46 and 2127m47
 
 These checks used stripped serial debug builds on the merged main branch.

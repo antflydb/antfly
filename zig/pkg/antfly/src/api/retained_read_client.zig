@@ -27,7 +27,16 @@ const time = @import("antfly_platform").time;
 // a fresh cohort, never resend an RPC on the existing handle.
 
 fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), status: u16, acknowledged: bool, body: []const u8) ?anyerror {
-    if (status != 503 or !acknowledged) return null;
+    if (!acknowledged) return null;
+    // A deterministic shape rejection during pinning is terminal. Preserve
+    // the same failure as a local reader, without treating an ambiguous
+    // transport response or a failure after evaluation as a new admission.
+    if (operation == .ranked_prepare or operation == .ranked_pin) {
+        inline for (.{ error.InvalidQueryRequest, error.UnsupportedQueryRequest }) |failure| {
+            if (status == rpc.errorStatus(failure) and std.mem.eql(u8, body, @errorName(failure))) return failure;
+        }
+    }
+    if (status != 503) return null;
     // Only an acknowledged rejection *before* the fence is issued can
     // trigger owner rediscovery. A prepared handle is always discarded.
     // Never reinterpret a failed cursor or an ambiguous delivery as a miss.
@@ -1961,6 +1970,11 @@ fn consumerTests() type {
                 .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
                 .{ .operation = .ranked_prepare, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_fence, .mode = .published, .status = 503, .body = "PublishedOwnerDisplaced" },
+                .{ .operation = .ranked_pin, .mode = .published, .status = 422, .body = "UnsupportedQueryRequest", .expected = error.UnsupportedQueryRequest },
+                .{ .operation = .ranked_prepare, .mode = .fenced, .status = 400, .body = "InvalidQueryRequest", .expected = error.InvalidQueryRequest },
+                .{ .operation = .ranked_pin, .mode = .published, .status = 422, .body = "UnsupportedQueryRequest", .ack = false },
+                .{ .operation = .ranked_pin, .mode = .published, .status = 503, .body = "UnsupportedQueryRequest" },
+                .{ .operation = .ranked_search, .mode = .published, .status = 422, .body = "UnsupportedQueryRequest" },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 503, .body = "PublishedOwnerDisplaced", .expected = error.PublishedOwnerDisplaced },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 503, .body = "PublishedOwnerDisplaced", .ack = false },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 409, .body = "PublishedOwnerDisplaced" },
