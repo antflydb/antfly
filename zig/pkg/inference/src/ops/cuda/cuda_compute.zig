@@ -10930,7 +10930,15 @@ pub const CudaKvDeviceStorage = struct {
             self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
             try preparePersistentCudaBufferReallocation(self.compute);
             const allocation_page_size = if (compressed_format != null) write.page_size_tokens else 0;
-            const growth_capacity = try cudaKvGrowthCapacity(required_capacity, layer.capacity_tokens, allocation_page_size);
+            const doubled_capacity = try cudaKvGrowthCapacity(required_capacity, layer.capacity_tokens, allocation_page_size);
+            // Pages the sequence reserved past doubling (a request reserving
+            // its last step's pages before its prompt) are taken at once, so
+            // the layer is not copied again and no retired plane is kept.
+            const reserved_capacity = if (capacity_limit == null and compressed_format != null and write.page_size_tokens != 0)
+                if (write.logical_blocks) |blocks| try physicalCapacityTokens(blocks, blocks.len, write.page_size_tokens) else 0
+            else
+                0;
+            const growth_capacity = @max(doubled_capacity, reserved_capacity);
             const new_capacity = if (capacity_limit) |limit| @min(growth_capacity, limit) else growth_capacity;
             const k_bytes = try checkedMul(new_capacity, key_row_bytes);
             const v_bytes = try checkedMul(new_capacity, value_row_bytes);
@@ -41740,6 +41748,80 @@ test "CUDA prefill KV reservation preserves allocations and page table through a
     storage.releaseSequenceStorage(0);
     try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
     try std.testing.expectEqual(baseline, compute.ctx.device_allocations.snapshot().physical_live);
+}
+
+test "CUDA global layer takes a request's reserved pages in one allocation and retires no plane through a 131k prompt" {
+    if (!platform.env.getenvBool("ANTFLY_TEST_CUDA_REPEAT")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    var storage: CudaKvDeviceStorage = .{ .allocator = a, .compute = &compute, .dtype = .f16 };
+    defer storage.deinit();
+    const page: u16 = 16;
+    const prompt: usize = 130_898;
+    const chunk: usize = 1024;
+    // The last step's pages: a 65-token answer with the planned steps'
+    // 256-token reserve ahead of its last row.
+    const reserved_tokens = std.mem.alignForward(usize, prompt + 65, 256);
+    const blocks = try a.alloc(u32, reserved_tokens / page);
+    defer a.free(blocks);
+    for (blocks, 0..) |*block, index| block.* = @intCast(index);
+    var write = kv_storage_runtime.KvSuffixWrite{
+        .sequence_id = 0,
+        .layer_index = 4,
+        .total_token_count = chunk,
+        .suffix_token_count = chunk,
+        .position_offset = 0,
+        .num_kv_heads = 1,
+        .head_dim = 512,
+        .logical_blocks = blocks,
+        .page_size_tokens = page,
+    };
+    const first = try storage.ensureLayer(write);
+    try compute.ctx.synchronize();
+    try std.testing.expectEqual(reserved_tokens, first.capacity_tokens);
+    const pointers = .{ first.k.ptr, first.v.ptr };
+    const allocated = compute.ctx.device_allocations.snapshot().live;
+    var total: usize = chunk;
+    while (total < prompt) {
+        const rows = @min(chunk, prompt - total);
+        total += rows;
+        write.total_token_count = total;
+        write.suffix_token_count = rows;
+        const layer = try storage.ensureLayer(write);
+        try std.testing.expectEqual(pointers, .{ layer.k.ptr, layer.v.ptr });
+    }
+    // The answer's rows stay in the same planes.
+    for (0..65) |_| {
+        total += 1;
+        write.total_token_count = total;
+        write.suffix_token_count = 1;
+        _ = try storage.ensureLayer(write);
+    }
+    try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
+    // Only the page table grows with the rows (4 bytes a page); the planes do not.
+    try std.testing.expect(compute.ctx.device_allocations.snapshot().live - allocated <= blocks.len * @sizeOf(u32));
+    try std.testing.expectEqual(reserved_tokens, storage.layers.getPtr(try storage.layerKey(0, 4)).?.capacity_tokens);
+    storage.releaseSequenceStorage(0);
+
+    // Without the reservation the same prompt doubles and keeps every
+    // retired plane until the sequence is released.
+    var unreserved: CudaKvDeviceStorage = .{ .allocator = a, .compute = &compute, .dtype = .f16 };
+    defer unreserved.deinit();
+    write.sequence_id = 1;
+    total = 0;
+    while (total < prompt) {
+        const rows = @min(chunk, prompt - total);
+        total += rows;
+        write.total_token_count = total;
+        write.suffix_token_count = rows;
+        write.logical_blocks = blocks[0 .. (total + page - 1) / page];
+        _ = try unreserved.ensureLayer(write);
+    }
+    try compute.ctx.synchronize();
+    try std.testing.expect(unreserved.retired_growth.items.len >= 2 * 7);
+    unreserved.releaseSequenceStorage(1);
+    try std.testing.expectEqual(@as(usize, 0), unreserved.retired_growth.items.len);
 }
 
 test "CUDA windowed layer leaves a short answer its decode rows after the prompt and blocks replay when the request outruns them" {
