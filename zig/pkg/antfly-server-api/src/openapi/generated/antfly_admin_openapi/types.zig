@@ -1448,6 +1448,10 @@ pub const StorageMaintenanceOperation = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "check", .check },
             .{ "compact", .compact },
@@ -1519,6 +1523,10 @@ pub const StorageMaintenanceState = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "queued", .queued },
             .{ "running", .running },

@@ -13,9 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compile generated OpenAPI metadata to data only. The parser never needs
-//! to know the record type, retain field callbacks or compare Zig type names.
+//! Primitive fields use compact type IDs. Only complex values and non-null
+//! defaults need typed adapters. All records share the same lookup loop.
 const std = @import("std");
+const Parser = @import("simd_typed.zig").Parser;
 
 pub const Kind = enum(u8) {
     boolean,
@@ -42,7 +43,7 @@ pub const Kind = enum(u8) {
         };
     }
 
-    fn of(comptime T: type) ?Kind {
+    pub fn of(comptime T: type) ?Kind {
         inline for (std.meta.tags(Kind)) |k| if (T == k.Type()) return k;
         return null;
     }
@@ -51,6 +52,7 @@ pub const Kind = enum(u8) {
 pub const Field = struct {
     name: []const u8,
     offset: u32,
+    adapter: ?*const fn (*Parser, ?[*]u8, bool) std.json.ParseError(std.json.Scanner)!void,
     kind: Kind,
     optional: bool,
     reject_null: bool,
@@ -79,17 +81,45 @@ pub const Layout = struct {
     }
 };
 
-pub fn supports(comptime T: type) bool {
-    return comptime eligible(T);
+pub fn collection(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .array => |a| a.sentinel() == null and supports(a.child),
+        .pointer => |p| p.size == .slice and p.sentinel() == null and supports(p.child),
+        else => false,
+    };
 }
 
-fn eligible(comptime T: type) bool {
+pub fn supports(comptime T: type) bool {
+    return comptime eligible(T, false);
+}
+
+// Preserve the original primitive-only benchmark population.
+pub fn flat(comptime T: type) bool {
+    return comptime eligible(T, true);
+}
+
+// Codegen emits plain structs when wire names match and there are no
+// extra nullability constraints. Never bypass a custom parser on those.
+pub fn metadata(comptime T: type) [@typeInfo(T).@"struct".field_names.len]struct { []const u8, []const u8, bool } {
+    const names = @typeInfo(T).@"struct".field_names;
+    var result: [names.len]struct { []const u8, []const u8, bool } = undefined;
+    for (names, 0..) |name, i| {
+        result[i] = if (@hasDecl(T, "openApiFieldMetadata")) .{ T.openApiFieldMetadata[i][0], T.openApiFieldMetadata[i][1], T.openApiFieldMetadata[i][2] } else .{ name, name, false };
+    }
+    return result;
+}
+
+fn eligible(comptime T: type, comptime primitive_only: bool) bool {
     @setEvalBranchQuota(100_000);
-    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "openApiFieldMetadata") or std.meta.hasFn(T, "jsonParseFromSliceLeaky")) return false;
+    if (@typeInfo(T) != .@"struct" or std.meta.hasFn(T, "jsonParseFromSliceLeaky")) return false;
     const info = @typeInfo(T).@"struct";
-    if (info.layout != .auto or info.is_tuple or info.field_names.len == 0 or info.field_names.len > 64 or info.field_names.len != T.openApiFieldMetadata.len or @sizeOf(T) > std.math.maxInt(u32)) return false;
-    inline for (info.field_names, info.field_types, info.field_attrs, T.openApiFieldMetadata) |name, F, attrs, meta| {
+    if (@hasDecl(T, "openApiFieldMetadata")) {
+        if (info.field_names.len != T.openApiFieldMetadata.len) return false;
+    } else if (primitive_only or std.meta.hasFn(T, "jsonParse")) return false;
+    if (info.layout != .auto or info.is_tuple or info.field_names.len == 0 or info.field_names.len > 64 or @sizeOf(T) > std.math.maxInt(u32)) return false;
+    inline for (info.field_names, info.field_types, info.field_attrs, metadata(T)) |name, F, attrs, meta| {
         if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1]) or @offsetOf(T, name) % @alignOf(F) != 0 or @alignOf(T) < @alignOf(F)) return false;
+        if (!primitive_only) continue;
         const optional = @typeInfo(F) == .optional;
         if (Kind.of(if (optional) @typeInfo(F).optional.child else F) == null) return false;
         if (attrs.defaultValue(F)) |default| {
@@ -97,6 +127,19 @@ fn eligible(comptime T: type) bool {
         }
     }
     return true;
+}
+
+fn adapter(comptime F: type, comptime default: ?F) @FieldType(Field, "adapter") {
+    return struct {
+        fn read(parser: *Parser, address: ?[*]u8, missing: bool) std.json.ParseError(std.json.Scanner)!void {
+            const value = if (missing) default orelse unreachable else try parser.readNested(F);
+            if (@sizeOf(F) == 0) return;
+            if (address) |ptr| {
+                const field: *F = @ptrCast(@alignCast(ptr));
+                field.* = value;
+            }
+        }
+    }.read;
 }
 
 pub fn get(comptime T: type) *const Layout {
@@ -109,9 +152,18 @@ pub fn get(comptime T: type) *const Layout {
         var fields: [n]Field = undefined;
         var slots: [capacity]u8 = @splat(0);
         var required: u64 = 0;
-        for (info.field_names, info.field_types, info.field_attrs, T.openApiFieldMetadata, 0..) |name, F, attrs, meta, i| {
+        for (info.field_names, info.field_types, info.field_attrs, metadata(T), 0..) |name, F, attrs, meta, i| {
             const optional = @typeInfo(F) == .optional;
-            fields[i] = .{ .name = meta[0], .offset = @offsetOf(T, name), .kind = Kind.of(if (optional) @typeInfo(F).optional.child else F).?, .optional = optional, .reject_null = meta[2] };
+            const kind = Kind.of(if (optional) @typeInfo(F).optional.child else F);
+            const custom_default = if (attrs.defaultValue(F)) |v| !optional or v != null else false;
+            fields[i] = .{
+                .name = meta[0],
+                .offset = @offsetOf(T, name),
+                .kind = kind orelse .boolean,
+                .adapter = if (kind == null or custom_default) adapter(F, attrs.defaultValue(F)) else null,
+                .optional = optional,
+                .reject_null = meta[2],
+            };
             if (attrs.default_value_ptr == null) required |= @as(u64, 1) << @intCast(i);
             var slot = Layout.bucket(meta[0], capacity - 1);
             while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);

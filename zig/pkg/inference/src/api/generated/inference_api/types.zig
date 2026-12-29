@@ -28,6 +28,10 @@ pub const A4bResidencyMode = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "streamed", .streamed },
@@ -57,6 +61,10 @@ pub const AudioContext = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "full", .full },
             .{ "dynamic", .dynamic },
@@ -1310,6 +1318,10 @@ pub const DictationStyle = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "clean", .clean },
             .{ "formal", .formal },
@@ -2092,6 +2104,10 @@ pub const FinishReason = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "stop", .stop },
             .{ "length", .length },
@@ -2182,6 +2198,10 @@ pub const GenerateBatchMode = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "sync", .sync },
         });
@@ -3012,6 +3032,10 @@ pub const ModelBackend = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "native", .native },
@@ -3047,6 +3071,10 @@ pub const ModelFormat = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "gguf", .gguf },
             .{ "onnx", .onnx },
@@ -3206,6 +3234,10 @@ pub const ModelKind = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "generator", .generator },
             .{ "embedder", .embedder },
@@ -3241,6 +3273,10 @@ pub const ModelQuantization = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "q4_k", .q4_k },
             .{ "q8", .q8 },
@@ -3482,6 +3518,10 @@ pub const PredictorTask = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "regression", .regression },
             .{ "binary_classification", .binary_classification },
@@ -4276,6 +4316,10 @@ pub const Role = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "user", .user },
             .{ "assistant", .assistant },
@@ -4620,6 +4664,10 @@ pub const TranscriptionAudioFormat = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "pcm16", .pcm16 },

@@ -20,3 +20,6 @@ pub const decode = @import("simd_typed.zig").parseFromSliceLeaky;
 pub const records = @import("mod.zig");
 pub const RawValue = records.RawValue;
 pub const RawObject = records.RawObject;
+pub const flat = @import("simd_typed.zig").record.flat;
+pub const metadata = @import("simd_typed.zig").record.metadata;
+pub const openApi = records.openApi;

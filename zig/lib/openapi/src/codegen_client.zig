@@ -29,6 +29,7 @@ pub const ClientGenerator = struct {
     w: *SourceWriter,
     resolver: *Resolver,
     type_gen: *TypeGenerator,
+    response_json: []const u8 = "std.json",
 
     pub fn init(arena: Allocator, w: *SourceWriter, resolver: *Resolver, type_gen: *TypeGenerator) ClientGenerator {
         return .{ .arena = arena, .w = w, .resolver = resolver, .type_gen = type_gen };
@@ -151,7 +152,7 @@ pub const ClientGenerator = struct {
         try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) return .{{ .status_code = resp.status.code, .allocator = allocator }};", .{});
         try self.w.line("if (resp.body) |body| {{", .{});
         self.w.indent();
-        try self.w.line("const parse_result = if (comptime @typeInfo(T) == .@\"union\" and @hasDecl(T, \"parseResponse\")) T.parseResponse(allocator, resp.status.code, body) else std.json.parseFromSlice(T, allocator, body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }});", .{});
+        try self.w.line("const parse_result = if (comptime @typeInfo(T) == .@\"union\" and @hasDecl(T, \"parseResponse\")) T.parseResponse(allocator, resp.status.code, body) else {s}.parseFromSlice(T, allocator, body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = true }});", .{self.response_json});
         try self.w.line("const parsed = parse_result catch |err| {{", .{});
         self.w.indent();
         try self.w.line("return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidApiResponse;", .{});
@@ -420,10 +421,10 @@ pub const ClientGenerator = struct {
                 wildcard = response;
                 continue;
             }
-            try self.w.line("{s} => .{{ .status_{s} = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }},", .{ response.code, response.code, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
+            try self.w.line("{s} => .{{ .status_{s} = try {s}.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }},", .{ response.code, response.code, self.response_json, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         }
         if (wildcard) |response| {
-            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try std.json.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }} else return error.InvalidApiResponse,", .{ try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
+            try self.w.line("else => if (status >= 200 and status < 300) .{{ .status_2XX = try {s}.parseFromSliceLeaky({s}, arena.allocator(), body, .{{ .allocate = .alloc_always, .ignore_unknown_fields = {} }}) }} else return error.InvalidApiResponse,", .{ self.response_json, try shared.successSchemaType(self.arena, self.type_gen, op_id, response), ignoreUnknownFields(response) });
         } else try self.w.line("else => return error.InvalidApiResponse,", .{});
         self.w.dedent();
         try self.w.line("}};", .{});

@@ -1908,6 +1908,10 @@ pub const StandbyPayloadCodec = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "raw", .raw },
             .{ "json", .json },
@@ -1948,6 +1952,10 @@ pub const StandbyRecordKind = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "batch-mutation", .batch_mutation },
             .{ "metadata-mutation", .metadata_mutation },

@@ -59,6 +59,7 @@ fn addGeneratedDirectory(
         .scripts_root = b.path("../scripts"),
         .spec = source_path,
         .package_name = package_name,
+        .decoder_module = if (std.mem.eql(u8, package_name, "antfly_client_openapi") or std.mem.eql(u8, package_name, "antfly_public_server_openapi")) "antfly-json" else null,
         .generate = generate_what,
         .external_types_module = external_types_module,
         .import_mappings = import_mappings,
@@ -565,6 +566,7 @@ pub fn createCommittedModules(b: *std.Build, options: CommittedOptions) Committe
     const tavily_api_mod = committedModule(b, options, "tavily_api", true);
     public_openapi_mod.addImport("antfly-json", options.json);
     client_openapi_mod.addImport("antfly-json", options.json);
+    public_server_openapi_mod.addImport("antfly-json", options.json);
     metadata_openapi_mod.addImport("antfly-json", options.json);
     return .{
         .public = public_openapi_mod,

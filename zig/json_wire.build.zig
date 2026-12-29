@@ -15,6 +15,7 @@
 
 const std = @import("std");
 
+const Sample = enum { flat, client, server, mixed };
 const Reader = enum { standard, indexed, descriptor, check };
 
 pub fn build(b: *std.Build) void {
@@ -25,7 +26,7 @@ pub fn build(b: *std.Build) void {
     const corpus = b.option(bool, "corpus", "Measure generated OpenAI object writers") orelse false;
     const write = b.option(bool, "write", "Measure serialization") orelse false;
     const strip = b.option(bool, "strip", "Strip executable") orelse true;
-    const reader = b.option(Reader, "reader", "Compare flat generated record readers");
+    const reader = b.option(Reader, "reader", "Compare generated record readers");
     const root = b.createModule(.{
         .root_source_file = b.path(if (reader != null) "lib/json/bench/records.zig" else "lib/json/bench/wire.zig"),
         .target = b.graph.host,
@@ -42,11 +43,23 @@ pub fn build(b: *std.Build) void {
     if (reader) |variant| {
         opts.addOption(Reader, "reader", variant);
         opts.addOption(bool, "responses", b.option(bool, "responses", "Use the small client response corpus") orelse false);
+        const sample = b.option(Sample, "sample", "Generated API corpus") orelse .flat;
+        opts.addOption(Sample, "sample", sample);
         const probe = b.createModule(.{ .root_source_file = b.path("lib/json/src/wire_probe.zig") });
-        const client = b.createModule(.{ .root_source_file = b.path("pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig") });
-        client.addImport("antfly-json", probe);
+        const httpx = b.createModule(.{ .root_source_file = b.path("lib/httpx/src/httpx.zig") });
+        root.addImport("httpx", httpx);
+        const api = @import("build_support/openapi.zig").createCommittedModules(b, .{
+            .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
+            .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
+            .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .httpx = httpx,
+            .json = probe,
+        });
         root.addImport("antfly-json", probe);
-        root.addImport("client", client);
+        root.addImport("client", api.client);
+        root.addImport("server", api.public_server);
     } else {
         if (!components) root.addImport("json", b.createModule(.{ .root_source_file = b.path(if (baseline and existing) ".zig-cache/json-wire-reference/src/mod.zig" else "lib/json/src/mod.zig") }));
         root.addImport("api", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/types.zig" else "pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig") }));

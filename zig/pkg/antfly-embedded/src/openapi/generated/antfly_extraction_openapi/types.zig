@@ -1244,6 +1244,10 @@ pub const ExtractionOffsetUnit = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "utf8_bytes", .utf8_bytes },
             .{ "unicode_codepoints", .unicode_codepoints },
@@ -1357,6 +1361,10 @@ pub const ExtractionProvider = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "antfly", .antfly },
             .{ "pioneer", .pioneer },

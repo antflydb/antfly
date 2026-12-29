@@ -149,7 +149,7 @@ pub const openApi = struct {
     pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;
 
     pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
-        if (comptime !supportsRecord(T)) return std.json.parseFromSlice(T, allocator, input, options);
+        if (comptime !supportsRecord(T) and !@import("record_layout.zig").collection(T)) return std.json.parseFromSlice(T, allocator, input, options);
         const arena = try allocator.create(std.heap.ArenaAllocator);
         errdefer allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(allocator);
@@ -941,12 +941,12 @@ test "OpenAPI record lookup handles collisions, ownership, duplicates and unknow
     }
 }
 
-test "OpenAPI response decoder preserves generated defaults outside the record subset" {
+test "OpenAPI response decoder preserves non-null generated defaults" {
     const T = struct {
         id: i64 = 42,
         pub const openApiFieldMetadata = .{.{ "id", "id", false }};
     };
-    try std.testing.expect(!openApi.supportsRecord(T));
+    try std.testing.expect(openApi.supportsRecord(T));
     const result = try openApi.parseFromSlice(T, std.testing.allocator, "{}", .{});
     defer result.deinit();
     try std.testing.expectEqual(@as(i64, 42), result.value.id);
@@ -966,4 +966,60 @@ test "record numeric coercion checks integer bounds before conversion" {
     try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"u\":18446744073709551616.0}", .{}));
     try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"i\":-9223372036854775809.0}", .{}));
     try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, allocator, "{\"u\":0.5}", .{}));
+}
+
+test "record collections preserve defaults, ownership, fixed lengths and nested strictness" {
+    const Row = struct {
+        id: i32,
+        label: ?[]const u8 = "unassigned",
+        pub const openApiFieldMetadata = .{ .{ "id", "id", false }, .{ "wire", "label", true } };
+    };
+    const T = struct { rows: []const Row, pair: [2]Row, next: ?Row = null };
+    const a = std.testing.allocator;
+    const input =
+        \\{"rows":[{"id":2,"wire":"\u2603"},{"id":3}],"pair":[{"id":4},{"id":5}],"next":{"id":6}}
+    ;
+    const decoded = try openApi.parseFromSlice(T, a, input, .{ .allocate = .alloc_always });
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("☃", decoded.value.rows[0].label.?);
+    try std.testing.expectEqualStrings("unassigned", decoded.value.rows[1].label.?);
+    try std.testing.expectEqual(@as(i32, 5), decoded.value.pair[1].id);
+    try std.testing.expectEqual(@as(i32, 6), decoded.value.next.?.id);
+    const root = try openApi.parseFromSlice([]const Row, a, "[{\"id\":8}]", .{});
+    defer root.deinit();
+    try std.testing.expectEqual(@as(i32, 8), root.value[0].id);
+    try std.testing.expectError(error.LengthMismatch, openApi.parseFromSlice([2]Row, a, "[{\"id\":2}]", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"next\":{\"id\":2,\"wire\":null}}", .{}));
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, a, "{\"rows\":[{}]}", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice([]const Row, a, "[] false", .{}));
+}
+
+test "record adapters preserve raw objects, discriminators and scanner position" {
+    const Choice = union(enum) {
+        text: []const u8,
+        count: i64,
+        pub fn jsonParse(a: Allocator, source: anytype, options: ParseOptions) !@This() {
+            const wire = try std.json.innerParse(struct { kind: []const u8, value: i64 }, a, source, options);
+            if (!std.mem.eql(u8, wire.kind, "count")) return error.UnexpectedToken;
+            return .{ .count = wire.value };
+        }
+    };
+    const T = struct { extra: RawObject, raw: RawValue, choice: Choice, enabled: bool };
+    const input =
+        \\{"extra":{ "items" : [1,2] },"raw":1.5,"choice":{"kind":"count","value":3},"enabled":true}
+    ;
+    const a = std.testing.allocator;
+    const expected = try std.json.parseFromSlice(T, a, input, .{});
+    defer expected.deinit();
+    const actual = try openApi.parseFromSlice(T, a, input, .{});
+    defer actual.deinit();
+    try std.testing.expectEqualDeep(expected.value, actual.value);
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"extra\":[]}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, "{\"choice\":{\"kind\":\"other\",\"value\":4}}", .{}));
+}
+
+test "deeply recursive generated records stop at the nesting limit" {
+    const Tree = struct { branches: []const @This() };
+    const input = repeatBytesComptime("{\"branches\":[", 129) ++ repeatBytesComptime("]}", 129);
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(Tree, std.testing.allocator, &input, .{}));
 }

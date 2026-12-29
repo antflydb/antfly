@@ -485,6 +485,10 @@ pub const DecisionCascadeAgreementStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "agreed", .agreed },
             .{ "disagreed", .disagreed },

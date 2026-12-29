@@ -34,6 +34,7 @@ pub const ServerGenerator = struct {
     w: *SourceWriter,
     resolver: *Resolver,
     type_gen: *TypeGenerator,
+    request_json: []const u8 = "std.json",
 
     pub fn init(arena: Allocator, w: *SourceWriter, resolver: *Resolver, type_gen: *TypeGenerator) ServerGenerator {
         return .{ .arena = arena, .w = w, .resolver = resolver, .type_gen = type_gen };
@@ -168,7 +169,7 @@ pub const ServerGenerator = struct {
         try self.w.docComment(try std.fmt.allocPrint(self.arena, "Parse the JSON request body for {s}.", .{op.op_id}));
         try self.w.line("pub fn {s}(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed({s}) {{", .{ fn_name, body_type });
         self.w.indent();
-        try self.w.line("return std.json.parseFromSlice({s}, allocator, body, .{{ .ignore_unknown_fields = true }});", .{body_type});
+        try self.w.line("return {s}.parseFromSlice({s}, allocator, body, .{{ .ignore_unknown_fields = true }});", .{ self.request_json, body_type });
         self.w.dedent();
         try self.w.line("}}", .{});
     }

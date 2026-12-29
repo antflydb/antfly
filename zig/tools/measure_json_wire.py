@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+ENDPOINTS = ("client", "server", "mixed")
 TYPES = "zig/pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig"
 
 
@@ -54,6 +55,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
         *(["--cache-dir", cache] if cache else []),
         "-Dstrip=true",
         *([f"-Dreader={reader}"] if reader else []),
+        *([f"-Dsample={op}"] if op in ENDPOINTS else []),
         *(["-Dresponses=true"] if op == "responses" else []),
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
@@ -97,6 +99,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
             "existing": 6,
             "corpus": 1,
             "components": 7,
+            **dict.fromkeys(ENDPOINTS, 1),
             "records": 1,
             "responses": 1,
         }[op]
@@ -156,6 +159,7 @@ def main():
             "components",
             "records",
             "responses",
+            *ENDPOINTS,
         ],
     )
     parser.add_argument(
@@ -216,17 +220,21 @@ def main():
                 "components",
                 "records",
                 "responses",
+                *ENDPOINTS,
             ]
         ):
-            if op in ("records", "responses"):
+            if op in ("records", "responses", *ENDPOINTS):
                 if mode == (args.mode or "debug"):
                     # Run actual decoded value comparisons outside the timed binaries.
                     measure("debug", op, False, 1, None, "check")
                 variants = {}
-                for reader in ("standard", "indexed", "descriptor"):
+                references = (
+                    ("standard",) if op in ENDPOINTS else ("standard", "indexed")
+                )
+                for reader in (*references, "descriptor"):
                     with (
                         contextlib.nullcontext()
-                        if args.quick
+                        if args.quick or op in ENDPOINTS
                         else tempfile.TemporaryDirectory(
                             dir=cache, prefix="json-wire-"
                         ) as local
@@ -235,7 +243,7 @@ def main():
                         del result["hashes"]
                         variants[reader] = result
                 if args.summary:
-                    for name in ("standard", "indexed"):
+                    for name in references:
                         summary(
                             args.summary,
                             mode,

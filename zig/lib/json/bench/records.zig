@@ -15,12 +15,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const client = @import("client");
+const client = @import("client").types;
+const sample = @import("options").sample;
 const probe = @import("antfly-json");
 const reader = @import("options").reader;
 const responses = @import("options").responses;
 const Allocator = std.mem.Allocator;
-const opts: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = true };
+const opts: std.json.ParseOptions = .{ .allocate = if (sample == .server) .alloc_if_needed else .alloc_always, .ignore_unknown_fields = true };
 
 fn literal(comptime T: type) []const u8 {
     if (T == []const u8) return "\"a\\nb\"";
@@ -61,27 +62,136 @@ const Case = struct {
     raw: []const u8,
     run: *const fn (Allocator, []const u8) anyerror!void,
 };
-fn makeCase(comptime T: type) Case {
-    return .{ .raw = fixture(T), .run = struct {
-        fn run(a: Allocator, input: []const u8) !void {
-            if (reader == .check) {
-                const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
-                const actual = try probe.records.openApi.parseFromSliceLeaky(T, a, input, opts);
-                try std.testing.expectEqualDeep(expected, actual);
-                var idx = try probe.index(a, input);
-                defer idx.deinit(a);
-                try std.testing.expectEqualDeep(expected, try probe.decode(T, a, input, opts, idx));
-                return;
+fn makeCase(comptime T: type, comptime raw: []const u8) Case {
+    return .{
+        .raw = raw,
+        .run = struct {
+            fn run(a: Allocator, input: []const u8) !void {
+                if (reader == .check) {
+                    const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
+                    const actual = try probe.records.openApi.parseFromSliceLeaky(T, a, input, opts);
+                    try std.testing.expectEqualDeep(expected, actual);
+                    if (sample != .flat) return;
+                    var idx = try probe.index(a, input);
+                    defer idx.deinit(a);
+                    try std.testing.expectEqualDeep(expected, try probe.decode(T, a, input, opts, idx));
+                    return;
+                }
+                const result = try parse(T, a, input);
+                std.mem.doNotOptimizeAway(&result);
             }
-            const result = try parse(T, a, input);
-            std.mem.doNotOptimizeAway(&result);
+        }.run,
+    };
+}
+
+// Construct the smallest ordinary payload with required properties. Custom
+// schemas may require an explicit fixture. Never time a rejected payload.
+fn minimal(comptime T: type, comptime depth: usize) []const u8 {
+    if (depth >= 16) return "{}";
+    if (T == []const u8) return "\"example\"";
+    if (@typeInfo(T) == .@"union") {
+        if (@hasField(T, "created_full_text_index")) return "{\"name\":\"example\",\"type\":\"full_text\"}";
+        if (@hasField(T, "create_full_text_index_request")) return "{\"type\":\"full_text\"}";
+    }
+    if (T == std.json.Value) return "{\"key\":1}";
+    if (probe.records.openApi.supportsRecord(T)) {
+        var raw: []const u8 = "{";
+        for (probe.metadata(T), @typeInfo(T).@"struct".field_attrs) |m, attr| {
+            if (attr.default_value_ptr != null) continue;
+            raw = raw ++ (if (raw.len == 1) "" else ",") ++ "\"" ++ m[0] ++ "\":" ++ minimal(@FieldType(T, m[1]), depth + 1);
+        }
+        return raw ++ "}";
+    }
+    return switch (@typeInfo(T)) {
+        .optional => "null",
+        .int, .float => "1",
+        .bool => "true",
+        .pointer => |ptr| if (ptr.size == .one) minimal(ptr.child, depth + 1) else "[]",
+        .array => "[]",
+        .@"union" => |u| minimal(u.field_types[0], depth + 1),
+        .@"enum" => "\"" ++ @typeInfo(T).@"enum".field_names[0] ++ "\"",
+        else => "{}",
+    };
+}
+
+// Check the generated owning adapters against std.json outside the timed
+// units. Wire comparison avoids comparing opaque allocations in dynamic maps.
+fn endpoint(comptime Root: type, comptime name: []const u8, comptime tag: ?[]const u8) Case {
+    const T = if (tag) |field| @FieldType(Root, field) else Root;
+    const raw = minimal(T, 0);
+    if (reader != .check) return makeCase(T, raw);
+    return .{ .raw = raw, .run = struct {
+        fn run(a: Allocator, input: []const u8) !void {
+            const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
+            const before = try std.json.Stringify.valueAlloc(a, expected, .{});
+            if (sample == .server) {
+                const result = try @field(@import("server").server, name)(a, input);
+                defer result.deinit();
+                return std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, result.value, .{}));
+            }
+            const status = comptime if (tag) |field| std.fmt.parseInt(u16, field["status_".len..], 10) catch 299 else 200;
+            var response = @import("httpx").Response.init(a, status);
+            response.body = input;
+            var result = try @import("client").ApiResponse(Root).fromResponse(a, &response);
+            defer result.deinit();
+            const parsed = (result.data orelse return error.NoResponse).value;
+            const actual = if (tag) |field| @field(parsed, field) else parsed;
+            try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, actual, .{}));
         }
     }.run };
 }
 
+fn addCase(comptime T: type, comptime name: []const u8, all: []Case, count: *usize) void {
+    if (@typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) {
+        for (@typeInfo(T).@"union".field_names) |tag| {
+            all[count.*] = endpoint(T, name, tag);
+            count.* += 1;
+        }
+        return;
+    }
+    all[count.*] = endpoint(T, name, null);
+    count.* += 1;
+}
+
+fn endpoints() []const Case {
+    comptime {
+        const Container = if (sample == .server) @import("server").server else @import("client").Client;
+        var all: [1024]Case = undefined;
+        var count: usize = 0;
+        for (std.meta.declarations(Container)) |name| {
+            const Fn = @TypeOf(@field(Container, name));
+            if (@typeInfo(Fn) != .@"fn") continue;
+            const R = @typeInfo(Fn).@"fn".return_type orelse continue;
+            if (@typeInfo(R) != .error_union) continue;
+            const V = @typeInfo(R).error_union.payload;
+            if (@typeInfo(V) != .@"struct") continue;
+            if (sample == .server) {
+                if (std.mem.endsWith(u8, name, "Body") and @hasField(V, "value")) addCase(@FieldType(V, "value"), name, &all, &count);
+            } else if (@hasField(V, "data")) {
+                addCase(@FieldType(@typeInfo(@FieldType(V, "data")).optional.child, "value"), name, &all, &count);
+            }
+        }
+        if (count < 100) @compileError("incomplete endpoint corpus");
+        const result = all[0..count].*;
+        return &result;
+    }
+}
+
+const mixed = [_]Case{
+    makeCase(client.BatchResponse,
+        \\{"status":"committed","inserted":4,"failure":{"code":"pending","message":"retry","retryable":true},"seeds":[{"key":"a","outcome":"ok"},{"key":"b","outcome":"failed","error":"no data"}]}
+    ),
+    makeCase(client.AgentContextEvent,
+        \\{"counting_method":"local","latency_ms":17,"diagnostics":{"batches":4,"original_input_tokens":540,"summary_input_tokens":180},"other":[null,{"ignored":true}]}
+    ),
+    makeCase(client.BatchRequest,
+        \\{"deletes":["first","second"],"sync_level":"write","commit_requires":"none","validate_only":true}
+    ),
+};
+
 pub fn main() !void {
     @setEvalBranchQuota(12_000_000);
-    const cases = comptime blk: {
+    const cases: []const Case = comptime if (sample == .mixed) &mixed else if (sample != .flat) endpoints() else blk: {
         // Fixed sample of the six eligible types returned directly by client
         // methods at 12b4ea2dec. Keep the small deployment case comparable
         // when the larger schema corpus changes.
@@ -93,20 +203,21 @@ pub fn main() !void {
         var count = 0;
         for (names) |name| {
             const T = @field(client, name);
-            if (@TypeOf(T) != type or !probe.records.openApi.supportsRecord(T)) continue;
-            all[count] = makeCase(T);
+            if (@TypeOf(T) != type or !probe.flat(T)) continue;
+            all[count] = makeCase(T, fixture(T));
             count += 1;
         }
         if (count < (if (responses) 6 else 100)) @compileError("expected a representative record corpus");
-        break :blk all[0..count].*;
+        const result = all[0..count].*;
+        break :blk &result;
     };
     var storage: [128 * 1024]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
     const repetitions = if (builtin.mode == .debug) 25 else 400;
-    const n = if (reader == .check) 1 else repetitions * (if (responses) 40 else 1);
+    const n = if (reader == .check) 1 else repetitions * (if (responses or sample == .mixed) 40 else 1);
     const start = nowNs();
     for (0..n) |_| {
-        for (&cases) |*case| {
+        for (cases) |*case| {
             arena.reset();
             try case.run(arena.allocator(), case.raw);
         }

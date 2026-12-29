@@ -7,7 +7,9 @@ on:
       - 'zig/json_wire.build.zig'
       - 'zig/lib/json/bench/*.zig'
       - 'zig/lib/json/src/record_layout.zig'
-      - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig'
+      - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
+      - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'
+      - 'zig/pkg/antfly-embedded/src/openapi/generated/antfly_public_openapi/*.zig'
       - 'zig/lib/json/src/mod.zig'
       - 'zig/lib/json/src/simd_*.zig'
       - 'zig/lib/json/src/wire_probe.zig'
@@ -26,7 +28,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -618,7 +618,13 @@ pub const TypeGenerator = struct {
         self.w.dedent();
         try self.w.line("}};", .{});
 
-        // Use a StaticStringMap for lookup
+        try self.w.line("return openApiEnumFromString(s);", .{});
+        self.w.dedent();
+        try self.w.line("}}", .{});
+        try self.w.blank();
+        // Share the wire-name map with complete-slice decoders.
+        try self.w.line("pub fn openApiEnumFromString(s: []const u8) error{{UnexpectedToken}}!@This() {{", .{});
+        self.w.indent();
         try self.w.line("const map = std.StaticStringMap(@This()).initComptime(.{{", .{});
         self.w.indent();
         for (schema.enum_values, 0..) |val, i| {
