@@ -123,7 +123,6 @@ check_source_policy() {
 check_source_policy
 if [ "$source_policy_only" = "true" ]; then
   python3 "$script_dir/regen-gliner25-fast-f32.py" --check-source-policy
-  python3 "$script_dir/regen-gliner25-bf16.py" --check-source-policy
 fi
 if [ "$source_policy_only" = "true" ]; then
   printf 'CUDA artifact source policy passes: %s (%s compiler-managed dev-only runtime-wired candidates included)\n' \
@@ -328,13 +327,6 @@ required_symbols=(
   antfly_gliner_boundary_attention_f32
   antfly_gliner25_attention_softmax_f32_v2
   antfly_gliner25_attention_pointer_views_f32_v1
-  antfly_gliner25_attention_stage_bf16_v1
-  antfly_gliner25_attention_pointer_views_bf16_v2
-  antfly_gliner25_attention_softmax_bf16_v2
-  antfly_gliner25_ffn_bias_gelu_bf16_v1
-  antfly_gliner25_boundary_parallel_f32_v1
-  antfly_gliner25_boundary_banded_f32_v1
-  antfly_gliner25_norm_bf16_mirror_v1
   antfly_gliner_boundary_attention_tc_f16
   antfly_gliner_boundary_attention_tc_f16_m64
   antfly_gliner_boundary_attention_tc_f16_compact
@@ -756,7 +748,6 @@ build_sm89() {
     fi
   fi
   NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
-  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
   write_or_check "$tmp_sm89" "$sm89_dst" "sm89"
 }
 
