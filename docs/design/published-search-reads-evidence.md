@@ -7,12 +7,39 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m85 and 2127m86
+
+At 547d2cd8aa a document at position 9 with a vector-only update at
+10 failed export because the receipt still described the old output.
+The remaining 284 statement checks passed. Verify each output position
+independently of the input through another cold reopen. Recheck both
+directions under partial replacement, including a change of input after
+the acceptance probe, a second writer to the same key and a missing
+receiver receipt. The live sparse transfer fixture now splits the donor
+primary, dense and sparse writes across three different positions.
+
+The QuePaxa identified increment failed on the first fresh identity
+*after* DAG activation. A trace confirmed a plain proposal reached a
+graph route. The earlier ordinary replay and conflict both succeeded.
+Verify a new identity requests graph reservation without advancing the
+prefix. Replaying an accepted identity must still use its original
+outcome. Assert the public response, cycle rejection and final counter.
+
+At d841698038 two participant tests failed. Placement redelivery from
+upstream retried in a worker before the native window could join and
+rediscover. A persistent abort refusal triggered sixteen calls. A commit
+refusal lost its classification. Require two attempts for explicit
+placement refusals, one for an ambiguous outcome and no lost projection
+hints. Preserve scoped restore delivery and cancellation behavior.
+
 ## Main runs 2127m82 through 2127m84
 
 Main includes 3445339a1c. At 741319e32e both generated sparse cold
 restart cases passed, including the dropped Raft reply. Both graph
-authority-loss cases passed. The QuePaxa identified increment returned
-HTTP 500 before DAG activation. A locally overloaded Raft fixture timed
+authority-loss cases passed. The fresh QuePaxa identified increment returned
+HTTP 500 after DAG activation. Both Raft and QuePaxa then passed generated
+page refusal, rollback, donor replacement, cold restart and retry. A
+locally overloaded Raft fixture timed
 out during enrollment, before its lost graph reply case. On Stinkbug
 the same candidate passed both scope retirement and both online restore
 merge cases, plus all four graph transaction delivery cases.

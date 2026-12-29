@@ -6753,7 +6753,16 @@ const QuePaxaWorkHandoff = struct {
                 .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
                 .sync_level = .write,
             };
-            for (0..2) |_| try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
+            try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
+            {
+                // A lost reply can straddle graph activation. An old receipt
+                // replays while a fresh identity must reserve the graph. Both
+                // decisions precede proposal and leave the prefix unchanged.
+                tables[0].routing_has_dag = true;
+                defer tables[0].routing_has_dag = false;
+                try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
+                try std.testing.expectError(error.IdentifiedGraphRequired, writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4553 }));
+            }
             try voters[1].expectRow(io, "{\"count\":5}");
             try std.testing.expectEqual(closed + 2, try voters[1].replica.appliedIndex());
             const active_cut = try successor.observeStatement(request);

@@ -46,6 +46,9 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
+[The current regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
+require independently versioned vector receipts, one retry owner per
+transaction window and graph admission after a lost reply.
 [Merged main checks](published-search-reads-evidence.md#main-runs-2127m82-through-2127m84)
 cover generated sparse merges after cold restart on both engines,
 loss of a Raft receipt, external sibling retention, and a certified empty
@@ -69,7 +72,7 @@ passed all 45 public simulation cases with no internal transition errors.
 [The following recovery run](published-search-reads-evidence.md#main-runs-2127m76-to-2127m79)
 passed the ten split scenarios and both backends' direct-vector, stale
 donor, lost-receipt and cross-table coordinator-loss cases. The remaining
-reproductions include generated sparse projection and DAG rejection.
+cases on that build included generated sparse projection and DAG rejection.
 [Control ownership and replay](published-search-reads-evidence.md#ordered-catalog-and-graph-work)
 lists the negative controls to reproduce with the corrected drivers.
 The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)

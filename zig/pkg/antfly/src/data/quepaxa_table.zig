@@ -2998,7 +2998,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
-                var gate = self.admitStatement(alloc, read, mutation, target, if (proposal == .graph_reservation) .graph_reservation else .proposal) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                var gate = self.admitStatement(alloc, read, mutation, target, switch (proposal) {
+                    .graph_reservation => .graph_reservation,
+                    .identified => .identified_proposal,
+                    else => .proposal,
+                }) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
@@ -3054,7 +3058,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return index;
         }
 
-        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, committed_receipt, graph_reservation }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, identified_proposal, committed_receipt, graph_reservation }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
             const source = &self.apply.write_source;
@@ -3090,13 +3094,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 if (purpose == .graph_reservation and !routing.has_dag) return error.GraphConstraintNotReady;
-                _ = self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal) catch |err| {
-                    if (err == error.UnsupportedTableCommand)
-                        std.log.debug("QuePaxa statement route rejected purpose={s} graph={} transaction={} control={}", .{ @tagName(purpose), routing.has_dag, rows.transaction != null, ordered_control });
-                    return err;
-                };
+                if (purpose == .identified_proposal) try self.requirePlainIdentifiedRoute(read.fence, &routing, rows);
+                const proposal = purpose == .proposal or purpose == .identified_proposal;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
                 if (predecessor) |private| {
-                    if (private.* != .rewrite or purpose != .proposal) return error.InvalidOnlineMergeCommand;
+                    if (private.* != .rewrite or !proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
                     // on every certified prefix retry. Never log this handle.
                     try requireRewriteAuthority(alloc, private.rewrite, .{
@@ -3106,7 +3108,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     });
                 }
                 // The predecessor's own begin has closed the ordinary writer.
-                const preflight_write = purpose == .proposal and read.control == null and
+                const preflight_write = proposal and read.control == null and
                     (rows.relational_topology == null or runtime.needsDenseRepairWritePreflight(rows));
                 var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, preflight_write) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
@@ -5111,13 +5113,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             _ = try result.requireSuccess();
                             return;
                         }
-                        if (routing.has_dag and !self.binding.native_first) {
-                            // A matching ordinary receipt takes precedence over
-                            // current topology. A new DAG write needs a claim.
-                            try checkRouteScope(fence, &routing);
-                            try checkRowKeys(&routing, fence, req);
-                            return error.IdentifiedGraphRequired;
-                        }
+                        try self.requirePlainIdentifiedRoute(fence, &routing, req);
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
                     const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null);
@@ -6050,6 +6046,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 } else return error.TopologyChanged;
                 try merge_write.validateReceiverRange(req, donor, owner);
             }
+        }
+
+        /// A matching receipt wins even if a DAG has since been activated.
+        /// Only a fresh, in-scope proposal may switch to graph reservation.
+        fn requirePlainIdentifiedRoute(self: *Self, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, rows: types.BatchRequest) !void {
+            if (!routing.has_dag or self.binding.native_first) return;
+            try checkRouteScope(fence, routing);
+            try checkRowKeys(routing, fence, rows);
+            return error.IdentifiedGraphRequired;
         }
 
         fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, has_ordered_control: bool) !*const table_manager.TableRecord {

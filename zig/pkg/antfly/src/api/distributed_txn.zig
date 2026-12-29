@@ -6208,7 +6208,7 @@ fn allowStatementRediscovery(options: ExecuteOptions) !void {
 // recovery. The original fanout window has joined before this check.
 fn rediscoverFollower(slot: ParticipantFanoutSlot, options: ExecuteOptions) !bool {
     const failure = slot.err orelse return false;
-    if (slot.acknowledgement_ready or !retryStatementDelivery(failure)) return false;
+    if (slot.acknowledgement_ready or !(retryStatementDelivery(failure) or decisionPlacementUnavailable(failure))) return false;
     try allowStatementRediscovery(options);
     return true;
 }
@@ -6225,7 +6225,16 @@ fn waitForDecisionPlacement(deadline: u64, delay: *u64) bool {
 /// restore participant is outside ordinary serving routes. Redeliver the
 /// identical decision while the plan's scoped router is still attached.
 /// Never retry a prepare or infer success from an ambiguous response.
-fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
+fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, participant: *const ParticipantTxn, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
+    const group = participant.group_id;
+    const table = participant.table_name;
+    // A timeline window joins every delivery before rediscovering refused
+    // placements. Don't spend a second recovery budget in each worker or
+    // turn a known refusal into an ambiguous result before that join.
+    if (participant.route_fence) |fence| {
+        if (fence.statement_timeline != null)
+            return worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation);
+    }
     const scoped = req.restore_staging_scope != null and req.restore_staging_plan_id != null;
     var retries: usize = 0;
     while (true) {
@@ -6291,7 +6300,7 @@ const ResolveFollowerFanoutTask = struct {
         defer arena.deinit();
         var request = participant.commitRequest(txn_id, commit_version, sync_level, resume_committed);
         request.admission_deadline_ns = deadline_ns;
-        deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, request, cancellation) catch |err| {
+        deliverFollowerDecision(worker, arena.allocator(), participant, request, cancellation) catch |err| {
             slot.err = err;
             // These errors are emitted only after the participant mutation is
             // durable; only its requested derived-visibility barrier remains.
@@ -9026,7 +9035,7 @@ const AbortFollowerFanoutTask = struct {
             const result = if (retry) |budget|
                 worker.resolveBarrierUntil(arena.allocator(), participant.group_id, participant.table_name, req, budget.deadline, budget.cancellation)
             else
-                deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, req, .none);
+                deliverFollowerDecision(worker, arena.allocator(), participant, req, .none);
             result catch |err| {
                 if (timeline or !allow_missing_state or err != error.TxnNotFound) {
                     slot.err = err;
@@ -10069,7 +10078,7 @@ fn implementationTests() type {
                 try std.testing.expect(receipts[2].propagation_pending);
                 try std.testing.expectEqual(waits, fixture.waited);
             }
-            for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+            for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged, error.RaftBatchWriteOutcomeUnknown }) |failure| {
                 fixture = .{ .tables = fixture.tables, .abort_failure = failure };
                 const expected: anyerror = if (failure == error.RaftBatchWriteOutcomeUnknown) error.TransactionPrepareAbortedUnavailable else error.TopologyChanged;
                 try std.testing.expectError(expected, executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(8), 10_000, 10_001, &.{.{
@@ -12788,7 +12797,7 @@ fn consumerTests() type {
                 }
                 fn deliver(self: *@This()) !void {
                     self.calls = 0;
-                    return deliverFollowerDecision(self, std.testing.allocator, 42, "hidden", self.expected, .none);
+                    return deliverFollowerDecision(self, std.testing.allocator, &.{ .group_id = 42, .table_name = "hidden", .topology_epoch = 1 }, self.expected, .none);
                 }
             };
             var fixture: Fixture = .{ .expected = .{ .txn_id = @splat(1), .commit_version = 17, .status = .committed, .sync_level = .write, .restore_staging_scope = @splat(2), .restore_staging_plan_id = @splat(3) } };
