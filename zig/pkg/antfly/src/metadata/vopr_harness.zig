@@ -6322,8 +6322,9 @@ fn applyCreateTableMutation(
 fn applyDropTableMutation(
     node: MetadataHttpNodeVopr,
     alloc: std.mem.Allocator,
-    table_name: []const u8,
+    binding: @import("topology_protocol.zig").DropTarget,
 ) !metadata_table_topology_mutations.DropResult {
+    const table_name = binding.name;
     const target = currentMetadataMutationNode(node);
     const store = target.sim().runtime.svc.host.owned_metadata_store orelse
         return error.MissingMetadataStore;
@@ -6341,8 +6342,9 @@ fn applyDropTableMutation(
         ) catch |err| switch (err) {
             error.InvalidDerivedCatalogIndex => continue,
             else => return err,
-        }) orelse return error.TableNotFound;
+        }) orelse return if (binding.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
         defer projection.deinit(alloc);
+        binding.check(projection.table.table_id) catch return error.TableDropBindingChanged;
         if (projection.fence.active()) return error.TableTransitionActive;
         if (projection.extension_owned) return error.ExtensionOwnedObject;
 
@@ -6797,17 +6799,17 @@ const PublicApiStatusSource = struct {
     }
 
     pub fn dropTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !void {
-        var result = try dropTableExact(ptr, alloc, table_name);
+        var result = try dropTableExact(ptr, alloc, .{ .name = table_name });
         defer result.deinit(alloc);
     }
 
     fn dropTableExact(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        table_name: []const u8,
+        binding: @import("topology_protocol.zig").DropTarget,
     ) !metadata_table_topology_mutations.DropResult {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return try applyDropTableMutation(self.node, alloc, table_name);
+        return try applyDropTableMutation(self.node, alloc, binding);
     }
 
     fn mutateSchema(
@@ -7131,6 +7133,7 @@ pub const MetadataAdminVoprSource = struct {
             .managed_checkpoint_authority,
             .start_managed_checkpoint_policy,
             .activate_managed_checkpoint_policy,
+            .change_managed_checkpoint,
             .fk_initial_retirement_signed_page,
             .fk_initial_retirement_ack,
             .fk_initial_parent_decision,
@@ -7282,7 +7285,7 @@ pub const MetadataAdminVoprSource = struct {
         table_name: []const u8,
     ) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = try applyDropTableMutation(self.node, alloc, table_name);
+        _ = try applyDropTableMutation(self.node, alloc, .{ .name = table_name });
     }
 
     pub fn updateSchema(

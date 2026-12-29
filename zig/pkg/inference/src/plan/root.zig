@@ -310,11 +310,22 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
 }
 
 fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const timed = stats_requested();
+    var marks: [4]u64 = @splat(0);
+    if (timed) marks[0] = platform.time.monotonicNs();
     const plan = try cache.checkout(plan_key, backend, options);
+    if (timed) marks[1] = platform.time.monotonicNs();
     // Kept for the next request only after a forward that finished through
     // it; a failed or unsupported forward drops the plan.
     var keep = false;
-    defer if (keep) cache.checkin(plan_key, plan) else cache.discard(plan);
+    defer {
+        const before_checkin = if (timed) platform.time.monotonicNs() else 0;
+        if (keep) cache.checkin(plan_key, plan) else cache.discard(plan);
+        if (timed) {
+            const now = platform.time.monotonicNs();
+            std.log.info("plan request us: checkout={d} forward={d} end={d} checkin={d}", .{ (marks[1] -| marks[0]) / 1000, (marks[2] -| marks[1]) / 1000, (marks[3] -| marks[2]) / 1000, (now -| before_checkin) / 1000 });
+        }
+    }
     var forward = plan.backend();
     forward.execution_control = backend.execution_control;
     var attempt: usize = 0;
@@ -322,10 +333,12 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
         plan.begin(plan_key);
         const failure: anyerror = blk: {
             const result = Forward.run(context, &forward) catch |err| break :blk err;
+            if (timed) marks[2] = platform.time.monotonicNs();
             plan.end() catch |err| {
                 Finish.drop(context, &forward, result);
                 break :blk err;
             };
+            if (timed) marks[3] = platform.time.monotonicNs();
             // A region the model relies on: its eager run keeps the fast path.
             if (plan.usedUnsupported() != null) {
                 Finish.drop(context, &forward, result);
@@ -362,7 +375,7 @@ pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
     std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
-    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000 });
+    if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {
         std.log.info("plan: last declined frame: {s} at {s}", .{ @errorName(err), if (plan.declined_op) |op| @tagName(op) else "submit" });
     }
@@ -1258,6 +1271,93 @@ test "plan compute frames no segment while the backend records allocations" {
     plan.forget(5);
     try std.testing.expectEqual(@as(usize, 1), Recording.forgotten);
     try std.testing.expect(!Recording.recorded.contains(5));
+}
+
+/// A backend whose device arena lays out each forward with a
+/// `layout.Planner` that outlives the plans, like the CUDA arena, and whose
+/// forwards allocate a scratch sized by the request's KV bound.
+const SizedArena = struct {
+    var planner: layout.Planner = undefined;
+    var kv_bound: usize = 0;
+    const Owner = struct {
+        pub fn grow(_: Owner, _: usize) ?u64 {
+            return 1 << 40;
+        }
+    };
+
+    fn beginForward(_: *anyopaque, forward_key: u64) bool {
+        planner.begin(forward_key, Owner{});
+        const sizes = [_]usize{ 4096, kv_bound * 64 };
+        for (sizes, 0..) |size, i| {
+            if (planner.recording()) {
+                const address: u64 = 0x2000_0000 + i * 0x100_0000;
+                planner.record(address, size, 256);
+                _ = planner.release(address);
+            } else if (planner.place(size, 256)) |address| {
+                _ = planner.release(address);
+            }
+        }
+        return !planner.recording();
+    }
+
+    fn endForward(_: *anyopaque, keep: bool) void {
+        planner.end(keep);
+    }
+
+    fn forgetForward(_: *anyopaque, forward_key: u64) void {
+        planner.forget(forward_key);
+    }
+};
+
+test "plan compute scoped by a request's KV bound replays its arena layout without a miss after a request of another bound" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.commands = .{};
+    vtable.regions.plan_segment = .{
+        .begin = Capable.beginSegment,
+        .submit = Capable.submitSegment,
+        .cancel = Capable.cancelFrame,
+        .begin_forward = SizedArena.beginForward,
+        .end_forward = SizedArena.endForward,
+        .forget_forward = SizedArena.forgetForward,
+    };
+    for ([_]bool{ false, true }) |scoped| {
+        SizedArena.planner = layout.Planner.init(a, 256);
+        defer SizedArena.planner.deinit();
+        SizedArena.planner.relayout_on_miss = true;
+        // Two requests of different KV bounds, then one of the first's
+        // bound again, each with its own plan, as a server makes them.
+        for ([_]usize{ 31808, 31792, 31808 }, 0..) |bound, request| {
+            SizedArena.kv_bound = bound;
+            const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+            defer plan.destroy();
+            if (scoped) plan.setArenaScope(bound);
+            const cb = plan.backend();
+            const misses_before = SizedArena.planner.stats.misses;
+            const replayed_before = SizedArena.planner.stats.replayed;
+            for (0..3) |_| {
+                plan.begin(5);
+                const out = try tinyForward(&cb, a, &input, true);
+                a.free(out);
+                try plan.end();
+            }
+            const misses = SizedArena.planner.stats.misses - misses_before;
+            const replayed = SizedArena.planner.stats.replayed - replayed_before;
+            if (scoped) {
+                try std.testing.expectEqual(@as(u64, 0), misses);
+                // The first request records on its first guided forward and
+                // replays the next; the bound seen before replays both.
+                try std.testing.expectEqual(@as(u64, if (request == 2) 2 else 1), replayed);
+            } else if (request == 1) {
+                // Unscoped, the second request meets the first's layout.
+                try std.testing.expect(misses > 0);
+            }
+        }
+    }
 }
 
 /// A backend that relaunches a static segment from the values its last

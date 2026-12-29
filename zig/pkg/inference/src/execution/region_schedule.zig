@@ -16,6 +16,7 @@
 //! Verify frozen region boundaries against the actual graph, before slot
 //! lifetimes/coloring. A fusion's node count never establishes coverage.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 const region = @import("region_route.zig");
 const NodeId = ml.graph.NodeId;
@@ -425,7 +426,7 @@ test "frozen region boundary proof preserves independent packed outputs and adva
     var owner = region.Owned{ .context = &marker, .implementation = .{ .context = &marker, .table = &marker }, .key = 1, .policy_key = 2, .covered_nodes = &.{ left, right }, .input_nodes = &.{input}, .entry_node = left, .requirements = .{ .outputs = &outputs, .uncovered = .{ .dispatch_workspace = true } }, .vtable = &BoundaryFixture.table };
     const order = [_]NodeId{ input, left, right };
     try BoundaryFixture.check(a, &graph, &order, &owner);
-    try std.testing.checkAllAllocationFailures(a, BoundaryFixture.check, .{ &graph, &order, &owner });
+    try platform.allocator.checkAllAllocationFailures(a, BoundaryFixture.check, .{ &graph, &order, &owner });
     // Knowing exact output extents still does not prove the fused backend's
     // hidden scratch, cold uploads or fallback resource requirements.
     try std.testing.expect(!owner.requirements.replacementEligible());

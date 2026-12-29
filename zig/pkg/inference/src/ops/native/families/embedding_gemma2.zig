@@ -516,7 +516,7 @@ test "embeddinggemma2 prepared constants allocation failures never leave unowned
             if (try cb.modelConstant("audio_tower.prepared.test.v1", input)) |result| cb.free(result);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 prepared constant cancellation releases consumers and permits snapshot retry" {
@@ -589,7 +589,7 @@ test "embeddinggemma2 prepared panels share admission pin readers and reclaim at
             try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_panels.count());
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 canonical CPU panels own typed grouped weights without dense mirrors" {
@@ -655,7 +655,7 @@ test "embeddinggemma2 canonical CPU panels own typed grouped weights without den
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
     try Case.run(std.testing.allocator, true);
 }
 

@@ -249,7 +249,7 @@ type nativeBrowserTransport func(*http.Request) (*http.Response, error)
 
 func (f nativeBrowserTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func testNativeExplorerBrowser(t *testing.T, ctx context.Context, client *http.Client, tableURL, profile, storageURL string) {
+func testNativeExplorerBrowser(t *testing.T, ctx context.Context, client *http.Client, tableURL, profile, storageURL string, records int) {
 	t.Helper()
 	if os.Getenv("ANTFLY_GREPSTEIN_E2E_BROWSER") != "1" {
 		return
@@ -280,7 +280,7 @@ func testNativeExplorerBrowser(t *testing.T, ctx context.Context, client *http.C
 			t.Fatal(err)
 		}
 	}
-	command := exec.CommandContext(ctx, "node", script, explorer.URL, profile, artifactDir)
+	command := exec.CommandContext(ctx, "node", script, explorer.URL, profile, artifactDir, strconv.Itoa(records))
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("real browser smoke: %v\n%s", err, output)

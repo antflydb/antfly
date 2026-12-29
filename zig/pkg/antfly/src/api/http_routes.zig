@@ -170,6 +170,10 @@ pub fn isPrivacyFindingsPath(path: []const u8) bool {
     return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
+pub fn isDependencyImpactPath(path: []const u8) bool {
+    return tablePathWithSuffix(path, "/dependencies/impact", false);
+}
+
 // Match both public table address forms without allocation or percent decoding.
 // Encoded slashes remain one name component; extra/empty segments never match.
 fn tablePathWithSuffix(raw: []const u8, suffix: []const u8, internal: bool) bool {
@@ -227,7 +231,7 @@ pub fn isTransactionStatusPath(path: []const u8) bool {
     return std.mem.indexOfScalar(u8, path[prefix.len .. path.len - suffix.len], '/') == null;
 }
 
-test "restore worker routes transaction status without mounting session mutations" {
+test "transaction status worker check excludes session mutations" {
     try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/:transaction_id/status"));
     try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/0123456789abcdef0123456789abcdef/status"));
     for ([_][]const u8{ "/db/v1/transactions//status", "/db/v1/transactions/id/commit", "/db/v1/transactions/id/extra/status", "/internal/v1/transactions/id/status" }) |path| {
@@ -244,18 +248,12 @@ pub fn isPrivacyControlPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/internal/v1/tables/") and privacyMutationBodyLimit(path) != null;
 }
 
-pub fn isSecretCatalogPath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "/db/v1/")) return false;
-    const relative = path["/db/v1".len..];
-    return std.mem.eql(u8, relative, Routes.secrets) or Routes.matchSecretPath(relative) != null;
-}
-
 pub fn isAgentCatalogPath(path: []const u8) bool {
     const jobs = "/db/v1/agents/research/jobs";
     return std.mem.eql(u8, path, jobs) or std.mem.startsWith(u8, path, jobs ++ "/") or std.mem.eql(u8, path, Routes.mcp_v1);
 }
 
-/// Used by the restore worker's route manifest and request gate.
+/// Recognize schema rewrites which need the catalog worker.
 pub fn isPublicTableSchemaPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/db/v1/") and tablePathWithSuffix(path, "/schema", false);
 }

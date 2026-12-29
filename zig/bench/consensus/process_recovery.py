@@ -1956,13 +1956,15 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
         "native-first-batches" if native_first else "local-write-batches"
     )
     root.mkdir()
+    clients = 16
+    limit = 16 if native_first else int(os.environ["ANTFLY_TEST_QUEPAXA_LOCAL_BATCH"])
     nodes = [
         Replica(
             binary,
             root,
             i,
             native_first=native_first,
-            local_batch_limit=16 if native_first else None,
+            local_batch_limit=limit,
         )
         for i in range(3)
     ]
@@ -1976,7 +1978,7 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
             nodes[voter].check(routes, "configured")
 
     def stream(payloads):
-        leader.send(f"batch-stream docs 16 {len(payloads)}")
+        leader.send(f"batch-stream docs {clients} {len(payloads)}")
         for payload in payloads:
             leader.send(json.dumps({"sync_level": "write", **payload}))
         samples = json.loads(leader.receive())["samples"]
@@ -2007,8 +2009,18 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
         }
         before = int(leader.request("wal-pairs"))
         expect(stream([increment] * count), [None] * count)
-        # Every request overlaps on a key, so each consumes its own slot.
-        expect(int(leader.request("wal-pairs")) - before, count)
+        # Ordered increments may share a slot. Verify that the queue grouped
+        # work within its limit and that every acknowledged operation applied.
+        hot_slots = int(leader.request("wal-pairs")) - before
+        width = min(clients, limit)
+        minimum = (count + width - 1) // width
+        if not minimum <= hot_slots < count:
+            raise AssertionError(
+                f"{count} increments used {hot_slots} slots with width {width}"
+            )
+        expect(
+            json.loads(leader.request("lookup read_index a-tally")), {"count": count}
+        )
 
         inserts = {f"b-{index:04d}": {"count": index} for index in range(count)}
         before = int(leader.request("wal-pairs"))
@@ -2017,7 +2029,7 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
             [None] * count,
         )
         slots = int(leader.request("wal-pairs")) - before
-        if not 0 < slots < count:
+        if not minimum <= slots < count:
             raise AssertionError(f"{count} independent writes consumed {slots} slots")
         # Hold native intents on several distinct keys to force a genuine
         # apply-time rejection without failing ingress validation.
@@ -2168,7 +2180,7 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
             f"Local batching recovered {count - len(held)} neighboring updates and isolated {len(held)} intent conflicts."
         )
         print(
-            f"Local write batching recovered {count} overlapping updates and "
+            f"Local write batching recovered {count} increments in {hot_slots} slots and "
             f"{count} independent inserts chosen in {slots} slots on a cold majority."
         )
     finally:

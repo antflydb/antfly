@@ -8057,7 +8057,7 @@ fn benchmarkPromotionBlockerWithEvidence(bench: BenchmarkCase, evidence_records:
     if (builds_fatbin and !commandHasToken(bench.generated_ptx_command, "-gencode=arch=compute_89,code=sm_89")) return "missing_native_fatbin_arch";
     if (!commandHasToken(bench.generated_ptx_command, bench.generated_source_path)) return "ptx_command_missing_source";
     if (!commandHasArgValue(bench.generated_ptx_command, "-o", bench.generated_ptx_path)) return "ptx_command_missing_output";
-    if (benchmark_commands.arguments(bench.benchmark_command, .current) == null) return "missing_bench_cuda_command";
+    if (benchmark_commands.declaredArguments(bench.benchmark_command) == null) return "missing_bench_cuda_command";
     if (!commandHasArgValue(bench.benchmark_command, "--warmup-iters", "5")) return "missing_warmup_iters";
     if (!commandHasArgValue(bench.benchmark_command, "--measure-iters", "50")) return "missing_measure_iters";
     if (std.mem.eql(u8, bench.generated_ptx_arg, "--quant-compiler-generated-ptx") and
@@ -11563,7 +11563,7 @@ test "quant kernel compiler generated artifact manifest maps to route candidates
                     try std.testing.expectEqualStrings(first_lazy_benchmark.benchmark_command, artifact.runtime_evidence_command);
                     try std.testing.expectEqualStrings(first_lazy_benchmark_check_command, artifact.promotion_check_command);
                 } else if (artifact.runtime_evidence_command.len != 0) {
-                    try std.testing.expect(std.mem.containsAtLeast(u8, artifact.runtime_evidence_command, 1, "bench-cuda"));
+                    try std.testing.expect(benchmark_commands.declaredArguments(artifact.runtime_evidence_command) != null);
                     try std.testing.expect(std.mem.containsAtLeast(u8, artifact.runtime_evidence_command, 1, artifact.kernel_id));
                 } else {
                     try std.testing.expect(!artifact.production_enabled);
@@ -12680,8 +12680,11 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_lightonocr3_gqa_split_stage)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_lightonocr3_gqa_split_reduce)"));
     // Ordinary, dedicated and batched OCR entries all retain the same math body.
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);"));
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);"));
+    // The fourth stage and reduce sites are the windowed row forms
+    // (`antfly_paged_gqa_rows_split_stage` and `_split_reduce`): a speculative
+    // verify's one-query rows run the same bodies, one row per threadgroup x.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "constant antfly_metal_decode_gqa_split_params &schedule [[buffer(7)]]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "constant antfly_metal_decode_gqa_split_params &schedule [[buffer(3)]]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "_Static_assert(sizeof(antfly_metal_decode_gqa_split_params) == 16"));
@@ -12693,7 +12696,9 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "use_decode_gqa_split ? split_launch.scratch_bytes"));
     // Both encoders retain scratch; coalesced attention also bounds and
     // advances its pooled scratch slice.
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, host_source, "split_launch.scratch_bytes"));
+    // The fifth is the split-rows collector's packet check: a verify wider
+    // than one packet's split scratch continues in the next packet.
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, host_source, "split_launch.scratch_bytes"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "launch->scratch_bytes"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "if (needs_explicit_split_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_calls += 1"));

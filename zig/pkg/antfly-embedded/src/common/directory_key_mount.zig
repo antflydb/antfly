@@ -31,6 +31,17 @@ pub const Mount = struct {
     owner: []u8,
     index_format: envelope.IndexFormat,
 
+    /// Journals and their materialized projections share the resolved
+    /// wrapping policy. The caller still controls whether a missing store
+    /// may be created and supplies the physical owner's own identity.
+    pub fn initReplica(alloc: std.mem.Allocator, binding: anytype) !*Mount {
+        return init(alloc, .{
+            .owner = binding.owner,
+            .keyring_path = binding.keyring_path,
+            .wrapping_key_id = binding.wrapping_key_id,
+        });
+    }
+
     pub fn init(alloc: std.mem.Allocator, options: Options) !*Mount {
         try @import("secret_contract.zig").validateName(options.owner);
         if (options.keyring_path.len == 0 or std.mem.indexOfScalar(u8, options.keyring_path, 0) != null) return error.InvalidArgument;

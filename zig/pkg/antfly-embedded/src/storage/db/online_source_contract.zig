@@ -136,9 +136,11 @@ pub const Admit = struct {
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     ttl_sources: bool = false,
     context_audiences: bool = false,
+    guarded_vectors: bool = false,
     dag_enrollment: ?DagEnrollment = null,
 
     pub fn nativeJsonSkipField(self: Admit, comptime name: []const u8) bool {
+        if (std.mem.eql(u8, name, "guarded_vectors")) return !self.guarded_vectors;
         if (std.mem.eql(u8, name, "context_audiences")) return !self.context_audiences;
         return std.mem.eql(u8, name, "dag_enrollment") and self.dag_enrollment == null;
     }
@@ -245,6 +247,9 @@ pub const Command = union(enum) {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
                 if (value.context_audiences and value.scope.fence.role != .merge_source) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
+                if (value.guarded_vectors and (value.scope.authority != .raft or value.scope.fence.role != .merge_source or
+                    value.dag_enrollment != null or value.artifact_catalog == null or value.artifact_catalog.?.effect_protocol < 17 or
+                    !value.ttl_sources or !value.context_audiences)) return error.InvalidOnlineSourceCommand;
                 if (value.dag_enrollment) |enrollment| {
                     if (!enrollment.matchesMerge(value.scope.fence.namespace, value.scope.receiver_namespace) or
                         value.scope.authority != .raft or value.scope.fence.role != .merge_source or

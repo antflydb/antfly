@@ -59,7 +59,7 @@ test "Raft handoff refuses an uncommitted durable suffix" {
             return error.UnexpectedApplicationCheck;
         }
     };
-    try std.testing.expectError(error.SourcePrefixChanged, storage.WalReplicaState.prepareQuePaxaHandoff(alloc, root, 1, plan, @splat(7), Application{}));
+    try std.testing.expectError(error.SourcePrefixChanged, storage.WalReplicaState.prepareQuePaxaHandoff(alloc, root, 1, .{}, plan, @splat(7), Application{}));
     var reopened = try storage.WalReplicaState.init(alloc, layout, .{});
     defer reopened.deinit();
     try std.testing.expectEqual(2, try reopened.storage().lastIndex());
@@ -156,13 +156,63 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
     const seals = [_]handoff.Receipt{try plan.attest(a, &log, source, snapshot, &receipts, handoff.voterKey(auth.verification_root, group, 1))};
 
     const Interrupted = struct {
+        pub fn requireRaftReturnStaging(_: @This()) !void {}
+
         pub fn stageRaftReturn(_: @This(), _: std.mem.Allocator, _: handoff.ReturnPlan, _: handoff.Authorization, _: []const handoff.Receipt, _: []const u8, _: []const handoff.ReplayReceipt) ![]u8 {
             return error.InterruptedInstall;
         }
     };
     var layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, group, 2);
     defer layout.deinit(a);
-    try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
+    const io = std.testing.io;
+    try dir.dir.writeFile(io, .{ .sub_path = "return-keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try dir.dir.realPathFileAlloc(io, "return-keys.json", a);
+    defer a.free(key_path);
+    for ([_]?[]const u8{ null, key_path }) |local_keys| {
+        const recipient_root = try std.fs.path.join(a, &.{ root, if (local_keys == null) "transfer-only" else "protected" });
+        defer a.free(recipient_root);
+        var store = try Store.initNodeWithSnapshot(a, .{ .root_dir = recipient_root, .io = io }, local_keys, .{ .scope = @splat(0x71), .keyring_path = key_path });
+        defer store.deinit();
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, State.stageRaftReturn(a, root, 2, .{}, plan, auth, &seals, snapshot, &receipts, &store));
+        try std.testing.expectError(error.UnsupportedRaftReturnHost, store.stageRaftReturn(a, plan, auth, &seals, snapshot, &receipts));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
+        try std.testing.expect(try store.latestBatch(group) == null);
+    }
+    // WAL protection is independent of the approved projection format.
+    // A guard-only restart must still require its authenticated owner.
+    {
+        const keyed_root = try std.fs.path.join(a, &.{ root, "keyed-wal" });
+        defer a.free(keyed_root);
+        var owner: antfly.raft.storage.WalReplicaStateConfig.OwnerBuffer = undefined;
+        var other: antfly.raft.storage.WalReplicaStateConfig.OwnerBuffer = undefined;
+        const defaults: antfly.raft.storage.WalReplicaStateConfig = .{};
+        const keys: antfly.raft.storage.wal_provider.NodeWalProtection = .{ .root_incarnation = 97, .keyring_path = key_path };
+        const journal = try defaults.forNode(keys, &owner, group, 2, .provision);
+        const crossed = try defaults.forNode(keys, &other, group, 3, .provision);
+        var store = try Store.init(a, .{ .root_dir = keyed_root });
+        defer store.deinit();
+        try std.testing.expectError(error.InvalidReplicaEnrollment, State.stageRaftReturn(a, keyed_root, 2, crossed, plan, auth, &seals, snapshot, &receipts, &store));
+        try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, keyed_root, 2, journal, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
+        try std.testing.expectError(error.LsmDirectoryKeyRequired, State.stageRaftReturn(a, keyed_root, 2, .{}, plan, auth, &seals, snapshot, &receipts, &store));
+        try std.testing.expectError(error.IncompleteHandoff, State.initReturning(a, keyed_root, 2, journal, plan, auth.plan_digest, &store));
+        try std.testing.expect(try store.latestBatch(group) == null);
+        for (0..2) |_| {
+            try State.stageRaftReturn(a, keyed_root, 2, journal, plan, auth, &seals, snapshot, &receipts, &store);
+            var state = try State.initReturning(a, keyed_root, 2, journal, plan, auth.plan_digest, &store);
+            defer state.deinit();
+            const directory = state.snapshotDirectory();
+            try std.testing.expect(state.managed_wal and directory.keyring != null);
+            const published = try state.publishedSnapshotReceipt(.{ .index = plan.cut, .term = 1 });
+            const expected = try store.snapshotBuilder().buildSnapshot(a, group);
+            defer a.free(expected);
+            try std.testing.expect(published.matchesInline(expected));
+            try std.testing.expectEqualDeep(published, try directory.verify(a, published.identity, null));
+            try std.testing.expectError(error.UnsupportedSnapshotPayloadVersion, antfly.raft.storage.snapshot_payload_store.validateWithReceipt(a, io, directory.path, plan.cut, 1));
+        }
+    }
+    try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, root, 2, .{}, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
     try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
     {
         var store = try Store.init(a, .{ .root_dir = projection });
@@ -172,7 +222,7 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
     for (0..2) |_| {
         var store = try Store.init(a, .{ .root_dir = projection });
         defer store.deinit();
-        try State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, &store);
+        try State.stageRaftReturn(a, root, 2, .{}, plan, auth, &seals, snapshot, &receipts, &store);
         try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(group)).?.commit_index);
         try expectCounter(&store, group, "1");
         const receipt = (try store.raftReturnReceipt(a, group, auth.plan_digest, 7, value)).?;
@@ -315,7 +365,7 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
     };
     for (&stores, roots, 1..) |*store, path, i| {
         store.* = try Store.init(a, .{ .root_dir = path });
-        try State.stageRaftReturn(a, root, i + 2, plan, auth, &seals, snapshot, &receipts, &store.*.?);
+        try State.stageRaftReturn(a, root, i + 2, .{}, plan, auth, &seals, snapshot, &receipts, &store.*.?);
         nodes[i] = @as(ReturnedVoter, undefined);
         (&nodes[i].?).open(root, i + 2, &store.*.?, plan, auth.plan_digest) catch |err| {
             nodes[i] = null;
@@ -461,10 +511,20 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
     };
     const authorization: handoff.Authorization = .{ .plan_digest = try plan.digest(), .verification_root = @splat(29) };
 
+    // A WAL-only protected witness must recover and seal its own journal.
+    // The producer's approved native image and transfer policy are unchanged.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "forward-keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(std.testing.io, "forward-keys.json", allocator);
+    defer allocator.free(key_path);
+    var owner: antfly.raft.storage.WalReplicaStateConfig.OwnerBuffer = undefined;
+    const defaults: storage.WalReplicaStateConfig = .{};
+    const witness = try defaults.forNode(.{ .root_incarnation = 105, .keyring_path = key_path }, &owner, plan.group, 2, .provision);
     for (plan.source_voters) |node| {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(allocator, root, plan.group, node);
         defer layout.deinit(allocator);
-        var state = try storage.WalReplicaState.init(allocator, layout, .{});
+        var state = try storage.WalReplicaState.init(allocator, layout, if (node == 2) witness else defaults);
         defer state.deinit();
         try state.groupStorage().persistReady(plan.group, .{
             .hard_state = .{ .current_term = plan.term, .commit_index = plan.index },
@@ -481,6 +541,7 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
         allocator,
         root,
         1,
+        .{},
         plan,
         authorization,
         .{ .binding = changed_binding },
@@ -489,6 +550,7 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
         allocator,
         root,
         1,
+        .{},
         plan,
         .{ .plan_digest = @splat(0), .verification_root = authorization.verification_root },
         .{ .binding = binding },
@@ -499,6 +561,7 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
         allocator,
         root,
         1,
+        .{},
         plan,
         authorization,
         .{ .binding = binding, .snapshot = image.builder() },
@@ -507,17 +570,28 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
         allocator,
         root,
         1,
+        .{},
         plan,
         authorization,
         .{ .binding = binding },
     ));
     image.bytes = original;
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, storage.WalReplicaState.prepareNativeQuePaxaHandoff(
+        allocator,
+        root,
+        2,
+        .{},
+        plan,
+        authorization,
+        .{ .binding = binding },
+    ));
     var receipts: [3]handoff.Receipt = undefined;
     for (plan.source_voters, &receipts) |node, *receipt| {
         var prepared = try storage.WalReplicaState.prepareNativeQuePaxaHandoff(
             allocator,
             root,
             node,
+            if (node == 2) witness else defaults,
             plan,
             authorization,
             .{ .binding = binding, .snapshot = if (node == binding.image_source) image.builder() else null },
@@ -534,12 +608,18 @@ test "native Raft source seals bind the offline cut, catalog table and approved 
     for (plan.source_voters) |node| {
         var layout = try storage.ReplicaPathLayout.initForLocalNode(allocator, root, plan.group, node);
         defer layout.deinit(allocator);
-        try std.testing.expectError(error.RaftReplicaSealed, storage.WalReplicaState.init(allocator, layout, .{}));
+        try std.testing.expectError(error.RaftReplicaSealed, storage.WalReplicaState.init(allocator, layout, if (node == 2) witness else defaults));
+    }
+    {
+        var sealed = try storage.WalReplicaState.prepareNativeQuePaxaHandoff(allocator, root, 2, witness, plan, authorization, .{ .binding = binding });
+        defer sealed.deinit();
+        try std.testing.expectEqualDeep(receipts[1], try sealed.seal());
     }
     var retry = try storage.WalReplicaState.prepareNativeQuePaxaHandoff(
         allocator,
         root,
         binding.image_source,
+        .{},
         plan,
         authorization,
         .{ .binding = binding },
@@ -613,7 +693,7 @@ fn exerciseNativeDestination(root: []const u8, plan: handoff.Plan, authorization
         .ptr = &install,
     };
     const machine: raft.runtime.storage_iface.StateMachine = .{ .ptr = &install, .vtable = &.{ .apply_ready = Install.applyReady } };
-    const observer: Checkpoint.Observer = .{ .ptr = &install, .apply = Install.apply, .rejection = Install.reject };
+    const observer: Checkpoint.Observer = .{ .native_policy = .allow_native, .ptr = &install, .apply = Install.apply, .rejection = Install.reject };
 
     for (0..3) |pass| {
         var genesis = try Genesis.open(io, parent, "destination", config, if (pass == 0) .provision else .recover);
@@ -622,6 +702,11 @@ fn exerciseNativeDestination(root: []const u8, plan: handoff.Plan, authorization
         defer wal.close();
         var log = try genesis.openLog(a, &wal);
         defer log.deinit();
+        if (pass < 2) {
+            var protected = observer;
+            protected.native_policy = .require_protected;
+            try std.testing.expectError(error.InvalidApplicationSnapshot, genesis.openRaftImport(&log, machine, protected, input));
+        }
         switch (pass) {
             0 => {
                 try std.testing.expectError(error.InterruptedAfterInstall, genesis.openRaftImport(&log, machine, observer, input));

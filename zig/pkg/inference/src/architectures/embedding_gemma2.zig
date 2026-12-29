@@ -205,6 +205,12 @@ pub fn taskPrefix(task: []const u8) ![]const u8 {
     return error.UnsupportedEmbeddingTask;
 }
 
+/// Whether this forward runs its own Metal command frames. Under a wrapping
+/// backend (a plan) the executor's segments own submission instead.
+fn modelFrames(cb: *const ComputeBackend) bool {
+    return cb.isDirect(.metal);
+}
+
 fn scaled(cb: *const ComputeBackend, input: CT, scale: f32) !CT {
     return (try cb.multiplyScalar(input, scale)) orelse error.EmbeddingGemma2OperationUnavailable;
 }
@@ -348,7 +354,9 @@ test "embeddinggemma2 CPU last use preserves source ownership after operation fa
 }
 
 fn weight(cb: *const ComputeBackend, layer: usize, comptime suffix: []const u8) !CT {
-    if (comptime ops.EmbeddingModelWeight.fromSuffix(suffix)) |kind| if (cb.vtable.embeddingModelWeight) |get| {
+    // The backend's prepared weight handles are host lookups a plan runs
+    // eagerly; under one the plan's own weight lookup serves them.
+    if (comptime ops.EmbeddingModelWeight.fromSuffix(suffix)) |kind| if (if (cb.vtable.wraps) null else cb.vtable.embeddingModelWeight) |get| {
         if (get(cb.ptr, layer, kind)) |ct| return ct;
     };
     var buf: [192]u8 = undefined;
@@ -356,7 +364,7 @@ fn weight(cb: *const ComputeBackend, layer: usize, comptime suffix: []const u8) 
 }
 
 fn globalWeight(cb: *const ComputeBackend, comptime kind: ops.EmbeddingModelWeight) !CT {
-    if (cb.vtable.embeddingModelWeight) |get| if (get(cb.ptr, 0, kind)) |ct| return ct;
+    if (if (cb.vtable.wraps) null else cb.vtable.embeddingModelWeight) |get| if (get(cb.ptr, 0, kind)) |ct| return ct;
     return cb.getWeight(kind.suffix());
 }
 
@@ -549,7 +557,7 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     const offsets = try allocator.alloc(usize, if (fused) 0 else batch);
     defer allocator.free(offsets);
     @memset(offsets, 0);
-    const grouped = (cb.kind() == .native or cb.kind() == .metal or cb.kind() == .graph) and cb.vtable.segmentAttentionGrouped != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_GROUPED_ATTENTION");
+    const grouped = (cb.kind() == .native or cb.kind() == .metal or cb.kind() == .cuda or cb.kind() == .graph) and cb.vtable.segmentAttentionGrouped != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_GROUPED_ATTENTION");
     const identity = grouped and row_identity;
     const gathered_heads = if (grouped) kv else heads;
     const ids = try allocator.alloc(i64, if (fused) 0 else vis.gather.len * gathered_heads);
@@ -562,7 +570,9 @@ fn attention(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Confi
     // copies until attention returns, exceeding the admitted workspace.
     var names: [3][128]u8 = undefined;
     var packed_rows = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_qkv, input, rows, cfg.hidden_size, (heads + 2 * kv) * d) else null;
-    if (packed_rows == null) packed_rows = try cb.linearPackedNamed(input, &.{
+    // Named packing is a host-side weight lookup a plan cannot defer; a
+    // planned forward without the packed entry projects Q, K and V apart.
+    if (packed_rows == null and !cb.vtable.wraps) packed_rows = try cb.linearPackedNamed(input, &.{
         try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.self_attn.q_proj.weight", .{layer}),
         try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.self_attn.k_proj.weight", .{layer}),
         try std.fmt.bufPrint(&names[2], "language_model.layers.{d}.self_attn.v_proj.weight", .{layer}),
@@ -734,7 +744,7 @@ const LayerFrameBatch = struct {
 };
 
 fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, input: CT, embeddings: CT, pw: CT, vis: Visibility, batch: usize, seq: usize, layer: usize, frame_batch: ?*LayerFrameBatch, packed_ple: ?CT, packed_first: usize) !CT {
-    if (cb.kind() == .metal and cb.decoderRuntimeHasActiveFrame() and frame_batch == null) return error.EmbeddingGemma2ExternalFrame;
+    if (modelFrames(cb) and cb.decoderRuntimeHasActiveFrame() and frame_batch == null) return error.EmbeddingGemma2ExternalFrame;
     const rows = batch * seq;
     const h = cfg.hidden_size;
     if (frame_batch) |owner| if (owner.count >= owner.slices.len) return error.EmbeddingGemma2OperationUnavailable;
@@ -746,17 +756,18 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
     defer if (frame_batch == null) if (slice) |value| {
         // The identity-keyed transient slot expires after the layer's frame
         // completes (or is cancelled), before this address can be reused.
-        cb.freeProjectionInput(value, .transient);
+        // A plan frees by last use and keeps no identity slot.
+        if (cb.vtable.wraps) cb.free(value) else cb.freeProjectionInput(value, .transient);
     };
     // Batch the layer's device operations into one owned frame. A frame per
     // layer bounds retained GPU intermediates and preserves cancellation
     // boundaries, without paying a command-buffer wait for every primitive.
     const Submission = @import("../execution/submission.zig").Scope;
-    const frame_needed = cb.kind() == .metal and frame_batch == null;
+    const frame_needed = modelFrames(cb) and frame_batch == null;
     var frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
     if (frame_needed and !frame.owns) return error.EmbeddingGemma2OperationUnavailable;
     defer frame.deinit();
-    const profile = cb.kind() == .metal and @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER");
+    const profile = modelFrames(cb) and @import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER");
     if (profile and frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
     var attention_region = if (profile) try cb.decoderRuntimePushComputeRegion(.attention_project) else ops.DecoderRuntimeComputeRegionScope{};
     defer attention_region.deinit();
@@ -777,7 +788,7 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
             if (try cb.embeddingFFN(layer, fnorm, rows, h, cfg.intermediate_size, false)) |fused| break :product fused;
             var names: [2][128]u8 = undefined;
             const prepared = if (cb.vtable.embeddingModelLinear) |run| try run(cb.ptr, layer, .packed_ffn, fnorm, rows, h, 2 * cfg.intermediate_size) else null;
-            if (prepared orelse try cb.linearPackedNamed(fnorm, &.{
+            if (prepared orelse if (cb.vtable.wraps) null else try cb.linearPackedNamed(fnorm, &.{
                 try std.fmt.bufPrint(&names[0], "language_model.layers.{d}.mlp.gate_proj.weight", .{layer}),
                 try std.fmt.bufPrint(&names[1], "language_model.layers.{d}.mlp.up_proj.weight", .{layer}),
             }, &.{ cfg.intermediate_size, cfg.intermediate_size }, rows, h)) |packed_rows| {
@@ -832,6 +843,7 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
     const graph_scale = if (cb.kind() == .graph) try weight(cb, layer, "layer_scalar") else null;
     defer if (graph_scale) |scalar| cb.free(scalar);
     const scale: f32 = if (graph_scale != null) 1 else cached: {
+        if (cfg.layer_scalars) |scalars| break :cached scalars[layer];
         if (cb.vtable.embeddingModelScalar) |get| if (get(cb.ptr, layer)) |value| break :cached value;
         const scalar = try weight(cb, layer, "layer_scalar");
         defer cb.free(scalar);
@@ -875,7 +887,7 @@ fn encoderLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Co
 /// owned layer group to avoid a 24-fold activation workspace.
 fn packedPerLayerInputs(cb: *const ComputeBackend, cfg: Config, embeddings: CT, pw: CT, rows: usize, shared_frame: bool) !CT {
     const Submission = @import("../execution/submission.zig").Scope;
-    const frame_needed = cb.kind() == .metal and !shared_frame;
+    const frame_needed = modelFrames(cb) and !shared_frame;
     var frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
     if (frame_needed and !frame.owns) return error.EmbeddingGemma2OperationUnavailable;
     defer frame.deinit();
@@ -923,8 +935,8 @@ test "token embedding normalizer retains its scalar storage precision" {
 
 pub fn textEmbeddings(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize) !CT {
     _ = allocator;
-    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .cuda and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     const rows = try validateTextInputs(cfg, ids, mask, batch, seq);
     const ew = try cb.getWeight("language_model.embed_tokens.weight");
     defer cb.free(ew);
@@ -1052,8 +1064,8 @@ pub fn forwardEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.Allocat
 /// truncate and normalize. Token-level callers retain forwardEmbeddingsCT.
 pub fn forwardPooledEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize) !CT {
     if (!validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
-    if (compactRowsEnabled(cb.kind() == .metal) and cb.vtable.embeddingHeadPrepare != null and cb.vtable.maskedMeanSegments != null and cb.vtable.maskedMeanBatch != null) {
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (compactRowsOn(cb)) {
         if (batch == 0 or seq == 0 or seq > max_tokens or mask.len != try std.math.mul(usize, batch, seq)) return error.InvalidEmbeddingInputLength;
         var active: usize = 0;
         for (mask) |value| {
@@ -1065,6 +1077,14 @@ pub fn forwardPooledEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.A
     return forwardEmbeddingsImpl(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, null);
 }
 
+/// Whether a text cohort runs on its active rows only: Metal by policy, CUDA
+/// whenever it has the compact entries (head preparation at explicit
+/// positions, segment means and the truncating normalize).
+pub fn compactRowsOn(cb: *const ComputeBackend) bool {
+    const entries = cb.vtable.embeddingHeadPrepare != null and cb.vtable.maskedMeanSegments != null and cb.vtable.maskedMeanBatch != null;
+    return entries and (compactRowsEnabled(cb.kind() == .metal) or cb.kind() == .cuda);
+}
+
 pub fn compactRowsEnabled(metal: bool) bool {
     const env = @import("antfly_platform").env;
     return metal and !env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_FOLLOWUP") and !env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_BATCHED_HEAD") and !env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_COMPACT_ROWS");
@@ -1073,8 +1093,8 @@ pub fn compactRowsEnabled(metal: bool) bool {
 /// Inputs already contain active rows in original item/position order.
 pub fn forwardPackedPooledEmbeddingsCT(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize, compact_input: bool) !CT {
     if (!compact_input) return forwardPooledEmbeddingsCT(cb, a, cfg, embeddings, mask, batch, seq, dimensions);
-    if (!validDimension(dimensions) or !compactRowsEnabled(cb.kind() == .metal)) return error.InvalidEmbeddingInputLength;
-    if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return error.EmbeddingGemma2ExternalFrame;
+    if (!validDimension(dimensions) or !compactRowsOn(cb)) return error.InvalidEmbeddingInputLength;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     if (batch == 0 or batch > 64 or seq == 0 or seq > max_tokens or mask.len != try std.math.mul(usize, batch, seq)) return error.InvalidEmbeddingInputLength;
     return forwardCompactInput(cb, a, cfg, embeddings, mask, batch, seq, dimensions, true);
 }
@@ -1085,9 +1105,11 @@ fn forwardCompactPooled(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Co
     return forwardCompactInput(cb, a, cfg, embeddings, mask, batch, seq, dimensions, false);
 }
 fn forwardCompactInput(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: usize, compact_input: bool) !CT {
-    if (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame()) return error.EmbeddingGemma2ExternalFrame;
-    if (cb.vtable.embeddingModelPrepare) |prepare| try prepare(cb.ptr, cfg.num_hidden_layers);
-    if (cb.vtable.embeddingCompactVisibility) |get| if (try get(cb.ptr, mask, batch, seq, cfg.sliding_window)) |cached| {
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (!cb.vtable.wraps) if (cb.vtable.embeddingModelPrepare) |prepare| try prepare(cb.ptr, cfg.num_hidden_layers);
+    // The backend's cached visibility is host metadata a plan cannot defer;
+    // under one the visibility is computed and uploaded below.
+    if (if (cb.vtable.wraps) null else cb.vtable.embeddingCompactVisibility) |get| if (try get(cb.ptr, mask, batch, seq, cfg.sliding_window)) |cached| {
         const v = cached.visibility;
         const vis = Visibility{ .ranges = v.ranges, .positions = v.positions, .key_positions = v.positions, .gather = v.gather, .windowed = v.windowed, .global_metadata = v.global_metadata, .window_metadata = v.window_metadata, .device_positions = cached.device_positions, .allocator = a, .borrowed = true };
         const input = if (compact_input) embeddings else try cb.embeddingLookup(embeddings, cached.source_rows, cached.source_rows.len, cfg.hidden_size);
@@ -1309,12 +1331,10 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
     return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, compact, null);
 }
 
-fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
-    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
-    if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
-    if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
-    const rows = std.math.mul(usize, batch, seq) catch return error.InvalidEmbeddingInputLength;
-    if (mask.len != rows) return error.InvalidEmbeddingInputLength;
+/// The backend's caches for a forward of `rows` rows (rotary tables, model
+/// metadata, workspace), and each layer's scalar into `scalars` when given.
+/// A planned forward calls this on the wrapped backend before recording.
+pub fn prepareBackend(cb: *const ComputeBackend, cfg: Config, rows: usize, scalars: ?*[Config.max_layers]f32) !void {
     if (cb.vtable.embeddingRotaryPrepare) |prepare| {
         for ([_]usize{ 0, 5 }) |layer| try prepare(cb.ptr, .{ .dim = @intCast(cfg.headDim(layer)), .x = max_tokens, .theta = cfg.theta(layer) });
     }
@@ -1325,7 +1345,33 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
         .alternate_qkv_width = (cfg.num_attention_heads + 2 * cfg.kvHeads(5)) * cfg.headDim(5),
         .widths = .{ (cfg.num_attention_heads + 2 * cfg.kvHeads(0)) * cfg.headDim(0), cfg.hidden_size, 2 * cfg.intermediate_size, cfg.hidden_size, cfg.per_layer_input_dim, cfg.hidden_size },
     });
-    const cached = if (compact != null) null else if (cb.vtable.embeddingModelVisibility) |get| try get(cb.ptr, mask, batch, seq, cfg.sliding_window) else null;
+    const out = scalars orelse return;
+    if (cfg.num_hidden_layers > Config.max_layers) return error.InvalidEmbeddingGemma2Config;
+    for (0..cfg.num_hidden_layers) |layer| {
+        if (cb.vtable.embeddingModelScalar) |get| if (get(cb.ptr, layer)) |value| {
+            out[layer] = value;
+            continue;
+        };
+        var name: [96]u8 = undefined;
+        const scalar = try cb.getWeight(try std.fmt.bufPrint(&name, "language_model.layers.{d}.layer_scalar", .{layer}));
+        defer cb.free(scalar);
+        const read = try cb.toFloat32(scalar, std.heap.page_allocator);
+        defer std.heap.page_allocator.free(read);
+        if (read.len != 1 or !std.math.isFinite(read[0])) return error.InvalidEmbeddingGemma2Weight;
+        out[layer] = read[0];
+    }
+}
+
+fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
+    if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .cuda and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
+    if (modelFrames(cb) and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
+    if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
+    const rows = std.math.mul(usize, batch, seq) catch return error.InvalidEmbeddingInputLength;
+    if (mask.len != rows) return error.InvalidEmbeddingInputLength;
+    // A planned forward's backend caches are prepared before the plan
+    // (`prepareBackend`); preparing is a host call that ends a segment.
+    if (!cb.vtable.wraps) try prepareBackend(cb, cfg, rows, null);
+    const cached = if (compact != null or cb.vtable.wraps) null else if (cb.vtable.embeddingModelVisibility) |get| try get(cb.ptr, mask, batch, seq, cfg.sliding_window) else null;
     var vis = if (compact) |compact_run| blk: {
         var borrowed = compact_run.visibility;
         borrowed.borrowed = true;
@@ -1374,12 +1420,12 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // while Metal prepared each one. A frame of several layers, streamed
     // layer by layer, keeps the device fed; its layers stay within
     // `streamed_group_row_layers` so retained activations stay bounded.
-    const streamed_groups = cb.kind() == .metal and metalStreamedGroups(rows);
+    const streamed_groups = modelFrames(cb) and metalStreamedGroups(rows);
     const group_layers = if (streamed_groups) metalStreamedGroupLayers(cfg, rows) else metalLayerGroup(cfg, rows);
     // Rolling two-slot schedule: retire only the completed predecessor.
     // Encoded MPS views belong to their frame, keeping two groups within
     // the admitted 128 KiB/row layer envelope without draining the successor.
-    const pipeline = cb.kind() == .metal and rows > metalFrameRows() and !streamed_groups and
+    const pipeline = modelFrames(cb) and rows > metalFrameRows() and !streamed_groups and
         !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_ENCODER") and
         cb.decoderRuntimeSetPipelinedFrames(true);
     var pending_batch: LayerFrameBatch = .{};
@@ -1392,9 +1438,9 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
         if (pipeline) _ = cb.decoderRuntimeSetPipelinedFrames(false);
         if (pending_ple) |tensor| cb.free(tensor);
         pending_batch.deinit(cb);
-        cb.releaseFrameActivationViews() catch {};
+        if (modelFrames(cb)) cb.releaseFrameActivationViews() catch {};
     }
-    if (cb.kind() == .metal and cfg.num_hidden_layers <= frame_batch.slices.len) {
+    if (modelFrames(cb) and cfg.num_hidden_layers <= frame_batch.slices.len) {
         frame = if (pipeline) try submission.Scope.beginPipelined(cb) else try submission.Scope.begin(cb);
         if (!frame.owns) return error.EmbeddingGemma2OperationUnavailable;
         if (@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER")) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
@@ -1507,7 +1553,7 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     // A pooled result is read to the host next: the frame carries that copy.
     if (frame.owns and dimensions != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_STAGED_READBACK")) cb.decoderRuntimeStageReadback(result);
     try frame.finish();
-    try cb.releaseFrameActivationViews();
+    if (modelFrames(cb)) try cb.releaseFrameActivationViews();
     try cb.checkExecutionControl();
     return result;
 }

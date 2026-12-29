@@ -494,12 +494,22 @@ pub const TextRequest = struct {
         for (&ids, canvas) |*dst, id| dst.* = id;
         model.tracePhase("begin", "refine_logits");
         const logits = logits: {
+            // Under the phase trace the projection is timed on the device.
+            const timed = @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES") and (self.device_signal != null or self.has_signal);
+            if (timed) {
+                try self.cb.synchronize();
+                model.tracePhase("begin", "signal_projection");
+            }
             const soft = if (self.device_signal) |signal|
                 try self.weights.projectDeviceSignal(self.cb, signal, canvas_length, self.sink.control)
             else if (self.has_signal)
                 try self.weights.projectSignalWithControl(self.cb, self.signal, self.sink.control)
             else
                 null;
+            if (timed) {
+                try self.cb.synchronize();
+                model.tracePhase("end", "signal_projection");
+            }
             defer if (soft) |value| self.cb.free(value);
             self.clearDeviceSignal();
             if (self.planned) |planned| break :logits try planned.refine(&ids, &self.planned_cache.?, soft);

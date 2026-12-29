@@ -35,6 +35,10 @@ pub const StdHttpExecutorConfig = struct {
     keep_alive: bool = false,
     /// Retain sockets in the resolved HTTP client when keep-alive is enabled.
     reuse_resolved_connections: bool = false,
+    /// Let HTTPX lease independent connections from its bounded pool. Only
+    /// enable this for a resolved-only transport with a thread-safe allocator.
+    /// A direct std.http client must still serialize its mutable state.
+    concurrent_resolved_pool: bool = false,
     /// Resolve host names before opening a concrete IP socket. Zig 0.16's
     /// `HostName.connect` can corrupt its nested lookup future when a winning
     /// connection cancels the remaining attempts. This transport avoids that
@@ -145,7 +149,9 @@ pub const StdHttpExecutor = struct {
             .read_buffer_size = cfg.read_buffer_size,
             .write_buffer_size = cfg.write_buffer_size,
         };
-        self.resolved_client = httpx.Client.initWithConfig(alloc, safe_io, resolvedClientConfig(cfg));
+        var config = resolvedClientConfig(cfg);
+        if (concurrentPool(cfg)) config.http1_response_body_allocator = alloc;
+        self.resolved_client = httpx.Client.initWithConfig(alloc, safe_io, config);
     }
 
     pub fn init(alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig) StdHttpExecutor {
@@ -188,12 +194,13 @@ pub const StdHttpExecutor = struct {
         };
     }
 
+    fn concurrentPool(cfg: StdHttpExecutorConfig) bool {
+        return cfg.resolve_before_connect and cfg.keep_alive and cfg.reuse_resolved_connections and cfg.concurrent_resolved_pool;
+    }
+
     fn supportsConcurrentRequests(ptr: *const anyopaque) bool {
         const self: *const StdHttpExecutor = @ptrCast(@alignCast(ptr));
-        // Persistent clients intentionally serialize mutable connection state.
-        // Non-persistent calls use request-local clients and can safely power
-        // bounded parallel range transfers.
-        return !self.cfg.keep_alive;
+        return !self.cfg.keep_alive or concurrentPool(self.cfg);
     }
 
     fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
@@ -395,14 +402,19 @@ pub const StdHttpExecutor = struct {
 
     fn executeResolved(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
         const io = self.io_impl.io();
-        // Only the shared persistent client owns mutable connection state.
-        // Controlled non-persistent calls own separate clients and request
-        // groups, so a slow task must not serialize unrelated control/RPC work.
-        const serialize = self.cfg.keep_alive;
+        // HTTPX owns connection slots and closes an interrupted lease. Do
+        // not hold the executor mutex across a slow quorum participant.
+        const serialize = self.cfg.keep_alive and !concurrentPool(self.cfg);
         if (serialize) try self.resolved_client_mutex.lock(io);
         defer if (serialize) self.resolved_client_mutex.unlock(io);
 
-        var local_client = httpx.Client.initWithConfig(std.heap.page_allocator, io, resolvedClientConfig(self.cfg));
+        var config = resolvedClientConfig(self.cfg);
+        // Peer RPCs allocate frames from the executor's long-lived allocator.
+        // Collect those bodies directly there. Keep scratch buffers out of
+        // unrelated callers' arenas and never mutate a shared client.
+        if (self.alloc.ptr == alloc.ptr and self.alloc.vtable == alloc.vtable)
+            config.http1_response_body_allocator = alloc;
+        var local_client = httpx.Client.initWithConfig(std.heap.page_allocator, io, config);
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.resolved_client else &local_client;
 
@@ -414,47 +426,7 @@ pub const StdHttpExecutor = struct {
         var response = try client.request(wire.requestMethod(req.method), req.uri, options);
         defer response.deinit();
 
-        const content_type = if (response.contentType()) |value|
-            try alloc.dupe(u8, value)
-        else
-            null;
-        errdefer if (content_type) |value| alloc.free(value);
-
-        var header_count: usize = 0;
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            header_count += 1;
-        }
-        const headers: []common.Header = if (header_count > 0)
-            try alloc.alloc(common.Header, header_count)
-        else
-            @constCast((&[_]common.Header{})[0..]);
-        var copied_headers: usize = 0;
-        errdefer {
-            for (headers[0..copied_headers]) |*header| header.deinit(alloc);
-            if (header_count > 0) alloc.free(headers);
-        }
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            const owned_name = try alloc.dupe(u8, header.name);
-            errdefer alloc.free(owned_name);
-            headers[copied_headers] = .{
-                .name = owned_name,
-                .value = try alloc.dupe(u8, header.value),
-            };
-            copied_headers += 1;
-        }
-
-        const body = if (response.body) |value|
-            if (value.len > 0) try alloc.dupe(u8, value) else @constCast((&[_]u8{})[0..])
-        else
-            @constCast((&[_]u8{})[0..]);
-        return .{
-            .status = response.status.code,
-            .content_type = content_type,
-            .headers = headers,
-            .body = body,
-        };
+        return wire.takeResponse(alloc, &response);
     }
 
     fn resolvedClientConfig(cfg: StdHttpExecutorConfig) httpx.ClientConfig {

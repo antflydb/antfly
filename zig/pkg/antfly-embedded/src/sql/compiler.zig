@@ -2387,12 +2387,16 @@ const Parser = struct {
             };
             return self.relationNode(.{ .derived = .{ .query = materialized, .alias = alias, .lateral = true } });
         }
-        const armor_headers = name_value.namespace == null and std.mem.eql(u8, name_value.table, "pgp_armor_headers");
+        const armor_headers = std.mem.eql(u8, name_value.table, "pgp_armor_headers");
         if (name_value.database == null and (name_value.namespace == null or std.mem.eql(u8, name_value.namespace.?, "pg_catalog")) and (armor_headers or std.mem.eql(u8, name_value.table, "unnest")) and self.take(.lparen)) {
             var args: std.ArrayList(*const ast.Scalar) = .empty;
-            while (true) {
-                try args.append(self.alloc, try self.scalar(0, 0));
-                if (!self.take(.comma)) break;
+            // Parse extension calls even when no overload will match. The
+            // binder owns the signature and namespace diagnostic.
+            if (!armor_headers or !self.peek(.rparen)) {
+                while (true) {
+                    try args.append(self.alloc, try self.scalar(0, 0));
+                    if (!self.take(.comma)) break;
+                }
             }
             try self.expect(.rparen);
             const ordinality = if (self.keyword(.with)) blk: {

@@ -40,7 +40,101 @@ pub const State = struct {
     lock: std.atomic.Mutex = .unlocked,
     planner: ?layout.Planner = null,
     buffer: buffer_mod.DeviceBuffer = .{},
+    /// Recorded behind the stream's work to ask whether the device is idle
+    /// (`streamIdle`).
+    idle_probe: @import("driver.zig").CUevent = null,
+    /// Replayed forwards that parted from their recording, and the first
+    /// such divergence of the last one (`divergence`).
+    diverged: u64 = 0,
+    last_divergence: ?layout.Planner.Divergence = null,
+    /// Storage of the results a recorded forward kept past its end (an
+    /// escaped slot: state the caller carries into the next forward, such
+    /// as a convolution's next history). The arena cannot place them, so
+    /// each replay would allocate them as usual, which a relaunched frame
+    /// cannot repeat. Each escaped slot of a layout gets one buffer of its
+    /// own instead, served to the replay while its last result has been
+    /// released (`Escape.live` false).
+    escapes: [max_escapes]Escape = undefined,
+    escape_count: usize = 0,
+    escape_bytes: usize = 0,
+    /// The escapes' liveness at `replayCheckpoint`.
+    saved_live: [max_escapes]bool = @splat(false),
 };
+
+const Escape = struct { key: u64, index: usize, buffer: buffer_mod.DeviceBuffer, live: bool = false };
+const max_escapes = 256;
+/// Escaped slots this large or larger stay ordinary allocations, and the
+/// escapes together stay under `max_escape_total`: they are kept for the
+/// backend's life.
+const max_escape_bytes = 4 << 20;
+const max_escape_total = 64 << 20;
+
+fn findEscape(state: *State, key: u64, index: usize) ?*Escape {
+    for (state.escapes[0..state.escape_count]) |*escape| if (escape.key == key and escape.index == index) return escape;
+    return null;
+}
+
+/// After a recording: storage for its escaped slots.
+fn provideEscapes(self: *CudaCompute, key: u64) void {
+    const state = &self.plan_arena;
+    const planner = &state.planner.?;
+    var slots: [64]layout.Planner.EscapedSlot = undefined;
+    const count = planner.escapedSlots(key, &slots);
+    for (slots[0..count]) |slot| {
+        if (slot.bytes >= max_escape_bytes or state.escape_count == max_escapes) continue;
+        if (findEscape(state, key, slot.index)) |known| if (known.buffer.len == slot.bytes) continue;
+        if (state.escape_bytes + slot.bytes > max_escape_total) continue;
+        const buffer = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
+        if (findEscape(state, key, slot.index)) |known| {
+            // A re-recorded layout whose result changed size: the old
+            // buffer stays until its last result is released, then goes.
+            if (!known.live) {
+                state.escape_bytes -= known.buffer.len;
+                cuda_compute.deferFreeWithoutWait(self, &known.buffer);
+                known.buffer = buffer;
+                state.escape_bytes += slot.bytes;
+            } else {
+                var unused = buffer;
+                unused.free(&self.ctx);
+            }
+            continue;
+        }
+        state.escapes[state.escape_count] = .{ .key = key, .index = slot.index, .buffer = buffer };
+        state.escape_count += 1;
+        state.escape_bytes += slot.bytes;
+    }
+}
+
+/// The replay's next allocation from its escaped slot's own storage, when
+/// that is free.
+fn takeEscape(state: *State, planner: *layout.Planner, len: usize) ?u64 {
+    if (state.escape_count == 0) return null;
+    const index = planner.nextEscaped(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse return null;
+    const escape = findEscape(state, planner.key, index) orelse return null;
+    if (escape.live) return null;
+    planner.skipEscaped();
+    escape.live = true;
+    return escape.buffer.ptr;
+}
+
+fn releaseEscape(state: *State, address: u64) bool {
+    for (state.escapes[0..state.escape_count]) |*escape| if (escape.live and escape.buffer.ptr == address) {
+        escape.live = false;
+        return true;
+    };
+    return false;
+}
+
+fn escapesHash(state: *const State) u64 {
+    var hasher = std.hash.Wyhash.init(0x657363);
+    for (state.escapes[0..state.escape_count]) |escape| hasher.update(&.{@intFromBool(escape.live)});
+    return hasher.final();
+}
+
+fn statsLogging() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
 
 fn enabled() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_ARENA") orelse return true;
@@ -66,18 +160,40 @@ const Owner = struct {
         const self = owner.self;
         const before = self.temp_buffers.bytes;
         // A replayed forward places what earlier forwards cached as idle
-        // temporaries: give those back first, so the device holds the arena
-        // instead of both (the Decider at 8,192 tokens held about 1 GiB of
-        // each; Whisper large-v3's planned peak stacked the same way).
-        cuda_compute.trimTemporaryCache(self, 0) catch {};
+        // temporaries: give back as much of the cache as the arena takes, so
+        // the device holds the arena instead of both (the Decider at 8,192
+        // tokens held about 1 GiB of each; Whisper large-v3's planned peak
+        // stacked the same way). Through the deferred frees, without waiting
+        // for the device: a decode step's first replay grows the arena while
+        // the step before it runs, and emptying the whole cache with a
+        // synchronization (A4B after a 31,775-token prefill: 636 MB) held
+        // that replay's launch 9 ms behind the device.
+        cuda_compute.retireIdleTemporaries(self, bytes -| self.plan_arena.buffer.len);
         const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
         noteGrow(self.plan_arena.buffer.len, bytes, before, self.temp_buffers.bytes);
         var old = self.plan_arena.buffer;
         self.plan_arena.buffer = grown;
-        if (old.ptr != 0) cuda_compute.retireDeviceBuffer(self, &old);
+        // Growth never synchronizes: the old buffer and the retired cache
+        // go to the deferred frees past their budget too, and the next
+        // synchronization frees them.
+        if (old.ptr != 0) cuda_compute.deferFreeWithoutWait(self, &old);
+        // With nothing queued (a request's first forward, an encoder), the
+        // frees cost no wait: make them now, so the device does not hold
+        // the retired cache beside the arena until the next synchronization.
+        if (streamIdle(self)) cuda_compute.synchronizeAndDrainDeferredDeviceFrees(self) catch {};
         return grown.ptr;
     }
 };
+
+/// Whether the stream has finished everything queued on it, asked without
+/// waiting. False when it cannot tell.
+fn streamIdle(self: *CudaCompute) bool {
+    const state = &self.plan_arena;
+    if (self.ctx.streamCaptureActive() catch true) return false;
+    if (state.idle_probe == null) state.idle_probe = self.ctx.createStreamEvent() catch return false;
+    self.ctx.recordEvent(state.idle_probe) catch return false;
+    return self.ctx.driver.fns.cuEventQuery(state.idle_probe) == @import("driver.zig").CUDA_SUCCESS;
+}
 
 /// False while the forward is being recorded: its allocations still go to
 /// the allocation cache, which a capture cannot grow.
@@ -87,11 +203,33 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     const state = &self.plan_arena;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (state.planner == null) state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+    if (state.planner == null) {
+        state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+        // Its layouts back relaunched CUDA graphs (`plan_frame.zig`).
+        state.planner.?.relayout_on_miss = true;
+    }
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
     if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
+    if (planner.recording()) dropIdleArenaForRecording(self);
     return !planner.recording();
+}
+
+/// A recorded forward allocates its whole working set as usual, beside the
+/// arena: a new shape's recording held both (GLiNER2.5's 8×384 batch: 170
+/// MB recorded beside a 198 MB arena). With nothing placed in the arena and
+/// the stream idle, its buffer is freed for the recording; the next replay
+/// grows it again. A recording queued behind running work (a decode step)
+/// keeps the arena: freeing would wait for that work.
+fn dropIdleArenaForRecording(self: *CudaCompute) void {
+    const state = &self.plan_arena;
+    const planner = &state.planner.?;
+    if (state.buffer.ptr == 0 or planner.busy() or !streamIdle(self)) return;
+    planner.dropBuffer();
+    noteGrow(state.buffer.len, 0, self.temp_buffers.bytes, self.temp_buffers.bytes);
+    cuda_compute.deferFreeWithoutWait(self, &state.buffer);
+    state.buffer = .{};
+    cuda_compute.synchronizeAndDrainDeferredDeviceFrees(self) catch {};
 }
 
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first forwards whose layout
@@ -109,7 +247,35 @@ pub fn endForward(ctx: *anyopaque, keep: bool) void {
     const state = &compute(ctx).plan_arena;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
-    if (state.planner) |*planner| planner.end(keep);
+    const planner = if (state.planner) |*planner| planner else return;
+    const key = planner.key;
+    const recorded = planner.recording();
+    planner.end(keep);
+    if (recorded and keep) provideEscapes(compute(ctx), key);
+    if (planner.first_divergence) |parted| {
+        planner.first_divergence = null;
+        state.diverged += 1;
+        state.last_divergence = parted;
+        noteDivergence(key, parted);
+    }
+}
+
+/// The first allocation where the last diverging replay parted from the
+/// forward that recorded its layout, and how many replays did. A replay
+/// that parts cannot relaunch its frames: its recording must make the same
+/// allocations with the same sizes in the same order (route and scratch
+/// size chosen from static bounds, `cuda_compute.fixedLayout`).
+pub fn divergence(self: *const CudaCompute) struct { count: u64, first: ?layout.Planner.Divergence } {
+    return .{ .count = self.plan_arena.diverged, .first = self.plan_arena.last_divergence };
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first replays that parted from
+/// their recording: where, why, and which calls asked.
+var divergence_logged: u8 = 0;
+fn noteDivergence(key: u64, parted: layout.Planner.Divergence) void {
+    if (divergence_logged >= 16 or !statsLogging()) return;
+    divergence_logged += 1;
+    std.log.info("cuda plan arena: forward {x} parted from its recording at allocation {d} ({s}): replay asked {d} bytes in {s}, recording made {d} bytes in {s}", .{ key, parted.index, @tagName(parted.why), parted.requested, parted.replay_tag, parted.recorded, parted.recorded_tag });
 }
 
 pub fn forgetForward(ctx: *anyopaque, key: u64) void {
@@ -141,21 +307,40 @@ pub fn stats(self: *CudaCompute) Stats {
 }
 
 /// Whether a replayed forward places its allocations in the arena now.
-pub fn active(self: *CudaCompute) bool {
+pub fn active(self: *const CudaCompute) bool {
     const planner = if (self.plan_arena.planner) |*planner| planner else return false;
     return !planner.idle();
 }
 
 /// A place for an allocation of a replayed forward, or null to allocate it
 /// as usual.
+var miss_sizes_logged: u8 = 0;
+
 pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return null;
     if (planner.idle()) return null;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    planner.next_tag = @import("../../plan/compute.zig").runningOpName();
+    if (takeEscape(state, planner, len)) |address| {
+        plan_frame.notePlace(self, len, address);
+        return .{ .ptr = address, .len = len, .borrowed = true };
+    }
     const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
-        plan_frame.notePlaceMissed(self);
+        plan_frame.notePlaceMissed(self, len, planner.last_miss);
+        if (planner.last_miss == .other_size and miss_sizes_logged < 8) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+            miss_sizes_logged += 1;
+            var requested: [8]usize = undefined;
+            var recorded: [8]usize = undefined;
+            planner.recentSizes(&requested, &recorded);
+            var ops: [8][]const u8 = @splat("?");
+            for (0..8) |back| {
+                const position = planner.cursor -| (8 - back);
+                if (position < planner.slots.len and position < planner.cursor) ops[back] = planner.slots[position].tag;
+            }
+            std.log.info("cuda plan arena: allocation {d} in {s} asked {any}, recorded {any} by {s} {s} {s} {s} {s} {s} {s} {s}", .{ planner.cursor -| 1, @import("../../plan/compute.zig").runningOpName(), requested, recorded, ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], ops[6], ops[7] });
+        };
         return null;
     };
     plan_frame.notePlace(self, len, address);
@@ -170,6 +355,7 @@ pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) v
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    planner.next_tag = @import("../../plan/compute.zig").runningOpName();
     planner.record(buffer.ptr, len, buffer_mod.DeviceBuffer.allocation_alignment);
 }
 
@@ -178,6 +364,16 @@ pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) v
 pub fn release(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return false;
+    if (state.escape_count != 0) {
+        platform.sync.lockYielding(&state.lock);
+        const escaped = releaseEscape(state, buffer.ptr);
+        state.lock.unlock();
+        if (escaped) {
+            plan_frame.noteRelease(self, buffer.ptr);
+            buffer.* = .{};
+            return true;
+        }
+    }
     if (!planner.owns(buffer.ptr) and !planner.recording()) {
         plan_frame.noteOrdinaryRelease(self, buffer.len);
         return false;
@@ -201,7 +397,7 @@ pub fn plannerState(self: *CudaCompute) ?u64 {
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
     if (planner.idle() or planner.recording()) return null;
-    return planner.state();
+    return planner.state() ^ escapesHash(state);
 }
 
 /// The planner's replay position, to put back with `replayRestore` or
@@ -211,6 +407,7 @@ pub fn replayCheckpoint(self: *CudaCompute) ?layout.Planner.Checkpoint {
     const planner = if (state.planner) |*planner| planner else return null;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    for (state.escapes[0..state.escape_count], 0..) |escape, index| state.saved_live[index] = escape.live;
     return planner.checkpoint() catch null;
 }
 
@@ -218,6 +415,7 @@ pub fn replayRestore(self: *CudaCompute, saved: layout.Planner.Checkpoint) void 
     const state = &self.plan_arena;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    for (state.escapes[0..state.escape_count], 0..) |*escape, index| escape.live = state.saved_live[index];
     state.planner.?.restore(saved);
 }
 
@@ -231,6 +429,7 @@ pub fn replayPlace(self: *CudaCompute, len: usize) ?u64 {
     const planner = if (state.planner) |*planner| planner else return null;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    if (takeEscape(state, planner, len)) |address| return address;
     return planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment);
 }
 
@@ -240,6 +439,7 @@ pub fn replayRelease(self: *CudaCompute, address: u64) bool {
     const planner = if (state.planner) |*planner| planner else return false;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    if (releaseEscape(state, address)) return true;
     return planner.owns(address) and planner.release(address);
 }
 
@@ -254,5 +454,9 @@ pub fn deinit(self: *CudaCompute) void {
     // Tensors that outlive the backend keep pointing at the buffer; they
     // release it as borrowed storage.
     if (!busy and state.buffer.ptr != 0) cuda_compute.retireDeviceBuffer(self, &state.buffer);
+    if (state.idle_probe != null) self.ctx.destroyEventChecked(&state.idle_probe) catch {};
+    // A result still held outside the backend keeps its storage.
+    for (state.escapes[0..state.escape_count]) |*escape| if (!escape.live) cuda_compute.retireDeviceBuffer(self, &escape.buffer);
+    state.escape_count = 0;
     state.buffer = .{};
 }

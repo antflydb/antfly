@@ -17,20 +17,55 @@
 
 import re
 
+from recovery.evidence import auth_root_id
 from recovery.index_controls import WAL_CONTROLS
 from recovery.replica_roster import (
     check_placement_sample,
     check_restart_cut,
     placement_digest,
 )
-from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    evidence_rows,
+    valid_nonempty_pin,
+)
 from recovery.quepaxa import (
     DataProgress as CheckpointProgress,
+    RestartCheckpointCapture,
     Shard,
     catalog_targets,
     data_directories,
     data_store_count,
 )
+
+
+AUTH_ROOT = "/disk/data/metadata/auth"
+
+
+def auth_receipt(node, owner, row):
+    """Require the independent local auth key and retain only public evidence."""
+    if not isinstance(row, dict) or not auth_root_id(owner):
+        raise ValueError("missing or invalid kind auth receipt")
+    dependency = EnvelopeDependency.directory_receipt(row, owner=owner, path=AUTH_ROOT)
+    if (
+        dependency.key_reference != f"{node}-auth"
+        or dependency.cipher != "aes256-gcm"
+        or not int(row["store_id"], 16)
+    ):
+        raise ValueError("unexpected kind auth key or enrollment")
+    return {
+        field: row[field]
+        for field in (
+            "format",
+            "store_id",
+            "sha256",
+            "index_format",
+            "required_wal_cipher",
+            "envelope_cipher",
+            "wrapping_key_id",
+            "key_dependency",
+        )
+    }
 
 
 def data_groups(report):
@@ -69,7 +104,7 @@ def checked_controls(controls):
     if (
         not isinstance(controls, dict)
         or not required <= controls.keys() <= allowed
-        or not all(valid_source_pin(pin) for pin in controls.values())
+        or not all(valid_nonempty_pin(pin) for pin in controls.values())
     ):
         raise ValueError("invalid kind rotation WAL controls")
     return controls
@@ -91,7 +126,7 @@ def _index(rows, voters, per_voter, stores, envelopes):
             or not re.fullmatch("[0-9a-f]{32}", store)
             or not int(store, 16)
             or store in stores
-            or not valid_source_pin(envelope)
+            or not valid_nonempty_pin(envelope)
             or envelope in envelopes
             or row.get("old_key_rejected") is not True
             or not isinstance(row.get("key_dependency"), dict)
@@ -212,16 +247,59 @@ class DataProgress:
     def sample(self, reports, nodes):
         return self.progress.sample(reports, self.members(nodes))
 
+    def write_observer(self):
+        # Pin the target once. A faster shard need not advance a second time
+        # while another shard is catching up.
+        # A lagging replica can advance by replaying old writes. Every node
+        # must pass the highest position already observed for that shard.
+        prior = {
+            group: max(self.progress.positions[node, group] for node in nodes)
+            for group, nodes in self.members((4, 5, 6)).items()
+        }
+
+        def observe(reports):
+            current = self.sample(reports, (4, 5, 6))
+            if any(index <= prior[group] for (_, group), index in current.items()):
+                return None
+            return reports
+
+        return observe
+
     def after_write(self, reports):
-        prior = self.progress.positions.copy()
-        current = self.sample(reports, (4, 5, 6))
-        if any(index <= prior[key] for key, index in current.items()):
+        if self.write_observer()(reports) is None:
             raise ValueError("kind shard did not advance after recovery write")
 
+    def after_isolation(self, rows):
+        # These are independent cold reads of one unchanged configuration.
+        # Combine them before checking the write following the last rotation.
+        isolated = {}
+        for row, voter in zip(rows, ("4", "5", "6"), strict=True):
+            sample = row.get("data_checkpoints")
+            if not isinstance(sample, dict) or sample.keys() != {voter}:
+                raise ValueError("wrong isolated QuePaxa checkpoint voter")
+            isolated.update(sample)
+        self.after_write(isolated)
+
+    def prepare_restart(self, before, voter):
+        if self.progress.positions:
+            # The fixture writes once more after each voter rejoins.
+            self.after_write(before)
+        else:
+            self.sample(before, (4, 5, 6))
+        return RestartCheckpointCapture(self.progress, str(voter), require_write=True)
+
     def restart(self, captures, voter):
-        self.progress.restart(
-            captures, str(voter), self.members((4, 5, 6)), require_write=True
-        )
+        if not isinstance(captures, dict) or captures.keys() != {
+            "before",
+            "during",
+            "after",
+        }:
+            raise ValueError("missing kind restart checkpoints")
+        capture = self.prepare_restart(captures["before"], voter)
+        if capture.during(captures["during"]) is None:
+            raise ValueError("kind survivors missed the outage write")
+        if capture.after(captures["after"]) is None:
+            raise ValueError("kind voter missed the outage cut")
 
 
 def data_roster(groups):

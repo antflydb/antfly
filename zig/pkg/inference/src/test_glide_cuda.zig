@@ -107,7 +107,7 @@ test "GLiDE CUDA decoder training row sums retain the small residual in the refe
         });
         defer cb.free(output);
         var means: [6]f32 = undefined;
-        try cb.glinerBoundaryDownload(output, &means);
+        try cb.boundaryDownload(output, &means);
         for (means) |m| try std.testing.expectEqual(@as(f32, if (order == .descending) 1.0 / 2048.0 else 0), m);
     }
 }

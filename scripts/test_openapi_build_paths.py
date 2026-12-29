@@ -36,6 +36,38 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]
 
 
 class OpenApiBuildPathsTest(unittest.TestCase):
+    def test_store_root_fingerprint_required_only_for_fresh_enrollment(self):
+        spec = join_public_openapi.join_specs()
+
+        def validator(action, response=False):
+            route = spec["paths"][f"/db/v1/store-roots/{action}"]["post"]
+            body = route["responses"]["200"] if response else route["requestBody"]
+            schema = body["content"]["application/json"]["schema"]
+            return Draft4Validator({**schema, "components": spec["components"]})
+
+        historical = {
+            "metadata_incarnation": "a" * 32,
+            "node_id": 1,
+            "store_id": 2,
+            "root_incarnation": "3",
+            "public_key": "b" * 64,
+        }
+        identity = {**historical, "pq_key_id": "c" * 64}
+        request = {
+            "identity": identity,
+            "signature": "d" * 128,
+            "mldsa87": {"public_key": "e" * 5184, "signature": "f" * 9254},
+        }
+        enroll = validator("enroll")
+        enroll.validate(request)
+        with self.assertRaisesRegex(ValidationError, "pq_key_id"):
+            enroll.validate({**request, "identity": historical})
+        with self.assertRaisesRegex(ValidationError, "mldsa87"):
+            enroll.validate({"identity": identity, "signature": request["signature"]})
+        for value in (historical, identity):
+            validator("enrollment-status").validate(value)
+            validator("enrollment-status", response=True).validate(value)
+
     def test_backup_and_restore_routes_override_ambient_transport_policy(self):
         paths = join_public_openapi.join_specs()["paths"]
         seen = set()

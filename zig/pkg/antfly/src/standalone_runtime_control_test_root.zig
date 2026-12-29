@@ -29,6 +29,9 @@ test {
     _ = inference_client;
     _ = storage_backend_erased;
     _ = lsm_backend;
+    _ = @import("data/native_initial_fk_retirement.zig");
+    _ = @import("api/kernel_owner_source.zig");
+    _ = @import("metadata/storage/apply_store.zig");
 }
 
 /// Linked fixtures keep table storage behind its control ABI.

@@ -67,7 +67,7 @@ fn copyMetadata(allocator: std.mem.Allocator, io: std.Io, source: []const u8, de
 fn exportOnnx(allocator: std.mem.Allocator, io: std.Io, source: []const u8, destination: []const u8, batch: u32, seq: u32) !void {
     var model = try inference.execution.LoadedModel.open(allocator, source);
     defer model.deinit();
-    if (model.architecture != .bert) return error.UnsupportedBenchmarkArchitecture;
+    if (std.meta.activeTag(model.architecture) != .bert) return error.UnsupportedBenchmarkArchitecture;
     const config = model.architecture.bert;
     var graph = ml.graph.Graph.init(allocator);
     defer graph.deinit();

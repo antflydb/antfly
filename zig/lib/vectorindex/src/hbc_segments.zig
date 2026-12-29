@@ -17,6 +17,7 @@
 //! are exclusive offsets in an immutable, versioned source. They are not
 //! document IDs or WAL sequence numbers. Mutations require separate coverage.
 const std = @import("std");
+const Crc32 = @import("antfly_hash").Crc32;
 
 pub const limit = 16;
 pub const Span = struct {
@@ -144,14 +145,14 @@ pub const Layout = struct {
                 pos += 8;
             }
         }
-        std.mem.writeInt(u32, dest[pos..][0..4], std.hash.Crc32.hash(dest[0..pos]), .little);
+        std.mem.writeInt(u32, dest[pos..][0..4], Crc32.hash(dest[0..pos]), .little);
         return dest[0 .. pos + 4];
     }
     pub fn decode(src: []const u8, epoch: u64) !Layout {
         if (src.len < 36 or !std.mem.eql(u8, src[0..8], magic)) return error.InvalidManifest;
         const count = std.mem.readInt(u64, src[24..32], .little);
         if (count > limit or src.len != 36 + count * 24) return error.InvalidManifest;
-        if (std.hash.Crc32.hash(src[0 .. src.len - 4]) != std.mem.readInt(u32, src[src.len - 4 ..][0..4], .little)) return error.InvalidManifest;
+        if (Crc32.hash(src[0 .. src.len - 4]) != std.mem.readInt(u32, src[src.len - 4 ..][0..4], .little)) return error.InvalidManifest;
         var self = Layout{ .epoch = std.mem.readInt(u64, src[8..16], .little), .generation = std.mem.readInt(u64, src[16..24], .little), .len = @intCast(count) };
         if (self.epoch != epoch) return error.WrongSource;
         var pos: usize = 32;

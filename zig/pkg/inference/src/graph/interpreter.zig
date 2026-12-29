@@ -8793,7 +8793,7 @@ fn checkPrunedRuntimeBindings(allocator: std.mem.Allocator) !void {
 
 test "runtime input remapping prunes removed bindings and preserves owners atomically" {
     try checkPrunedRuntimeBindings(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPrunedRuntimeBindings, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkPrunedRuntimeBindings, .{});
 }
 
 test "scalar affine graph forms preserve scaled branch versus scaled sum" {

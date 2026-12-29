@@ -17,6 +17,7 @@
 //! recorder mutations share a serialization boundary. Outbound socket work
 //! runs after releasing it, including when a peer calls back concurrently.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const replicated = @import("../common/replicated_write.zig");
 const route = @import("router.zig").peer_route;
@@ -203,14 +204,18 @@ pub fn Peer(comptime Log: type) type {
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
         transport_mutex: std.Io.Mutex = .init,
-        read_probes: struct {
+        read_probes: ReadProbeBatch = .{},
+        capability_probes: ReadProbeBatch = .{},
+        handoff_archive_mutex: std.Io.Mutex = .init,
+
+        const ReadProbeBatch = struct {
+            required: u64 = 0,
             registered: std.atomic.Value(u64) = .init(0),
             mutex: std.Io.Mutex = .init,
             through: u64 = 0,
             upper: ?u64 = null,
             rounds: u64 = 0,
-        } = .{},
-        handoff_archive_mutex: std.Io.Mutex = .init,
+        };
 
         pub fn executor(self: *Self) http.RequestExecutor {
             return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = supportsConcurrent } };
@@ -539,7 +544,7 @@ pub fn Peer(comptime Log: type) type {
             const pin = (try self.handoffSnapshotPin(a, req, limit)) orelse return null;
             defer pin.deinit();
 
-            const file = try dir.createFile(self.io, archive_partial, .{ .read = true });
+            const file = try snapshot_files.create(self.io, dir, archive_partial, .replace);
             errdefer file.close(self.io);
             defer dir.deleteFile(self.io, archive_partial) catch {};
             pin.writeFile(self.io, file, self.config.key, limit) catch |err| switch (err) {
@@ -725,6 +730,27 @@ pub fn Peer(comptime Log: type) type {
             return self.transport.execute(self.alloc, request);
         }
 
+        fn sendFrame(self: *Self, request: http.HttpRequest, kind: std.meta.Tag(Wire.Message)) !http.HttpResponse {
+            // A pooled connection can close before a complete probe reply.
+            // Only these observations are safe to repeat after delivery. Keep
+            // the original signed frame, nonce, voter, and remaining budget.
+            switch (kind) {
+                .read_probe, .capability_read_probe, .decoder_probe, .maintenance_probe, .successor_plan_probe => {},
+                else => return self.send(request),
+            }
+            const budget = request.timeout_ms orelse return self.send(request);
+            const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+            return self.send(request) catch |err| {
+                if (err != error.UpstreamResponseTruncated) return err;
+                try self.io.checkCancel();
+                const remaining = @divFloor(deadline - std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms);
+                if (remaining <= 0) return err;
+                var retry = request;
+                retry.timeout_ms = @intCast(remaining);
+                return self.send(retry);
+            };
+        }
+
         fn call(self: *Self, voter: usize, slot: Log.SlotId, message: Wire.Message) !Received {
             if (voter >= n) return error.UnknownVoter;
             const frame: Wire.Frame = .{ .from = self.log.config.node, .to = self.log.config.members[voter], .slot = slot, .message = message };
@@ -738,14 +764,14 @@ pub fn Peer(comptime Log: type) type {
                 defer if (resolved) |uri| self.alloc.free(uri);
                 const uri = resolved orelse self.config.endpoints[voter];
                 if (uri.len == 0) return error.UnknownPeer;
-                break :remote try self.send(.{
+                break :remote try self.sendFrame(.{
                     .method = .POST,
                     .uri = uri,
                     .body = bytes,
                     .content_type = "application/octet-stream",
                     .max_response_bytes = self.config.max_frame_bytes,
                     .timeout_ms = self.config.request_timeout_ms,
-                });
+                }, std.meta.activeTag(message));
             };
             errdefer response.deinit(self.alloc);
             if (response.status == 413) return error.FrameTooLarge;
@@ -774,23 +800,70 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
+        // Worker admission is independent of voter availability. Keep
+        // unstarted RPCs on the caller's stack and consume launched replies
+        // first. If they suffice, no slow fallback runs on the critical path.
+        // A queued vote retains its exact request, including its random draw.
+        fn RemoteCalls(comptime rpc: anytype) type {
+            return struct {
+                const Calls = @This();
+                const Args = std.meta.ArgsTuple(@TypeOf(rpc));
+                const Event = union(enum) { reply: @typeInfo(@TypeOf(rpc)).@"fn".return_type.? };
+
+                selected: std.Io.Select(Event),
+                running: usize = 0,
+                queued: [n - 1]Args = undefined,
+                count: usize = 0,
+                cursor: usize = 0,
+
+                fn init(io: std.Io, buffer: *[n]Event) Calls {
+                    return .{ .selected = .init(io, buffer) };
+                }
+
+                fn start(calls: *Calls, args: Args) void {
+                    if (n == 1) unreachable;
+                    calls.selected.concurrent(.reply, rpc, args) catch |err| switch (err) {
+                        error.ConcurrencyUnavailable => {
+                            calls.queued[calls.count] = args;
+                            calls.count += 1;
+                            return;
+                        },
+                    };
+                    calls.running += 1;
+                }
+
+                fn next(calls: *Calls) std.Io.Cancelable!Event {
+                    if (n == 1) unreachable;
+                    if (calls.running != 0) {
+                        calls.running -= 1;
+                        return calls.selected.await();
+                    }
+                    try calls.selected.io.checkCancel();
+                    std.debug.assert(calls.cursor < calls.count);
+                    const args = calls.queued[calls.cursor];
+                    calls.cursor += 1;
+                    return .{ .reply = @call(.auto, rpc, args) };
+                }
+            };
+        }
+
         /// A cold replica knows a quorum has touched a slot, but it may not
         /// know which voter still holds the bytes. Race authenticated replies
         /// so a silent voter cannot hold up repair from a responsive one.
         fn firstRemoteContent(self: *Self, slot: Log.SlotId, request: Wire.Message) !?Received {
             std.debug.assert(request == .fetch or request == .candidate or request == .candidate_range);
-            const Event = union(enum) { reply: anyerror!Received };
-            var events: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &events);
-            defer while (sel.cancel()) |event| {
+            const Calls = RemoteCalls(remoteContent);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer while (calls.selected.cancel()) |event| {
                 var unused = event.reply catch continue;
                 unused.response.deinit(self.alloc);
             };
             for (0..n) |voter| {
-                if (voter != self.log.local) try sel.concurrent(.reply, remoteContent, .{ self, voter, slot, request });
+                if (voter != self.log.local) calls.start(.{ self, voter, slot, request });
             }
             for (1..n) |_| {
-                var got = (try sel.await()).reply catch |err| switch (err) {
+                var got = (try calls.next()).reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => continue,
                 };
@@ -963,7 +1036,7 @@ pub fn Peer(comptime Log: type) type {
         /// with their original requests; pending RPCs are cancelled and joined
         /// when a quorum advances the step. Keep local WAL I/O on the caller.
         pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
-            const Event = union(enum) { vote: VoteResult };
+            const Calls = RemoteCalls(remoteVote);
             // All first-step requests carry the same value, including when
             // their recorder priorities differ. Join every RPC before freeing
             // the shared, verified WAL frame.
@@ -975,13 +1048,13 @@ pub fn Peer(comptime Log: type) type {
                 break :prepare .{ predecessor, if (p.step == 4) try self.loadInitialPayload(p.proposal.value) else null };
             };
             defer if (content) |c| c.deinit(self.alloc);
-            var buffer: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &buffer);
-            defer sel.cancelDiscard();
+            var buffer: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &buffer);
+            defer calls.selected.cancelDiscard();
             for (0..n) |peer| {
                 if (peer == self.log.local) continue;
                 const req = try p.request(peer, random);
-                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, predecessor });
+                calls.start(.{ self, peer, req, content, predecessor });
             }
             const local = self.log.local;
             // The local recorder already has custody of the verified frame.
@@ -999,7 +1072,7 @@ pub fn Peer(comptime Log: type) type {
             const action = try self.accept(p, local, local_reply);
             if (action != .wait) return action;
             for (1..n) |_| {
-                const result = (try sel.await()).vote;
+                const result = (try calls.next()).reply;
                 const reply = result.reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => continue,
@@ -1296,8 +1369,16 @@ pub fn Peer(comptime Log: type) type {
 
         /// A timed-out caller may still have a completed application receipt.
         /// Do not queue behind an active apply or attempt to advance the log.
+        pub fn tryCommandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            return self.tryCommandResultByDigest(index, Log.digest(request_id, bytes), sink);
+        }
+
         pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
+            return self.tryCommandResultByDigest(index, value, sink);
+        }
+
+        fn tryCommandResultByDigest(self: *Self, index: u64, value: u256, sink: anytype) !replicated.CommandResult {
             if (!self.mutex.tryLock()) return error.ReadUnavailable;
             defer self.mutex.unlock(self.io);
             return self.commandResultLocked(index, value, sink);
@@ -1464,11 +1545,25 @@ pub fn Peer(comptime Log: type) type {
             if (budget == 0) return error.InvalidFollowBudget;
             const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
             var remaining = budget;
+            var retained: ?Log.LearnedFrame = null;
+            defer if (retained) |frame| frame.deinit();
             var batch: ?LearnedBatch = null;
             defer if (batch) |*pending| pending.response.deinit(self.alloc);
+            // Keep a fresh WAL frame across a short writer handoff, even
+            // for a single reply or the last entry in a learned range.
+            // Successful entries do not reset the poll's wait budget.
+            var retry_delay_ms: u8 = 0;
+            var retries_left: u8 = 2;
             while (remaining > 0) {
                 if (stopped) |flag| {
                     if (flag.load(.acquire)) return error.Canceled;
+                }
+                if (retry_delay_ms != 0) {
+                    // The apply mutex and cancellation protection have
+                    // both been released. Recheck the stop flag on wake.
+                    try self.io.sleep(.fromMilliseconds(retry_delay_ms), .awake);
+                    retry_delay_ms = 0;
+                    continue;
                 }
                 const slot = blk: {
                     try self.mutex.lock(self.io);
@@ -1476,12 +1571,24 @@ pub fn Peer(comptime Log: type) type {
                     // Preserve the pre-seal application image while the
                     // terminal Raft return remains durable in the WAL.
                     const target = if (self.log.raftReturnCut()) |cut| cut - 1 else self.log.committed;
-                    const progress = self.advanceApplicationLocked(sink, target, &remaining) catch |err| {
+                    const progress = self.advanceApplicationLocked(sink, target, &remaining, if (retained) |*frame| frame else null) catch |err| {
                         // The sink has kept its durable cursor at the previous
                         // entry. Retry the same slot when owner admission opens.
-                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) return .unavailable;
+                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) {
+                            const pending_range = batch != null and batch.?.range.count != 0;
+                            if (retries_left == 0 or (retained == null and !pending_range) or
+                                (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
+                                return .unavailable;
+                            retries_left -= 1;
+                            retry_delay_ms = 2 - retries_left;
+                            continue;
+                        }
                         return err;
                     };
+                    if (retained) |frame| {
+                        frame.deinit();
+                        retained = null;
+                    }
                     switch (progress) {
                         .advanced => continue,
                         .ready => {},
@@ -1532,7 +1639,7 @@ pub fn Peer(comptime Log: type) type {
                 const c = content.?;
                 const protection = try self.lockForMutation();
                 defer self.unlockAfterMutation(protection);
-                try self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                retained = try self.log.catchUpRetained(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
                 remaining -= 1;
             }
             return .more;
@@ -1581,11 +1688,17 @@ pub fn Peer(comptime Log: type) type {
             return got.message.decoder_version >= required;
         }
 
+        /// The local decoder ceiling is fixed for this process. Waiting for
+        /// remote routes to open cannot change it.
+        pub fn requireLocalDecoderVersion(self: *const Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+        }
+
         /// Capability activation needs the entire protected membership.
         /// Callers still have to commit the activation in this configuration.
         /// An older binary, an unavailable member or a sealed log fails closed.
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
-            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            try self.requireLocalDecoderVersion(required);
             for (0..n) |voter| {
                 if (!try self.decoderReady(voter, required, .capability)) return error.ApplicationDecoderUnavailable;
             }
@@ -1604,22 +1717,22 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
-            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
-            const Event = union(enum) { ready: anyerror!bool };
-            var events: [n]Event = undefined;
-            var selected = std.Io.Select(Event).init(self.io, &events);
-            defer selected.cancelDiscard();
+            try self.requireLocalDecoderVersion(required);
+            const Calls = RemoteCalls(decoderReady);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer calls.selected.cancelDiscard();
             var probes: usize = 0;
             for (self.log.config.members, 0..) |node, voter| {
                 if (voter == self.log.local or std.mem.indexOfScalar(u64, eligible, node) == null) continue;
-                try selected.concurrent(.ready, decoderReady, .{ self, voter, required, purpose });
+                calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
             if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
             for (0..probes) |_| {
                 if (ready > n / 2) return;
-                if (try (try selected.await()).ready) ready += 1;
+                if (try (try calls.next()).reply) ready += 1;
             }
             if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
         }
@@ -1663,20 +1776,20 @@ pub fn Peer(comptime Log: type) type {
             try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
         }
 
-        fn readQuorum(self: *Self) !u64 {
-            if (!self.config.batch_read_probes) return self.readQuorumWithLocal(null, 0, false);
-            const batch = &self.read_probes;
-            var prior = batch.registered.load(.monotonic);
-            while (true) {
-                // Never wrap a ticket back into a previously proven batch.
-                if (prior == std.math.maxInt(u64)) return self.readQuorumWithLocal(null, 0, false);
-                prior = batch.registered.cmpxchgWeak(prior, prior + 1, .seq_cst, .monotonic) orelse break;
-            }
-            const ticket = prior + 1;
+        fn readQuorum(self: *Self, required: u64, all: bool) !u64 {
+            // Activated majorities already batch at the catalog gate, which
+            // also verifies the activation generation. Keep all-voter probes
+            // independent so a missing voter cannot stall ordinary reads.
+            if (!self.config.batch_read_probes or (required != 0 and !all))
+                return self.readQuorumWithLocal(null, required, all);
+            const batch = if (all) &self.capability_probes else &self.read_probes;
+            const unavailable = if (required == 0) error.QuorumUnavailable else error.ReadCapabilityUnavailable;
+            const ticket = @import("read_ticket.zig").register(&batch.registered) orelse
+                return self.readQuorumWithLocal(null, required, all);
             try batch.mutex.lock(self.io);
             defer batch.mutex.unlock(self.io);
             try self.io.checkCancel();
-            if (ticket <= batch.through) return batch.upper orelse error.QuorumUnavailable;
+            if (ticket <= batch.through and batch.required == required) return batch.upper orelse unavailable;
 
             // Close membership BEFORE generating the probe nonce. A read
             // starting during this exchange must wait for a later exchange,
@@ -1685,14 +1798,15 @@ pub fn Peer(comptime Log: type) type {
             // and captures its own snapshot under the replica mutex.
             const through = batch.registered.load(.seq_cst);
             batch.rounds +|= 1;
-            const upper: ?u64 = self.readQuorumWithLocal(null, 0, false) catch |err| switch (err) {
-                error.QuorumUnavailable => null,
+            const upper: ?u64 = self.readQuorumWithLocal(null, required, all) catch |err| blk: {
                 // Cancellation and resource failures belong to the caller.
-                else => return err,
+                if (err != unavailable) return err;
+                break :blk null;
             };
+            batch.required = required;
             batch.upper = upper;
             batch.through = through;
-            return upper orelse error.QuorumUnavailable;
+            return upper orelse unavailable;
         }
 
         // Bind capability evidence to this read, group and configuration.
@@ -1704,18 +1818,18 @@ pub fn Peer(comptime Log: type) type {
             const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
-            const Event = union(enum) { bound: anyerror!u64 };
-            var events: [n]Event = undefined;
-            var sel = std.Io.Select(Event).init(self.io, &events);
-            defer sel.cancelDiscard();
+            const Calls = RemoteCalls(probe);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer calls.selected.cancelDiscard();
             for (0..n) |voter| {
-                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce, required });
+                if (voter != self.log.local) calls.start(.{ self, voter, nonce, required });
             }
             var upper = local_bound orelse try self.probe(self.log.local, nonce, required);
             var replies: usize = 1;
             for (1..n) |_| {
                 if (replies >= needed) break;
-                const bound = (try sel.await()).bound catch |err| switch (err) {
+                const bound = (try calls.next()).reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => if (all) return error.ReadCapabilityUnavailable else continue,
                 };
@@ -1777,19 +1891,20 @@ pub fn Peer(comptime Log: type) type {
 
         const ReadRepair = struct {
             rounds: usize,
+            retained: ?Log.LearnedFrame = null,
             batch: ?LearnedBatch = null,
         };
 
-        fn learnReadEntry(self: *Self, slot: Log.SlotId, voter: usize, content: Wire.Content) !void {
+        fn learnReadEntry(self: *Self, repair: *ReadRepair, slot: Log.SlotId, voter: usize, content: Wire.Content) !void {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
-            return self.log.catchUp(self.log.config.members[voter], slot, content.value, content.request, content.bytes);
+            repair.retained = try self.log.catchUpRetained(self.log.config.members[voter], slot, content.value, content.request, content.bytes);
         }
 
         fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, limit: usize, repair: *ReadRepair) !void {
             if (repair.batch) |*pending| {
                 if (try pending.take(slot.index)) |content|
-                    return self.learnReadEntry(slot, pending.voter, content);
+                    return self.learnReadEntry(repair, slot, pending.voter, content);
                 pending.response.deinit(self.alloc);
                 repair.batch = null;
             }
@@ -1797,14 +1912,24 @@ pub fn Peer(comptime Log: type) type {
             if (got.message == .undecided) {
                 got.response.deinit(self.alloc);
                 const request: Wire.Message = if (limit > 1) .{ .candidate_range = self.rangeRequest(limit) } else .candidate;
-                got = (try self.firstRemoteContent(slot, request)) orelse return error.ReadSlotUnavailable;
+                got = (try self.firstRemoteContent(slot, request)) orelse {
+                    // A follower or another reader can commit this slot while
+                    // the candidate RPCs run without the replica lock. Let the
+                    // original read loop apply it under the same quorum bound
+                    // and remaining budget. A retained payload alone cannot
+                    // satisfy the read.
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (self.log.committed >= slot.index) return;
+                    return error.ReadSlotUnavailable;
+                };
             }
             if (got.message == .learned_range) {
                 repair.batch = .init(got, slot.index);
-                return self.learnReadEntry(slot, got.voter, (try repair.batch.?.take(slot.index)).?);
+                return self.learnReadEntry(repair, slot, got.voter, (try repair.batch.?.take(slot.index)).?);
             }
             defer got.response.deinit(self.alloc);
-            if (got.message == .learned) return self.learnReadEntry(slot, got.voter, got.message.learned);
+            if (got.message == .learned) return self.learnReadEntry(repair, slot, got.voter, got.message.learned);
             // Candidate bytes still require an agreement round for this slot.
             var proposal = blk: {
                 const protection = try self.lockForMutation();
@@ -1851,14 +1976,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn readBarrierWithCapabilities(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0, false, null);
         }
 
         /// Only for a feature already activated by the complete membership.
         /// A legacy peer cannot contribute a bound to this read quorum.
         pub fn readActivated(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
             if (required == 0) return error.ReadCapabilityUnavailable;
-            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false, false, null);
         }
 
         /// Capture a local view of multiple apply destinations at one cursor.
@@ -1867,15 +1992,36 @@ pub fn Peer(comptime Log: type) type {
         /// must not reenter this peer. A failed capture does not yield a view.
         pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
-            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false);
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, false, null);
         }
 
-        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
-            const upper = if (required == 0 and !all) try self.readQuorum() else try self.readQuorumWithLocal(null, required, all);
+        /// Work discovery runs under the mount's cancellation deadline. Keep
+        /// its quorum proof and repair budget while waiting for local apply.
+        pub fn readWorkSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
+            if (@TypeOf(capture) == @TypeOf(null)) @compileError("work discovery requires a capture object");
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, true, null);
+        }
+
+        pub const AppliedPrefix = struct { index: u64, hash: [32]u8 };
+
+        /// Return the hash at the applied cursor before maintenance can
+        /// compact it. A null capture preserves the ordinary barrier target.
+        pub fn readAppliedPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !AppliedPrefix {
+            var hash: [32]u8 = undefined;
+            const index = try self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false, false, &hash);
+            return .{ .index = index, .hash = hash };
+        }
+
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool, comptime wait_for_writer: bool, prefix: ?*[32]u8) !u64 {
+            const upper = try self.readQuorum(required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
+            defer if (repair.retained) |frame| frame.deinit();
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
+            var retry_ms: u8 = 0;
             while (true) {
+                if (wait_for_writer and retry_ms != 0)
+                    try self.io.sleep(.fromMilliseconds(retry_ms), .awake);
                 const progress = blk: {
                     try self.io.checkCancel();
                     try self.mutex.lock(self.io);
@@ -1885,9 +2031,22 @@ pub fn Peer(comptime Log: type) type {
                     // local entry before opening a cross-store view.
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
                     if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
-                    const progress = try self.advanceApplicationLocked(sink, target, &entries);
+                    const progress = self.advanceApplicationLocked(sink, target, &entries, if (repair.retained) |*frame| frame else null) catch |err| {
+                        if (!wait_for_writer or (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
+                            return err;
+                        // Continue unwinds the mutex before the cancellable
+                        // sleep. Recheck the seal and current commit on wake.
+                        retry_ms = @min(20, @max(1, retry_ms * 2));
+                        continue;
+                    };
+                    if (repair.retained) |frame| {
+                        frame.deinit();
+                        repair.retained = null;
+                    }
+                    retry_ms = 0;
                     if (progress == .ready) {
                         if (self.log.sealed != null) return error.ConfigurationSealed;
+                        if (prefix) |hash| hash.* = try self.log.prefixHash(progress.ready);
                         if (@TypeOf(capture) != @TypeOf(null)) try capture.open(progress.ready);
                         return progress.ready;
                     }
@@ -1914,10 +2073,10 @@ pub fn Peer(comptime Log: type) type {
         fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
-            return self.advanceApplicationLocked(sink, target, remaining);
+            return self.advanceApplicationLocked(sink, target, remaining, null);
         }
 
-        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize, retained: ?*const Log.LearnedFrame) !ApplyProgress {
             _ = try self.log.readUpperBound();
             if (remaining.* != 0 and try self.resumeApplicationCompletion(sink)) {
                 remaining.* -= 1;
@@ -1934,7 +2093,7 @@ pub fn Peer(comptime Log: type) type {
             // recoverable apply attempt. Cancellation resumes between entries.
             const protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(protection);
-            if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+            if (!try self.log.applyOneRetained(self.alloc, sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
             return .advanced;

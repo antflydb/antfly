@@ -44,6 +44,7 @@ const ServerState = struct {
     server: server_mod.ApiHttpServer,
     request_alloc_abi: abi.memory_abi.Allocator,
     runtime_io: RuntimeIoReceivers = .{},
+    session_io: ?runtime_io_abi.Receiver = null,
 };
 
 const RuntimeIoReceivers = struct {
@@ -166,6 +167,8 @@ pub fn create(context: *const CreateContext) callconv(.c) abi.Status {
     const cfg: *const server_mod.ApiHttpServerConfig = @ptrCast(@alignCast(context.cfg));
     if (cfg.backend_runtime != null and context.runtime_io == null)
         return fail(error.InvalidArgument);
+    if ((cfg.session_directory_key != null) != (context.session_io != null))
+        return fail(error.InvalidArgument);
     const source: *const server_mod.StatusSource = @ptrCast(@alignCast(context.source));
     const reads: *const ?table_reads.TableReadSource = @ptrCast(@alignCast(context.table_reads));
     const writes: *const ?table_writes.TableWriteSource = @ptrCast(@alignCast(context.table_writes));
@@ -180,6 +183,11 @@ pub fn create(context: *const CreateContext) callconv(.c) abi.Status {
     state.owner_alloc = owner_alloc;
     state.runtime_io = .{};
     var imported_cfg = cfg.*;
+    // std.Io errors are numbered separately in the host and the API archive.
+    // Keep the executor supplied by the mount and translate every result,
+    // including FileNotFound during lazy workflow admission.
+    state.session_io = if (context.session_io) |borrow| borrow.receive() catch |err| return fail(err) else null;
+    if (state.session_io) |*receiver| imported_cfg.session_directory_key.?.io = receiver.io();
     imported_cfg.imported_runtime_io = null;
     if (context.runtime_io) |borrows| {
         state.runtime_io.init(borrows) catch |err| return fail(err);
@@ -361,6 +369,12 @@ pub fn contextStatement(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(abi.ContextStatementInput, abi.ContextStatementOutput, context)) |failure| return failure;
     const in = input(abi.ContextStatementInput, context);
     output(abi.ContextStatementOutput, context).result = serverState(context).server.executeContextStatement(in.allocator, in.owner_table_id, in.request) catch |err| return fail(err);
+    return .ok;
+}
+
+pub fn runCatalogRecovery(context: *const CallContext) callconv(.c) abi.Status {
+    if (validateCall(abi.CatalogRecoveryInput, void, context)) |failure| return failure;
+    serverState(context).server.runCatalogRecovery(input(abi.CatalogRecoveryInput, context).*) catch |err| return fail(err);
     return .ok;
 }
 
@@ -636,6 +650,7 @@ const function_table: abi.FunctionTable = .{
     .resume_restore_jobs = &resumeRestoreJobs,
     .poll_restore_jobs = &pollRestoreJobs,
     .prepare_restore_leadership = &prepareRestoreLeadership,
+    .run_catalog_recovery = &runCatalogRecovery,
     .schedule_session_maintenance = &scheduleSessionMaintenance,
     .storage_maintenance_active = &storageMaintenanceActive,
     .check_ready = &checkReady,
@@ -1230,7 +1245,7 @@ test "API kernel create enforces owner I/O capabilities and preserves their life
         .borrowed_io = .{ .general = std.testing.io },
     });
     defer runtime.deinit();
-    const cfg: server_mod.ApiHttpServerConfig = .{ .backend_runtime = runtime.ptr() };
+    var cfg: server_mod.ApiHttpServerConfig = .{ .backend_runtime = runtime.ptr() };
     var token: u8 = 0;
     const Stub = struct {
         fn status(_: *anyopaque) anyerror!metadata_api.MetadataStatus {
@@ -1319,6 +1334,33 @@ test "API kernel create enforces owner I/O capabilities and preserves their life
         handle = null;
         try Probe.run(std.testing.io);
     }
+    // An encrypted mount can have its own executor with no backend runtime.
+    // Use the forwarding dispatch above to force a foreign receiver.
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{
+        .alloc = std.testing.allocator,
+        .io = std.testing.io,
+        .path = "unused",
+    };
+    context.runtime_io = null;
+    cfg = .{ .session_directory_key = .{ .io = std.testing.io, .provider = ring.provider(), .owner = "sessions/17" } };
+    try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(create(&context)));
+    try std.testing.expect(handle == null);
+    context.session_io = &borrow;
+    borrow.contract.version +%= 1;
+    try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(create(&context)));
+    try std.testing.expect(handle == null);
+    borrow.contract.version -%= 1;
+    try std.testing.expect(create(&context).isOk());
+    const state: *ServerState = @ptrCast(@alignCast(handle.?));
+    const key = state.server.cfg.session_directory_key.?;
+    try std.testing.expect(key.io.userdata == @as(?*anyopaque, &state.session_io.?));
+    try std.testing.expect(key.io.vtable != std.testing.io.vtable);
+    try Probe.run(key.io);
+    destroy(handle.?);
+    handle = null;
+    cfg.session_directory_key = null;
+    try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(create(&context)));
+    try std.testing.expect(handle == null);
 }
 
 test "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs" {

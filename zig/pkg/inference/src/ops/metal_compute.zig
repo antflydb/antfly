@@ -1574,7 +1574,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// copy, or the private tensor an unmirrored slot builds from F32 data.
     /// Native dense or quantized bytes may be bound without a copy, so that
     /// binding ends with the request's weight handle.
-    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool) ?u64 {
+    fn providerSlotIdentity(buf: *const Buf, dense_mirror: bool, mapped_on_provider: bool) ?u64 {
         if (buf.mutable_state) return null;
         if (buf.session_projector_source) return buf.cache_identity;
         if (buf.owned or buf.lazy_entry == null) return null;
@@ -1582,7 +1582,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // accounting (GLiNER, Whisper's prepared schedule) expects them on
         // the request.
         const owns_copy = dense_mirror or (buf.native_dense_bytes == null and buf.quantized_storage == null and
-            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS"));
+            buf.runtime_quantized_storage == null and getenvBool("ANTFLY_METAL_PROVIDER_UNMIRRORED_SLOTS")) or
+            (mapped_on_provider and buf.native_dense_bytes != null and !buf.native_dense_bytes_owned);
         return if (owns_copy) immutableModelValueIdentity(buf.lazy_entry.?) else null;
     }
     /// The published value identity of an immutable model weight (a lazy
@@ -1607,7 +1608,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const MetalNativeProvider = metal_native_provider_mod.MetalNativeProvider;
     pub const ProviderImpl = MetalNativeProvider;
     var host_materialize_trace_count: usize = 0;
-    var boundary_scope_serial = std.atomic.Value(u64).init(0);
 
     const OcrCarrierKind = enum { query, key, value, norm, head, attention_output, ffn_output, ple_output, ple_layer, hidden_front, hidden_back, ple_vectors };
 
@@ -2093,6 +2093,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     // Keep them separate from heuristic eager slots even for identical weights.
     boundary_linear_slots: std.AutoHashMapUnmanaged(DynamicLinearSlotKey, CachedPreparedSlot) = .empty,
     eager_quant_mirrors_preferred: bool = false,
+    /// Slots over checkpoint-mapped dense weights stay on the shared provider
+    /// across requests (`keepMappedModelSlotsOnProvider`).
+    mapped_model_slots_on_provider: bool = false,
     dynamic_layer_norm_slots: std.AutoHashMapUnmanaged(DynamicLayerNormSlotKey, CachedPreparedSlot) = .empty,
     host_visible_layer_norm_slots: bool = false,
     /// The last segment-attention control translated for the device kernels.
@@ -2173,16 +2176,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The open frame asked for the parallel row kernels
     /// (`decoderRuntimeSetParallelRowKernels`).
     frame_parallel_row_kernels: bool = false,
-    boundary_scope: ops.gliner_boundary_device.ScopeAccounting = .{},
-    boundary_scope_buffers: std.ArrayListUnmanaged(MetalTensor) = .empty,
-    boundary_workspace: ?@import("gliner_boundary_resident.zig").Workspace.Borrow = null,
-    boundary_workspace_cursor: ?ops.gliner_boundary_device.ProductWorkspaceCursor = null,
-    /// Mapped landing buffers of staged boundary downloads, kept across
-    /// requests and grown to the largest download staged in each slot.
-    boundary_download_staging: [boundary_download_slots]?MetalTensor = @splat(null),
-    /// What the open or last finished scope frame copied into them.
-    boundary_staged_downloads: [boundary_download_slots]BoundaryStagedDownload = undefined,
-    boundary_staged_download_count: usize = 0,
     /// A resident training transaction owns the active command frame.
     resident_batch: bool = false,
     boundary_resident_preparation: bool = false,
@@ -6973,14 +6966,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const rc = metal_runtime.antfly_metal_decode_runtime_release_linear_views(runtime, metal_runtime.decoder_runtime_linear_slot_capacity);
             std.debug.assert(rc == 0);
         }
-        self.boundaryReleaseScopeBuffers();
-        self.boundary_scope.retired();
-        self.boundary_scope_buffers.deinit(self.allocator);
-        for (&self.boundary_download_staging) |*staging| if (staging.*) |*tensor| tensor.deinit();
-        self.boundary_download_staging = @splat(null);
-        self.boundary_staged_download_count = 0;
-        self.boundary_workspace = null;
-        self.boundary_workspace_cursor = null;
         self.finishPendingDebertaRelativeProjections(false);
         self.clearActivePrefillFramePlan();
         self.clearPendingPrefillKvDeviceSeeds();
@@ -8117,6 +8102,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         toBuf(weight).streamed_projection = true;
     }
 
+    /// Keep this request's slots over checkpoint-mapped dense weights on the
+    /// shared provider, so the next request reuses them instead of preparing
+    /// and freeing one slot per projection (248 for the Decider: 18 ms of
+    /// teardown per request). Opt-in per model: GLiNER's and Whisper's
+    /// prepared-slot accounting expects their slots on the request.
+    pub fn keepMappedModelSlotsOnProvider(cb: *const ops.ComputeBackend, enabled: bool) void {
+        if (comptime !build_options.enable_metal) return;
+        if (!owns(cb)) return;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        self.mapped_model_slots_on_provider = enabled;
+    }
+
     pub fn ensureDynamicLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
         return self.ensureDynamicLinearSlotForPreparation(weight, bias, in_dim, out_dim, 0, false);
     }
@@ -8162,8 +8159,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // Slots for values that outlive the request stay on the shared
         // provider, so the next request reuses the prepared (and mirrored)
         // weight instead of rebuilding it.
-        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror);
-        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror);
+        const weight_identity = providerSlotIdentity(weight_buf, dense_mirror, self.mapped_model_slots_on_provider);
+        const bias_identity: ?u64 = if (bias_buf.canonical_zero_bias) 0 else providerSlotIdentity(bias_buf, dense_mirror, self.mapped_model_slots_on_provider);
         const projector_key: ?MetalNativeProvider.ProjectorSlotKey = if (preparation_scope == 0 and self.shared_provider_lease_io != null and
             weight_identity != null and bias_identity != null)
             .{
@@ -8965,6 +8962,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+        // No Metal selector reads logits as BF16 values: the caller rounds.
+        if (request.bf16_logits) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
             return self.selectRoutesTensorPlain(request);
@@ -9228,7 +9227,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(result);
     }
 
-    fn metalTensorOf(ct: CT) ?*MetalTensor {
+    pub fn metalTensorOf(ct: CT) ?*MetalTensor {
         return if (toBuf(ct).metal_tensor) |*t| t else null;
     }
 
@@ -9300,18 +9299,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const table = metalTensorOf(request.table) orelse return null;
         const gamma = metalTensorOf(request.gamma) orelse return null;
-        if (request.ids.len == 0 or request.ids.len > 512) return null;
-        var ids: [512]i32 = undefined;
-        for (request.ids, ids[0..request.ids.len]) |id, *slot| {
-            if (id >= request.table_rows) return error.InvalidTensorShape;
-            slot.* = @intCast(id);
-        }
+        if (request.ids.len == 0) return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.ids.len), @intCast(request.width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
-        try metal_runtime.indexedRowRmsBf16(runtime, ids[0..request.ids.len], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+        // The kernel takes at most 512 ids a dispatch; a longer list (the
+        // rows of a multi-row block) runs in 512-row parts of the output.
+        const part_rows = 512;
+        const row_bytes = @as(usize, request.width) * 2;
+        var first: usize = 0;
+        while (first < request.ids.len) : (first += part_rows) {
+            const count = @min(part_rows, request.ids.len - first);
+            var ids: [part_rows]i32 = undefined;
+            for (request.ids[first..][0..count], ids[0..count]) |id, *slot| {
+                if (id >= request.table_rows) return error.InvalidTensorShape;
+                slot.* = @intCast(id);
+            }
+            if (count == request.ids.len) {
+                try metal_runtime.indexedRowRmsBf16(runtime, ids[0..count], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+            } else {
+                var part = try output.retainedView(first * row_bytes, count * row_bytes, &.{ @intCast(count), @intCast(request.width) });
+                defer self.retireTemporaryWorkspaceValue(&part);
+                try metal_runtime.indexedRowRmsBf16(runtime, ids[0..count], request.table_rows, request.width, request.epsilon, table, gamma, &part, false);
+            }
+        }
+        output.invalidateHostMirror();
         live = false;
         return self.takeTensor(output);
     }
@@ -9348,6 +9362,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (request.softcap > 0 and !request.f32_output) return null;
+        if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;
         const weight = metalTensorOf(request.weight) orelse return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
@@ -9363,6 +9378,71 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         try projection.encodeWithBias(runtime, input, weight, bias, &output);
+        switch (request.activation) {
+            .none => {},
+            // In place on the projection's own output.
+            .gelu => try metal_runtime.PatchTransformerBf16.encode(.gelu, runtime, .{ .rows = request.rows, .width = request.out_width }, .{&output}),
+        }
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    /// Stages that update in place run on a copy, so every stage returns a
+    /// new tensor.
+    fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformerStageRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const Program = metal_runtime.PatchTransformerBf16;
+        const input = metalTensorOf(request.input) orelse return null;
+        const operand = struct {
+            fn of(t: ?CT) !*MetalTensor {
+                return metalTensorOf(t orelse return error.InvalidTensorShape) orelse error.UnsupportedTensorType;
+            }
+        }.of;
+        const rows: usize = request.rows;
+        const out_rows: usize, const out_width: usize = switch (request.stage) {
+            .patches => .{ @as(usize, request.grid_x) * request.grid_y, 20 * 20 * 3 },
+            .merge => .{ (rows - 1) / 4, 4 * @as(usize, request.width) },
+            else => .{ rows, request.width },
+        };
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(out_rows), @intCast(out_width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const params: Program.Params = .{ .rows = request.rows, .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y, .epsilon = request.epsilon };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        const values = rows * request.width;
+        switch (request.stage) {
+            .patches => try Program.encode(.patches, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y }, .{ &output, input }),
+            .positions => try Program.encode(.positions, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third), try operand(request.fourth) }),
+            .norm => try Program.encode(.norm, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third) }),
+            .attention => {
+                const k = try operand(request.second);
+                const v = try operand(request.third);
+                if (!request.grid_rotary) {
+                    try Program.encode(.attention, runtime, params, .{ &output, input, k, v });
+                } else {
+                    // Rotary updates queries and keys in place: rotate copies.
+                    var q_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                    defer self.retireTemporaryWorkspaceValue(&q_copy);
+                    var k_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                    defer self.retireTemporaryWorkspaceValue(&k_copy);
+                    try input.copyInto(&q_copy);
+                    try k.copyInto(&k_copy);
+                    try Program.encode(.rotary, runtime, params, .{ &q_copy, &k_copy });
+                    try Program.encode(.attention, runtime, params, .{ &output, &q_copy, &k_copy, v });
+                }
+            },
+            .residual => {
+                try input.copyInto(&output);
+                try Program.encode(.residual, runtime, params, .{ &output, try operand(request.second), try operand(request.third) });
+            },
+            .gelu => {
+                try input.copyInto(&output);
+                try Program.encode(.gelu, runtime, .{ .rows = request.rows, .width = request.width }, .{&output});
+            },
+            .merge => try Program.encode(.merge, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y }, .{ &output, input }),
+        }
         live = false;
         return self.takeTensor(output);
     }
@@ -11456,238 +11536,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
-    pub const boundary_download_slots = 4;
-
-    pub const BoundaryStagedDownload = struct {
-        handle: *anyopaque,
-        byte_offset: usize,
-        byte_len: usize,
-        /// The frame holding the copy was submitted and finished.
-        landed: bool = false,
-    };
-
-    /// `output` from the staged copy of `tensor`, when the scope that just
-    /// finished made one.
-    fn boundaryTakeStagedDownload(self: *MetalCompute, tensor: *const MetalTensor, output: []f32) bool {
-        const handle = tensor.deviceHandle() orelse return false;
-        for (self.boundary_staged_downloads[0..self.boundary_staged_download_count], 0..) |staged, slot| {
-            if (!staged.landed or staged.handle != handle or staged.byte_offset != tensor.deviceByteOffset() or
-                staged.byte_len != tensor.deviceByteLen() or staged.byte_len != output.len * @sizeOf(f32)) continue;
-            const staging = if (self.boundary_download_staging[slot]) |*metal| metal else return false;
-            const raw = metal_runtime.antfly_metal_buffer_contents(staging.deviceHandle() orelse return false) orelse return false;
-            const bytes: [*]const u8 = @ptrCast(raw);
-            @memcpy(std.mem.sliceAsBytes(output), bytes[0..staged.byte_len]);
-            return true;
-        }
-        return false;
-    }
-
-    pub fn nextBoundaryScopeGeneration() !u64 {
-        var previous = boundary_scope_serial.load(.monotonic);
-        while (true) {
-            if (previous == std.math.maxInt(u64)) return error.GlinerBoundaryScopeGenerationExhausted;
-            if (boundary_scope_serial.cmpxchgWeak(previous, previous + 1, .monotonic, .monotonic)) |observed| {
-                previous = observed;
-            } else return previous + 1;
-        }
-    }
-
-    fn boundaryReleaseScopeBuffers(self: *MetalCompute) void {
-        for (self.boundary_scope_buffers.items) |*tensor| tensor.deinit();
-        self.boundary_scope_buffers.clearRetainingCapacity();
-        // No view of this scratch is returned to callers. Every queued product
-        // has retired before this function may recycle any range.
-        if (self.boundary_workspace_cursor) |*cursor| cursor.retired();
-    }
-
-    /// Factory-only request binding, under the provider lease. The managed
-    /// owner retains/finishes the original Borrow after this backend releases
-    /// its frame references. Copying the token avoids a pointer into a moved
-    /// ManagedComputeBackend value; no request control is cached on the model.
-    pub fn bindBoundaryWorkspace(self: *MetalCompute, borrow: *const @import("gliner_boundary_resident.zig").Workspace.Borrow, max_product_elements: usize) !void {
-        if (self.boundary_workspace != null) return error.GlinerBoundaryWorkspaceAlreadyBound;
-        if (self.boundary_scope.stats.active or self.boundary_resident_preparation or
-            metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or
-            metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime)) return error.GlinerBoundaryExternalFrame;
-        const owner = try self.boundaryResidentOwner();
-        if (borrow.workspace != &owner.workspace) return error.GlinerBoundaryWorkspaceGenerationMismatch;
-        const cursor = try ops.gliner_boundary_device.ProductWorkspaceCursor.init(owner.workspace.stats().capacity_bytes, max_product_elements);
-        // Validates the active epoch, dimensions, range and physical runtime
-        // without allocating. Retire this probe before binding the token.
-        var probe = try borrow.view(0, &.{1});
-        defer self.retireTemporaryWorkspaceValue(&probe);
-        if (probe.device.?.ref.runtime != @as(*anyopaque, @ptrCast(self.provider_impl.raw_decode_runtime.?)) or probe.dtype != .f32)
-            return error.ForeignGlinerBoundaryResidentRuntime;
-        self.boundary_workspace = borrow.*;
-        self.boundary_workspace_cursor = cursor;
-    }
-
-    fn boundaryWorkspaceElements(self: *const MetalCompute, request: *const ops.gliner_boundary_device.Request) !?usize {
-        if (!self.boundary_scope.stats.active) return null;
-        const cursor = self.boundary_workspace_cursor orelse return null;
-        return switch (request.*) {
-            .linear => |r| blk: {
-                const elements = try std.math.mul(usize, r.rows, r.out_dim);
-                if (!try cursor.eligible(elements)) break :blk null;
-                break :blk elements;
-            },
-            else => null,
-        };
-    }
-
-    fn boundaryEnsureWorkspaceRoom(self: *MetalCompute, request: *const ops.gliner_boundary_device.Request) !void {
-        const elements = (try self.boundaryWorkspaceElements(request)) orelse return;
-        return self.boundaryEnsureWorkspaceElementsRoom(elements);
-    }
-
-    pub fn boundaryEnsureWorkspaceElementsRoom(self: *MetalCompute, elements: usize) !void {
-        const cursor = self.boundary_workspace_cursor orelse return error.InvalidGlinerBoundaryWorkspaceRange;
-        if (!try cursor.eligible(elements)) return error.InvalidGlinerBoundaryWorkspaceRange;
-        if (!try self.boundary_workspace_cursor.?.needsDrain(elements)) return;
-        if (self.boundaryRecycleWorkspace()) return;
-        // The caller still owns this logical scope token and dispatch budget.
-        // Only its physical command buffer changes at this scratch fence.
-        const generation = self.boundary_scope.stats.generation;
-        const dispatches = self.boundary_scope.scope_dispatches;
-        try self.boundaryFinishOwnedScope();
-        try metal_runtime.beginFrame(self.provider_impl.raw_decode_runtime);
-        self.boundary_scope.stats.active = true;
-        self.boundary_scope.stats.generation = generation;
-        self.boundary_scope.scope_dispatches = dispatches;
-        self.boundary_scope.stats.workspace_drains +|= 1;
-    }
-
-    /// See `ScopeLimits.recycle_workspace_pending_bytes`.
-    fn boundaryRecycleWorkspace(self: *MetalCompute) bool {
-        const budget = self.boundary_scope.limits.recycle_workspace_pending_bytes;
-        if (budget == 0 or !self.boundary_scope.stats.active or self.boundary_scope.stats.pending_device_bytes > budget) return false;
-        self.boundary_workspace_cursor.?.retired();
-        self.boundary_scope.stats.workspace_recycles +|= 1;
-        return true;
-    }
-
-    pub fn boundaryEnsureWorkspaceSequenceRoom(self: *MetalCompute, elements: []const usize) !void {
-        var cursor = self.boundary_workspace_cursor orelse return error.InvalidGlinerBoundaryWorkspaceRange;
-        var total_bytes: usize = 0;
-        for (elements) |count| {
-            if (!try cursor.eligible(count)) return error.InvalidGlinerBoundaryWorkspaceRange;
-            total_bytes = try std.math.add(usize, total_bytes, try std.math.mul(usize, count, 4));
-        }
-        if (total_bytes > cursor.capacity_bytes) return error.InvalidGlinerBoundaryWorkspaceRange;
-        if (total_bytes <= cursor.capacity_bytes - cursor.used_bytes) return;
-        if (self.boundaryRecycleWorkspace()) return;
-        const generation = self.boundary_scope.stats.generation;
-        const dispatches = self.boundary_scope.scope_dispatches;
-        try self.boundaryFinishOwnedScope();
-        try metal_runtime.beginFrame(self.provider_impl.raw_decode_runtime);
-        self.boundary_scope.stats.active = true;
-        self.boundary_scope.stats.generation = generation;
-        self.boundary_scope.scope_dispatches = dispatches;
-        self.boundary_scope.stats.workspace_drains +|= 1;
-    }
-
-    pub fn boundaryPreparePackedQkv(self: *MetalCompute, request: *const ops.gliner_boundary_device.PackedQkvRequest) !void {
-        const runtime = self.provider_impl.raw_decode_runtime;
-        if (!self.boundary_scope.stats.active or !metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime))
-            return error.GlinerBoundaryScopeFrameMismatch;
-        const inputs = [_]?CT{ request.input, request.packed_weight, request.biases[0], request.biases[1], request.biases[2], null, null, null, null, null };
-        var additional: [ops.gliner_boundary_device.max_inputs]?MetalTensor = @splat(null);
-        var additional_count: usize = 0;
-        var new_bytes = try std.math.mul(usize, try std.math.mul(usize, try std.math.mul(usize, request.rows, request.hidden), 3), 4);
-        for (inputs) |maybe_input| {
-            const input = maybe_input orelse continue;
-            const tensor = (try self.boundaryScopeInput(input)) orelse continue;
-            if (self.boundaryScopeContains(tensor)) continue;
-            var duplicate = false;
-            for (additional[0..additional_count]) |held| if (held.?.device.?.ref == tensor.device.?.ref) {
-                duplicate = true;
-                break;
-            };
-            if (duplicate) continue;
-            new_bytes = try std.math.add(usize, new_bytes, tensor.device.?.ref.byte_len);
-            additional[additional_count] = tensor;
-            additional_count += 1;
-        }
-        // One retained arena allocation plus three ordinary final outputs.
-        if (additional_count + 4 > self.boundary_scope_buffers.capacity - self.boundary_scope_buffers.items.len)
-            return error.ResourceLimitExceeded;
-        try self.boundary_scope.reserve(new_bytes, 3);
-        for (additional[0..additional_count]) |tensor| self.boundary_scope_buffers.appendAssumeCapacity(try tensor.?.retainedCopy());
-    }
-
     fn glinerBoundaryFusedFfnAvailableOp(ctx: *anyopaque) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         return metal_runtime.decoderRuntimeGlinerBoundaryFusedFfnAvailable(self.provider_impl.raw_decode_runtime);
-    }
-
-    pub fn boundaryWorkspaceProduct(self: *MetalCompute, elements: usize, rows: usize, columns: usize) !MetalTensor {
-        const offset = (try self.boundary_workspace_cursor.?.reserve(elements)) orelse
-            return error.InvalidGlinerBoundaryWorkspaceRange;
-        var product = try self.boundary_workspace.?.view(offset, &.{ @intCast(rows), @intCast(columns) });
-        errdefer self.retireTemporaryWorkspaceValue(&product);
-        // Retaining one arena view is sufficient for physical lifetime. The
-        // monotonic cursor separately protects every live subrange until fence.
-        try self.boundaryRetainScopeOutput(product);
-        return product;
-    }
-
-    fn boundaryUpdateFrameCounters(self: *MetalCompute) void {
-        // This inventory walk is intentionally restricted to completed scope
-        // boundaries. Context checks query cached scalar state per operation.
-        const runtime_stats = metal_runtime.runtimeMemorySnapshot(self.provider_impl.raw_decode_runtime);
-        self.boundary_scope.stats.submissions = runtime_stats.frame_submit_count -| self.runtime_frame_submit_baseline;
-        self.boundary_scope.stats.wait_nanos = runtime_stats.frame_wait_nanos -| self.runtime_frame_wait_baseline;
-        self.boundary_scope.stats.gpu_nanos = runtime_stats.frame_gpu_nanos -| self.runtime_frame_gpu_baseline;
-    }
-
-    pub fn boundaryScopeSnapshot(self: *MetalCompute) ops.gliner_boundary_device.ScopeStats {
-        var result = self.boundary_scope.stats;
-        result.retained_host_bytes = self.boundary_scope_buffers.capacity * @sizeOf(MetalTensor);
-        if (self.data.boundary_resident) |owner| result.resident_model_live_bytes = owner.stats().resident_model_live_bytes;
-        if (self.boundary_workspace_cursor) |cursor| {
-            result.workspace_live_bytes = cursor.capacity_bytes;
-            result.workspace_pending_bytes = cursor.used_bytes;
-            result.workspace_peak_pending_bytes = cursor.peak_bytes;
-        }
-        return result;
-    }
-
-    pub fn boundaryCancelOwnedScope(self: *MetalCompute) !void {
-        if (!self.boundary_scope.stats.active) return;
-        const runtime = self.provider_impl.raw_decode_runtime;
-        self.boundary_staged_download_count = 0;
-        defer {
-            self.boundaryUpdateFrameCounters();
-            self.boundaryReleaseScopeBuffers();
-            self.boundary_scope.retired();
-            self.boundary_scope.stats.cancellations +|= 1;
-        }
-        var first_error: ?anyerror = null;
-        if (metal_runtime.hasActiveFrame(runtime)) metal_runtime.cancelFrame(runtime) catch |err| {
-            first_error = err;
-        };
-        // A failed submit/wait still owns every buffer until the submitted
-        // command completes. waitFrame clears that ownership on GPU failure.
-        if (metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch |err| {
-            if (first_error == null) first_error = err;
-        };
-        if (first_error) |err| return err;
-    }
-
-    pub fn boundaryFinishOwnedScope(self: *MetalCompute) !void {
-        if (!self.boundary_scope.stats.active) return;
-        errdefer self.boundaryCancelOwnedScope() catch {};
-        const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedGlinerBoundaryScope;
-        if (!metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime))
-            return error.GlinerBoundaryScopeFrameMismatch;
-        if (metal_runtime.activeFrameHasWork(runtime)) {
-            try metal_runtime.submitFrame(runtime);
-            try metal_runtime.waitFrame(runtime);
-        } else try metal_runtime.cancelFrame(runtime);
-        for (self.boundary_staged_downloads[0..self.boundary_staged_download_count]) |*staged| staged.landed = true;
-        self.boundaryUpdateFrameCounters();
-        self.boundaryReleaseScopeBuffers();
-        self.boundary_scope.retired();
     }
 
     fn glinerBoundaryResidentPreparationOp(ctx: *anyopaque, enabled: bool) anyerror!void {
@@ -11697,7 +11548,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return;
         }
         try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
-        if (self.boundary_resident_preparation or self.boundary_scope.stats.active or
+        if (self.boundary_resident_preparation or
             metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or
             metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime))
             return error.GlinerBoundaryPreparationRequiresSynchronousExecution;
@@ -11723,104 +11574,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return owner;
     }
 
-    pub fn boundaryScopeContains(self: *const MetalCompute, tensor: MetalTensor) bool {
-        const device = tensor.device orelse return false;
-        for (self.boundary_scope_buffers.items) |held| {
-            if (held.device.?.ref == device.ref) return true;
-        }
-        return false;
-    }
-
-    pub fn boundaryScopeInput(self: *MetalCompute, input: CT) !?MetalTensor {
-        const buf = toBuf(input);
-        if (buf.resident_owner != @as(?*anyopaque, @ptrCast(self))) return error.ForeignGlinerBoundaryTensor;
-        if (bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or buf.lazy_multiply != null or
-            buf.view_strides != null or buf.view_index_map != null or buf.view_base_offset != 0)
-            return error.GlinerBoundaryRequiresResidentInput;
-        const tensor = buf.metal_tensor orelse return error.GlinerBoundaryRequiresResidentInput;
-        const device = tensor.device orelse return error.GlinerBoundaryRequiresResidentInput;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedGlinerBoundaryScope;
-        if (device.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or tensor.deviceHandle() == null or
-            buf.integer_storage != (tensor.dtype == .i32)) return error.ForeignGlinerBoundaryTensor;
-        // The immutable session owner outlives the provider lease. Its payload
-        // is already admitted separately, and does not become transient when
-        // a request's lightweight wrapper is released.
-        if (buf.boundary_immutable_f32) {
-            _ = try self.boundaryResidentOwner();
-            return null;
-        }
-        return tensor;
-    }
-
-    fn boundaryRetainScopeOutput(self: *MetalCompute, tensor: MetalTensor) !void {
-        if (!self.boundary_scope.stats.active or self.boundaryScopeContains(tensor)) return;
-        if (self.boundary_scope_buffers.items.len == self.boundary_scope_buffers.capacity)
-            return error.ResourceLimitExceeded;
-        self.boundary_scope_buffers.appendAssumeCapacity(try tensor.retainedCopy());
-    }
-
-    /// Admit both outputs of linear and all upload staging before dispatch.
-    /// Retained inputs are deduplicated by physical allocation, not view size.
-    fn boundaryPrepareScopeRequest(self: *MetalCompute, request: *const ops.gliner_boundary_device.Request) !void {
-        const runtime = self.provider_impl.raw_decode_runtime;
-        if (!self.boundary_scope.stats.active) {
-            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime))
-                return error.GlinerBoundaryExternalFrame;
-            return;
-        }
-        if (!metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime))
-            return error.GlinerBoundaryScopeFrameMismatch;
-        var inputs: [ops.gliner_boundary_device.max_inputs]?CT = @splat(null);
-        var new_bytes: usize = 0;
-        var dispatches: usize = 1;
-        switch (request.*) {
-            .load_f32_weight, .load_f32_derived => return,
-            .publish_f32_derived => return error.GlinerBoundaryPreparationRequiresSynchronousExecution,
-            .load_matrix, .linear_reduced, .embedding_reduced => return error.UnsupportedGlinerBoundaryScopePrecision,
-            .upload_f32 => |r| new_bytes = try std.math.mul(usize, r.values.len, 8),
-            .upload_i32 => |r| new_bytes = try std.math.mul(usize, r.values.len, 8),
-            .resident_f32 => |r| {
-                if (r.source_precision != .f32) return error.UnsupportedGlinerBoundaryScopePrecision;
-                inputs[0] = r.input;
-                dispatches = 0;
-            },
-            .linear => |r| {
-                inputs[0] = r.input;
-                inputs[1] = r.weight;
-                inputs[2] = r.bias;
-                const element_bytes: usize = if ((try self.boundaryWorkspaceElements(request)) != null) 4 else 8;
-                new_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.out_dim), element_bytes);
-            },
-            .kernel => |r| {
-                const layout = try r.layout();
-                if (r.kind == .cast_half) return error.UnsupportedGlinerBoundaryScopePrecision;
-                inputs = r.inputs;
-                new_bytes = try std.math.mul(usize, layout.output_elements, 4);
-            },
-        }
-        var additional: [ops.gliner_boundary_device.max_inputs]?MetalTensor = @splat(null);
-        var additional_count: usize = 0;
-        for (inputs) |maybe_input| {
-            const input = maybe_input orelse continue;
-            const tensor = (try self.boundaryScopeInput(input)) orelse continue;
-            if (self.boundaryScopeContains(tensor)) continue;
-            var duplicate = false;
-            for (additional[0..additional_count]) |held| {
-                if (held.?.device.?.ref == tensor.device.?.ref) duplicate = true;
-            }
-            if (duplicate) continue;
-            new_bytes = try std.math.add(usize, new_bytes, tensor.device.?.ref.byte_len);
-            additional[additional_count] = tensor;
-            additional_count += 1;
-        }
-        if (additional_count + 2 > self.boundary_scope_buffers.capacity - self.boundary_scope_buffers.items.len)
-            return error.ResourceLimitExceeded;
-        try self.boundary_scope.reserve(new_bytes, dispatches);
-        for (additional[0..additional_count]) |tensor| {
-            self.boundary_scope_buffers.appendAssumeCapacity(try tensor.?.retainedCopy());
-        }
-    }
-
     pub fn boundaryFloatDevice(input: CT) !MetalTensor {
         const buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(buf) or buf.integer_storage or buf.lazy_multiply != null or
@@ -11835,7 +11588,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn boundaryOwnedTensor(self: *MetalCompute, tensor: MetalTensor) !CT {
         var owned = tensor;
         errdefer self.retireTemporaryWorkspaceValue(&owned);
-        try self.boundaryRetainScopeOutput(owned);
         return self.ctFromOwnedMetalTensor(owned);
     }
 
@@ -11881,7 +11633,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var key = dynamicLinearSlotKey(weight, weight, in_dim, out_dim);
         key.bias_buf = 0;
         const prior = self.livePreparedSlot("boundary_linear_slots", .linear, key);
-        const preparation_scope = self.boundary_scope.stats.generation;
+        // Boundary linears no longer run in a request scope of their own.
+        const preparation_scope: u64 = 0;
         if (prior) |entry| if (parameterCacheReusable(key.weight_value) or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
         try self.boundary_linear_slots.ensureUnusedCapacity(self.allocator, 1);
         const slot = if (prior) |entry| entry.slot else self.nextFreeDynamicLinearSlot() orelse return error.ResourceLimitExceeded;
@@ -11912,17 +11665,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return slot;
     }
 
-    fn glinerBoundaryDownloadOp(ctx: *anyopaque, input: CT, output: []f32) anyerror!void {
+    /// `ComputeBackend.boundaryDownload`.
+    fn boundaryDownloadOp(ctx: *anyopaque, input: CT, output: []f32) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.boundary_scope.stats.generation != 0) _ = try self.boundaryScopeInput(input);
         const tensor = try boundaryFloatDevice(input);
         if (tensor.elemCount() != output.len) return error.InvalidBoundaryDeviceShape;
-        if (self.boundary_scope.stats.active) {
-            try self.boundaryFinishOwnedScope();
-            self.boundary_scope.stats.readback_drains +|= 1;
-        } else if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or
+        if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) or
             metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime)) return error.GlinerBoundaryExternalFrame;
-        if (self.boundaryTakeStagedDownload(&tensor, output)) return;
         try tensor.downloadF32Into(output);
     }
 
@@ -11950,28 +11699,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.boundaryOwnedTensor(output);
     }
 
-    fn glinerBoundaryDeviceOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.Request) anyerror!CT {
-        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryDevice;
-        errdefer self.boundaryCancelOwnedScope() catch {};
-        try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
-        try self.boundaryEnsureWorkspaceRoom(request);
-        try self.boundaryPrepareScopeRequest(request);
-        const output = try self.boundaryExecuteDeviceRequest(request);
-        switch (request.*) {
-            .upload_i32, .upload_f32, .linear, .linear_reduced, .embedding_reduced, .kernel => self.boundary_scope.stats.dispatches +|= 1,
-            else => {},
-        }
-        return output;
-    }
-
-    /// The planned boundary entries (`ComputeBackend.boundaryUpload` and the
-    /// entries after it). They run the same requests as
-    /// `glinerBoundaryDeviceOp` into whatever frame the caller (a plan's
-    /// segment) has open, with no request scope of their own.
+    /// The boundary entries (`ComputeBackend.boundaryUpload` and the entries
+    /// after it). Each runs one request into whatever frame the caller (a
+    /// plan's segment) has open, with no request scope of its own.
     fn boundaryPlanned(self: *MetalCompute, request: ops.gliner_boundary_device.Request) !CT {
         if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryDevice;
-        if (self.boundary_scope.stats.active) return error.GlinerBoundaryExternalFrame;
         try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
         return self.boundaryExecuteDeviceRequest(&request);
     }
@@ -12012,7 +11744,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return switch (call.source) {
             .resident => self.boundaryPlanned(.{ .load_f32_weight = .{ .name = call.name, .shape = call.shape } }),
             .derived => self.boundaryPlanned(.{ .load_f32_derived = .{ .key = call.derived, .shape = call.shape } }),
-            .activation => self.boundaryPlanned(.{ .resident_f32 = .{ .input = call.input orelse return error.InvalidBoundaryDeviceShape, .source_precision = if (call.half_input) .f16 else .f32 } }),
             .matrix => self.boundaryPlanned(.{ .load_matrix = .{ .name = call.name, .rows = call.rows, .columns = call.columns, .precision = call.precision } }),
             .checkpoint => blk: {
                 const original = try acquireWeightOp(ctx, call.name);
@@ -12023,6 +11754,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 break :blk self.boundaryPlanned(.{ .resident_f32 = .{ .input = original, .allow_host_weight = true } });
             },
         };
+    }
+
+    fn boundaryActivationOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.ActivationCall) anyerror!CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        return self.boundaryPlanned(.{ .resident_f32 = .{ .input = call.input, .source_precision = if (call.half_input) .f16 else .f32 } });
+    }
+
+    fn boundaryPublishDerivedOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.PublishCall) anyerror!void {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const retained = try self.boundaryPlanned(.{ .publish_f32_derived = .{ .key = call.key, .shape = call.shape, .input = call.input } });
+        freeOp(ctx, retained);
     }
 
     fn boundaryLinearOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.LinearCall) anyerror!CT {
@@ -12051,8 +11793,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         switch (request.*) {
             .upload_i32 => |r| {
                 const output = try self.residentTrainingUpload(i32, r.values, r.shape, .{}, false);
-                errdefer freeOp(ctx, output);
-                try self.boundaryRetainScopeOutput(toBuf(output).metal_tensor.?);
                 return output;
             },
             .upload_f32 => {
@@ -12102,21 +11842,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 var tensor = try self.ownedDeviceMetalTensorFromCtImpl(r.input, self.allocator);
                 errdefer self.retireTemporaryWorkspaceValue(&tensor);
                 if (!tensor.isDevice()) return error.UnsupportedGlinerBoundaryDevice;
-                self.boundary_scope.stats.actual_weight_upload_bytes +|= @intCast(tensor.deviceByteLen());
                 return self.ctFromOwnedMetalTensor(tensor);
             },
             .load_f32_weight => |r| {
                 const owner = try self.boundaryResidentOwner();
                 const tensor = try owner.acquire(r.name, r.shape, @ptrCast(self.provider_impl.raw_decode_runtime.?));
                 const output = try self.boundaryOwnedImmutableTensor(tensor);
-                self.boundary_scope.stats.resident_weight_acquires +|= 1;
                 return output;
             },
             .load_f32_derived => |r| {
                 const owner = try self.boundaryResidentOwner();
                 const tensor = try owner.acquireDerived(r.key, r.shape, @ptrCast(self.provider_impl.raw_decode_runtime.?));
                 const output = try self.boundaryOwnedImmutableTensor(tensor);
-                self.boundary_scope.stats.resident_derived_acquires +|= 1;
                 return output;
             },
             .publish_f32_derived => |r| {
@@ -12158,26 +11895,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     input.elemCount() != try std.math.mul(usize, r.rows, r.in_dim) or
                     weight.elemCount() != try std.math.mul(usize, r.out_dim, r.in_dim) or bias.elemCount() != r.out_dim)
                     return error.InvalidBoundaryDeviceShape;
-                if (try self.boundaryWorkspaceElements(request)) |elements| {
-                    var scratch = try self.boundaryWorkspaceProduct(elements, r.rows, r.out_dim);
-                    defer self.retireTemporaryWorkspaceValue(&scratch);
-                    const product = (try metal_runtime.decoderRuntimeDotGeneral2DF32DeviceInto(self.provider_impl, input, weight, r.rows, r.out_dim, r.in_dim, 1, scratch)) orelse
-                        return error.UnsupportedGlinerBoundaryDevice;
-                    var kernel = ops.gliner_boundary_device.Kernel{ .kind = .bias };
-                    kernel.dims[0] = @intCast(r.rows);
-                    kernel.dims[1] = @intCast(r.out_dim);
-                    var tensors: [ops.gliner_boundary_device.max_inputs]?MetalTensor = @splat(null);
-                    tensors[0] = product;
-                    tensors[1] = bias;
-                    const biased = (try metal_runtime.decoderRuntimeGlinerBoundaryDevice(self.provider_impl, self.allocator, kernel, tensors)) orelse
-                        return error.UnsupportedGlinerBoundaryDevice;
-                    const result = try self.boundaryOwnedTensor(biased);
-                    self.boundary_scope.stats.workspace_products +|= 1;
-                    self.boundary_scope.stats.workspace_product_bytes +|= @intCast(elements * 4);
-                    return result;
-                }
-                if (self.boundary_scope.stats.active and self.boundary_workspace_cursor != null)
-                    self.boundary_scope.stats.workspace_oversized_products +|= 1;
                 const output = (try metal_runtime.decoderRuntimeDotGeneral2DF32DeviceWithAllocator(self.provider_impl, self.allocator, input, weight, r.rows, r.out_dim, r.in_dim, 1)) orelse
                     return error.UnsupportedGlinerBoundaryDevice;
                 const product = try self.boundaryOwnedTensor(output);
@@ -19064,6 +18781,66 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.exportCtFromHostNative(&native_ctx, n_output, &q_shape);
     }
 
+    /// Cross attention over a half key and value cache (`prepareCrossKvOp`):
+    /// the split stage reads half rows and keeps F32 scores and partials. A
+    /// half cache has no other reader, so a shape it cannot serve is an error.
+    fn crossAttentionHalfKv(self: *MetalCompute, q_ct: CT, k_buf: *const Buf, v_buf: *const Buf, masked: bool, batch: usize, queries: usize, keys: usize, heads: usize, dim: usize) !CT {
+        if (!k_buf.half_storage or !v_buf.half_storage or masked or batch != 1) return error.UnsupportedHalfCrossAttention;
+        const k_existing = if (k_buf.metal_tensor) |*tensor| tensor else return error.UnsupportedHalfCrossAttention;
+        const v_existing = if (v_buf.metal_tensor) |*tensor| tensor else return error.UnsupportedHalfCrossAttention;
+        var q_mt = try self.ownedDeviceMetalTensorFromCt(q_ct);
+        defer self.retireTemporaryWorkspaceValue(&q_mt);
+        var k_mt = try k_existing.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&k_mt);
+        var v_mt = try v_existing.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&v_mt);
+        const tensor = (try metal_runtime.decoderRuntimeCrossAttentionRowsF16Kv(self.provider_impl, q_mt, k_mt, v_mt, queries, keys, heads, dim)) orelse
+            return error.UnsupportedHalfCrossAttention;
+        return self.takeTensor(tensor);
+    }
+
+    /// A Whisper cross-attention cache kept at half the bytes: the encoder
+    /// rows' F32 projections cast into one half K/V bank, which the split
+    /// stage reads (`crossAttentionHalfKv`). Null keeps F32 planes (no half
+    /// stage, or a head size it has none for).
+    fn prepareCrossKvOp(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        const k_buf = toBuf(k_ct);
+        const v_buf = toBuf(v_ct);
+        if (bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf) or k_buf.integer_storage or v_buf.integer_storage) return null;
+        const k_existing = if (k_buf.metal_tensor) |*tensor| tensor else return null;
+        const v_existing = if (v_buf.metal_tensor) |*tensor| tensor else return null;
+        if (!k_existing.isDevice() or !v_existing.isDevice() or k_existing.dtype != .f32 or v_existing.dtype != .f32) return null;
+        if (k_existing.ndim() != 2 or !std.mem.eql(i32, k_existing.shape(), v_existing.shape())) return null;
+        const elements = k_existing.elemCount();
+        const request = (try halfCrossKvRequest(elements)) orelse return null;
+        const backend = self.computeBackend();
+        const pair = (try ops.physical_storage.KvPair.allocate(self.allocator, backend, k_existing.shape(), .f16, request)) orelse return null;
+        errdefer freeOp(ctx, pair.k);
+        errdefer freeOp(ctx, pair.v);
+        try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, k_existing.*, toBuf(pair.k).metal_tensor.?);
+        try metal_runtime.decoderRuntimeCastHalfDeviceInto(self.provider_impl, v_existing.*, toBuf(pair.v).metal_tensor.?);
+        return .{ .first = pair.k, .second = pair.v };
+    }
+
+    fn halfCrossKvRequest(elements_per_plane: usize) !?ops.physical_storage.Request {
+        const plane_bytes = std.math.mul(usize, elements_per_plane, @sizeOf(f16)) catch return error.InvalidTensorShape;
+        return ops.physical_storage.KvPair.request(plane_bytes);
+    }
+
+    fn crossKvPairReservationBytesOp(ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.decoderRuntimeCrossAttentionF16KvReady(self.provider_impl) or disableHalfCrossCache()) return null;
+        const request = (try halfCrossKvRequest(elements_per_plane)) orelse return null;
+        return try ops.physical_storage.reservationBytes(self.computeBackend(), request);
+    }
+
+    /// `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` keeps F32 cross planes.
+    fn disableHalfCrossCache() bool {
+        return getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE");
+    }
+
     fn tryCrossAttentionResidentBatch(
         self: *MetalCompute,
         q_ct: CT,
@@ -19087,6 +18864,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const k_buf = toBuf(k_ct);
         const v_buf = toBuf(v_ct);
         if (bufHasAnyQuantizedStorage(q_buf) or bufHasAnyQuantizedStorage(k_buf) or bufHasAnyQuantizedStorage(v_buf)) return null;
+        if (k_buf.half_storage or v_buf.half_storage) return self.crossAttentionHalfKv(q_ct, k_buf, v_buf, use_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
 
         const q_existing = q_buf.metal_tensor;
         const k_existing = k_buf.metal_tensor;
@@ -26354,6 +26132,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         );
     }
 
+    /// `ComputeBackend.rowSelectionStats`: the choice statistics as a
+    /// sixteen-float device tensor, so a planned step reads back sixteen
+    /// floats instead of the logits row.
+    fn rowSelectionStatsOp(ctx: *anyopaque, logits: CT, words: CT, params: *const ops.WhisperLogitsParams) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (params.mode != ops.whisper_logits_mode_device_window) return null;
+        const logits_buf = toBuf(logits);
+        const words_buf = toBuf(words);
+        if (bufHasAnyQuantizedStorage(logits_buf) or bufHasAnyQuantizedStorage(words_buf)) return null;
+        const logits_metal = if (logits_buf.metal_tensor) |*tensor| tensor else return null;
+        const words_metal = if (words_buf.metal_tensor) |*tensor| tensor else return null;
+        if (!logits_metal.isDevice() or !words_metal.isDevice()) return null;
+        var logits_mt = try logits_metal.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&logits_mt);
+        var words_mt = try words_metal.retainedCopy();
+        defer self.retireTemporaryWorkspaceValue(&words_mt);
+        const stats = (try metal_runtime.whisperRowSelectionStats(self.provider_impl, logits_mt, @ptrCast(params), words_mt)) orelse return null;
+        return try self.takeTensor(stats);
+    }
+
     fn whisperLogitsStatsReadOp(ctx: *anyopaque, slot: usize, out: *ops.WhisperLogitsStatsRaw) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         return metal_runtime.whisperLogitsStatsRead(self.provider_impl, slot, out);
@@ -29838,7 +29636,68 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const cb = self.computeBackend();
+        if (try self.splitRowsAppendAttention(q, k, v, k_caches, v_caches, rows, heads, kv_heads, head_dim, window)) |out| return out;
         return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+    }
+
+    fn splitRowsDecline(trace: bool, comptime reason: []const u8) ?CT {
+        if (trace) std.debug.print("metal_split_rows: declined reason={s}\n", .{reason});
+        return null;
+    }
+
+    /// The rows of `cacheAppendAttentionRowsOp` with their split attention
+    /// collected and dispatched once per stage (the row form of each split
+    /// stage and reduce, `antfly_paged_gqa_rows_*`): each row writes its key
+    /// and value row and attends as its one-row step does, so its sums are
+    /// that step's. Null where the frame cannot collect (the caller runs the
+    /// rows one by one). `ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH=1` declines.
+    fn splitRowsAppendAttention(self: *MetalCompute, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !?CT {
+        const max_rows = 32;
+        const trace = getenvBool("ANTFLY_METAL_TRACE_SPLIT_ROWS");
+        if (rows.len < 2 or rows.len > max_rows or k_caches.len != rows.len or v_caches.len != rows.len) return splitRowsDecline(trace, "shape");
+        if (getenvBool("ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH")) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return splitRowsDecline(trace, "runtime");
+        if (!metal_runtime.hasActiveFrame(runtime)) return splitRowsDecline(trace, "no-frame");
+        for (k_caches) |cache| if (toBuf(cache).paged_kv == null) return splitRowsDecline(trace, "not-paged");
+        if (metal_runtime.antfly_metal_decode_runtime_split_rows_batch_begin(runtime) != 0) return splitRowsDecline(trace, "begin");
+        var open = true;
+        defer if (open) metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_abort(runtime);
+        const cb = self.computeBackend();
+        const allocator = self.allocator;
+        const q_width = heads * head_dim;
+        const kv_width = kv_heads * head_dim;
+        // The queries and outputs stay alive until the batch is dispatched:
+        // the collected rows read and write them then.
+        var queries: [max_rows]?CT = @splat(null);
+        var outputs: [max_rows]?CT = @splat(null);
+        defer for (queries, outputs) |query, output| {
+            if (query) |t| cb.free(t);
+            if (output) |t| cb.free(t);
+        };
+        for (rows, 0..) |row, item| {
+            queries[item] = try cb.sliceRows2D(allocator, q, item, 1, q_width);
+            const k_row = try cb.sliceRows2D(allocator, k, item, 1, kv_width);
+            defer cb.free(k_row);
+            const v_row = try cb.sliceRows2D(allocator, v, item, 1, kv_width);
+            defer cb.free(v_row);
+            outputs[item] = try cb.cacheAppendAttention(allocator, queries[item].?, k_row, v_row, k_caches[item], v_caches[item], row, 1, heads, kv_heads, head_dim, window);
+        }
+        open = false;
+        if (metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_end(runtime) != 0) return error.MetalAttentionBatchFailed;
+        if (trace) {
+            var stats: [2]u64 = undefined;
+            metal_runtime.antfly_metal_decode_runtime_split_rows_batch_stats(runtime, &stats);
+            std.debug.print("metal_split_rows: rows={d} batches={d} batched_rows={d}\n", .{ rows.len, stats[0], stats[1] });
+        }
+        var joined = outputs[0].?;
+        outputs[0] = null;
+        errdefer cb.free(joined);
+        for (1..rows.len) |item| {
+            const both = try cb.concatRows2D(allocator, joined, outputs[item].?, item, 1, q_width);
+            cb.free(joined);
+            joined = both;
+        }
+        return joined;
     }
 
     fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
@@ -42633,6 +42492,59 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(q);
     }
 
+    /// `ComputeBackend.embeddingRow`: a view of an F32 device table's row.
+    fn embeddingRowOp(ctx: *anyopaque, weight: CT, row: usize, dim: usize) anyerror!?CT {
+        const buf = toBuf(weight);
+        if (bufHasAnyQuantizedStorage(buf) or buf.integer_storage or buf.half_storage or hasHostView(buf) or buf.lazy_multiply != null) return null;
+        const tensor = if (buf.metal_tensor) |*present| present else return null;
+        if (!tensor.isDevice() or tensor.dtype != .f32 or tensor.ndim() != 2 or @as(usize, @intCast(tensor.dim(1))) != dim) return null;
+        if (row >= @as(usize, @intCast(tensor.dim(0)))) return error.InvalidTensorShape;
+        return try sliceRows2DOp(ctx, weight, row, 1, dim);
+    }
+
+    /// `ComputeBackend.qkvIntoCache`: the three projections through the
+    /// slots the eager decoder takes (the model's published float16 group
+    /// where there is one), K and V stored straight into their cache rows.
+    fn qkvIntoCacheOp(ctx: *anyopaque, request: *const ops.QkvIntoCacheRequest, position: usize) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!self.provider_impl.hasDecoderRuntime()) return null;
+        var slots: [3]usize = undefined;
+        const projections = [3]struct { CT, ?CT }{ .{ request.q_weight, request.q_bias }, .{ request.k_weight, request.k_bias }, .{ request.v_weight, request.v_bias } };
+        for (projections, 0..) |projection, index| {
+            slots[index] = (try decoderRuntimeEnsureLinearSlotOp(ctx, &.{ .weight = projection[0], .bias = projection[1], .in_dim = request.in_dim, .out_dim = request.out_dim, .model_slot = .reuse })) orelse return null;
+            if (std.mem.indexOfScalar(usize, slots[0..index], slots[index]) != null) return null;
+        }
+        const k_row = try sliceRows2DOp(ctx, request.keys, position, request.rows, request.out_dim);
+        defer freeOp(ctx, k_row);
+        const v_row = try sliceRows2DOp(ctx, request.values, position, request.rows, request.out_dim);
+        defer freeOp(ctx, v_row);
+        if (request.rows == 1) if (try decoderRuntimeApplyLinearQkvIntoOp(ctx, &.{
+            .q_slot = slots[0],
+            .k_slot = slots[1],
+            .v_slot = slots[2],
+            .input = request.input,
+            .in_dim = request.in_dim,
+            .q_out_dim = request.out_dim,
+            .kv_out_dim = request.out_dim,
+        }, k_row, v_row)) |q| return q;
+        // Rows or slots the fused kernel has no form for (float16 ones):
+        // three projections, K and V stored straight into their rows, as the
+        // dense schedule's are.
+        const q = (try decoderRuntimeApplyLinearOp(ctx, &.{ .slot = slots[0], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim })) orelse return null;
+        errdefer freeOp(ctx, q);
+        // A decline after Q leaves the caller to project all three again;
+        // the rows it rewrites are the same.
+        if (!try self.applyPreparedLinearInto(&.{ .slot = slots[1], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim }, k_row)) {
+            freeOp(ctx, q);
+            return null;
+        }
+        if (!try self.applyPreparedLinearInto(&.{ .slot = slots[2], .input = request.input, .in_dim = request.in_dim, .out_dim = request.out_dim }, v_row)) {
+            freeOp(ctx, q);
+            return null;
+        }
+        return q;
+    }
+
     fn applyLinearQkvIntoDeviceRows(self: *MetalCompute, request: *const ops.DecoderRuntimeApplyLinearQkvRequest, input: MetalTensor, key: MetalTensor, value: MetalTensor) !?MetalTensor {
         return (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvInto(
             self.provider_impl,
@@ -43340,6 +43252,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.cumulativeSum = cumulativeSumOp;
         vt.boundaryUpload = boundaryUploadOp;
         vt.boundaryWeight = boundaryWeightOp;
+        vt.boundaryActivation = boundaryActivationOp;
+        vt.boundaryResidentPreparation = glinerBoundaryResidentPreparationOp;
+        vt.boundaryPublishDerived = boundaryPublishDerivedOp;
         vt.boundaryLinear = boundaryLinearOp;
         vt.boundaryEmbedding = boundaryEmbeddingOp;
         vt.boundaryKernel = boundaryKernelOp;
@@ -43348,14 +43263,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.boundaryFusedFfn = gliner_family.boundaryFusedFfnOp;
         vt.boundaryFusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;
         vt.stageReadback = stageReadbackOp;
-        vt.regions.relative_boundary.device = glinerBoundaryDeviceOp;
-        vt.regions.relative_boundary.packedQkv = glinerBoundaryPackedQkvOp;
-        vt.regions.relative_boundary.fusedFfnAvailable = glinerBoundaryFusedFfnAvailableOp;
-        vt.regions.relative_boundary.fusedFfn = glinerBoundaryFusedFfnOp;
-        vt.regions.relative_boundary.scope = glinerBoundaryScopeOp;
-        vt.regions.relative_boundary.residentPreparation = glinerBoundaryResidentPreparationOp;
-        vt.regions.relative_boundary.download = glinerBoundaryDownloadOp;
-        vt.regions.relative_boundary.stageDownloads = glinerBoundaryStageDownloadsOp;
+        vt.boundaryDownload = boundaryDownloadOp;
         vt.toFloat32 = toFloat32Op;
         vt.exportTensorData = exportTensorDataOp;
         vt.cloneTensorShape = cloneTensorShapeOp;
@@ -43572,7 +43480,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.ensureDeviceResident = ensureDeviceResidentOp;
         vt.residentInput = residentInputOp;
         vt.conv1dIm2col = conv1dIm2colOp;
-        vt.regions.token_selection.encodeLogitsStats = whisperLogitsStatsEncodeOp;
+        vt.encodeLogitsChoice = whisperLogitsStatsEncodeOp;
+        vt.rowSelectionStats = rowSelectionStatsOp;
+        vt.qkvIntoCache = qkvIntoCacheOp;
+        vt.embeddingRow = embeddingRowOp;
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
         vt.regions.token_selection.writeGrammar = whisperGrammarWriteOp;
         vt.embeddingLookupDeviceToken = embeddingLookupDeviceTokenOp;
@@ -43580,6 +43491,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.commands.setPipelinedFrames = decoderRuntimeSetPipelinedFramesOp;
         vt.regions.commands.detachActivationViews = detachFrameActivationViewsOp;
         vt.regions.sequence_projection.retireInput = retireProjectionInputOp;
+        vt.regions.sequence_projection.prepareCrossKv = prepareCrossKvOp;
+        vt.regions.sequence_projection.crossKvPairReservationBytes = crossKvPairReservationBytesOp;
         vt.regions.commands.releaseActivationViews = releaseFrameActivationViewsOp;
         vt.regions.commands.submitFrame = decoderRuntimeSubmitFrameOp;
         vt.regions.commands.waitSubmittedFrame = decoderRuntimeWaitSubmittedFrameOp;
@@ -43623,6 +43536,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.logScaledHeadNorm = logScaledHeadNormOp;
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.bf16Linear = bf16LinearOp;
+        vt.patchTransformerStage = patchTransformerStageOp;
         vt.elementView = elementViewOp;
         vt.indexedRowRms = indexedRowRmsOp;
         vt.copyElements = copyElementsOp;
@@ -43770,10 +43684,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const runActiveA4bMoeLayerDeviceMt = gemma4_family.runActiveA4bMoeLayerDeviceMt;
     const runGemma4MultirowDecode = gemma4_family.runGemma4MultirowDecode;
     const runCoordinatedGemma4Rows = gemma4_family.runCoordinatedGemma4Rows;
-    const glinerBoundaryPackedQkvOp = gliner_family.glinerBoundaryPackedQkvOp;
-    const glinerBoundaryFusedFfnOp = gliner_family.glinerBoundaryFusedFfnOp;
-    const glinerBoundaryScopeOp = gliner_family.glinerBoundaryScopeOp;
-    const glinerBoundaryStageDownloadsOp = gliner_family.glinerBoundaryStageDownloadsOp;
     const glinerWordEmbeddingsOp = gliner_family.glinerWordEmbeddingsOp;
     const glinerLabelGruCombinedOp = gliner_family.glinerLabelGruCombinedOp;
     pub const setLightOnActivationPoolConfigured = lightonocr_family.setLightOnActivationPoolConfigured;
@@ -43864,6 +43774,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn acceptsEmbeddingStage(_: *const ops.ComputeBackend) bool {
         return false;
     }
+    pub fn keepMappedModelSlotsOnProvider(_: *const ops.ComputeBackend, _: bool) void {}
     pub fn embeddingStageLeaseWithCleanup(_: *const ops.ComputeBackend, _: bool, _: @import("../execution/cleanup_context.zig").Context) !void {}
     pub const StageCopyStats = struct { bytes: usize = 0, nanos: u64 = 0 };
     pub fn escapeEmbeddingStageWithCleanup(_: *const ops.ComputeBackend, _: CT, _: ?*const anyopaque, _: @import("../execution/cleanup_context.zig").Context, _: ?*StageCopyStats) !CT {
@@ -53222,777 +53133,6 @@ test "metal decoder runtime consumes effective RoPE theta once" {
     try std.testing.expectApproxEqAbs(layer.rope_theta, decoderRuntimeLayerRopeTheta(&layer), 1e-6);
 }
 
-test "strict GLiNER boundary scope controls retire owned work without a GPU" {
-    const Fixture = struct {
-        native_cb: ops.ComputeBackend,
-        scope: ops.gliner_boundary_device.ScopeAccounting = .{},
-        cancelled: bool = false,
-        cancel_on_begin: bool = false,
-        cancel_on_dispatch: bool = false,
-        freed_outputs: usize = 0,
-        preparation: bool = false,
-
-        fn check(context: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            if (self.cancelled) return error.Cancelled;
-        }
-        fn control(context: *anyopaque, request: *const ops.gliner_boundary_device.ScopeRequest) !ops.gliner_boundary_device.ScopeStats {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            switch (request.*) {
-                .begin => |limits| {
-                    try self.scope.begin(limits);
-                    if (self.cancel_on_begin) self.cancelled = true;
-                },
-                .finish => |finish| {
-                    try self.scope.validateGeneration(finish.generation);
-                    self.scope.retired();
-                },
-                .cancel => |cancel| {
-                    try self.scope.validateGeneration(cancel.generation);
-                    self.scope.retired();
-                    self.scope.stats.cancellations += 1;
-                },
-                .snapshot => {},
-            }
-            return self.scope.stats;
-        }
-        fn dispatch(context: *anyopaque, _: *const ops.gliner_boundary_device.Request) !CT {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            const output = try self.native_cb.fromFloat32Shape(&.{3}, &.{1});
-            if (self.cancel_on_dispatch) self.cancelled = true;
-            return output;
-        }
-        fn free(context: *anyopaque, output: CT) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.freed_outputs += 1;
-            self.native_cb.free(output);
-        }
-        fn prepare(context: *anyopaque, enabled: bool) !void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.preparation = enabled;
-            if (enabled) self.cancelled = true;
-        }
-    };
-    const a = std.testing.allocator;
-    var store = NativeWeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    var native_backend = native_compute_mod.NativeCompute.init(a, &store, null);
-    defer native_backend.deinit();
-    var fixture = Fixture{ .native_cb = native_backend.computeBackend() };
-    var vtable = fixture.native_cb.vtable.*;
-    vtable.regions.relative_boundary.scope = Fixture.control;
-    vtable.regions.relative_boundary.device = Fixture.dispatch;
-    vtable.regions.relative_boundary.residentPreparation = Fixture.prepare;
-    vtable.freeTensor = Fixture.free;
-    const cb = ops.ComputeBackend{ .ptr = &fixture, .vtable = &vtable, .execution_control = .{ .ptr = &fixture, .check_fn = Fixture.check } };
-    const limits = ops.gliner_boundary_device.ScopeLimits{ .max_pending_device_bytes = 64, .max_dispatches = 8 };
-
-    fixture.cancel_on_begin = true;
-    try std.testing.expectError(error.Cancelled, cb.glinerBoundaryScope(&.{ .begin = limits }));
-    try std.testing.expect(!(try cb.glinerBoundaryScope(&.{ .snapshot = {} })).active);
-    try std.testing.expectEqual(@as(u64, 1), fixture.scope.stats.cancellations);
-
-    fixture.cancelled = false;
-    fixture.cancel_on_begin = false;
-    fixture.cancel_on_dispatch = true;
-    _ = try cb.glinerBoundaryScope(&.{ .begin = limits });
-    try std.testing.expectError(error.Cancelled, cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{3}, .shape = &.{1} } }));
-    try std.testing.expectEqual(@as(usize, 1), fixture.freed_outputs);
-    try std.testing.expect(!fixture.scope.stats.active);
-
-    fixture.cancelled = false;
-    fixture.cancel_on_dispatch = false;
-    const active = try cb.glinerBoundaryScope(&.{ .begin = limits });
-    fixture.cancelled = true;
-    try std.testing.expectError(error.Cancelled, cb.glinerBoundaryScope(&.{ .finish = .{ .generation = active.generation } }));
-    try std.testing.expect(!fixture.scope.stats.active);
-    // Disabling a preparation grant is a cleanup operation even while the
-    // triggering cancellation remains asserted.
-    fixture.cancelled = false;
-    try std.testing.expectError(error.Cancelled, cb.glinerBoundaryResidentPreparation(true));
-    try std.testing.expect(!fixture.preparation);
-    try cb.glinerBoundaryResidentPreparation(false);
-}
-
-test "strict GLiNER boundary request metadata fails before any device call" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    inline for (.{ false, true }) |fresh| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        // Neither the reuse-eligible nor fresh path may touch this invalid
-        // runtime if its request-owned ownership record cannot be admitted.
-        const result = if (fresh)
-            MetalTensor.deviceAllocateFreshWithAllocator(failing.allocator(), @ptrFromInt(1), 4, .private, &.{1})
-        else
-            MetalTensor.deviceAllocateWithAllocator(failing.allocator(), @ptrFromInt(1), 4, .private, &.{1});
-        try std.testing.expectError(error.OutOfMemory, result);
-        try std.testing.expect(failing.has_induced_failure);
-    }
-    const after = metal_tensor_mod.memoryStatsSnapshot();
-    try std.testing.expectEqual(before.device_owned_buffers_created, after.device_owned_buffers_created);
-    try std.testing.expectEqual(before.device_owned_live_bytes, after.device_owned_live_bytes);
-}
-
-test "strict GLiNER boundary scope retains released buffers and drains on readback" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    const limits = ops.gliner_boundary_device.ScopeLimits{ .max_pending_device_bytes = 4096, .max_dispatches = 16 };
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = limits });
-    errdefer _ = cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = scope.generation } }) catch {};
-    var values = [_]f32{ 1, 2, 3, 4 };
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &values, .shape = &.{ 2, 2 } } });
-    var input_live = true;
-    defer if (input_live) cb.free(input);
-    @memset(&values, 99); // queued uploads own the original bytes.
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
-    var weight_live = true;
-    defer if (weight_live) cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
-    var bias_live = true;
-    defer if (bias_live) cb.free(bias);
-    const product = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    var product_live = true;
-    defer if (product_live) cb.free(product);
-    var add = ops.gliner_boundary_device.Kernel{ .kind = .add };
-    add.dims[0] = 4;
-    add.inputs[0] = product;
-    add.inputs[1] = product;
-    const output = try cb.glinerBoundaryDevice(&.{ .kernel = add });
-    var output_live = true;
-    defer if (output_live) cb.free(output);
-    cb.free(input);
-    input_live = false;
-    cb.free(weight);
-    weight_live = false;
-    cb.free(bias);
-    bias_live = false;
-    cb.free(product);
-    product_live = false;
-    const queued = try cb.glinerBoundaryScope(&.{ .snapshot = {} });
-    try std.testing.expect(queued.active);
-    try std.testing.expectEqual(@as(usize, 128), queued.pending_device_bytes);
-    try std.testing.expectEqual(@as(u64, 5), queued.dispatches);
-    try std.testing.expectEqual(@as(u64, 0), queued.submissions);
-    try std.testing.expect(metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes >= before.device_owned_live_bytes + 88);
-    var actual: [4]f32 = undefined;
-    try cb.glinerBoundaryDownload(output, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 5, 11, 13, 23 }, &actual);
-    const drained = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    try std.testing.expect(!drained.active);
-    try std.testing.expectEqual(@as(usize, 0), drained.pending_device_bytes);
-    try std.testing.expectEqual(@as(u64, 1), drained.submissions);
-    try std.testing.expectEqual(@as(u64, 1), drained.readback_drains);
-    try std.testing.expect(drained.retained_host_bytes <= try limits.retainedHostUpperBound());
-    cb.free(output);
-    output_live = false;
-    const after = metal_tensor_mod.memoryStatsSnapshot();
-    try std.testing.expectEqual(before.device_owned_live_bytes, after.device_owned_live_bytes);
-    try std.testing.expectEqual(before.host_mirror_allocations, after.host_mirror_allocations);
-    try std.testing.expectEqual(before.host_mirror_download_bytes, after.host_mirror_download_bytes);
-}
-
-test "strict GLiNER boundary scope rejects foreign frames and declared limits then retries" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const runtime = compute.provider_impl.raw_decode_runtime;
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{2}, .shape = &.{1} } });
-    defer cb.free(input);
-    var add = ops.gliner_boundary_device.Kernel{ .kind = .add };
-    add.dims[0] = 1;
-    add.inputs[0] = input;
-    add.inputs[1] = input;
-    const limits = ops.gliner_boundary_device.ScopeLimits{ .max_pending_device_bytes = 64, .max_dispatches = 8 };
-    try metal_runtime_mod.beginFrame(runtime);
-    try std.testing.expectError(error.GlinerBoundaryExternalFrame, cb.glinerBoundaryScope(&.{ .begin = limits }));
-    try std.testing.expectError(error.GlinerBoundaryExternalFrame, cb.glinerBoundaryDevice(&.{ .kernel = add }));
-    try std.testing.expect(metal_runtime_mod.hasActiveFrame(runtime));
-    try metal_runtime_mod.cancelFrame(runtime);
-    const denied = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 7, .max_dispatches = 8 } });
-    try std.testing.expectError(error.ResourceLimitExceeded, cb.glinerBoundaryDevice(&.{ .kernel = add }));
-    try std.testing.expect(!(try cb.glinerBoundaryScope(&.{ .snapshot = {} })).active);
-    try std.testing.expect(!metal_runtime_mod.hasActiveFrame(runtime));
-    const retry = try cb.glinerBoundaryScope(&.{ .begin = limits });
-    try std.testing.expectError(error.GlinerBoundaryScopeIdentityMismatch, cb.glinerBoundaryScope(&.{ .finish = .{ .generation = denied.generation } }));
-    try std.testing.expect((try cb.glinerBoundaryScope(&.{ .snapshot = {} })).active);
-    const result = try cb.glinerBoundaryDevice(&.{ .kernel = add });
-    defer cb.free(result);
-    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = retry.generation } });
-    var value: [1]f32 = undefined;
-    try cb.glinerBoundaryDownload(result, &value);
-    try std.testing.expectEqual(@as(f32, 4), value[0]);
-    try std.testing.expectError(error.MissingGlinerBoundaryResidentWeights, cb.glinerBoundaryDevice(&.{ .load_f32_weight = .{ .name = "missing.weight", .shape = &.{1} } }));
-    try std.testing.expectEqual(@as(u64, 0), (try cb.glinerBoundaryScope(&.{ .snapshot = {} })).actual_weight_upload_bytes);
-}
-
-fn exerciseBoundaryScopeAllocationFailure(a: std.mem.Allocator, compute: *MetalCompute, input: CT) !void {
-    if (comptime !build_options.enable_metal) return;
-    const original = compute.allocator;
-    compute.allocator = a;
-    defer {
-        compute.boundaryCancelOwnedScope() catch {};
-        compute.boundary_scope_buffers.deinit(a);
-        compute.boundary_scope_buffers = .empty;
-        compute.allocator = original;
-    }
-    const cb = compute.computeBackend();
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 256, .max_dispatches = 8 } });
-    var add = ops.gliner_boundary_device.Kernel{ .kind = .add };
-    add.dims[0] = 2;
-    add.inputs[0] = input;
-    add.inputs[1] = input;
-    const result = try cb.glinerBoundaryDevice(&.{ .kernel = add });
-    defer cb.free(result);
-    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    var actual: [2]f32 = undefined;
-    try cb.glinerBoundaryDownload(result, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 6, 10 }, &actual);
-}
-
-test "strict GLiNER boundary scope allocation failures clean pending storage and retry" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 3, 5 }, .shape = &.{2} } });
-    defer cb.free(input);
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, exerciseBoundaryScopeAllocationFailure, .{ &compute, input });
-    try std.testing.expectEqual(before.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);
-    try std.testing.expect(!metal_runtime_mod.hasActiveFrame(compute.provider_impl.raw_decode_runtime));
-    try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(compute.provider_impl.raw_decode_runtime));
-    try exerciseBoundaryScopeAllocationFailure(a, &compute, input);
-}
-
-fn exerciseBoundaryRequestAllocations(a: std.mem.Allocator, compute: *MetalCompute) !void {
-    if (comptime !build_options.enable_metal) return;
-    const original = compute.allocator;
-    compute.allocator = a;
-    defer {
-        compute.boundaryCancelOwnedScope() catch {};
-        compute.boundary_scope_buffers.deinit(a);
-        compute.boundary_scope_buffers = .empty;
-        compute.allocator = original;
-    }
-    const cb = compute.computeBackend();
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 4096, .max_dispatches = 16 } });
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(input);
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 0, 0, 1 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 10, 20 }, .shape = &.{2} } });
-    defer cb.free(bias);
-    const indices = try cb.glinerBoundaryDevice(&.{ .upload_i32 = .{ .values = &.{ 1, 0 }, .shape = &.{2} } });
-    defer cb.free(indices);
-    const output = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    defer cb.free(output);
-    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    var actual: [4]f32 = undefined;
-    try cb.glinerBoundaryDownload(output, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 11, 22, 13, 24 }, &actual);
-}
-
-test "strict GLiNER boundary request allocation failures cover uploads and allocated GEMM owners" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, exerciseBoundaryRequestAllocations, .{&compute});
-    try std.testing.expectEqual(before.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);
-    try std.testing.expect(!metal_runtime_mod.hasActiveFrame(compute.provider_impl.raw_decode_runtime));
-    try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(compute.provider_impl.raw_decode_runtime));
-    try exerciseBoundaryRequestAllocations(a, &compute);
-}
-
-test "strict GLiNER boundary output metadata denial allocates no GPU storage across formats" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(input);
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 0, 0, 1 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0, 0 }, .shape = &.{2} } });
-    defer cb.free(bias);
-    var host_values = [_]f32{ 5, 6 };
-    const host = try MetalCompute.denseBuf(a, &host_values, false, &.{2});
-    defer cb.free(host);
-    const half_values = [_]u16{ 0x3c00, 0, 0, 0x3c00 };
-    const half = try testNativeDenseTensor(a, std.mem.asBytes(&half_values), .f16, &.{ 2, 2 }, false);
-    defer cb.free(half);
-    const reduced = ops.gliner_boundary_device.Request{ .linear_reduced = .{ .input = input, .weight = half, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2, .precision = .f16 } };
-    // Populate the raw-weight slot normally. The denial below targets only
-    // the request output owner, not unrelated slot preparation metadata.
-    const warmed = try cb.glinerBoundaryDevice(&reduced);
-    cb.free(warmed);
-    var add = ops.gliner_boundary_device.Kernel{ .kind = .add };
-    add.dims[0] = 4;
-    add.inputs[0] = input;
-    add.inputs[1] = input;
-    const requests = [_]ops.gliner_boundary_device.Request{
-        .{ .upload_f32 = .{ .values = &.{1}, .shape = &.{1} } },
-        .{ .upload_i32 = .{ .values = &.{1}, .shape = &.{1} } },
-        .{ .resident_f32 = .{ .input = host, .allow_host_weight = true } },
-        .{ .kernel = add },
-        .{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } },
-        reduced,
-    };
-    for (requests) |request| {
-        const before = metal_tensor_mod.memoryStatsSnapshot();
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        compute.allocator = failing.allocator();
-        defer compute.allocator = a;
-        try std.testing.expectError(error.OutOfMemory, cb.glinerBoundaryDevice(&request));
-        try std.testing.expect(failing.has_induced_failure);
-        const after = metal_tensor_mod.memoryStatsSnapshot();
-        try std.testing.expectEqual(before.device_owned_buffers_created, after.device_owned_buffers_created);
-        try std.testing.expectEqual(before.device_owned_live_bytes, after.device_owned_live_bytes);
-    }
-    // Both reduced embedding front doors allocate their small index vector
-    // first, then the output owner; denying that second allocation must also
-    // happen before any GPU output or prepared-table allocation.
-    var quant_bytes = @as([18]u8, @splat(0x99));
-    quant_bytes[0] = 0;
-    quant_bytes[1] = 0x3c;
-    const quant = QuantizedStorage{ .tensor_type = .{ .known = .Q4_0 }, .shape = &.{ 1, 32 }, .raw_bytes = &quant_bytes, .allocator = a, .raw_owned = false };
-    inline for (.{ false, true }) |quantized| {
-        const before = metal_tensor_mod.memoryStatsSnapshot();
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-        const output = if (quantized)
-            metal_runtime_mod.decoderRuntimeQuantEmbeddingLookupWithAllocator(compute.provider_impl, failing.allocator(), &quant, &.{0}, 1, 32, 1)
-        else
-            metal_runtime_mod.decoderRuntimeNativeF16EmbeddingLookupWithAllocator(compute.provider_impl, failing.allocator(), std.mem.asBytes(&half_values), &.{0}, 1, 2, 2);
-        try std.testing.expectError(error.OutOfMemory, output);
-        try std.testing.expect(failing.has_induced_failure);
-        const after = metal_tensor_mod.memoryStatsSnapshot();
-        try std.testing.expectEqual(before.device_owned_buffers_created, after.device_owned_buffers_created);
-        try std.testing.expectEqual(before.device_owned_live_bytes, after.device_owned_live_bytes);
-    }
-    const retried = try cb.glinerBoundaryDevice(&reduced);
-    defer cb.free(retried);
-    var actual: [4]f32 = undefined;
-    try cb.glinerBoundaryDownload(retried, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &actual);
-}
-
-fn prepareBoundaryWorkspaceTestOwner(compute: *MetalCompute, controller: *runtime_root.tier.memory.AdmissionController, capacity: usize) !*@import("gliner_boundary_resident.zig").Owner {
-    const resident = @import("gliner_boundary_resident.zig");
-    const bundle = @import("../models/gliner_boundary_bundle.zig");
-    const digest = bundle.Digest.of("model-free workspace fixture");
-    const owner = try resident.Owner.create(std.testing.allocator, .{
-        .backbone = .small,
-        .precision = .fp32,
-        .weight = digest,
-        .sidecars = @splat(digest),
-    });
-    errdefer owner.destroy();
-    // This test exercises admitted physical scratch and ordinary strict ops;
-    // no learned weights or model loader are substituted in production.
-    const runtime: *anyopaque = @ptrCast(compute.provider_impl.raw_decode_runtime.?);
-    owner.runtime_identity = runtime;
-    owner.state = .ready;
-    const amounts = try resident.Workspace.replacementAmounts(capacity);
-    var permit = try controller.tryAcquire(.gpu, .{ .backend_limit_bytes = capacity * 2 }, amounts, false);
-    defer permit.release();
-    var pending = try owner.workspace.prepareReplacement(runtime, owner.generation, capacity, &permit, null);
-    defer pending.deinit();
-    try owner.workspace.install(&pending);
-    compute.data.boundary_resident = owner;
-    return owner;
-}
-
-test "strict GLiNER boundary scope recycles a full workspace without draining" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const resident = @import("gliner_boundary_resident.zig");
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var controller = runtime_root.tier.memory.AdmissionController{};
-    defer controller.deinit();
-    var owner: ?*resident.Owner = null;
-    defer if (owner) |value| value.destroy();
-    var compute = try MetalCompute.init(a, &store, null);
-    var compute_live = true;
-    defer if (compute_live) compute.deinit();
-    owner = try prepareBoundaryWorkspaceTestOwner(&compute, &controller, 32);
-    const runtime: *anyopaque = @ptrCast(compute.provider_impl.raw_decode_runtime.?);
-    var borrow = try owner.?.workspace.begin(runtime, owner.?.generation);
-    defer borrow.finish() catch unreachable;
-    try compute.bindBoundaryWorkspace(&borrow, 4);
-    const cb = compute.computeBackend();
-    var held: [3]CT = undefined;
-    var held_live: usize = 0;
-    defer if (compute_live) for (held[0..held_live]) |tensor| cb.free(tensor);
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    held[0] = input;
-    held_live = 1;
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
-    held[1] = weight;
-    held_live = 2;
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
-    held[2] = bias;
-    held_live = 3;
-    // The 32-byte workspace holds two 2x2 products. The third and fifth
-    // products take the first range again while the scope stays open, each
-    // after the bias kernel that read the range's earlier product.
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 16, .recycle_workspace_pending_bytes = 1024 } });
-    var scope_live = true;
-    var open_generation = scope.generation;
-    defer if (compute_live and scope_live) {
-        _ = cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = open_generation } }) catch {};
-    };
-    var outputs: [5]CT = undefined;
-    var live: usize = 0;
-    defer if (compute_live) for (outputs[0..live]) |output| cb.free(output);
-    var previous = input;
-    for (&outputs) |*output| {
-        output.* = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = previous, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-        live += 1;
-        previous = output.*;
-    }
-    const queued = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect(queued.active);
-    try std.testing.expectEqual(scope.generation, queued.generation);
-    try std.testing.expectEqual(@as(u64, 0), queued.workspace_drains);
-    try std.testing.expectEqual(@as(u64, 2), queued.workspace_recycles);
-    try std.testing.expectEqual(@as(u64, 0), queued.submissions);
-    try std.testing.expectEqual(@as(usize, 16), queued.workspace_pending_bytes);
-    const drained = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    scope_live = false;
-    try std.testing.expectEqual(@as(u64, 5), drained.workspace_products);
-    try std.testing.expectEqual(@as(u64, 1), drained.submissions);
-    const expected = [5][4]f32{
-        .{ 2.5, 5.5, 6.5, 11.5 },
-        .{ 5.5, 16, 13.5, 34 },
-        .{ 11.5, 47.5, 27.5, 101.5 },
-        .{ 23.5, 142, 55.5, 304 },
-        .{ 47.5, 425.5, 111.5, 911.5 },
-    };
-    var actual: [4]f32 = undefined;
-    for (outputs, expected) |output, want| {
-        try cb.glinerBoundaryDownload(output, &actual);
-        try std.testing.expectEqualSlices(f32, &want, &actual);
-    }
-    // Past the pending budget the same full workspace drains instead.
-    const bounded = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 16, .recycle_workspace_pending_bytes = 8 } });
-    open_generation = bounded.generation;
-    scope_live = true;
-    var tail: [3]CT = undefined;
-    var tail_live: usize = 0;
-    defer if (compute_live) for (tail[0..tail_live]) |output| cb.free(output);
-    previous = input;
-    for (&tail) |*output| {
-        output.* = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = previous, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-        tail_live += 1;
-        previous = output.*;
-    }
-    const fenced = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expectEqual(drained.workspace_drains + 1, fenced.workspace_drains);
-    try std.testing.expectEqual(drained.workspace_recycles, fenced.workspace_recycles);
-    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = bounded.generation } });
-    scope_live = false;
-    try cb.glinerBoundaryDownload(tail[2], &actual);
-    try std.testing.expectEqualSlices(f32, &expected[2], &actual);
-    for (tail[0..tail_live]) |output| cb.free(output);
-    tail_live = 0;
-    for (outputs[0..live]) |output| cb.free(output);
-    live = 0;
-    for (held[0..held_live]) |tensor| cb.free(tensor);
-    held_live = 0;
-    // The backend releases its frame references before the borrow ends.
-    compute.deinit();
-    compute_live = false;
-}
-
-test "strict GLiNER boundary scope workspace products fence without escaping or overlapping live outputs" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const resident = @import("gliner_boundary_resident.zig");
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var controller = runtime_root.tier.memory.AdmissionController{};
-    defer controller.deinit();
-    var owner: ?*resident.Owner = null;
-    defer if (owner) |value| value.destroy();
-    var compute = try MetalCompute.init(a, &store, null);
-    var compute_live = true;
-    defer if (compute_live) compute.deinit();
-    owner = try prepareBoundaryWorkspaceTestOwner(&compute, &controller, 32);
-    const runtime: *anyopaque = @ptrCast(compute.provider_impl.raw_decode_runtime.?);
-    var borrow = try owner.?.workspace.begin(runtime, owner.?.generation);
-    defer borrow.finish() catch unreachable;
-    try compute.bindBoundaryWorkspace(&borrow, 4);
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceAlreadyBound, compute.bindBoundaryWorkspace(&borrow, 4));
-    const cb = compute.computeBackend();
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    var input_live = true;
-    defer if (input_live) cb.free(input);
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
-    var weight_live = true;
-    defer if (weight_live) cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
-    var bias_live = true;
-    defer if (bias_live) cb.free(bias);
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 8 } });
-    defer {
-        if (compute_live) _ = cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = scope.generation } }) catch {};
-    }
-    const first = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    var first_live = true;
-    defer if (first_live) cb.free(first);
-    const second = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = first, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    var second_live = true;
-    defer if (second_live) cb.free(second);
-    try std.testing.expectError(error.GlinerBoundaryExternalFrame, borrow.finish());
-    const queued = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expectEqual(@as(usize, 32), queued.workspace_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 72), queued.pending_device_bytes);
-    const third = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = second, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    var third_live = true;
-    defer if (third_live) cb.free(third);
-    const rotated = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect(rotated.active);
-    try std.testing.expectEqual(scope.generation, rotated.generation);
-    try std.testing.expectEqual(@as(u64, 1), rotated.workspace_drains);
-    try std.testing.expectEqual(@as(u64, 1), rotated.submissions);
-    try std.testing.expectEqual(@as(usize, 16), rotated.workspace_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 56), rotated.pending_device_bytes);
-    // Three biased outputs are the only new physical allocations. The
-    // intermediate products occupy distinct ranges of the existing arena.
-    const allocated = metal_tensor_mod.memoryStatsSnapshot();
-    try std.testing.expectEqual(before.device_owned_buffers_created + 3, allocated.device_owned_buffers_created);
-    try std.testing.expectEqual(before.device_owned_bytes_created + 48, allocated.device_owned_bytes_created);
-    const drained = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    try std.testing.expectEqual(@as(usize, 0), drained.workspace_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 32), drained.workspace_peak_pending_bytes);
-    try std.testing.expectEqual(@as(u64, 3), drained.workspace_products);
-    try std.testing.expectEqual(@as(u64, 48), drained.workspace_product_bytes);
-    try std.testing.expectEqual(@as(u64, 0), drained.workspace_oversized_products);
-    try std.testing.expectEqual(@as(u64, 2), drained.submissions);
-    var actual: [4]f32 = undefined;
-    try cb.glinerBoundaryDownload(first, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 2.5, 5.5, 6.5, 11.5 }, &actual);
-    try cb.glinerBoundaryDownload(second, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 5.5, 16, 13.5, 34 }, &actual);
-    try cb.glinerBoundaryDownload(third, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 11.5, 47.5, 27.5, 101.5 }, &actual);
-    cb.free(first);
-    first_live = false;
-    cb.free(second);
-    second_live = false;
-    cb.free(third);
-    third_live = false;
-    cb.free(input);
-    input_live = false;
-    cb.free(weight);
-    weight_live = false;
-    cb.free(bias);
-    bias_live = false;
-    compute.deinit();
-    compute_live = false;
-    const stale = borrow;
-    try borrow.finish();
-    try std.testing.expect(!owner.?.workspace.stats().active);
-
-    // A fresh backend obtains a new epoch and reuses the identical physical
-    // workspace; the old borrow cannot grant a view into that request.
-    var next = try MetalCompute.init(a, &store, null);
-    defer next.deinit();
-    var next_borrow = try owner.?.workspace.begin(runtime, owner.?.generation);
-    defer next_borrow.finish() catch unreachable;
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceGenerationMismatch, next.bindBoundaryWorkspace(&stale, 4));
-    try next.bindBoundaryWorkspace(&next_borrow, 4);
-    try std.testing.expectError(error.GlinerBoundaryWorkspaceBorrowReleased, borrow.view(0, &.{1}));
-    const next_cb = next.computeBackend();
-    const next_input = try next_cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    defer next_cb.free(next_input);
-    const next_weight = try next_cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
-    defer next_cb.free(next_weight);
-    const next_bias = try next_cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
-    defer next_cb.free(next_bias);
-    const reused_before = metal_tensor_mod.memoryStatsSnapshot();
-    try exerciseBoundaryWorkspaceAllocationFailure(a, &next, next_input, next_weight, next_bias);
-    const reused_after = metal_tensor_mod.memoryStatsSnapshot();
-    try std.testing.expectEqual(reused_before.device_owned_live_bytes, reused_after.device_owned_live_bytes);
-    try std.testing.expectEqual(reused_before.device_owned_buffers_created + 1, reused_after.device_owned_buffers_created);
-    try std.testing.expectEqual(@as(usize, 32), owner.?.workspace.stats().live_bytes);
-}
-
-fn exerciseBoundaryWorkspaceAllocationFailure(a: std.mem.Allocator, compute: *MetalCompute, input: CT, weight: CT, bias: CT) !void {
-    if (comptime !build_options.enable_metal) return;
-    const original = compute.allocator;
-    compute.allocator = a;
-    defer {
-        compute.boundaryCancelOwnedScope() catch {};
-        compute.boundary_scope_buffers.deinit(a);
-        compute.boundary_scope_buffers = .empty;
-        compute.allocator = original;
-    }
-    const cb = compute.computeBackend();
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 256, .max_dispatches = 4 } });
-    const result = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    defer cb.free(result);
-    _ = try cb.glinerBoundaryScope(&.{ .finish = .{ .generation = scope.generation } });
-    var actual: [4]f32 = undefined;
-    try cb.glinerBoundaryDownload(result, &actual);
-    try std.testing.expectEqualSlices(f32, &.{ 2.5, 5.5, 6.5, 11.5 }, &actual);
-}
-
-test "strict GLiNER boundary scope workspace OOM cancellation and oversized products remain retryable" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const resident = @import("gliner_boundary_resident.zig");
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var controller = runtime_root.tier.memory.AdmissionController{};
-    defer controller.deinit();
-    var owner: ?*resident.Owner = null;
-    defer if (owner) |value| value.destroy();
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    owner = try prepareBoundaryWorkspaceTestOwner(&compute, &controller, 32);
-    var borrow = try owner.?.workspace.begin(@ptrCast(compute.provider_impl.raw_decode_runtime.?), owner.?.generation);
-    defer borrow.finish() catch unreachable;
-    try compute.bindBoundaryWorkspace(&borrow, 4);
-    const cb = compute.computeBackend();
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(input);
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 2, 0, 0, 3 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.5, -0.5 }, .shape = &.{2} } });
-    defer cb.free(bias);
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, exerciseBoundaryWorkspaceAllocationFailure, .{ &compute, input, weight, bias });
-    try std.testing.expectEqual(before.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);
-    try std.testing.expectEqual(@as(usize, 0), compute.boundary_workspace_cursor.?.used_bytes);
-    try std.testing.expect(!metal_runtime_mod.hasActiveFrame(compute.provider_impl.raw_decode_runtime));
-    try std.testing.expect(!metal_runtime_mod.hasSubmittedFrame(compute.provider_impl.raw_decode_runtime));
-    try exerciseBoundaryWorkspaceAllocationFailure(a, &compute, input, weight, bias);
-
-    const scope = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 256, .max_dispatches = 4 } });
-    const cancelled = try cb.glinerBoundaryDevice(&.{ .linear = .{ .input = input, .weight = weight, .bias = bias, .rows = 2, .in_dim = 2, .out_dim = 2 } });
-    cb.free(cancelled);
-    _ = try cb.glinerBoundaryScope(&.{ .cancel = .{ .generation = scope.generation } });
-    try std.testing.expectEqual(@as(usize, 0), compute.boundary_workspace_cursor.?.used_bytes);
-    try exerciseBoundaryWorkspaceAllocationFailure(a, &compute, input, weight, bias);
-
-    // Tighten only this fixture's product eligibility; a larger head product
-    // is explicitly counted and uses the existing owned device output path.
-    compute.boundary_workspace_cursor.?.max_product_elements = 2;
-    const oversized_before = try cb.glinerBoundaryScope(&.snapshot);
-    try exerciseBoundaryWorkspaceAllocationFailure(a, &compute, input, weight, bias);
-    const oversized_after = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expectEqual(oversized_before.workspace_products, oversized_after.workspace_products);
-    try std.testing.expectEqual(oversized_before.workspace_oversized_products + 1, oversized_after.workspace_oversized_products);
-    try std.testing.expectEqual(before.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);
-    try borrow.finish();
-}
-
-test "strict GLiNER fused FFN workspace denial cancels ownership and final downloads reject nonfinite values" {
-    if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
-    const resident = @import("gliner_boundary_resident.zig");
-    const boundary_math = @import("../architectures/gliner/boundary_device_math.zig");
-    const a = std.testing.allocator;
-    var store = testMetalWeightStoreInit(a);
-    defer deinitSharedNativeProvider(&store);
-    var controller = runtime_root.tier.memory.AdmissionController{};
-    defer controller.deinit();
-    var owner: ?*resident.Owner = null;
-    defer if (owner) |value| value.destroy();
-    var compute = try MetalCompute.init(a, &store, null);
-    defer compute.deinit();
-    owner = try prepareBoundaryWorkspaceTestOwner(&compute, &controller, 32);
-    var borrow = try owner.?.workspace.begin(@ptrCast(compute.provider_impl.raw_decode_runtime.?), owner.?.generation);
-    defer borrow.finish() catch unreachable;
-    try compute.bindBoundaryWorkspace(&borrow, 6);
-    const cb = compute.computeBackend();
-    const input = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 2, 3, 4, 5, 6 }, .shape = &.{ 3, 2 } } });
-    defer cb.free(input);
-    const weight = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 1, 0, 0, 1 }, .shape = &.{ 2, 2 } } });
-    defer cb.free(weight);
-    const bias = try cb.glinerBoundaryDevice(&.{ .upload_f32 = .{ .values = &.{ 0.1, -0.2 }, .shape = &.{2} } });
-    defer cb.free(bias);
-    const before = metal_tensor_mod.memoryStatsSnapshot();
-    _ = try cb.glinerBoundaryScope(&.{ .begin = .{ .max_pending_device_bytes = 1024, .max_dispatches = 8 } });
-    try std.testing.expectError(error.InvalidGlinerBoundaryWorkspaceRange, cb.glinerBoundaryFusedFfn(&.{
-        .input = input,
-        .residual = input,
-        .first_weight = weight,
-        .first_bias = bias,
-        .second_weight = weight,
-        .second_bias = bias,
-        .norm_weight = bias,
-        .norm_bias = bias,
-        .rows = 3,
-        .hidden = 2,
-        .intermediate = 2,
-        .eps = 1e-7,
-    }));
-    const cancelled = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect(!cancelled.active);
-    try std.testing.expectEqual(@as(usize, 0), compute.boundary_workspace_cursor.?.used_bytes);
-    try std.testing.expect(!metal_runtime_mod.hasActiveFrame(compute.provider_impl.raw_decode_runtime));
-    try std.testing.expectEqual(before.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);
-
-    const Availability = struct {
-        fn unavailable(_: *anyopaque) bool {
-            return false;
-        }
-    };
-    var unavailable_vtable = cb.vtable.*;
-    unavailable_vtable.regions.relative_boundary.fusedFfnAvailable = Availability.unavailable;
-    var unavailable_cb = cb;
-    unavailable_cb.vtable = &unavailable_vtable;
-    const unavailable_math = try boundary_math.Context.create(a, &unavailable_cb, .{ .max_device_bytes = 1024 }, null);
-    defer unavailable_math.destroy();
-    unavailable_math.configure(.optimized_v2);
-    const ledger_before = unavailable_math.stats;
-    const backend_before = try cb.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect((try unavailable_math.fusedFfn(input, input, 3, 2, 2, 0, 1e-7)) == null);
-    try std.testing.expect(std.meta.eql(ledger_before, unavailable_math.stats));
-    try std.testing.expectEqual(@as(usize, 0), unavailable_math.current_bytes);
-    try std.testing.expectEqual(@as(usize, 0), unavailable_math.entries.items.len);
-    try std.testing.expectEqual(@as(usize, 0), unavailable_math.weights.count());
-    try std.testing.expect(unavailable_math.scope_generation == null);
-    try std.testing.expect(std.meta.eql(backend_before, try cb.glinerBoundaryScope(&.snapshot)));
-
-    const math = try boundary_math.Context.create(a, &cb, .{ .max_device_bytes = 1024 }, null);
-    defer math.destroy();
-    const nonfinite = try math.execute(.{ .upload_f32 = .{ .values = &.{std.math.nan(f32)}, .shape = &.{1} } }, 1);
-    var downloaded: [1]f32 = undefined;
-    try std.testing.expectError(error.NonFiniteBoundaryScore, math.downloadInto(nonfinite, &downloaded, false));
-}
-
 test "metal_compute: imported weights accept exact integer gather indices" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -59446,6 +58586,90 @@ test "Metal planned cross attention over half key and value planes matches F32 p
     }
 }
 
+test "Metal cross attention over a prepared half cross cache matches the planned half attention bit for bit" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    if (!MetalCompute.plannedHalfKvAttentionReady(&cb)) return error.SkipZigTest;
+    const heads = 4;
+    const dim = 64;
+    const width = heads * dim;
+    const keys = 1500;
+    var prng = std.Random.DefaultPrng.init(0x5eed_c805);
+    const random = prng.random();
+    const k_values = try a.alloc(f32, keys * width);
+    defer a.free(k_values);
+    const v_values = try a.alloc(f32, keys * width);
+    defer a.free(v_values);
+    for (k_values) |*value| value.* = random.float(f32) * 4 - 2;
+    for (v_values) |*value| value.* = random.float(f32) * 4 - 2;
+    const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ keys, width }));
+    defer cb.free(k);
+    const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ keys, width }));
+    defer cb.free(v);
+    // The generic op's half cache is the planned one's, cast the same way.
+    const prepared = (try cb.prepareCrossAttentionKv(k, v)) orelse return error.TestExpectedHalfCache;
+    defer cb.free(prepared.first);
+    defer cb.free(prepared.second);
+    try std.testing.expect(MetalCompute.toBuf(prepared.first).half_storage);
+    const pair = try testHalfKvPair(a, cb, compute, k, v, keys, width);
+    defer cb.free(pair.k);
+    defer cb.free(pair.v);
+    // A decode step's one row and a prompt's four rows.
+    for ([_]u32{ 1, 4 }) |rows| {
+        const q_values = try a.alloc(f32, rows * width);
+        defer a.free(q_values);
+        for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+        const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ @as(i32, @intCast(rows)), width }));
+        defer cb.free(q);
+        const expected = try testPlannedCrossAttention(a, cb, q, pair.k, pair.v, .f16, rows, keys, heads, dim, false);
+        defer a.free(expected);
+        const attended = try cb.crossAttention(q, prepared.first, prepared.second, null, 1, rows, keys, heads, dim);
+        defer cb.free(attended);
+        const actual = try cb.toFloat32(attended, a);
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(f32, expected, actual);
+    }
+}
+
+test "Metal row selection statistics as a device tensor match the statistics slot" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    if (!compute.provider_impl.hasDecoderRuntime()) return error.SkipZigTest;
+    const vocab = 3000;
+    var prng = std.Random.DefaultPrng.init(0x5eed_5e1e);
+    const random = prng.random();
+    const values = try a.alloc(f32, vocab);
+    defer a.free(values);
+    for (values) |*value| value.* = random.float(f32) * 8 - 4;
+    const logits = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ 1, vocab }));
+    defer cb.free(logits);
+    const suppress = [_]i32{ 7, 1200, 2999 };
+    // Text allowed and a timestamp window inside the timestamp range.
+    var params = ops.WhisperLogitsParams{ .out_dim = vocab, .suppress_count = suppress.len, .ts_begin = 2500, .text_allowed = 1, .ts_min = 2600, .ts_max = 2800, .eot = 2400, .probe_id = 2401, .mode = 0 };
+    try std.testing.expect(try cb.whisperLogitsStatsEncode(logits, &params, &suppress));
+    var expected: ops.WhisperLogitsStatsRaw = undefined;
+    try std.testing.expect(cb.whisperLogitsStatsRead(params.stats_slot, &expected));
+    const words_values = [_]i32{ 1, 2600, 2800 } ++ suppress;
+    const words = (try cb.fromInt32Shape(&words_values, &.{words_values.len})) orelse return error.SkipZigTest;
+    defer cb.free(words);
+    params.mode = ops.whisper_logits_mode_device_window;
+    const stats = (try cb.rowSelectionStats(logits, words, &params)) orelse return error.TestExpectedDeviceStats;
+    defer cb.free(stats);
+    const actual = try cb.toFloat32(stats, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(u32, @as(*const [16]u32, @ptrCast(&expected)), @as(*const [16]u32, @ptrCast(actual.ptr)));
+}
+
 test "Metal wide split attention stage matches host attention over F32 and half caches, one chunk and several" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
@@ -60632,7 +59856,7 @@ const PreparedDenseRegionFixture = struct {
         defer if (retained_source_live) cb.free(retained_source);
         const retained_identity_snapshot = MetalCompute.parameterIdentity(MetalCompute.toBuf(retained_source));
         try retainWithAllocator(a, cb, retained_source);
-        try std.testing.checkAllAllocationFailures(a, retainWithAllocator, .{ cb, retained_source });
+        try platform.allocator.checkAllAllocationFailures(a, retainWithAllocator, .{ cb, retained_source });
         const retained_value = (try cb.retainImmutableTensor(retained_source, a)) orelse return error.MissingImmutableMetalRetention;
         defer cb.free(retained_value);
         try std.testing.expect(retained_value != retained_source);
@@ -61353,8 +60577,8 @@ test "Metal host fallback Native owner has stable store and identical disabled c
 test "Metal host fallback Native construction and observed numerical owners unwind all required allocation faults" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.run, .{});
-    try std.testing.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.runObserved, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), HostFallbackOwnerFixture.runObserved, .{});
 }
 
 fn checkObservedMetalHostFallback(actual: ops.ComputeBackend, _: ops.ComputeBackend) !void {
@@ -65722,7 +64946,7 @@ test "Metal literal construction staged metadata all OOM preserves exact owners 
             try std.testing.expectError(error.ReadOnlyPhysicalStorage, cb.vtable.kernels.?.copyPhysicalInput.?(cb.ptr, view, view));
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ backend, initializer });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ backend, initializer });
 }
 
 test "Metal immutable literal preserves exact integer publication" {

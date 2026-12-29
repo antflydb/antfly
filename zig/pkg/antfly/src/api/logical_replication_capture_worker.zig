@@ -79,6 +79,16 @@ pub const ReceiptKind = enum {
         };
     }
 
+    pub fn requireLiveEncoding(comptime self: @This(), result: self.Result()) !void {
+        switch (self) {
+            .capacity => try result.requireLiveEncoding(),
+            .outbox => if (result) |receipt| try receipt.requireLiveEncoding(),
+            .terminal => if (result) |terminal| switch (terminal) {
+                inline else => |receipt| try receipt.requireLiveEncoding(),
+            },
+        }
+    }
+
     pub fn suffix(self: @This()) []const u8 {
         return switch (self) {
             .capacity => capacity_suffix,
@@ -88,20 +98,72 @@ pub const ReceiptKind = enum {
     }
 };
 
+/// Give a local receipt the same bound as an RPC receipt. A SQL caller
+/// need not have a statement timeout. The store report wait still needs
+/// a deadline and a forwarded request must never extend the caller's.
+pub fn receiptContext(request: Context) !Context {
+    var result = try request.platformDeadline();
+    const limit = @import("antfly_platform").time.monotonicNs() +| max_budget_ms * std.time.ns_per_ms;
+    result.deadline_ns = @min(result.deadline_ns orelse limit, limit);
+    return result;
+}
+
+/// Owner callbacks run in the distributed kernel while the caller can be
+/// in the API kernel. Cross that boundary with named runtime statuses.
 pub const Driver = struct {
     ptr: *anyopaque,
-    read_page: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, OutboxPageRequest, Context) anyerror![]u8 = null,
-    collect: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Publisher.GcPermission, Context) anyerror!Proofs.CollectionReceipt = null,
-    observe_outbox: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Observation, Context) anyerror!?Proofs.OutboxReceipt = null,
-    observe_terminal: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Observation, Context) anyerror!?Proofs.TerminalResult = null,
-    observe_capacity: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Request, Context) anyerror!Proofs.CapacityReceipt = null,
-    execute: *const fn (*anyopaque, std.mem.Allocator, []const u8, Capture.Request, Context) anyerror!Receipt,
+    methods: Methods,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = local.runtime_callback_abi.Boundary(Methods);
+    pub const Methods = struct {
+        read_page: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, OutboxPageRequest, Context) anyerror![]u8 = null,
+        collect: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Publisher.GcPermission, Context) anyerror!Proofs.CollectionReceipt = null,
+        observe_outbox: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Observation, Context) anyerror!?Proofs.OutboxReceipt = null,
+        observe_terminal: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Observation, Context) anyerror!?Proofs.TerminalResult = null,
+        observe_capacity: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, Capacity.Request, Context) anyerror!Proofs.CapacityReceipt = null,
+        execute: *const fn (*anyopaque, std.mem.Allocator, []const u8, Capture.Request, Context) anyerror!Receipt,
+    };
+
+    pub fn control(self: Driver, comptime kind: OwnerOperation, a: std.mem.Allocator, table: []const u8, request: kind.Input(), context: Context) !kind.Result() {
+        const name = comptime switch (kind) {
+            .capture => "execute",
+            .collection => "collect",
+            .outbox_page => "read_page",
+        };
+        const callback = if (kind == .capture) self.methods.execute else @field(self.methods, name) orelse return error.UnsupportedOperation;
+        const result = try Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        switch (kind) {
+            .capture => switch (result) {
+                inline else => |receipt| try receipt.requireLiveEncoding(),
+            },
+            .collection => try result.requireLiveEncoding(),
+            .outbox_page => {},
+        }
+        return result;
+    }
+
+    pub fn observe(self: Driver, comptime kind: ReceiptKind, a: std.mem.Allocator, table: []const u8, request: anytype, context: Context) !kind.Result() {
+        const name = "observe_" ++ @tagName(kind);
+        const callback = @field(self.methods, name) orelse return error.UnsupportedOperation;
+        const result = try Boundary.call(name, self.boundary_dispatch, callback, .{ self.ptr, a, table, request, context });
+        try kind.requireLiveEncoding(result);
+        return result;
+    }
 };
 
 pub const OwnerOperation = enum {
     capture,
     collection,
     outbox_page,
+
+    pub fn Input(comptime self: @This()) type {
+        return switch (self) {
+            .capture => Capture.Request,
+            .collection => Publisher.GcPermission,
+            .outbox_page => OutboxPageRequest,
+        };
+    }
 
     pub fn Result(comptime self: @This()) type {
         return switch (self) {
@@ -119,23 +181,10 @@ pub const RemoteOwner = struct {
     secret: ?[]const u8,
     issuer: ?[]const u8,
 
-    pub fn shardOwner(self: @This(), a: std.mem.Allocator, snapshot: *const @import("../metadata/api.zig").AdminSnapshot, table_id: u64, group: u64, context: Context) !?[]const u8 {
-        var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
-        _ = client.withInternalServiceAuth(self.secret, self.issuer);
-        const route = try @import("../metadata/quepaxa_shard_work.zig").resolvePublicOwner(a, snapshot, table_id, group, &client, context) orelse return null;
-        return route.uri;
-    }
-
     pub fn call(self: @This(), a: std.mem.Allocator, uri: []const u8, group: u64, table: []const u8, comptime operation: OwnerOperation, request: anytype, context: Context) !operation.Result() {
-        const Cancellation = struct {
-            fn requested(raw: *const anyopaque) bool {
-                const token: *const local.api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                return token.isCancelled();
-            }
-        };
         var client = @import("http_client.zig").ApiHttpClient.init(a, self.executor);
         _ = client.withInternalServiceAuth(self.secret, self.issuer);
-        var cancellation: http.RequestCancellation = .{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
+        var cancellation = http.RequestCancellation.fromToken(context.cancellation);
         const remaining = (try context.remainingTimeoutMs()) orelse max_budget_ms;
         const timeout = @min(remaining, max_budget_ms);
         return switch (operation) {
@@ -165,7 +214,7 @@ pub fn step(backing: std.mem.Allocator, source: anytype, driver: Driver, after: 
             const receipts = try a.alloc(Proofs.ObservationReceipt, tasks.len);
             for (tasks, receipts) |task, *receipt| {
                 try context.ensureActive();
-                const signed = try driver.execute(driver.ptr, a, task.table, .{ .observe = task.request }, context);
+                const signed = try driver.control(.capture, a, task.table, .{ .observe = task.request }, context);
                 if (signed != .observation) return error.InvalidLogicalCaptureControl;
                 try signed.observation.validate(task.request, a);
                 receipt.* = signed.observation;
@@ -173,7 +222,7 @@ pub fn step(backing: std.mem.Allocator, source: anytype, driver: Driver, after: 
             break :observed .{ .bind = receipts };
         },
         .apply => |task| applied: {
-            const signed = try driver.execute(driver.ptr, a, task.table, .{ .apply = task.request }, context);
+            const signed = try driver.control(.capture, a, task.table, .{ .apply = task.request }, context);
             if (signed != .guard) return error.InvalidLogicalCaptureControl;
             try signed.guard.validate(task.request, a);
             break :applied .{ .receipt = signed.guard };
@@ -192,7 +241,7 @@ pub fn step(backing: std.mem.Allocator, source: anytype, driver: Driver, after: 
 /// Advance one durable cleanup action. Move the cursor before doing I/O so a
 /// blocked owner cannot starve the rest of the directory.
 pub fn stepCollection(backing: std.mem.Allocator, source: anytype, driver: Driver, after: *?CollectionCursor, context: Context) !bool {
-    const collect = driver.collect orelse return false;
+    if (driver.methods.collect == null) return false;
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
     const a = arena.allocator();
@@ -204,10 +253,37 @@ pub fn stepCollection(backing: std.mem.Allocator, source: anytype, driver: Drive
         return false;
     };
     after.* = work.cursor;
-    const receipt = try collect(driver.ptr, a, work.permission.debt.table_name, work.permission, context);
+    const receipt = try driver.control(.collection, a, work.permission.debt.table_name, work.permission, context);
     try receipt.validate(a);
     if (!std.mem.eql(u8, &try work.permission.digest(a), &try receipt.permission.digest(a))) return error.LogicalCaptureControlChanged;
     try context.ensureActive();
     _ = try source.systemCatalog(a, context, .{ .sql_publication_collection_ack = receipt });
     return true;
+}
+
+test "publication receipt admission supplies a bounded deadline without extending a shorter one" {
+    const now = @import("antfly_platform").time.monotonicNs();
+    const clock = @import("antfly_platform").time;
+    const bounded = try receiptContext(.{});
+    try std.testing.expect(bounded.deadline_ns.? >= now + max_budget_ms * std.time.ns_per_ms);
+    try std.testing.expect(bounded.deadline_ns.? <= clock.monotonicNs() + max_budget_ms * std.time.ns_per_ms);
+    const earlier = now + std.time.ns_per_s;
+    try std.testing.expectEqual(earlier, (try receiptContext(.{ .deadline_ns = earlier })).deadline_ns.?);
+    try std.testing.expectError(error.DeadlineExceeded, receiptContext(.{ .deadline_ns = now }));
+}
+
+test "publication receipt admission preserves the callback error across a kernel call" {
+    const Fixture = struct {
+        fn reject(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: OutboxPageRequest, _: Context) ![]u8 {
+            return error.ReadUnavailable;
+        }
+    };
+    var state: u8 = 0;
+    const callback: @typeInfo(@FieldType(Driver.Methods, "read_page")).optional.child = Fixture.reject;
+    try std.testing.expectError(error.ReadUnavailable, Driver.Boundary.callRemote(
+        "read_page",
+        Driver.Boundary.local_dispatch,
+        callback,
+        .{ &state, std.testing.allocator, "table", @as(OutboxPageRequest, undefined), Context{} },
+    ));
 }

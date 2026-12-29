@@ -61,8 +61,23 @@ fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, ca
     return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
 }
 
+test "read image geometry does not retry a rejected crop on mixed versions" {
+    const a = std.testing.allocator;
+    const old = "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\"}";
+    try std.testing.expectEqual(error.InvalidImageDimensions, readAntflyHttpError(a, null, 500, false, old));
+    try std.testing.expect(!document_failure.fromResponse(a, 500, old).retryable);
+    try std.testing.expectEqual(error.ImageAspectRatioExceeded, readAntflyHttpError(a, null, 400, false, "{\"error\":\"ImageAspectRatioExceeded\",\"retryable\":false}"));
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, old));
+    for ([_][]const u8{
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\",\"retryable\":true}",
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"InvalidImageDimensions\",\"message\":\"Timeout\"}",
+        "{\"error\":\"INFERENCE_FAILED\",\"message\":\"Timeout\"}",
+    }) |body| try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 500, false, body));
+}
+
 fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
     if (capacity != null) return error.InferenceCapacityUnavailable;
+    if (document_failure.legacyImageGeometryError(alloc, status, body)) |err| return err;
     if ((status >= 400 and status < 500 and !capability_stale and status != 429) or status == 507) {
         if (document_failure.recognized(alloc, body)) |failure| {
             if (failure.cause) |cause| {
@@ -1081,7 +1096,7 @@ const AntflyReaderState = struct {
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task, self.model);
         batch.response_body_bytes = response_body.len;
         return batch;
     }
@@ -1168,7 +1183,7 @@ const AntflyReaderState = struct {
         if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
-        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task);
+        var batch = try decodeImageBatch(alloc, response_body, req.images.len, req.task, self.model);
         errdefer batch.deinit(alloc);
         batch.response_body_bytes = response_body.len;
         for (batch.items, req.images) |*item, original| {
@@ -1277,12 +1292,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             errdefer state.deinitState();
             state.gateway_id = try dupOpt(alloc, cfg.gateway_id);
             state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse (if (provider == .openai) cfg.resolvedUrl() else null) orelse defaultRemoteBaseUrl(provider).?);
-            state.model = try alloc.dupe(u8, cfg.model orelse switch (provider) {
-                .cloudflare => return error.InvalidReaderConfig,
-                .openai => "gpt-4.1-mini",
-                .vertex => "gemini-2.5-flash",
-                else => unreachable,
-            });
+            state.model = try alloc.dupe(u8, cfg.model orelse provider.defaultModel() orelse return error.InvalidReaderConfig);
             state.prompt = try dupOpt(alloc, cfg.prompt);
             state.project_id = try dupOpt(alloc, cfg.project_id);
             state.location = try dupOpt(alloc, cfg.location);
@@ -1989,9 +1999,21 @@ pub fn documentBatchResult(a: Allocator, json: []const u8) !BatchResult {
     return decodeReadBatch(a, json, null);
 }
 
-fn decodeImageBatch(a: Allocator, json: []const u8, count: usize, task: Task) !BatchResult {
-    if (task == .detect) return decodeCheckedBatch(a, json, count, checkDetection);
-    return decodeReadBatch(a, json, count);
+fn decodeImageBatch(a: Allocator, json: []const u8, count: usize, task: Task, model: []const u8) !BatchResult {
+    if (task == .detect) return decodeCheckedBatch(a, json, count, null, checkDetection);
+    return decodeCheckedBatch(a, json, count, model, null);
+}
+
+/// The read response may echo just the model name. A reported pin must
+/// agree with the requested one, even when both select the same model.
+pub fn imageModelMatches(request: []const u8, reported: []const u8) bool {
+    if (std.mem.eql(u8, request, reported)) return true;
+    const wanted = if (std.mem.startsWith(u8, request, "hf:")) request[3..] else request;
+    const actual = if (std.mem.startsWith(u8, reported, "hf:")) reported[3..] else reported;
+    const split = std.mem.lastIndexOfScalar(u8, wanted, '@') orelse return std.mem.eql(u8, wanted, actual);
+    if (std.mem.eql(u8, wanted[0..split], actual)) return true;
+    return actual.len == wanted.len and std.mem.eql(u8, wanted[0 .. split + 1], actual[0 .. split + 1]) and
+        std.ascii.eqlIgnoreCase(wanted[split + 1 ..], actual[split + 1 ..]);
 }
 
 // Before decoding into Result, distinguish explicit empty evidence from a
@@ -2010,30 +2032,63 @@ test "remote detection requires explicit evidence only for successful detector i
         \\}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}
     ;
     inline for (.{ "", ",\"regions\":null", ",\"regions\":{}" }) |field| {
-        try std.testing.expectError(error.InvalidReadResultCount, decodeImageBatch(a, prefix ++ field ++ suffix, 1, .detect));
+        try std.testing.expectError(error.InvalidReadResultCount, decodeImageBatch(a, prefix ++ field ++ suffix, 1, .detect, "reader"));
     }
-    var empty = try decodeImageBatch(a, prefix ++ ",\"regions\":[]" ++ suffix, 1, .detect);
+    var empty = try decodeImageBatch(a, prefix ++ ",\"regions\":[]" ++ suffix, 1, .detect, "reader");
     defer empty.deinit(a);
     try std.testing.expectEqual(0, empty.items[0].regions.len);
-    var incomplete = try decodeImageBatch(a, prefix ++ ",\"status\":\"unresolved\"" ++ suffix, 1, .detect);
+    var incomplete = try decodeImageBatch(a, prefix ++ ",\"status\":\"unresolved\"" ++ suffix, 1, .detect, "reader");
     defer incomplete.deinit(a);
     try std.testing.expectError(error.DocumentUnresolved, requireComplete(incomplete.items));
-    var legacy = try decodeImageBatch(a, prefix ++ suffix, 1, .read);
+    var legacy = try decodeImageBatch(a, prefix ++ suffix, 1, .read, "reader");
     defer legacy.deinit(a);
 }
 
 /// Lossless, shared URI/attachment/document decoder. Image requests enforce
 /// their exact indexed cardinality; document requests retain page order.
 fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !BatchResult {
-    return decodeCheckedBatch(a, json, expected_images, null);
+    return decodeCheckedBatch(a, json, expected_images, null, null);
 }
 
 /// Run a consumer's page checks while the decoded wire fields are still borrowed.
 pub fn checkedDocumentResults(a: Allocator, json: []const u8, comptime check: fn (Allocator, std.json.Value, []const u8) anyerror!void) ![]Result {
-    return (try decodeCheckedBatch(a, json, null, check)).items;
+    return (try decodeCheckedBatch(a, json, null, null, check)).items;
 }
 
-fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, comptime check: ?*const fn (Allocator, std.json.Value, []const u8) anyerror!void) !BatchResult {
+// Older image responses need not carry a document status. Preserve any
+// evidence that the typed image result would otherwise discard. In particular
+// a low score or a composite read must not become a clean, unattributed read.
+fn hasReaderEvidence(row: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "completion", "status" }) |name| {
+        if (row.get(name)) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return true;
+    }
+    // Region.confidence preserves numbers. Do not allow a string coerced
+    // to f64 by a typed decoder to stand in for a reported numeric score.
+    if (row.get("confidence")) |value| switch (value) {
+        .null, .integer, .float, .number_string => {},
+        else => return true,
+    };
+    for ([_][]const u8{ "warning", "extraction_warning", "base_reader_attribution", "reader_attribution" }) |key|
+        if (row.get(key)) |v| if (v != .null) return true;
+    if (row.get("origin")) |v| if (v != .string or !std.mem.eql(u8, v.string, "transcription")) return true;
+    if (row.get("model")) |v| if (v != .null) return true;
+    for ([_][]const u8{ "reader_evidence", "children", "findings" }) |key|
+        if (row.get(key)) |v| if (v != .array or v.array.items.len != 0) return true;
+    if (row.get("validated")) |v| if (v != .bool or v.bool) return true;
+    return false;
+}
+
+fn keepImageMetadata(row: std.json.ObjectMap) bool {
+    if (row.contains("status") or row.contains("source_id") or row.contains("reader_attribution") or hasReaderEvidence(row)) return true;
+    if (row.get("confidence")) |v| if (v != .null) return true;
+    // Region confidence itself survives in Region.
+    if (row.get("regions")) |regions| if (regions == .array) {
+        for (regions.array.items) |region| if (region == .object and hasReaderEvidence(region.object)) return true;
+    };
+    return false;
+}
+
+fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, requested_model: ?[]const u8, comptime check: ?*const fn (Allocator, std.json.Value, []const u8) anyerror!void) !BatchResult {
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReadResultCount;
@@ -2041,11 +2096,13 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
     if (data != .array or data.array.items.len > 10000) return error.InvalidReadResultCount;
     const document = parsed.value.object.get("document");
     const document_images = expected_images != null and document != null and document.? == .object;
+    var model_mismatch = false;
     if (expected_images) |count| {
         if (data.array.items.len != count) return error.InvalidReadResultCount;
         const object = parsed.value.object.get("object") orelse return error.InvalidReadResultCount;
         const model = parsed.value.object.get("model") orelse return error.InvalidReadResultCount;
         if (object != .string or model != .string) return error.InvalidReadResultCount;
+        if (requested_model) |wanted| model_mismatch = !imageModelMatches(wanted, model.string);
         if (document_images and !std.mem.eql(u8, object.string, "list")) return error.InvalidReadResultCount;
         if (!document_images) {
             const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
@@ -2063,8 +2120,8 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
         for (out, assigned) |*item, ready| if (ready) deinitResult(a, item);
         a.free(out);
     }
-    for (data.array.items, 0..) |row, position| {
-        if (row != .object) return error.InvalidReadResultCount;
+    for (data.array.items, 0..) |*row, position| {
+        if (row.* != .object) return error.InvalidReadResultCount;
         if (expected_images != null and !document_images) {
             const object = row.object.get("object") orelse return error.InvalidReadResultCount;
             if (object != .string) return error.InvalidReadResultCount;
@@ -2097,9 +2154,13 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
                 }
             };
         }
-        if (check) |validate| if (item.completion == .complete) try validate(a, row, text.string);
-        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id") or row.object.contains("reader_attribution"))
-            item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
+        if (check) |validate| if (item.completion == .complete) try validate(a, row.*, text.string);
+        // The outer response is released here. Carry a disagreement with
+        // each affected item without duplicating a server-supplied model
+        // string across the batch or changing ordinary result payloads.
+        if (model_mismatch) try row.object.put(parsed.arena.allocator(), "response_model_mismatch", .{ .bool = true });
+        if (expected_images == null or model_mismatch or keepImageMetadata(row.object))
+            item.document_json = try std.json.Stringify.valueAlloc(a, row.*, .{});
         if (!document_images) {
             if (row.object.get("source_id")) |id| if (id != .null) {
                 if (id != .string) return error.InvalidReadResultCount;
@@ -2181,6 +2242,51 @@ test "antfly reader canonical decoding honors unresolved table findings" {
     , null);
     defer batch.deinit(a);
     try std.testing.expectError(error.DocumentUnresolved, requireComplete(batch.items));
+}
+
+test "antfly reader keeps model conflicts and nonliteral image evidence with each result" {
+    const a = std.testing.allocator;
+    const pin = "org/read@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try std.testing.expect(imageModelMatches(pin, "hf:org/read"));
+    try std.testing.expect(imageModelMatches(pin, "hf:org/read@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    try std.testing.expect(!imageModelMatches(pin, "other/read"));
+    const body =
+        \\{"object":"list","model":"org/read","data":[
+        \\{"object":"read","index":2,"text":"third","origin":"interpretation"},
+        \\{"object":"read","index":1,"text":"second","regions":[{"text":"second","origin":"estimated"}]},
+        \\{"object":"read","index":0,"text":"first","origin":"transcription"}
+        \\],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+    ;
+    var batch = try decodeImageBatch(a, body, 3, .read, pin);
+    defer batch.deinit(a);
+    try std.testing.expect(batch.items[0].document_json == null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[1].document_json.?, "estimated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[2].document_json.?, "interpretation") != null);
+    var other = try decodeImageBatch(a, body, 3, .read, "org/other");
+    defer other.deinit(a);
+    for (other.items) |result| try std.testing.expect(std.mem.indexOf(u8, result.document_json.?, "\"response_model_mismatch\":true") != null);
+}
+
+test "antfly reader retains ambiguous metadata for legacy images without copying plain results" {
+    const a = std.testing.allocator;
+    var batch = try decodeReadBatch(a,
+        \\{"object":"list","model":"reader","data":[
+        \\{"object":"read","index":0,"text":"first","regions":[{"text":"first","confidence":0.2}]},
+        \\{"object":"read","index":1,"text":"second","confidence":0.2},
+        \\{"object":"read","index":2,"text":"third","regions":[{"text":"third","validated":true}]},
+        \\{"object":"read","index":3,"text":"warning","warning":"partial"},
+        \\{"object":"read","index":4,"text":"composite","children":[{}]},
+        \\{"object":"read","index":5,"text":"last","regions":[{"text":"last","status":"truncated"}]}
+        \\],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+    , 6);
+    defer batch.deinit(a);
+    try std.testing.expect(batch.items[0].document_json == null);
+    try std.testing.expectEqual(@as(f64, 0.2), batch.items[0].regions[0].confidence.?);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[1].document_json.?, "confidence") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[2].document_json.?, "validated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[3].document_json.?, "partial") != null);
+    try std.testing.expect(batch.items[4].document_json != null);
+    try std.testing.expect(batch.items[5].document_json != null);
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {

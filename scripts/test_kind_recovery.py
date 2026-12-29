@@ -139,6 +139,47 @@ def test_lite_requires_complete_recovery(section, field, value):
         qualify_report(row, None)
 
 
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("archive", "key_dependencies", [{"key_reference": "retired"}]),
+        ("original_archive", "wrappers", [{"wrapping_key_id": "retired"}]),
+        ("archive", "archive_cipher", "unexpected"),
+        ("file_protection", "payload_key_id", "retired"),
+    ],
+)
+def test_lite_rejects_out_of_scope_retained_evidence(section, field, value):
+    report = lite_report()
+    report[section][field] = value
+    if section == "file_protection":
+        report["lite_restore"][section][field] = value
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize("source", ["archive", "original_archive"])
+def test_kind_lite_scan_cannot_be_an_archive(source):
+    row = lite_report()
+    digest = row[source]["sha256"]
+    row["file_protection"]["sha256"] = digest
+    row["lite_restore"]["file_protection"]["sha256"] = digest
+    with pytest.raises(ValueError, match="inconsistent kind Lite"):
+        qualify_report(row, None)
+
+
+@pytest.mark.parametrize("section", ["archive", "original_archive", "file_protection"])
+def test_kind_lite_rejects_matching_empty_digest(section):
+    row = lite_report()
+    digest = hashlib.sha256(b"").hexdigest()
+    row[section]["sha256"] = digest
+    if section == "archive":
+        row["archive_sha256"] = digest
+    if section == "file_protection":
+        row["lite_restore"][section]["sha256"] = digest
+    with pytest.raises(ValueError):
+        qualify_report(row, None)
+
+
 def test_kind_lite_rewrap_does_not_prove_rekey():
     row = lite_report()
     original = row["original_archive"]
@@ -158,7 +199,8 @@ def test_kind_drill_requires_candidate_digest_when_pinned():
         qualify_report(report, "cd" * 32)
     with pytest.raises(ValueError, match="incomplete"):
         qualify_report(dict(report, status="running"), digest)
-    for invalid in (None, "", digest.upper(), digest[:-1]):
+    empty = hashlib.sha256(b"").hexdigest()
+    for invalid in (None, "", digest.upper(), digest[:-1], empty):
         with pytest.raises(ValueError, match="SHA-256"):
             qualify_report(dict(report, binary_sha256=invalid), None)
 
@@ -186,6 +228,20 @@ def report(gen):
             recovery="cold_reopen_and_read",
         ),
     )
+
+
+def auth_report(node):
+    row = report(1)
+    row.pop("wal_controls")
+    row.update(
+        store_id=f"{100 + node:032x}",
+        sha256=f"{100 + node:064x}",
+        wrapping_key_id=f"{node}-auth",
+    )
+    row["key_dependency"].update(
+        member=f"antfly/auth-store/v1/{200 + node:032x}", key_reference=f"{node}-auth"
+    )
+    return row
 
 
 def pod_log(receipt):
@@ -274,6 +330,7 @@ def test_rotation_rejects_changed_wal_control():
         ("sha256", "1" * 64),
         ("sha256", None),
         ("sha256", "z" * 64),
+        ("sha256", hashlib.sha256(b"").hexdigest()),
         ("wrapping_key_id", "3-wal-1"),
         ("format", "root"),
     ],
@@ -366,10 +423,123 @@ fi
     assert (result.returncode == 0) == accepted
 
 
+def test_all_kind_voters_keep_independent_auth_across_rotation(monkeypatch):
+    import kind_encrypted_data as data
+    import kind_encrypted_voters as voters
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    secrets = {}
+
+    def create(kind, name, **fields):
+        if kind == "Secret":
+            secrets[name] = fields["stringData"]
+
+    monkeypatch.setattr(drill, "create", create)
+    monkeypatch.setattr(drill, "connect", lambda _: None)
+    monkeypatch.setattr(drill, "check", lambda: None)
+    monkeypatch.setattr(drill, "wait_for_registration", lambda: None)
+    for module in (voters, data):
+        monkeypatch.setattr(module, "run", lambda _: "127.0.0.1")
+    drill.start()
+    password = "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"
+    assert password not in secrets["peers"]
+    assert secrets["bootstrap"][password] == drill.api.credentials[password]
+    for node in drill.diagnostic_nodes:
+        old, new = (secrets[f"voter-{node}-{gen}"] for gen in (1, 2))
+        assert old["auth"] == new["auth"]
+        assert json.loads(new["auth"])["active"] == f"{node}-auth"
+        roles = voters.CATALOG_STORES if node in voters.NODES else data.ROLES
+        assert all(old[role] != new[role] for role in roles)
+        for generation in (1, 2):
+            pod = drill.voter_pod(node, generation)["spec"]["containers"][0]
+            env = {item["name"]: item["value"] for item in pod["env"]}
+            assert env["ANTFLY_AUTH_DIRECTORY_KEYRING"] == "/current/auth"
+            sources = [item["secretRef"]["name"] for item in pod["envFrom"]]
+            assert ("bootstrap" in sources) == (generation == 1)
+
+
+def test_kind_auth_checks_durable_owner_and_retains_no_credentials(monkeypatch):
+    import base64
+    import zlib
+
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    row = auth_report(4)
+    owner = row["key_dependency"]["member"]
+    checkpoint = (
+        b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(owner.split("/")[-1])
+    )
+    checkpoint += zlib.crc32(checkpoint).to_bytes(4, "little")
+    account_reads = []
+
+    def execute(cmd):
+        if cmd[-2] == "base64":
+            assert cmd[-1] == voters.AUTH_ROOT + "/root_identity.checkpoint"
+            return base64.b64encode(checkpoint).decode() + "\n"
+        assert cmd[-4:] == [
+            "verify-directory-key",
+            voters.AUTH_ROOT + "/directory.key",
+            owner,
+            "/current/auth",
+        ]
+        return json.dumps(dict(row, secret="discard"))
+
+    monkeypatch.setattr(voters, "run", execute)
+    monkeypatch.setattr(
+        voters, "verify_account", lambda address, _: account_reads.append(address)
+    )
+    drill.verify_auth(4, "source")
+    drill.verify_auth(4, "restored")
+    assert drill.auth[4] == row
+    assert account_reads == ["source", "restored"]
+    row["sha256"] = "b" * 64
+    with pytest.raises(RuntimeError, match="auth enrollment changed"):
+        drill.verify_auth(4, "changed")
+
+
+@pytest.mark.parametrize("anonymous,authorized", [(200, 200), (403, 302), (401, 200)])
+def test_kind_account_probe_requires_denial_then_direct_read(
+    monkeypatch, anonymous, authorized
+):
+    from types import SimpleNamespace
+
+    import kind_encrypted_voters as voters
+
+    requests = []
+
+    class Connection:
+        def __init__(self, address, timeout):
+            assert address == "127.0.0.1:12345"
+            assert timeout > 0
+
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/auth/v1/me")
+            requests.append("Authorization" in headers)
+
+        def getresponse(self):
+            return SimpleNamespace(
+                status=authorized if requests[-1] else anonymous,
+                read=lambda: b'{"username":"admin"}',
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(voters, "HTTPConnection", Connection)
+    if anonymous == 200 or authorized != 200:
+        with pytest.raises(RuntimeError):
+            voters.verify_account("127.0.0.1:12345", "fixture")
+    else:
+        voters.verify_account("127.0.0.1:12345", "fixture")
+    assert requests == ([False] if anonymous == 200 else [False, True])
+
+
 def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     from kind_encrypted_voters import Drill
 
     drill = Drill("unused", "fixture", "fixture")
+    drill.binary = "a" * 64
     pods = []
     monkeypatch.setattr(
         drill, "create", lambda kind, name, **kw: pods.append(kw["spec"])
@@ -387,12 +557,69 @@ def test_cold_launch_mounts_only_replacement_key(monkeypatch):
     assert interrupted["initContainers"][0]["command"][-1].endswith(
         "inventory-ready\nexit 77"
     )
-    assert resumed["initContainers"][0]["command"][-1] == "resume"
+    assert resumed["initContainers"][0]["command"][-1].endswith("\nresume")
     assert "initContainers" not in cold
     assert [v["secret"]["secretName"] for v in cold["volumes"] if "secret" in v] == [
         "voter-4-2"
     ]
     assert cold["volumes"][0]["persistentVolumeClaim"]["claimName"] == "voter-4"
+
+
+@pytest.mark.parametrize(
+    "step,code", [("prepare-rotation", 77), ("interrupt-rotation", 78), ("rotate", 0)]
+)
+def test_kind_rotation_checks_each_init_binary_before_storage(
+    monkeypatch, tmp_path, step, code
+):
+    import shutil
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    cli = tmp_path / "fixture cli"
+    cli.write_text("candidate")
+    monkeypatch.setattr(voters, "CLI", str(cli))
+    monkeypatch.setattr(drill, "rotation", lambda node: ("echo invoked > marker",) * 3)
+    with pytest.raises(ValueError, match="SHA-256"):
+        drill.voter_pod(1, 2, rotation_step=step)
+    drill.binary = hashlib.sha256(cli.read_bytes()).hexdigest()
+    pod = drill.voter_pod(1, 2, rotation_step=step)
+    command = pod["spec"]["initContainers"][0]["command"]
+    if not shutil.which("sha256sum"):  # macOS without GNU coreutils
+        command[-1] = 'sha256sum() { shasum -a 256 "$@"; }\n' + command[-1]
+
+    def run():
+        return subprocess.run(command, cwd=tmp_path, capture_output=True).returncode
+
+    marker = tmp_path / "marker"
+    cli.write_text("different build under the same tag")
+    assert run() == 44
+    assert not marker.exists()
+    cli.unlink()
+    assert run() == 44
+    assert not marker.exists()
+    cli.write_text("candidate")
+    assert run() == code
+    assert marker.read_text() == "invoked\n"
+
+
+def test_kind_lite_checks_the_candidate_before_export(monkeypatch):
+    from types import SimpleNamespace
+    import kind_encrypted_recovery as lite
+
+    def kubectl(command, **options):
+        if "exec" in command:
+            assert command[-4:] == [
+                "exporter",
+                "--",
+                "sha256sum",
+                "/usr/local/bin/antfly",
+            ]
+            return SimpleNamespace(stdout="a" * 64 + "  /usr/local/bin/antfly")
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(lite.subprocess, "run", kubectl)
+    with pytest.raises(RuntimeError, match="binary changed"):
+        lite.drill("unused", "fixture", "fixture", expected_binary="b" * 64)
 
 
 def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
@@ -515,12 +742,18 @@ def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
             rows[0]["live"] = False
         if len(seen) == 5:
             rows[0]["status_generation"] = 0
+        if len(seen) >= 7:
+            rows[0]["status_generation"] = 2
+        if len(seen) >= 8:
+            rows[1]["status_generation"] = 2
+        if len(seen) >= 9:
+            rows[2]["status_generation"] = 2
         return 200, json.dumps({"stores": rows})
 
     monkeypatch.setattr(data, "request", snapshot)
     monkeypatch.setattr(data.time, "sleep", lambda seconds: None)
     drill.wait_for_registration()
-    assert len(seen) == 6
+    assert len(seen) == 9
     monkeypatch.setattr(data, "request", lambda *args: (403, b""))
     with pytest.raises(RuntimeError, match="HTTP 403"):
         drill.wait_for_registration()
@@ -577,6 +810,7 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
     claims = {n: f"claim-{n}" for n in voters.NODES}
     monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: len(targets))
     drill.receipts = {"docs": 41}
+    drill.auth = {n: auth_report(n) for n in voters.NODES}
     drill.forwards.update(dict.fromkeys(voters.NODES))
     events = []
 
@@ -614,6 +848,7 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
         return
     assert drill.recover_catalog(claims) == {
         "pvc_uids": list(claims.values()),
+        "auth_sha256": [auth_report(n)["sha256"] for n in voters.NODES],
         "tables": 1,
     }
     assert events[:6] == [
@@ -701,8 +936,16 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
     targets = [("wal", "wal", "journal")]
     path = "/disk/replicas/wal/directory.key"
     digest = "2" * 64
-    monkeypatch.setattr(voters, "run", lambda cmd: f"{digest}  {path}\n")
-    assert drill.verify_envelopes(3, targets) == 1
+    drill.auth[3] = auth_report(3)
+    auth = f"{drill.auth[3]['sha256']}  {voters.AUTH_ROOT}/directory.key"
+    original = f"{digest}  {path}"
+
+    def inventory(cmd):
+        assert voters.AUTH_ROOT in cmd
+        return f"{original}\n{auth}\n"
+
+    monkeypatch.setattr(voters, "run", inventory)
+    assert drill.verify_envelopes(3, targets) == 2
     with pytest.raises(ValueError):
         drill.verify_envelopes(3, [("wal", "wal", "unexpected-owner")])
     with pytest.raises(ValueError):
@@ -710,9 +953,10 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
     with pytest.raises(RuntimeError, match="inventory"):
         drill.verify_envelopes(3, targets + [("data", "other", "apply")])
     for output in [
-        f"{digest}  {path}\n{digest}  /disk/replicas/extra/directory.key",
-        f"{'1' * 64}  {path}",
-        f"{digest}  {path}.old",
+        original,  # rotated roles alone omit the separately keyed auth directory
+        f"{original}\n{auth}\n{digest}  /disk/replicas/extra/directory.key",
+        f"{'1' * 64}  {path}\n{auth}",
+        f"{original}.old\n{auth}",
         "",
     ]:
         monkeypatch.setattr(voters, "run", lambda cmd: output)
@@ -827,8 +1071,18 @@ fi
         "interrupt_image_race",
         "resume_image_race",
         "substituted_binding",
+        "substituted_after_interruption",
+        "unexpected_after_delete",
+        "unexpected_after_interruption",
+        "missed_stop",
         "lost_interruption",
         "unverified_interruption",
+        "lost_created",
+        "substituted_interruption",
+        "replaced_checkpoint_before_pin",
+        "replaced_checkpoint_during_preflight",
+        "lost_binding_before_delete",
+        "replaced_binding_before_delete",
         "prepare_log_race",
         "prepare_checkpoint_race",
         "interrupt_log_race",
@@ -851,7 +1105,9 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     import kind_encrypted_voters as voters
 
     drill = voters.Drill("unused", "fixture", "fixture")
+    drill.binary = "a" * 64
     drill.claims = {3: "claim"}
+    drill.auth[3] = auth_report(3)
     from recovery.kind_rotation import Rotation
 
     objects = {}
@@ -972,6 +1228,11 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     "" if fault == "missing_interruption" else "\nrotation-interrupted"
                 )
             if args[-1] == "prepare-rotation":
+                if (
+                    fault == "replaced_checkpoint_during_preflight"
+                    and "configmap" in objects
+                ):
+                    objects["configmap"]["metadata"]["uid"] = "replaced"
                 if fault == "prepare_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 row = report(2 if fault == "wrong_predecessor" else 1)
@@ -1043,18 +1304,30 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises(Interrupted):
             self.reconcile(interrupt, inject=True)
         interrupted = objects["pod"]["metadata"]["uid"]
-        with pytest.raises(Interrupted):
-            self.reconcile(interrupt)
+        for cut in ("interruption_removed", "created"):
+            with pytest.raises(Interrupted):
+                self.reconcile(interrupt)
+            assert events[-1] == cut
         if fault == "changed_checkpoint":
             objects["configmap"]["metadata"]["uid"] = "other"
-        return interrupted, *self.reconcile()
+        return interrupted, *self.reconcile(), []
 
     monkeypatch.setattr(voters, "run", run)
     if fault in (
         None,
         "substituted_binding",
+        "substituted_after_interruption",
+        "unexpected_after_delete",
+        "unexpected_after_interruption",
+        "missed_stop",
         "lost_interruption",
         "unverified_interruption",
+        "lost_created",
+        "substituted_interruption",
+        "replaced_checkpoint_before_pin",
+        "replaced_checkpoint_during_preflight",
+        "lost_binding_before_delete",
+        "replaced_binding_before_delete",
     ):
         # Exercise the real supervisor while cutting workers at exactly the
         # same durable boundaries, without starting a cluster or subprocess.
@@ -1066,6 +1339,24 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                 self.cut, self.exitcode = args
 
             def start(self):
+                # Change durable state between the supervisor's previous
+                # observation and a new worker reading the same resources.
+                if fault == "replaced_checkpoint_before_pin" and self.cut == "pinned":
+                    objects["configmap"]["metadata"]["uid"] = "replaced"
+                if self.cut == "deleted":
+                    if fault == "lost_binding_before_delete":
+                        del objects["annotations"]
+                    if fault == "replaced_binding_before_delete":
+                        config = objects["configmap"]
+                        config["metadata"]["uid"] = "replaced"
+                        _, _, pin = self.rotation.load(config)
+                        objects["annotations"] = {"antfly.io/rotation-checkpoint": pin}
+                if (
+                    self.cut == "interruption_removed"
+                    and fault == "substituted_interruption"
+                ):
+                    objects["pod"]["metadata"]["uid"] = "different"
+
                 def stop(step):
                     assert step == self.cut
                     interrupt(step)
@@ -1074,12 +1365,25 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     self.rotation.reconcile(stop, inject=self.cut == "rewrapped")
 
             def join(self):
-                if fault == "substituted_binding" and self.cut == "deleted":
+                if fault == "missed_stop" and self.cut == "interruption_removed":
+                    self.exitcode = 0
+                if (fault == "unexpected_after_delete" and self.cut == "deleted") or (
+                    fault == "unexpected_after_interruption"
+                    and self.cut == "interruption_removed"
+                ):
+                    launch(3, 2, rotation_step="prepare-rotation")
+                    objects["pod"]["metadata"]["uid"] = "unexpected"
+                if (fault == "substituted_binding" and self.cut == "deleted") or (
+                    fault == "substituted_after_interruption"
+                    and self.cut == "interruption_removed"
+                ):
                     config = objects["configmap"]
                     config["metadata"]["uid"] = "other"
                     _, _, pin = self.rotation.load(config)
                     objects["annotations"] = {"antfly.io/rotation-checkpoint": pin}
                 if fault == "lost_interruption" and self.cut == "rewrapped":
+                    del objects["pod"]
+                if fault == "lost_created" and self.cut == "created":
                     del objects["pod"]
 
         monkeypatch.setattr(multiprocessing.get_context("spawn"), "Process", Worker)
@@ -1092,6 +1396,30 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
+        if fault == "lost_created":
+            assert events.count("create-pod") == 2
+            assert "connect" not in events
+        if fault == "substituted_interruption":
+            assert events.count("delete") == 1
+            assert events.count("create-pod") == 1
+        if fault in (
+            "replaced_checkpoint_before_pin",
+            "replaced_checkpoint_during_preflight",
+        ):
+            assert "pin" not in events
+        if fault in ("lost_binding_before_delete", "replaced_binding_before_delete"):
+            assert events.count("pin") == 1
+            assert "delete" not in events
+        if fault == "unexpected_after_delete":
+            assert events[-1] == "deleted"
+            assert "create-pod" not in events
+        if fault in ("unexpected_after_interruption", "missed_stop"):
+            assert events[-1] == "interruption_removed"
+            assert events.count("create-pod") == 1
+        if fault == "substituted_after_interruption":
+            assert events[-1] == "interruption_removed"
+            assert events.count("create-pod") == 1
+            assert "pod" not in objects
         if fault in ("prepare_log_race", "prepare_image_race"):
             assert "create-configmap" not in events
         if fault in {
@@ -1143,6 +1471,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         "interrupt-rotation",
         "interrupt-rotation",
         "delete",
+        "interruption_removed",
         "create-pod",
         "created",
         "connect",
@@ -1150,10 +1479,52 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     ]
     [restart] = drill.restarts
     assert restart["inventory_pod_uid"] == "first"
+    assert restart["worker_stops"] == [
+        "checkpointed",
+        "pinned",
+        "deleted",
+        "rewrapped",
+        "interruption_removed",
+        "created",
+    ]
     assert restart["interrupted_pod_uid"] == "injected"
     assert restart["resumed_pod_uid"] == "replacement"
     assert restart["pvc_uid"] == "claim"
     assert len(restart["checkpoint_sha256"]) == 64
+    from recovery.kind import rotation_receipt_digest
+
+    assert restart["rotation_receipts_sha256"] == rotation_receipt_digest(
+        check(report(1), report(2)), restart, drill.binary
+    )
+
+
+@pytest.mark.parametrize("field", ["store_id", "envelope_sha256"])
+@pytest.mark.parametrize("section", ["rotations", "catalog_rotations"])
+def test_saved_fleet_rejects_transposed_successors(section, field):
+    report = fleet_report()
+    rows = report[section]
+    first = rows[0]
+    other = next(row for row in rows if row["voter"] != first["voter"])
+    first[field], other[field] = other[field], first[field]
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "audit,field",
+    [
+        ("kind-catalog-rotation", "volumes"),
+        ("kind-catalog-rotation", "post_recovery_checkpoints"),
+        ("kind-data-rotation", "archive"),
+        ("kind-volume-recovery", "original_archive"),
+        ("kind-lite-recovery", "rotations"),
+    ],
+)
+def test_drill_cannot_include_unverified_recovery_scopes(audit, field):
+    report = lite_report() if audit == "kind-lite-recovery" else fleet_report(audit)
+    report[field] = [{"wrapping_key_id": "retired"}]
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
 
 
 def test_saved_fleet_rejects_substituted_control():
@@ -1252,8 +1623,17 @@ def fleet_report(audit="kind-volume-recovery"):
             dict(
                 voter=node,
                 pvc_uid=claims[node],
+                auth=auth_report(node),
                 inventory_pod_uid=f"prepare-{node}",
                 interrupted_pod_uid=f"old-{node}",
+                worker_stops=[
+                    "checkpointed",
+                    "pinned",
+                    "deleted",
+                    "rewrapped",
+                    "interruption_removed",
+                    "created",
+                ],
                 resumed_pod_uid=f"new-{node}",
                 checkpoint_sha256=str(node) * 64,
             )
@@ -1262,7 +1642,9 @@ def fleet_report(audit="kind-volume-recovery"):
     )
     report["offline_writes"] = 3
     report["cold_catalog"] = dict(
-        pvc_uids=[claims[n] for n in (1, 2, 3)], tables=7 if catalog else 1
+        pvc_uids=[claims[n] for n in (1, 2, 3)],
+        tables=7 if catalog else 1,
+        auth_sha256=[auth_report(n)["sha256"] for n in (1, 2, 3)],
     )
     for index, check in enumerate(report["rolling_checks"]):
         rows = [3, 5, 7, 7, 7, 7][index]
@@ -1277,21 +1659,32 @@ def fleet_report(audit="kind-volume-recovery"):
             writes=8,
             post_recovery_writes=1,
             isolated_reopens=[
-                dict(voter=n, pvc_uid=claims[n], local_rows=7) for n in (4, 5, 6)
+                dict(
+                    voter=n,
+                    pvc_uid=claims[n],
+                    local_rows=7,
+                    auth_sha256=auth_report(n)["sha256"],
+                )
+                for n in (4, 5, 6)
             ],
         )
     if audit == "kind-volume-recovery":
         report.update(
             writes=9,
             post_restore_writes=1,
-            restored_envelopes=24,
+            restored_envelopes=30,
             volumes=[
                 dict(
                     voter=n,
                     source_uid=claims[n],
+                    restored_auth_sha256=auth_report(n)["sha256"],
                     source_volume=f"source-{n}",
                     restored_uid=f"new-{n}",
                     restored_volume=f"restored-{n}",
+                    source_volume_uid=f"old-volume-{n}",
+                    restored_volume_uid=f"new-volume-{n}",
+                    source_path_sha256=f"{n:064x}",
+                    restored_path_sha256=f"{n + 6:064x}",
                     sha256=str(n) * 64,
                     archive_bytes=100,
                 )
@@ -1307,7 +1700,10 @@ def fleet_report(audit="kind-volume-recovery"):
     "section,field,value",
     [
         (None, "volumes", []),
-        (None, "restored_envelopes", 23),
+        (None, "restored_envelopes", 24),
+        ("cold_catalog", "auth_sha256", []),
+        ("isolated_reopens", "auth_sha256", auth_report(5)["sha256"]),
+        ("volumes", "restored_auth_sha256", auth_report(2)["sha256"]),
         (None, "post_restore_writes", True),
         (None, "writes", 8),
         (None, "post_recovery_writes", 0),
@@ -1323,6 +1719,12 @@ def fleet_report(audit="kind-volume-recovery"):
         ("isolated_reopens", "local_rows", 6),
         ("volumes", "source_volume", "source-2"),
         ("volumes", "restored_volume", "source-6"),
+        ("volumes", "source_volume_uid", "old-volume-2"),
+        ("volumes", "restored_volume_uid", "old-volume-6"),
+        ("volumes", "restored_volume_uid", ""),
+        ("volumes", "source_path_sha256", "0" * 64),
+        ("volumes", "restored_path_sha256", f"{6:064x}"),
+        ("volumes", "restored_path_sha256", f"{8:064x}"),
         ("volumes", "source_uid", "pvc-2"),
         ("volumes", "restored_uid", "pvc-3"),
         ("volumes", "archive_bytes", 28),
@@ -1354,10 +1756,25 @@ def test_reject_inconsistent_volume_recovery(section, field, value):
 def test_restart_report_covers_rolling_inventory(audit):
     report = fleet_report(audit)
     qualify_report(report, None)
+    report["rotations"].reverse()
     qualify_report(json.loads(json.dumps(report)), None)
+    missing = json.loads(json.dumps(report))
+    del missing["rotation_restarts"][0]["rotation_receipts_sha256"]
+    with pytest.raises(ValueError, match="rotation receipts"):
+        qualify_report(missing, None)
+    with pytest.raises(ValueError, match="rotation receipts"):
+        qualify_report(dict(report, binary_sha256="ed" * 32), None)
     for field, value in (
         ("voter", 2),
         ("voter", True),
+        ("worker_stops", ["checkpointed", "pinned", "deleted", "rewrapped", "created"]),
+        (
+            "worker_stops",
+            list(reversed(report["rotation_restarts"][0]["worker_stops"])),
+        ),
+        ("rotation_receipts_sha256", "8" * 64),
+        ("checkpoint_sha256", "9" * 64),
+        ("resumed_pod_uid", "unrelated"),
         ("checkpoint_sha256", "2" * 64),
         ("checkpoint_sha256", ""),
         ("resumed_pod_uid", "old-2"),
@@ -1397,6 +1814,9 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "consistent" and result["report_sha256"] == digest
+    assert result["environment"] == "kind" and "cluster" not in result
+    with pytest.raises(SystemExit, match="2"):
+        replay([*args, "--cluster", "test"])
     replay([*args, "--report-sha256", digest])
     assert json.loads(capsys.readouterr().out) == result
     path.write_text(json.dumps(report) + "\n")
@@ -1404,6 +1824,7 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
         replay([*args, "--report-sha256", digest])
     for changes in [
         dict(environment="hosted"),
+        dict(completed_at="9999-12-18T10:25:00Z"),
         dict(started_at="2026-12-18T10:26:00Z"),
         dict(completed_at=None),
         dict(binary_sha256="1" * 64),
@@ -1417,6 +1838,98 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     path.write_text('{"status":"failed",' + json.dumps(report)[1:])
     with pytest.raises(SystemExit, match="2"):
         replay(args)
+
+
+def test_kind_drill_cannot_relabel_a_previous_run(monkeypatch, capsys):
+    from recovery import kind
+
+    monkeypatch.setattr(kind.subprocess, "run", lambda *args, **kwargs: None)
+    binary = lite_report()["binary_sha256"]
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "drill",
+            "--cluster",
+            "restore-fixture",
+            "--image",
+            "fixture",
+            "--binary-sha256",
+            binary,
+        ],
+    )
+
+    def drill(*args, expected_binary):
+        assert expected_binary == binary
+        return lite_report()
+
+    kind.main(drill)
+    result = json.loads(capsys.readouterr().out)
+    assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    with pytest.raises(ValueError, match="relabel"):
+        kind.main(lambda *args, **kwargs: dict(result, cluster="old"))
+    assert not capsys.readouterr().out
+
+
+def test_kind_replay_checks_cluster_and_oldest_observation(
+    tmp_path, monkeypatch, capsys
+):
+    from datetime import UTC, datetime, timedelta
+    from recovery import kind
+
+    now = datetime(2026, 12, 18, 10, 25, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            assert zone is UTC
+            return now
+
+    monkeypatch.setattr(kind, "datetime", Clock)
+    report = dict(
+        lite_report(),
+        environment="kind",
+        cluster="restore-fixture",
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:25:00Z",
+    )
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+    args = [
+        str(path),
+        "--audit",
+        report["audit"],
+        "--binary-sha256",
+        report["binary_sha256"],
+        "--cluster",
+        "restore-fixture",
+        "--max-age-seconds",
+        "300",
+    ]
+    replay(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    for flags in (
+        ["--cluster", "other"],
+        ["--max-age-seconds", "299"],
+        ["--max-age-seconds", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            replay([*args, *flags])
+    with pytest.raises(ValueError, match="environment"):
+        qualify_report(dict(report, environment="hosted"), None)
+    for invalid in ("", " kind ", "fixture\ncluster", None):
+        with pytest.raises(ValueError, match="cluster"):
+            qualify_report(dict(report, cluster=invalid), None)
+
+    def expire(_):
+        nonlocal now
+        now += timedelta(seconds=1)
+        return True
+
+    monkeypatch.setattr(kind, "current_generations", expire)
+    with pytest.raises(SystemExit):
+        replay(args)
+    assert not capsys.readouterr().out
 
 
 def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatch):
@@ -1450,6 +1963,54 @@ def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatc
         )
 
 
+@pytest.mark.parametrize("voter", [1, 4])
+def test_saved_fleet_requires_auth_even_with_recomputed_digest(voter):
+    from recovery.kind import rotation_receipt_digest
+
+    report = fleet_report()
+    restart = next(row for row in report["rotation_restarts"] if row["voter"] == voter)
+    del restart["auth"]
+    rows = report["rotations"] + report["catalog_rotations"]
+    restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+        rows, restart, report["binary_sha256"]
+    )
+    with pytest.raises(ValueError, match="auth"):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "source", ["checkpoint", "auth", "directory", "control", "archive", "volume_path"]
+)
+def test_kind_fleet_rejects_matching_empty_digest(source):
+    from recovery.kind import control_digest, rotation_receipt_digest
+
+    report = fleet_report()
+    empty = hashlib.sha256(b"").hexdigest()
+    restart = report["rotation_restarts"][0]
+    volume = next(row for row in report["volumes"] if row["voter"] == restart["voter"])
+    if source == "checkpoint":
+        restart["checkpoint_sha256"] = empty
+    elif source == "auth":
+        restart["auth"]["sha256"] = empty
+        volume["restored_auth_sha256"] = empty
+        report["isolated_reopens"][0]["auth_sha256"] = empty
+    elif source == "directory":
+        report["rotations"][0]["envelope_sha256"] = empty
+    elif source == "control":
+        report["rotations"][0]["wal_controls"]["wal_current"] = empty
+    elif source == "archive":
+        volume["sha256"] = empty
+    else:
+        volume["restored_path_sha256"] = empty
+    rows = report["rotations"] + report["catalog_rotations"]
+    restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
+    restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+        rows, restart, report["binary_sha256"]
+    )
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
 def multi_volume_report():
     report = fleet_report()
     for check in [report, *report["rolling_checks"]]:
@@ -1466,7 +2027,7 @@ def multi_volume_report():
         "post_restore_writes",
     ):
         report[key] *= 3
-    report["restored_envelopes"] = 48
+    report["restored_envelopes"] = 54
     if "isolated_reopens" in report:
         add_checkpoints(report)
     return add_receipts(report)
@@ -1544,6 +2105,101 @@ def test_kind_write_shares_deadline_and_never_retries_unknown_outcome(monkeypatc
         drill.write(4)
     assert calls == [45, 39]
     assert not drill.docs
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"code": "transaction_precommit_read_unavailable"}, "retry"),
+        ({"code": "transaction_precommit_aborted", "status": "aborted"}, "retry"),
+        ({"code": "constraint_activation_pending"}, "retry"),
+        ({"transaction_id": "unknown"}, "stop"),
+        ({"status": "committed_pending"}, "stop"),
+        ({"error": "transaction_outcome_unknown"}, "stop"),
+        ({"retryable": False}, "stop"),
+        ({"retry_after_ms": True}, "stop"),
+        ({"retry_after_ms": 45000}, "timeout"),
+        ({"retry_after_ms": 1 << 64}, "stop"),
+        ({"committed": True}, "stop"),
+        (
+            b'{"code":"constraint_activation_pending","retryable":false,"retryable":true}',
+            "stop",
+        ),
+        (b"write committed locally", "stop"),
+    ],
+)
+def test_kind_precommit_retry_requires_a_definite_rejection(
+    monkeypatch, body, expected
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    drill.forwards = {4: object()}
+    clock = [2]
+    writes = []
+    if isinstance(body, dict):
+        body = json.dumps(
+            dict(
+                code="transaction_precommit_read_unavailable",
+                retryable=True,
+                retry_after_ms=1000,
+            )
+            | body
+        ).encode()
+
+    def call(node, suffix, mutation, *, request_deadline):
+        writes.append((node, suffix, json.dumps(mutation), request_deadline))
+        return (503, body) if len(writes) == 1 else (200, b"{}")
+
+    monkeypatch.setattr(drill, "call", call)
+    monkeypatch.setattr(drill, "check_rows", lambda *args, **kwargs: None)
+    monkeypatch.setattr(data.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        data.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay)
+    )
+    if expected == "retry":
+        drill.write(4)
+        assert len(writes) == 2 and writes[0] == writes[1]
+        assert len(drill.docs) == 3 and clock == [3]
+    else:
+        with pytest.raises(TimeoutError if expected == "timeout" else RuntimeError):
+            drill.write(4)
+        assert len(writes) == 1 and not drill.docs and clock == [2]
+
+
+@pytest.mark.parametrize(
+    "receipt,reason",
+    [
+        (
+            b'{"code":"transaction_outcome_unknown","retryable":false,"transaction_id":"private"}',
+            "no replay",
+        ),
+        (b'{"code":"transaction_outcome_unknown","retryable":true}', "no replay"),
+        (b'{"code":"conflict","code":"transaction_outcome_unknown"}', "unrecognized"),
+        (b"private", "unrecognized"),
+    ],
+)
+def test_kind_ambiguous_batch_never_replays_or_logs_receipts(
+    monkeypatch, receipt, reason
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    writes = []
+
+    def respond(node, suffix, mutation, *, request_deadline):
+        writes.append((node, suffix))
+        return 409, receipt
+
+    monkeypatch.setattr(drill, "call", respond)
+    with pytest.raises(RuntimeError, match=reason) as error:
+        drill.write(4)
+    assert "private" not in str(error.value)
+    assert writes == [(4, "/batch")] and not drill.docs
 
 
 def test_kind_verification_read_uses_remaining_deadline(monkeypatch):
@@ -2118,3 +2774,156 @@ def test_kind_waits_for_complete_placements_before_first_write(monkeypatch):
     with pytest.raises(TimeoutError, match="placements"):
         drill.exercise()
     assert now[0] == 120 and set(deadlines) == {120}
+
+
+def test_kind_rotation_waits_for_writes_on_every_shard(monkeypatch):
+    import kind_encrypted_data as data
+
+    def reports(**positions):
+        return {
+            node: {"13": data_cursor(13, 17, a), "25": data_cursor(25, 29, b)}
+            for node, (a, b) in positions.items()
+        }
+
+    apps = {13: 17, 25: 29}
+    before = reports(**{"4": (5, 8), "5": (6, 9), "6": (5, 8)})
+    during = reports(**{"4": (7, 11), "6": (8, 10)})
+    after = reports(**{"4": (9, 14), "5": (8, 11), "6": (10, 12)})
+    pending = iter(
+        [
+            (5, reports(**{"4": (7, 9), "6": (7, 10)})),
+            (5, during),
+            (None, reports(**{"4": (9, 12), "5": (8, 10), "6": (9, 11)})),
+            (None, after),
+        ]
+    )
+
+    def observe(*, offline):
+        expected, sample = next(pending)
+        assert offline == expected
+        return sample
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    monkeypatch.setattr(drill, "capture_data_checkpoints", observe)
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+    capture = data.DataProgress(apps).prepare_restart(before, 5)
+    assert drill.wait_for_checkpoints(capture.during, offline=5) == during
+    assert drill.wait_for_checkpoints(capture.after) == after
+    data.DataProgress(apps).restart(dict(before=before, during=during, after=after), 5)
+
+    capture = data.DataProgress(apps).prepare_restart(before, 5)
+    pending = iter([(5, {"4": during["4"]})])
+    with pytest.raises(ValueError, match="voter roster"):
+        drill.wait_for_checkpoints(capture.during, offline=5)
+
+
+def test_kind_write_freezes_pre_write_positions_across_polls():
+    from recovery.kind_receipts import DataProgress
+
+    def reports(first, second):
+        return {
+            node: {"13": data_cursor(13, 17, first), "25": data_cursor(25, 29, second)}
+            for node in ("4", "5", "6")
+        }
+
+    progress = DataProgress({13: 17, 25: 29})
+    progress.sample(reports(4, 8), (4, 5, 6))
+    observe = progress.write_observer()
+    assert observe(reports(5, 8)) is None
+    with pytest.raises(ValueError, match="progress"):
+        observe(reports(4, 9))
+    assert observe(reports(5, 9)) == reports(5, 9)
+
+
+@pytest.mark.parametrize("phase", ["rejoined", "cold", "recovered", "restored"])
+def test_kind_write_requires_every_replica_past_the_prior_shard_maximum(phase):
+    report = multi_volume_report()
+    isolated = report["isolated_reopens"]
+    if phase == "rejoined":
+        before = report["rolling_checks"][1]["data_checkpoints"]["before"]
+        before["4"]["25"] = data_cursor(25, 19, 11)
+    elif phase == "cold":
+        # The last voter wrote once more after rejoining.
+        isolated[0]["data_checkpoints"]["4"]["25"] = data_cursor(25, 19, 15)
+    elif phase == "recovered":
+        # A cold read on 6 already witnessed position 17. Peers reaching 17
+        # from 16 have only caught up to that earlier write.
+        isolated[2]["data_checkpoints"]["6"]["25"] = data_cursor(25, 19, 17)
+        report["post_recovery_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        report["restored_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        for row in report["post_restore_checkpoints"].values():
+            row["25"] = data_cursor(25, 19, 19)
+    else:
+        report["restored_checkpoints"]["6"]["25"] = data_cursor(25, 19, 18)
+        report["post_restore_checkpoints"]["6"]["25"] = data_cursor(25, 19, 19)
+    with pytest.raises(ValueError, match="advance"):
+        qualify_report(report, None)
+
+
+def test_kind_independent_cold_reads_are_not_membership_changes():
+    report = multi_volume_report()
+    first = report["isolated_reopens"][0]
+    first["data_checkpoints"]["4"]["25"] = data_cursor(25, 19, 17)
+    for field, index in (
+        ("post_recovery_checkpoints", 18),
+        ("restored_checkpoints", 18),
+        ("post_restore_checkpoints", 19),
+    ):
+        for row in report[field].values():
+            row["25"] = data_cursor(25, 19, index)
+    qualify_report(report, None)
+    first["data_checkpoints"]["5"] = first["data_checkpoints"]["4"]
+    with pytest.raises(ValueError, match="isolated"):
+        qualify_report(report, None)
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "local_read", "repair", "count", "float", "duplicate", "unknown"]
+)
+def test_kind_pending_write_requires_complete_receipt_and_local_visibility(
+    monkeypatch, fault
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    drill.forwards = {4: object(), 6: object()}
+    writes = []
+    reads = []
+
+    def write(node, suffix, body, **kwargs):
+        writes.append(node)
+        receipt = dict(status="committed_pending", inserted=3, deleted=0, transformed=0)
+        if fault == "repair":
+            receipt["status"] = "committed_repair_required"
+        elif fault == "count":
+            receipt["inserted"] = 2
+        elif fault == "float":
+            receipt["inserted"] = 3.0
+        elif fault == "duplicate":
+            return 202, b'{"status":"unknown",' + json.dumps(receipt).encode()[1:]
+        elif fault == "unknown":
+            return 202, b"accepted"
+        return 202, json.dumps(receipt).encode()
+
+    def check(node, *, local=False):
+        assert len(drill.docs) == 3
+        reads.append((node, local))
+        if local and node == 6 and fault == "local_read":
+            raise RuntimeError("missing local document")
+
+    monkeypatch.setattr(drill, "call", write)
+    monkeypatch.setattr(drill, "check_rows", check)
+    if fault == "none":
+        drill.write(6)
+    elif fault == "local_read":
+        with pytest.raises(RuntimeError, match="missing local"):
+            drill.write(6)
+    else:
+        with pytest.raises(RuntimeError, match="batch receipt"):
+            drill.write(6)
+        assert not reads and not drill.docs
+    assert writes == [6]
+    if fault in ("none", "local_read"):
+        assert reads == [(4, False), (4, True), (6, False), (6, True)]

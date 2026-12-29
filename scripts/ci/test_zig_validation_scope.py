@@ -501,7 +501,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         # coverage. Full validation must not hide a failed specialized lane.
         aggregate = blocks["e2e-full"]
         self.assertIn(
-            "e2e-base-low-fd, embedded-sdk-native, source-sdk-native, pgwire-driver-conformance, better-auth]",
+            "e2e-base-low-fd, embedded-sdk-native, source-sdk-native, signed-native-primary, pgwire-driver-conformance, better-auth]",
             aggregate,
         )
         self.assertIn("LOW_FD_RESULT: ${{ needs.e2e-base-low-fd.result }}", aggregate)
@@ -532,6 +532,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                         "REQUIRE_LOW_FD": required,
                         "NATIVE_SDK_RESULT": native,
                         "SOURCE_SDK_RESULT": "success",
+                        "SIGNED_NATIVE_RESULT": "success",
                         "PGWIRE_DRIVER_RESULT": "success",
                         "BETTER_AUTH_RESULT": "success",
                     },
@@ -576,6 +577,22 @@ class ZigValidationScopeTests(unittest.TestCase):
                 },
             )
         )
+        self.assertTrue(selected("signed-native-primary"))
+        self.assertTrue(selected("signed-native-primary", full=True))
+        self.assertTrue(selected("signed-native-primary", pr="", event="push"))
+        self.assertFalse(
+            selected(
+                "signed-native-primary",
+                **{
+                    "needs.e2e-base-build.result": "failure",
+                    "needs.e2e-full-build.result": "skipped",
+                },
+            )
+        )
+        signed = blocks["signed-native-primary"]
+        self.assertIn("--focus signed-native-primary", signed)
+        self.assertIn('--openssl-library "$openssl_lib/lib/libcrypto.so.3"', signed)
+        self.assertIn('ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"', signed)
         self.assertTrue(selected("pgwire-driver-conformance"))
         self.assertTrue(selected("pgwire-driver-conformance", full=True))
         self.assertTrue(selected("pgwire-driver-conformance", pr="", event="push"))
@@ -594,16 +611,19 @@ class ZigValidationScopeTests(unittest.TestCase):
         for job in ("e2e-base", "e2e-full"):
             command = textwrap.dedent(blocks[job].split("run: |\n", 1)[1])
             command = command.split("\n- uses:", 1)[0]
-            for driver, auth, source in (
-                ("success", "success", "success"),
-                ("failure", "success", "success"),
-                ("skipped", "success", "success"),
-                ("success", "failure", "success"),
-                ("success", "skipped", "success"),
-                ("success", "success", "failure"),
-                ("success", "success", "skipped"),
+            self.assertIn("needs.signed-native-primary.result", blocks[job])
+            for driver, auth, source, signed in (
+                ("success", "success", "success", "success"),
+                ("failure", "success", "success", "success"),
+                ("skipped", "success", "success", "success"),
+                ("success", "failure", "success", "success"),
+                ("success", "skipped", "success", "success"),
+                ("success", "success", "failure", "success"),
+                ("success", "success", "skipped", "success"),
+                ("success", "success", "success", "failure"),
+                ("success", "success", "success", "skipped"),
             ):
-                with self.subTest(job=job, driver=driver):
+                with self.subTest(job=job, driver=driver, signed=signed):
                     result = subprocess.run(
                         ["bash", "-c", command],
                         env={
@@ -615,6 +635,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                             "REQUIRE_LOW_FD": "true",
                             "NATIVE_SDK_RESULT": "success",
                             "SOURCE_SDK_RESULT": source,
+                            "SIGNED_NATIVE_RESULT": signed,
                             "PGWIRE_DRIVER_RESULT": driver,
                             "BETTER_AUTH_RESULT": auth,
                         },
@@ -623,7 +644,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         result.returncode == 0,
-                        driver == auth == source == "success",
+                        driver == auth == source == signed == "success",
                         result.stderr,
                     )
 

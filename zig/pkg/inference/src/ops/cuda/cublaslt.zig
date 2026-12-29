@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const buffer_mod = @import("buffer.zig");
 const context_mod = @import("context.zig");
 const driver_mod = @import("driver.zig");
@@ -372,7 +373,11 @@ const CandidateSubmission = enum {
 
 // Shape diversity is small for a loaded model, but untrusted request shapes
 // must not be able to grow this process-lifetime cache without bound.
-const default_tensor_core_plans = 256;
+// A planned forward's projections find their plans in its unframed
+// recording; its captured frames then only look them up, and plans a
+// capture used stay pinned. Every distinct row count (a recognizer's
+// windows) is a plan, so the default holds a long request's.
+pub const default_tensor_core_plans = 1024;
 const maximum_tensor_core_plans = 4096;
 
 const maximum_attention_plans = 64;
@@ -468,6 +473,9 @@ pub const CublasLt = struct {
     plan_cache_capacity: usize = default_tensor_core_plans,
     plan_cache_hits: usize = 0,
     plan_cache_misses: usize = 0,
+    /// Plan lookups that missed during a stream capture, where a plan
+    /// cannot be discovered.
+    capture_plan_misses: usize = 0,
     uncached_plans: usize = 0,
     plan_cache_refreshes: usize = 0,
     plan_cache_evictions: usize = 0,
@@ -1525,7 +1533,13 @@ pub const CublasLt = struct {
         if (cached_plan) |lease| return lease;
 
         // Discovery and descriptor creation remain forbidden during capture.
-        if (capturing) return error.CublasLtUnsupported;
+        // A plan frame that missed fails instead of keeping the caller's
+        // fallback kernel (`plan_frame.zig`): its segment runs uncaptured,
+        // where the plan is found.
+        if (capturing) {
+            _ = @atomicRmw(usize, &self.capture_plan_misses, .Add, 1, .monotonic);
+            return error.CublasLtUnsupported;
+        }
 
         // An enabled tuning request is useful only when its result can be
         // cached. Otherwise every invocation would repeat synchronous timing.
@@ -3370,7 +3384,7 @@ test "BF16 deferred vendor metadata grouped all OOM releases every descriptor be
             try std.testing.expectEqual(@as(usize, 0), blas.tensor_core_plans.count());
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "BF16 deferred grouped vendor timing publishes once then warm dispatch allocates no metadata" {

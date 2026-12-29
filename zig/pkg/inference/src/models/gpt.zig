@@ -24,6 +24,7 @@
 // differences.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const gguf_format = @import("../gguf/format.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
 
@@ -4125,7 +4126,7 @@ fn checkOwnedConfig(allocator: std.mem.Allocator) !void {
 
 test "owned configuration survives caller mutation and every allocation failure" {
     try checkOwnedConfig(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOwnedConfig, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkOwnedConfig, .{});
 }
 
 test "Qwen35 offset norm inventory matches exact actual LightOn decoder operands without linear or vision guesses" {

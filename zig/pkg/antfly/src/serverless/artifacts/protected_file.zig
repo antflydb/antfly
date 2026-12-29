@@ -25,7 +25,8 @@ const Allocator = std.mem.Allocator;
 const Envelope = record.KeyEnvelope(32, error.InvalidArtifactKey);
 pub const marker = "artifact.key";
 pub const lock_name = marker ++ ".lock";
-pub const max_envelope = record.max_record_bytes;
+const key_scope = "antfly/artifact-store/root/v1";
+pub const max_envelope = Envelope.maxEncodedBytes(.{ .scope = key_scope.len });
 pub const Dependency = record.KeyDependency;
 
 pub const Config = struct {
@@ -33,7 +34,7 @@ pub const Config = struct {
     provider: record.KeyProvider,
 
     pub fn envelope(self: Config) Envelope {
-        return .{ .provider = self.provider, .identity = .{ .scope = "antfly/artifact-store/root/v1", .key = self.owner, .revision = 1 } };
+        return .{ .provider = self.provider, .identity = .{ .scope = key_scope, .key = self.owner, .revision = 1 } };
     }
 };
 

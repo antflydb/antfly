@@ -1505,7 +1505,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const dense = S.ownerField(self, "core").*.index_manager.denseIndex(identity.artifact_name);
                     const sparse = S.ownerField(self, "core").*.index_manager.sparseIndex(identity.artifact_name);
                     if (dense) |entry| {
-                        if (!entry.managed_direct_field) return error.InvalidMergePage;
+                        if (!entry.managed_direct_field) {
+                            if (opts.ordered_apply_receipt == null or req.artifact_catalog != null) return error.InvalidMergePage;
+                            try @import("guarded_vector_merge.zig").requireSnapshotOutput(
+                                S.ownerField(self, "alloc").*,
+                                &read,
+                                namespace,
+                                page,
+                                identity.artifact_name,
+                                effect.value,
+                            );
+                        }
                         if (effect.value) |value| {
                             const header = try enrichment_artifact_codec.decodeHeader(value);
                             if (header.kind != .dense_embedding or std.mem.readInt(u32, value[enrichment_artifact_codec.header_len..][0..4], .little) != entry.dims) return error.InvalidMergePage;
@@ -1520,6 +1530,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // synthesize an index from an unknown artifact name.
                 };
             };
+
+            if (req.split_replication) |replication| {
+                if (replication.operation == .bootstrap_vectors) {
+                    if (opts.ordered_apply_receipt == null or req.deletes.len != 0 or req.transforms.len != 0 or
+                        req.split_checkpoint != null or req.relational_topology != null or req.transaction != null or
+                        req.merge_replication != null or req.merge_artifacts.len != 0 or replication.sequence != 0 or
+                        replication.previous_sequence != null or relationalColumns(self) != null)
+                        return error.InvalidBatchRequest;
+                    if (!replication.identity_namespace.eql(S.ownerField(self, "core").*.identity_namespace))
+                        return error.DocIdentityNamespaceMismatch;
+                    try types.SplitReplicationContext.embeddings.validate(preparation_alloc, effective_req.writes, replication.vectors);
+                    for (effective_req.writes) |write| {
+                        if (isMetadataKey(write.key) or !S.ownerField(self, "core").*.byteRange().contains(write.key))
+                            return error.KeyOutOfRange;
+                    }
+                }
+            }
 
             if (effective_req.merge_artifacts.len > 0 and !req.graph_endpoint_cleanup) {
                 if (!req.merge_replication.?.identity_namespace.eql(S.ownerField(self, "core").*.identity_namespace))
@@ -1796,6 +1823,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     });
                 }
                 try S.ownerField(self, "core").*.checkVersionPredicates(predicates.items, null);
+                if (opts.model_replay_guard) |guard| {
+                    const core = S.ownerField(self, "core").*;
+                    try guard.check(S.ownerField(self, "alloc").*, core.store, core.index_manager.writePlanGeneration());
+                }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.predicates_ns, predicates_start_ns);
             }
 
@@ -2171,6 +2202,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         try S.ownerField(self, "core").*.index_manager.appendIndexFieldEmbeddingsToExtractedWrite(S.ownerField(self, "alloc").*, write.key, write.value, &extracted[i]);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_index_field_embeddings_ns, index_field_embeddings_start_ns);
+                if (req.split_replication) |replication| {
+                    for (replication.vectors) |row| try types.SplitReplicationContext.embeddings.attachAuthored(
+                        S.ownerField(self, "alloc").*,
+                        S.ownerField(self, "core").*.index_manager,
+                        write.key,
+                        &extracted[i],
+                        row,
+                    );
+                }
                 const embedding_artifacts_start_ns = monotonicTimeNs();
                 if (use_preprepared_rows) {
                     const effects = &preparation.effects.?[i];
@@ -2729,6 +2769,32 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, artifact);
                 } else try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, row.key);
             }
+            if (req.split_replication) |replication| {
+                if (replication.vectors.len != 0) {
+                    // store_writes borrows both slices through commit. Keep
+                    // them and the decoded stamp lookup in the same budgeted
+                    // arena, including on early exits and replay retries.
+                    const candidate_alloc = preparation.effects_arena.allocator();
+                    var namespace: [24]u8 = undefined;
+                    doc_identity.encodeNamespace(&namespace, replication.identity_namespace);
+                    for (replication.vectors) |row| {
+                        if ((try enrichment_artifact_codec.decodeHeader(row.value)).flags.authored) continue;
+                        // Inert until the new owner revalidates source and
+                        // model and accepts an ordered publication. No
+                        // projection, receipt, or coverage is credited here.
+                        const parsed = (try internal_keys.parseEmbeddingArtifactKeyAlloc(candidate_alloc, row.key)) orelse return error.InvalidBatchRequest;
+                        const stamp_key = try makeTimestampKey(candidate_alloc, parsed.doc_key);
+                        const version = for (write_buffers.timestamp_writes.items) |stamp| {
+                            if (std.mem.eql(u8, stamp.key, stamp_key)) break @import("../ttl.zig").writeVersion(stamp.value) orelse return error.InvalidBatchRequest;
+                        } else return error.InvalidBatchRequest;
+                        const key = types.SplitReplicationContext.embeddings.candidateKey(namespace, row.key);
+                        try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
+                            .key = try candidate_alloc.dupe(u8, &key),
+                            .value = try types.SplitReplicationContext.embeddings.candidateValue(candidate_alloc, replication, row.source, version, row.value),
+                        });
+                    }
+                }
+            }
             // Typed online artifact afterimages participate in the same primary,
             // derived replay and page-receipt transaction as ordinary artifacts.
             var transferred_artifact_position_bytes: [@import("artifact_publication.zig").Position.encoded_len]u8 = undefined;
@@ -2913,6 +2979,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
                 !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
 
+            var ordered_repair_index: ?u64 = null;
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
             // Whether this batch's own rows needed nothing further from the
@@ -3025,19 +3092,44 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try document_child_range_effects.partitionRemoteDocumentChildRangeGeneratedBatch(childRangeManifestReader(self), preparation_alloc, &precomputed_generated, &remote_child_range_dispatches, .{ .ptr = dispatcher.ptr, .select = dispatcher.select_destination });
                 }
 
-                for (precomputed_generated.artifact_writes) |write| {
+                var checked_receipts = false;
+                for (precomputed_generated.artifact_writes) |*write| {
+                    // Defer the marker probe to the first seed receipt. This
+                    // walk is already required, even for mapped documents
+                    // with thousands of generated outputs and no repairs.
+                    if (opts.ordered_apply_receipt) |entry| {
+                        if (!checked_receipts and (carries_artifact_seeds or seed_packet) and
+                            @import("artifact_reprocess_intent.zig").isSeedReceipt(write.value) and
+                            internal_keys.isAssetReprocessReceiptKey(write.key))
+                        {
+                            checked_receipts = true;
+                            const probe = try batchProbe(&batch_probe, self);
+                            if (try @import("artifact_publication.zig").authority(probe)) |active| {
+                                if (try @import("artifact_catalog_activation.zig").repairFenced(probe, active) and
+                                    try @import("artifact_seed_chunks.zig").orderRepairReceipts(preparation_alloc, precomputed_generated.artifact_writes, entry))
+                                    ordered_repair_index = entry.index;
+                            }
+                        }
+                    }
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                         .key = write.key,
                         .value = write.value,
                     });
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, write.key);
                 }
+                var checked_heads = false;
                 for (precomputed_generated.artifact_delete_keys) |key| {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
                     // A receipt in the replay key list selects a newly accepted
                     // job. Clearing an old target during seed replacement must
                     // leave the ordinary producer wake intact.
-                    if (internal_keys.isAssetReprocessReceiptKey(key)) continue;
+                    if (internal_keys.isAssetReprocessReceiptKey(key)) {
+                        if (!checked_heads and opts.ordered_apply_receipt != null) {
+                            checked_heads = true;
+                            try @import("artifact_seed_chunks.zig").replacedHeads(S.ownerField(self, "alloc").*, try batchProbe(&batch_probe, self), S.ownerField(self, "core").*.store, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, &write_buffers);
+                        }
+                        continue;
+                    }
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.precompute_generated_ns, precompute_generated_start_ns);
@@ -3233,10 +3325,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or seed_packet) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
-                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
+                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), ordered_repair_index orelse sequence);
                     if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
-                    try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
-                    staged_reprocess_sequence = sequence;
+                    const intent = @import("artifact_reprocess_intent.zig");
+                    if (ordered_repair_index != null and intent.orderedRepairDigest(write.value) != null) {
+                        staged_reprocess_sequence = ordered_repair_index.?;
+                    } else {
+                        try intent.stampReceipt(@constCast(write.value), sequence);
+                        staged_reprocess_sequence = sequence;
+                    }
                 }
             }
             if (group_plan) |plan| {
@@ -3318,8 +3415,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (merge_existing_raw) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_existing_state: ?merge_state_mod.State = if (merge_existing_raw) |value| try merge_state_mod.decodeAlloc(S.ownerField(self, "alloc").*, value) else null;
             defer if (merge_existing_state) |*state| state.deinit(S.ownerField(self, "alloc").*);
-            const merge_plan: ?merge_state_mod.ApplyPlan = if (req.merge_checkpoint) |checkpoint| try merge_state_mod.planCheckpointApply(S.ownerField(self, "alloc").*, if (merge_existing_state) |*state| state else null, S.ownerField(self, "core").*.byteRange(), checkpoint) else null;
+            var merge_plan: ?merge_state_mod.ApplyPlan = if (req.merge_checkpoint) |checkpoint| try merge_state_mod.planCheckpointApply(S.ownerField(self, "alloc").*, if (merge_existing_state) |*state| state else null, S.ownerField(self, "core").*.byteRange(), checkpoint) else null;
             defer if (merge_plan) |plan| plan.deinit(S.ownerField(self, "alloc").*);
+            var coverage_rollback: ?@import("merge_guarded_rollback.zig").Page = null;
+            defer if (coverage_rollback) |*rollback| rollback.deinit();
+            if (merge_plan) |*plan| if (plan.applies_checkpoint and req.merge_checkpoint.?.kind == .rollback) {
+                const prior = merge_existing_state orelse return error.InvalidMergeState;
+                coverage_rollback = try @import("merge_guarded_rollback.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, prior);
+                if (coverage_rollback) |rollback| {
+                    if (rollback.next != null) plan.state.phase = .rolling_back;
+                } else if (prior.phase == .rolling_back) return error.InvalidMergeState;
+            };
             const merge_count_prepared = try @import("merge_cardinality.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, effective_req, if (merge_plan) |plan| plan.applies_checkpoint else false, write_buffers.identity_upsert_keys.items, effective_req.deletes, identity_live_before, if (pending_identity_visibility_summary) |summary| summary.live_ordinals else identity_live_before, &write_buffers.identity_writes);
             if (!merge_count_prepared) if (pending_identity_visibility_summary) |summary| {
                 try range_cardinality.appendIdentityTransitionAlloc(
@@ -3447,8 +3553,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     S.ownerField(self, "alloc").*,
                     effective_req,
                     extracted[0..extracted_initialized],
-                    deleted_artifact_keys,
-                    changed_graph_artifact_keys.items,
+                    .{
+                        .deleted = deleted_artifact_keys,
+                        .changed = changed_graph_artifact_keys.items,
+                        // Ordered publication queues the selected directory's
+                        // members on promotion. A local seed is already final.
+                        // Both paths must retire old names in this commit,
+                        // before the old inventory and head disappear.
+                        .unit_writes = if (carries_artifact_seeds and opts.ordered_apply_receipt == null) precomputed_generated.artifact_writes else &.{},
+                        .unit_deletes = if (carries_artifact_seeds or seed_packet) precomputed_generated.artifact_delete_keys else &.{},
+                    },
                     overwritten_flags,
                     derived_changed_flags,
                     sequence,
@@ -4544,18 +4658,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     inline_dense_handled_name = handled_name;
                 } else |_| {}
             }
-            var generated_acceptance: ?@import("prepared_producer_acceptance.zig").Prepared = if (effective_req.commit_requires == .direct_enrichments) blk: {
+            const producer_acceptance = @import("prepared_producer_acceptance.zig");
+            const ordered_seeds = seed_packet and decoded_prepared.?.value.authority != null and
+                decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version;
+            // Prepared commands borrow producer and artifact names until
+            // the commit participant finishes staging, including retries.
+            var acceptance_plan = if (effective_req.commit_requires == .direct_enrichments or ordered_seeds)
+                try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot()
+            else
+                null;
+            defer if (acceptance_plan) |*view| view.release();
+            var generated_acceptance: ?producer_acceptance.Prepared = if (acceptance_plan) |plan| blk: {
                 var authority_read = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer authority_read.abort();
                 const current_authority = try @import("artifact_publication.zig").authority(&authority_read);
                 var current = if (decoded_prepared) |packet| std.meta.eql(current_authority, packet.value.authority) else true;
-                var plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
-                defer plan.release();
                 if (decoded_prepared) |packet| current = current and plan.plan().artifact_catalogs != null and std.mem.eql(u8, &packet.value.catalog_digest, &plan.plan().artifact_catalogs.?.digest());
-                break :blk try @import("prepared_producer_acceptance.zig").Prepared.init(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, plan.plan(), S.ownerField(self, "root_incarnation").*, sequence, if (current) precomputed_generated.prepared_producers else &.{}, write_buffers.store_writes.items, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null);
+                if (seed_packet and !current) break :blk null;
+                const producers: []const execution_resources.PreparedProducer = if (seed_packet)
+                    try producer_acceptance.retainedAssets(preparation_alloc, plan.plan(), &decoded_prepared.?.value)
+                else if (current) precomputed_generated.prepared_producers else &.{};
+                defer if (seed_packet) preparation_alloc.free(producers);
+                if (seed_packet and producers.len == 0) break :blk null;
+                break :blk try producer_acceptance.Prepared.init(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, plan.plan(), S.ownerField(self, "root_incarnation").*, sequence, producers, seed_packet, write_buffers.store_writes.items, precomputed_generated.artifact_writes, precomputed_generated.artifact_delete_keys, if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null);
             } else null;
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};
+            if (coverage_rollback) |*rollback| try commit_participants.append(rollback.participant());
             // `generated_acceptance` wraps `authored_acceptance` as its inner
             // participant, so append whichever is outermost.
             if (generated_acceptance) |*acceptance| try commit_participants.append(acceptance.participant()) else if (authored_acceptance.vectors.len != 0) try commit_participants.append(authored_acceptance.participant());
@@ -6827,8 +6956,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidBatchRequest;
                 }
                 const marker = try S.ownerField(self, "core").*.loadSplitBootstrapMarker(S.ownerField(self, "alloc").*);
+                if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
+                    return error.InvalidBatchRequest;
                 switch (replication.operation) {
-                    .bootstrap_chunk => {
+                    .bootstrap_chunk, .bootstrap_vectors => {
                         const bootstrap_sequence = replication.bootstrap_sequence orelse
                             return error.InvalidBatchRequest;
                         const existing = marker orelse return error.SplitBootstrapIncomplete;
@@ -7398,8 +7529,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            deleted_artifact_keys: []const []u8,
-            changed_artifact_keys: []const []u8,
+            artifacts: struct {
+                deleted: []const []const u8 = &.{},
+                changed: []const []const u8 = &.{},
+                unit_writes: []const types.BatchWrite = &.{},
+                unit_deletes: []const []const u8 = &.{},
+            },
             overwritten_flags: []const bool,
             derived_changed_flags: []const bool,
             sequence: u64,
@@ -7503,7 +7638,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .algebraic);
             }
 
-            for (changed_artifact_keys) |key| {
+            for (artifacts.changed) |key| {
                 try appendUniqueReplayRecordKeyWithSet(alloc, &thin_changed_artifact_keys, &thin_changed_artifact_key_set, key);
                 if (internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key)) {
                     try appendUniqueReplayRecordHint(alloc, &target_hints, .dense_vector);
@@ -7560,7 +7695,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var notification_artifacts = std.ArrayListUnmanaged([]const u8).empty;
                 defer notification_artifacts.deinit(alloc);
                 try notification_artifacts.appendSlice(alloc, thin_changed_artifact_keys.items);
-                for (deleted_artifact_keys) |key| try notification_artifacts.append(alloc, key);
+                for (artifacts.deleted) |key| try notification_artifacts.append(alloc, key);
                 break :hints try directGraphNeighborContextHintsAlloc(alloc, req, direct_writes.items, notification_artifacts.items, active, owning_table);
             };
             defer neighbor_hints.deinit(alloc);
@@ -7575,7 +7710,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .algebraic);
                 try appendUniqueReplayRecordHint(alloc, &target_hints, .graph);
             }
-            for (deleted_artifact_keys) |key| {
+            for (artifacts.deleted) |key| {
                 try appendUniqueReplayRecordKeyWithSet(alloc, &deleted_doc_keys, &deleted_doc_key_set, key);
                 // Artifact removals advance the same source stream as upserts. Keep
                 // them in the artifact-key lane so source-specific readiness cannot
@@ -7594,6 +7729,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            // The general artifact lane carries both writes and deletes.
+            // Use the prepared effect's direction for text replay. Only
+            // logical unit keys belong here, never bodies or receipts.
+            for (artifacts.unit_deletes) |key| {
+                if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) continue;
+                try appendUniqueReplayRecordKeyWithSet(alloc, &deleted_doc_keys, &deleted_doc_key_set, key);
+                try appendUniqueReplayRecordHint(alloc, &target_hints, .full_text);
+            }
+            for (artifacts.unit_writes) |write| {
+                if (!internal_keys.isDocumentUnitArtifactRecordKey(write.key) or deleted_doc_key_set.contains(write.key)) continue;
+                try appendUniqueReplayRecordKeyWithSet(alloc, &changed_doc_keys, &changed_doc_key_set, write.key);
+                try appendUniqueReplayRecordHint(alloc, &target_hints, .full_text);
+            }
             var record: change_journal_mod.Record = .{ .sequence = sequence };
             defer change_journal_mod.deinitRecord(alloc, &record);
             record.changed_doc_keys = try changed_doc_keys.toOwnedSlice(alloc);

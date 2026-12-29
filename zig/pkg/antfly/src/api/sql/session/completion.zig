@@ -871,7 +871,7 @@ fn recoverAbandonedRegistration(server: *server_mod.ApiHttpServer, store: *@impo
     try store.removeRegistrationControlled(reference, context);
 }
 pub fn capableJoined(server: *server_mod.ApiHttpServer, network: std.Io) bool {
-    if (server.txn_sessions.durable == null or !server.source.vtable.tracks_sql_submission) return false;
+    if (server.txn_sessions.durable == null or !server.source.supports(.tracks_sql_submission)) return false;
     _ = registrationStore(server) catch return false;
     // Registration outboxes belong to their issuing node even with shared
     // transaction storage; every distributed issuer needs authenticated routing.

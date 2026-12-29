@@ -51,6 +51,8 @@ pub const Options = struct {
     /// leave this null and retain their qualified eager program.
     compiled_batch_size: usize = 1,
     compiled_session: ?@import("../backends/session.zig").Session = null,
+    /// The model's plan cache for device requests (`getGlinerBoundaryPlanCache`).
+    plan_cache: ?*@import("../plan/root.zig").Cache = null,
     /// Synchronous row consumer for independent broker callers. It owns
     /// serialization failures locally; the executor never builds a combined
     /// response when this sink is installed.
@@ -134,7 +136,6 @@ test "gliner microbatch reuses prepared short rows through cohort planning and s
     try std.testing.expectEqual(@as(usize, 2), cohort.samples.len);
     try std.testing.expectEqual(left.sequence_length, cohort.sequence_length);
     _ = try referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, options);
-    _ = try workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, options);
     options.prepared_samples = samples[1..];
     var serial = try prepareGroup(.cuda, a, &config, tokenizer.tokenizer(), request.items[1..], options);
     defer serial.deinit();
@@ -291,18 +292,18 @@ fn qualifyRequestGeometry(cb: *const compute.ComputeBackend, allocator: Allocato
     return planRequestGeometry(cb.kind(), allocator, config, tokenizer, request, options, gate);
 }
 
-/// Maximum physical B*S over serial inputs and batched document windows. This uses
-/// the same bounded processor/planning path as qualification, before the
-/// accelerator mutex or any eviction-capable workspace admission is held.
-pub fn workspaceGeometry(allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !usize {
-    return workspaceGeometryFor(.metal, allocator, config, tokenizer, request, options);
+/// Maximum physical B*S over serial inputs and batched document windows, on
+/// the same bounded processor/planning path as qualification. With
+/// `options.preparations` set, the prepared items are kept for execution.
+pub fn requestGeometry(allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !usize {
+    return requestGeometryFor(.metal, allocator, config, tokenizer, request, options);
 }
 
 pub fn browserGeometry(allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !usize {
-    return workspaceGeometryFor(.wasm, allocator, config, tokenizer, request, options);
+    return requestGeometryFor(.wasm, allocator, config, tokenizer, request, options);
 }
 
-fn workspaceGeometryFor(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !usize {
+fn requestGeometryFor(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !usize {
     if (options.identity == null) return error.MissingGlinerBoundaryIdentity;
     const Receiver = struct {
         peak_tokens: usize = 0,
@@ -420,6 +421,14 @@ fn prepareGroup(backend: compute.BackendKind, allocator: Allocator, config: *con
         var prepared = preparation catch |err| {
             if (err == error.BoundaryBatchLimitExceeded and count > 1) {
                 count = (count + 1) / 2;
+                continue;
+            }
+            // A group fails as a whole, so an item it cannot hold is found
+            // by preparing the first item alone: the failing item then
+            // fails in a group of its own and owns the failure.
+            if (count > 1 and err != error.Cancelled) {
+                if (options.control) |control| try control.check();
+                count = 1;
                 continue;
             }
             return err;
@@ -574,6 +583,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
             pipeline_options.max_output_values = remaining_values;
             const long_options = long_executor.Options{
                 .compiled_session = options.compiled_session,
+                .plan_cache = options.plan_cache,
                 .preparations = options.preparations,
                 .identity = options.identity orelse return error.MissingGlinerBoundaryIdentity,
                 .processor = item.options.preprocessing(options.processor),
@@ -655,6 +665,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
                     .execution_policy = options.metal_execution_policy,
                     .limits = device_limits,
                     .pipeline = pipeline_options,
+                    .plan_cache = options.plan_cache,
                 })).outputs;
             },
             else => return error.UnsupportedGlinerBoundaryBackend,
@@ -1223,20 +1234,20 @@ const QualificationGeometryTest = struct {
         }
         try std.testing.expectEqual(@as(usize, 9), receiver.prefix_words[1]);
         try std.testing.expectEqual(@as(usize, 9), receiver.prefix_words[2]);
-        var expected_workspace_tokens: usize = 0;
-        for (receiver.values[0..receiver.count]) |value| expected_workspace_tokens = @max(expected_workspace_tokens, @as(usize, @intCast(value.padded_sequence_tokens.min)));
+        var expected_peak_tokens: usize = 0;
+        for (receiver.values[0..receiver.count]) |value| expected_peak_tokens = @max(expected_peak_tokens, @as(usize, @intCast(value.padded_sequence_tokens.min)));
         // The original qualification probe also covers native-only head
-        // configurations. Workspace planning uses the published Metal head.
+        // configurations. Metal request geometry uses the published Metal head.
         var metal_cfg = cfg;
         metal_cfg.head.candidate_pool = .shared;
         metal_cfg.head.candidate_attention_layers = 0;
         metal_cfg.head.query_attention_layers = 0;
         options.long_document.window_batch_size = 1;
-        const serial_workspace_tokens = try workspaceGeometry(a, &metal_cfg, tokenizer.tokenizer(), &request, options);
-        try std.testing.expectEqual(expected_workspace_tokens, serial_workspace_tokens);
+        const serial_peak_tokens = try requestGeometryFor(.metal, a, &metal_cfg, tokenizer.tokenizer(), &request, options);
+        try std.testing.expectEqual(expected_peak_tokens, serial_peak_tokens);
         options.long_document.window_batch_size = 2;
-        const batched_workspace_tokens = try workspaceGeometry(a, &metal_cfg, tokenizer.tokenizer(), &request, options);
-        try std.testing.expect(batched_workspace_tokens > serial_workspace_tokens);
+        const batched_peak_tokens = try requestGeometryFor(.metal, a, &metal_cfg, tokenizer.tokenizer(), &request, options);
+        try std.testing.expect(batched_peak_tokens > serial_peak_tokens);
 
         try std.testing.expectEqual(baseline, bounded.live);
         try std.testing.expectEqual(@as(usize, 0), receiver.events);
@@ -1284,10 +1295,10 @@ test "boundary qualification serving uses full context beyond measured compositi
     var gate = try qualification.Admission.initResolved(options.identity.?, .metal, &request, options.pipeline, null);
     try planRequestGeometry(.metal, a, &config, tokenizer.tokenizer(), &request, options, &gate);
     try std.testing.expect(gate.long_document_supported);
-    // Workspace sizing must use the identical bounded window geometry, even
+    // Request geometry must use the identical bounded window geometry, even
     // though its receiver performs no qualification checks of its own.
-    const workspace = try workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, options);
-    try std.testing.expect(workspace > 8192 and workspace <= 9000);
+    const peak_tokens = try requestGeometryFor(.metal, a, &config, tokenizer.tokenizer(), &request, options);
+    try std.testing.expect(peak_tokens > 8192 and peak_tokens <= 9000);
     // The measured profile remains an evidence checker, separate from serving.
     var coverage = try qualification.Gate.initResolved(options.identity.?, .metal, &request, options.pipeline, null);
     try std.testing.expectError(error.GlinerBoundaryPaddedSequenceLimitExceeded, planRequestGeometry(.metal, a, &config, tokenizer.tokenizer(), &request, options, &coverage));
@@ -1295,10 +1306,10 @@ test "boundary qualification serving uses full context beyond measured compositi
     // fits both that cap and exact token capacity. Search must continue upward.
     options.processor.max_sequence_tokens = 6000;
     options.long_document.plan.max_windows = 3;
-    const fitted = try workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, options);
+    const fitted = try requestGeometryFor(.metal, a, &config, tokenizer.tokenizer(), &request, options);
     try std.testing.expect(fitted > 5900 and fitted <= 6000);
     options.long_document.max_total_encoded_tokens = 128;
-    try std.testing.expectError(error.LongDocumentWorkLimitExceeded, workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, options));
+    try std.testing.expectError(error.LongDocumentWorkLimitExceeded, requestGeometryFor(.metal, a, &config, tokenizer.tokenizer(), &request, options));
 }
 
 test "boundary qualification exact prompt limit and model body limit remain distinct" {
@@ -1721,11 +1732,11 @@ test "GPU boundary request groups distinct ragged inputs within physical limits"
     const geometry_options = Options{ .identity = .{ .backbone = .small, .precision = .fp32, .weight = artifact.Digest.of("geometry weight"), .sidecars = @splat(artifact.Digest.of("geometry sidecar")) } };
     var tail = try prepareGroup(.metal, a, &config, tokenizer.tokenizer(), request.items[2..], geometry_options);
     defer tail.deinit();
-    const peak = try workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, geometry_options);
+    const peak = try requestGeometryFor(.metal, a, &config, tokenizer.tokenizer(), &request, geometry_options);
     try std.testing.expectEqual(@max(metal.input_ids.len, tail.input_ids.len), peak);
     var serial_geometry_options = geometry_options;
     serial_geometry_options.engine.limits.max_batch = 1;
-    try std.testing.expect(peak > try workspaceGeometry(a, &config, tokenizer.tokenizer(), &request, serial_geometry_options));
+    try std.testing.expect(peak > try requestGeometryFor(.metal, a, &config, tokenizer.tokenizer(), &request, serial_geometry_options));
     // The reference device path reserves the request's own encoder plan, not
     // the configured ceiling, and refuses a ceiling the request cannot fit.
     const encoder_bytes = try referenceEncoderDeviceBytes(.metal, a, &config, tokenizer.tokenizer(), &request, geometry_options);
@@ -2097,7 +2108,7 @@ test "boundary end-to-end CUDA benchmark measures complete warm requests" {
         const start = @import("antfly_platform").time.monotonicNs();
         const response = response: {
             errdefer store.deinit();
-            _ = try workspaceGeometryFor(.cuda, a, &config, tokenizer.tokenizer(), &request, options);
+            _ = try requestGeometryFor(.cuda, a, &config, tokenizer.tokenizer(), &request, options);
             var gate = try qualification.Admission.initResolved(identity, .cuda, &request, options.pipeline, control);
             try qualifyRequestGeometry(&managed.backend, a, &config, tokenizer.tokenizer(), &request, options, &gate);
             break :response try executeChecked(&managed.backend, a, &config, tokenizer.tokenizer(), &request, options, &gate);

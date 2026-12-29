@@ -66,7 +66,12 @@ pub const caption_selection_protocol: u16 = 25;
 pub const content_aware_ocr_protocol: u16 = 26;
 pub const retained_literal_protocol: u16 = 27;
 pub const multi_literal_protocol: u16 = 28;
-pub const max_effect_protocol: u16 = multi_literal_protocol;
+pub const model_rotation_protocol: u16 = 29;
+/// A page repair uses the same ordered acceptance on all applying replicas.
+/// This floor is demand-driven and independent of the producer definition.
+pub const ordered_repair_protocol: u16 = 30;
+pub const max_effect_protocol: u16 = ordered_repair_protocol;
+const catalog_feature_ceiling = model_rotation_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -88,6 +93,16 @@ pub const Binding = struct {
     /// The ordered writer installs publication authority in the same commit.
     pub fn activatesWithCatalog(self: Binding) bool {
         return self.valid() and self.effect_protocol >= 16;
+    }
+
+    // Installing a decoder for an unchanged, already receipt-backed
+    // catalog must not retire its machine outputs or caller-owned seeds.
+    // The complete previous binding is still compared at ordered apply.
+    fn canUpgradeReader(self: Binding, next: Binding) bool {
+        return self.supportsProducerWitnesses() and self.effect_protocol < next.effect_protocol and
+            (next.effect_protocol == model_rotation_protocol or next.effect_protocol == ordered_repair_protocol) and
+            self.epoch == next.epoch and
+            std.meta.eql(self.digest, next.digest) and std.meta.eql(self.semantic_digest, next.semantic_digest);
     }
 
     pub fn compatible(a: Binding, b: Binding) bool {
@@ -146,8 +161,14 @@ pub const Catalogs = struct {
         }
         var visual_floor: u16 = 0;
         for (producers) |cfg| if (cfg.kind == .asset) {
+            // Replacement models live in the execution policy. The immutable
+            // producer alone cannot tell an older replica to use them.
+            if (cfg.execution_json.len != 0) {
+                const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(alloc, cfg.execution_json);
+                if (policy.ocr_reader_model != null or policy.ocr_recovery_model != null or policy.ocr_detector_model != null or policy.invocation_model != null or policy.model_generation != null) return model_rotation_protocol;
+            }
             visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
-            if (visual_floor == max_effect_protocol) return visual_floor;
+            if (visual_floor == catalog_feature_ceiling) return visual_floor;
         };
         if (visual_floor != 0) return visual_floor;
         for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
@@ -196,11 +217,11 @@ pub const Catalogs = struct {
     /// An activation may raise either, but must never lower an installed floor.
     pub fn effectProtocolFor(self: Catalogs, alloc: std.mem.Allocator, previous: ?Binding, minimum: u16) !u16 {
         const floor = @max(minimum, if (previous) |binding| binding.effect_protocol else 14);
-        // The highest supported floor already covers every catalog feature.
+        // The model reader already covers every catalog-defined feature.
         // Ordinary readiness polling must not deserialize all index/producer
         // definitions once that floor is installed. Catalog validation remains
         // owned by admission, semantic binding and materialization.
-        if (floor == max_effect_protocol) return floor;
+        if (floor >= catalog_feature_ceiling and floor <= max_effect_protocol) return floor;
         return @max(try self.requiredEffectProtocol(alloc), floor);
     }
 
@@ -270,8 +291,23 @@ pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
     const catalog = (try load(scratch, txn)) orelse return null;
     defer catalog.deinit();
     if (!std.mem.eql(u8, &catalog.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
-    if (catalog.value.command.catalogs.indexes.len == 0) return null;
-    var entries = try @import("artifact_catalog_view.zig").Iterator.init(catalog.value.command.catalogs.indexes);
+    return declaredGraphGeneration(catalog.value.command.catalogs.indexes, name);
+}
+
+/// A declaration may be installed before the producer activation. A replica
+/// can project edges only from the generation covered by both at this cut.
+pub fn activeSourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8) !?u64 {
+    const catalog = (try load(scratch, txn)) orelse return null;
+    defer catalog.deinit();
+    const command = catalog.value.command;
+    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
+        !std.meta.eql(command.binding.digest, active.catalog_digest)) return null;
+    return declaredGraphGeneration(command.catalogs.indexes, name);
+}
+
+fn declaredGraphGeneration(indexes: []const u8, name: []const u8) !?u64 {
+    if (indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
     var generation: ?u64 = null;
     while (try entries.next()) |entry| {
         if (!std.mem.eql(u8, entry.name, name)) continue;
@@ -511,7 +547,8 @@ pub const Command = struct {
             }
         }
         const previous_epoch = if (self.previous) |p| p.epoch else 0;
-        if (!self.binding.valid() or previous_epoch == std.math.maxInt(u64) or self.binding.epoch != previous_epoch + 1 or
+        const reader_upgrade = if (self.previous) |previous| self.dag_activations == null and previous.canUpgradeReader(self.binding) else false;
+        if (!self.binding.valid() or (!reader_upgrade and (previous_epoch == std.math.maxInt(u64) or self.binding.epoch != previous_epoch + 1)) or
             !std.mem.eql(u8, &self.binding.digest, &self.catalogs.digest()) or
             self.catalogs.indexes.len > 1024 * 1024 or self.catalogs.enrichments.len > 1024 * 1024 or self.catalogs.resolvers.len > 1024 * 1024 or
             self.catalogs.indexes.len + self.catalogs.enrichments.len + self.catalogs.resolvers.len > 1024 * 1024)
@@ -555,12 +592,54 @@ pub fn desiredCommand(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8,
         command.dag_activations = null;
         return command;
     }
+    if (observed.ready) {
+        const previous = observed.ordered.?;
+        var next = previous;
+        next.effect_protocol = effect_protocol;
+        if (previous.canUpgradeReader(next) and std.meta.eql(next.digest, catalogs_value.digest()))
+            return .{ .namespace = namespace, .previous = previous, .binding = next, .catalogs = catalogs_value };
+    }
     return .{ .namespace = namespace, .previous = observed.ordered, .binding = .{
         .epoch = try std.math.add(u64, if (observed.ordered) |binding| binding.epoch else 0, 1),
         .digest = catalogs_value.digest(),
         .semantic_digest = try catalogs_value.semanticDigest(alloc),
         .effect_protocol = effect_protocol,
     }, .catalogs = catalogs_value };
+}
+
+test "ordered artifact inventory reader upgrades preserve only the exact catalog epoch" {
+    const a = std.testing.allocator;
+    const catalogs_value = Catalogs{ .enrichments = "[]" };
+    const old: Binding = .{ .epoch = 2, .digest = catalogs_value.digest(), .semantic_digest = try catalogs_value.semanticDigest(a), .effect_protocol = 15 };
+    var command: Command = .{ .namespace = @splat(1), .catalogs = catalogs_value, .binding = old, .previous = old };
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.binding.effect_protocol = model_rotation_protocol;
+    try command.validate();
+    var txn = TestTxn.init();
+    defer txn.deinit();
+    const upgraded = try desiredCommand(a, &txn, command.namespace, catalogs_value, .{
+        .ready = true,
+        .ordered = command.binding,
+        .local = .{ .epoch = old.epoch, .digest = old.digest },
+        .applied_index = 14,
+    }, ordered_repair_protocol);
+    try upgraded.validate();
+    try std.testing.expectEqual(old.epoch, upgraded.binding.epoch);
+    try std.testing.expectEqual(ordered_repair_protocol, upgraded.binding.effect_protocol);
+    try std.testing.expectEqual(ordered_repair_protocol, try catalogs_value.effectProtocolFor(a, upgraded.binding, model_rotation_protocol));
+    command.previous = upgraded.binding;
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.previous.?.effect_protocol = 14;
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.previous = old;
+    command.previous.?.semantic_digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.previous = old;
+    command.catalogs.enrichments = " [ ] ";
+    command.binding.digest = command.catalogs.digest();
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.binding.epoch += 1;
+    try command.validate();
 }
 
 test "grouped sources production ordered artifact inventory compatibility binds the complete effect protocol" {
@@ -644,7 +723,7 @@ pub const SemanticDigestCache = struct {
     /// add catalog parsing to every ordinary readiness poll.
     pub fn effectProtocolFor(self: *SemanticDigestCache, alloc: std.mem.Allocator, value: Catalogs, previous: ?Binding, minimum: u16) !u16 {
         const floor = @max(minimum, if (previous) |binding| binding.effect_protocol else 14);
-        if (floor == max_effect_protocol) return floor;
+        if (floor >= catalog_feature_ceiling and floor <= max_effect_protocol) return floor;
         const identity = value.digest();
         {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1653,4 +1732,19 @@ test "content aware OCR requires a compatible catalog reader even for explicit f
     try std.testing.expectEqual(content_aware_ocr_protocol, try Catalogs.visualProtocol(std.testing.allocator,
         \\{"type":"document_extraction","config":{"ocr":{"content_aware":false}}}
     ));
+}
+
+test "content aware OCR rotations require capable replicas for the same producer" {
+    const a = std.testing.allocator;
+    const catalog = @import("catalog/enrichment_catalog.zig");
+    const raw = try catalog.serializeCatalog(a, &.{.{
+        .name = "literal",
+        .kind = .asset,
+        .source_field = "pdf",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"content_aware\":true}}}",
+        .execution_json = "{\"ocr_reader_model\":\"owner/next@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+    }});
+    defer a.free(raw);
+    const cut = Catalogs{ .enrichments = raw };
+    try std.testing.expectEqual(model_rotation_protocol, try cut.requiredEffectProtocol(a));
 }

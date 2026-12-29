@@ -132,10 +132,25 @@ func TestRestoreJobRoundTripsOptionalManifestPins(t *testing.T) {
 	}
 }
 
+func signedRestoreJob(policyID string) map[string]any {
+	return map[string]any{
+		"job_id": "42", "attempt_id": 0, "scope": "table", "table_name": "public.docs",
+		"backup_id": "daily", "phase": "queued", "cancel_requested": false,
+		"published_table_count": 0, "completed_table_count": 0, "durability_pending_table_count": 0,
+		"created_at_ms": 1, "updated_at_ms": 1,
+		"destination_primary_key_policy_id": policyID,
+		"native_manifest_sha256":            strings.Repeat("a", 64),
+		"manifest_repository_id":            strings.Repeat("b", 64),
+		"manifest_policy_generation":        ^uint64(0),
+		"manifest_mldsa_key_sha256":         strings.Repeat("c", 64),
+		"manifest_slhdsa_key_sha256":        strings.Repeat("d", 64),
+	}
+}
+
 func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 	const policyID = "1234567890abcdef1234567890abcdef"
-	const job = `{"destination_primary_key_policy_id":"1234567890abcdef1234567890abcdef","job_id":"42","attempt_id":0,"scope":"table","table_name":"docs","backup_id":"daily","phase":"queued","cancel_requested":false,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := admissionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
 		if _, present := r.Header[http.CanonicalHeaderKey("Idempotency-Key")]; present {
 			t.Errorf("Idempotency-Key must be absent when not configured")
 		}
@@ -147,13 +162,16 @@ func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 		} else if body.DestinationPrimaryKeyPolicyID != policyID {
 			t.Errorf("destination_primary_key_policy_id = %q, want %q", body.DestinationPrimaryKeyPolicyID, policyID)
 		}
+		w := httptest.NewRecorder()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(job))
-	}))
-	defer server.Close()
+		if err := stdjson.NewEncoder(w).Encode(signedRestoreJob(policyID)); err != nil {
+			return nil, err
+		}
+		return w.Result(), nil
+	})
 
-	client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+	client, err := NewAntflyClient("https://restore.invalid", &http.Client{Transport: transport})
 	if err != nil {
 		t.Fatalf("NewAntflyClientWithOptions: %v", err)
 	}
@@ -165,6 +183,83 @@ func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+}
+
+func TestNativeRestoreAdmission(t *testing.T) {
+	const policy = "1234567890abcdef1234567890abcdef"
+	const key = "original"
+	const emptyDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	status := http.StatusAccepted
+	restore := func(t *testing.T, job map[string]any, requested string) (*RestoreJob, error) {
+		t.Helper()
+		transport := admissionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			if r.Header.Get("Idempotency-Key") != key {
+				t.Error("missing original idempotency key")
+			}
+			if r.GetBody != nil {
+				t.Error("restore transport must not automatically replay the request body")
+			}
+			w := httptest.NewRecorder()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			if err := stdjson.NewEncoder(w).Encode(job); err != nil {
+				return nil, err
+			}
+			return w.Result(), nil
+		})
+		client, err := NewAntflyClient("https://restore.invalid", &http.Client{Transport: transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		return client.Restore(t.Context(), "docs", TableRestoreOptions{
+			BackupID: "daily", Location: "file:///backups", Connection: "archive",
+			IdempotencyKey: key, DestinationPrimaryKeyPolicyID: requested,
+		})
+	}
+	job := signedRestoreJob(policy)
+	job["idempotency_key"] = key
+	for range 2 {
+		got, err := restore(t, job, policy)
+		if err != nil || got.JobId != "42" || got.ManifestPolicyGeneration != ^uint64(0) {
+			t.Fatalf("signed admission or replay failed: %v", err)
+		}
+	}
+	for field, values := range map[string][]any{
+		"job_id": {nil, ""}, "scope": {"cluster"}, "backup_id": {"other"},
+		"table_name": {nil, ""}, "idempotency_key": {nil, "other"},
+		"destination_primary_key_policy_id": {nil, strings.Repeat("e", 32)},
+		"manifest_policy_generation":        {nil, 0, -1, true, stdjson.Number("18446744073709551616")},
+		"manifest_repository_id":            {nil, strings.Repeat("0", 64), strings.Repeat("A", 64)},
+		"native_manifest_sha256":            {nil, emptyDigest, strings.Repeat("0", 64)},
+		"manifest_mldsa_key_sha256":         {nil, emptyDigest, strings.Repeat("x", 64)},
+		"manifest_slhdsa_key_sha256":        {nil, emptyDigest, strings.Repeat("a", 63)},
+	} {
+		t.Run(field, func(t *testing.T) {
+			for _, value := range values {
+				bad := signedRestoreJob(policy)
+				bad["idempotency_key"] = key
+				if value == nil {
+					delete(bad, field)
+				} else {
+					bad[field] = value
+				}
+				got, err := restore(t, bad, policy)
+				if got != nil || err == nil || !strings.Contains(err.Error(), "uncertain") || !strings.Contains(err.Error(), "original idempotency key") {
+					t.Errorf("invalid %s=%v did not report uncertain admission: %v", field, value, err)
+				}
+			}
+		})
+	}
+	ordinary := map[string]any{"scope": "table", "backup_id": "daily", "job_id": "43"}
+	if got, err := restore(t, ordinary, ""); err != nil || got.JobId != "43" {
+		t.Fatalf("ordinary restore should not require manifest pins: %v", err)
+	}
+	status = http.StatusOK
+	if got, err := restore(t, job, policy); got != nil || err == nil || !strings.Contains(err.Error(), "uncertain") {
+		t.Fatalf("unexpected native restore admission status: %v", err)
 	}
 }
 

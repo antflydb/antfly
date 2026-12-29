@@ -214,6 +214,7 @@ pub fn validateReceiptScope(scope: source.Scope, receipt: pages.Progress) !void 
 }
 
 pub const AdmissionFacts = struct {
+    guarded_vectors: bool = false,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     authority: source.Authority = .raft,
     /// Rewrite-only immutable public mappings for every durable native epoch.
@@ -240,7 +241,9 @@ pub const AdmissionFacts = struct {
     pub fn jsonStringify(self: AdmissionFacts, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(AdmissionFacts).@"struct".field_names) |name| {
-            if ((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) {
+            if (((comptime !std.mem.eql(u8, name, "dag_enrollment")) or self.dag_enrollment != null) and
+                ((comptime !std.mem.eql(u8, name, "guarded_vectors")) or self.guarded_vectors))
+            {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }

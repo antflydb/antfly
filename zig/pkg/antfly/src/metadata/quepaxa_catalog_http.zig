@@ -16,9 +16,11 @@
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
-const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
+const proof_decoder = @import("catalog_proof_decoder.zig");
 const platform_time = @import("antfly_platform").time;
 const api = @import("api.zig");
+const extension_operations = @import("extension_operations.zig");
+const compact_snapshot = @import("compact_snapshot.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -44,8 +46,7 @@ const changefeed_control = @import("changefeed_control.zig");
 const pg_publication = @import("pg_publication.zig");
 const changefeed_pressure = @import("../api/changefeed_pressure.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
-const notification_maintenance = @import("../api/sql/notifications/maintenance.zig");
-const abandoned_temporary = @import("../api/sql/recovery/abandoned_temporary.zig");
+const maintenance = @import("catalog_maintenance.zig");
 const transaction_sessions = @import("transaction_session_wire.zig");
 const source_scopes = @import("../api/source_scope_metadata.zig");
 
@@ -105,8 +106,16 @@ fn retryAtCut(
 }
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
+    pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
+
+    pub fn definitionAt(group: anytype, name: []const u8, cut: *Catalog.ReadCut) !api.AdminSnapshot {
+        var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, .{});
+        const result = try mutation.tableDefinitionSnapshot(name);
+        cut.* = mutation.cut.?;
+        return result;
+    }
 
     pub fn journaledAt(group: anytype, request: operation.RequestContext, cut: Catalog.ReadCut, command: storage.TransitionCommand) !Catalog.CommittedReceipt {
         var mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation.init(group, request);
@@ -118,11 +127,13 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const sessionRecord = @import("transaction_session_record.zig");
     pub const sessionWire = transaction_sessions;
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
-    pub const notificationCursor = notification_maintenance.Cursor;
+    pub const SqlState = maintenance.SqlState;
+    pub const ControlState = maintenance.ControlState;
+    pub const CertificationState = maintenance.CertificationState;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
     pub const workerSource = catalogWorkerSource;
     pub const indexPublication = @import("relational_index/publication.zig");
-    pub const indexCoordinator = @import("relational_index/worker.zig").Coordinator;
+    pub const publicationScheduler = @import("catalog_publication.zig").Scheduler;
     pub const indexWorker = makeIndexWorker;
     pub const indexAuth = @import("../api/internal_service_auth.zig").Config;
     pub const catalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -132,7 +143,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const publicationWorker = @import("../api/logical_replication_capture_worker.zig");
     pub const logicalReplication = @import("../system_catalog/replication/logical_replication.zig");
     pub const resolverSchemaFingerprint = @import("resolver_authority.zig").schemaFingerprint;
-    pub const abandonedNamespaceStep = abandoned_temporary.stepCatalog;
+    pub const abandonedNamespaceStep = @import("../api/sql/recovery/abandoned_temporary.zig").stepCatalog;
     pub const temporaryNamespace = @import("retirement/scope/temporary_namespace_fixture.zig");
     pub const scopeRetirement = @import("retirement/scope/ledger.zig");
     pub const relationBootWire = @import("sql/relation_lifecycle/boot_wire.zig");
@@ -263,6 +274,15 @@ fn AdapterFor(comptime Group: type) type {
             return matchesPublication(raw, contract);
         }
 
+        fn validateGroupRetirement(raw: *anyopaque, contract: api.CatalogGroupRetirementContract) !api.CatalogGroupRetirementValidation {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            var view = try snapshot(self, null, .{}, false);
+            defer freeSnapshot(self, &view);
+            var index = try api.CatalogProjectionIndex.init(self.peer.alloc, view.tables, view.ranges);
+            defer index.deinit(self.peer.alloc);
+            return index.validateGroupRetirement(contract, view.metadata_group_id, view.metadata_incarnation);
+        }
+
         fn observedTableSnapshot(raw: *anyopaque, name: []const u8, deadline_ns: ?u64) !api.CatalogRoutingSnapshot {
             return tableSnapshot(raw, name, .{ .deadline_ns = deadline_ns });
         }
@@ -294,7 +314,7 @@ fn AdapterFor(comptime Group: type) type {
         };
 
         fn readPrivacy(self: *Group, capture: *PrivacyCapture) !void {
-            _ = try self.captureReadCut(capture);
+            _ = self.captureReadCut(capture) catch |err| return readAvailabilityError(err);
         }
 
         fn privacyPolicyBinding(raw: *anyopaque, name: []const u8, request: operation.RequestContext) !api.PrivacyPolicyBinding {
@@ -314,10 +334,21 @@ fn AdapterFor(comptime Group: type) type {
         fn token(raw: *anyopaque, request: operation.RequestContext) !api.CatalogRoutingChangeToken {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
+            return localRoutingToken(self);
+        }
+
+        fn waitForRoutingChange(raw: *anyopaque, observed: api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) !api.CatalogRoutingChangeResult {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const watch = self.routing_watch orelse return error.MetadataSnapshotUnavailable;
+            var session = CatalogMutation.init(self, .{ .deadline_ns = deadline_ns });
+            return watch.wait(&session, observed, deadline_ns, confirm_absence);
+        }
+
+        fn localRoutingToken(self: *Group) !api.CatalogRoutingChangeToken {
             const cfg = self.peer.log.config;
-            const point = try self.store.captureCatalogCursor(cfg.group);
+            const point = try @import("catalog_watch.zig").routingToken(cfg.group, self.store);
             if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
-            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = point.metadata_incarnation, .revision = point.revision };
+            return point;
         }
 
         fn budget(request: operation.RequestContext) !RoutingBudget {
@@ -347,7 +378,6 @@ fn AdapterFor(comptime Group: type) type {
             cut: ?Catalog.ReadCut = null,
             drop_table_id: ?u64 = null,
             restore_control: bool = false,
-            restore_worker: ?WorkToken = null,
             catalog_worker: ?WorkToken = null,
             pressure_guard: ?PressureGuard = null,
 
@@ -358,6 +388,234 @@ fn AdapterFor(comptime Group: type) type {
 
             fn init(group: *Group, request: operation.RequestContext) @This() {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
+            }
+
+            pub const Host = Group;
+
+            /// Adapter methods here supply protocol-specific projections
+            /// and ownership proofs. The public operation list is shared.
+            pub const PublicProjection = struct {
+                pub const status = Adapter.status;
+                pub const adminSnapshot = Adapter.adminSnapshot;
+                pub const controlSnapshot = Adapter.adminSnapshot;
+                pub const nativeOwnerDataUri = Adapter.nativeOwnerDataUri;
+                pub const linearizableSnapshot = Adapter.optionalAdminSnapshot;
+                pub const freeAdminSnapshot = Adapter.freeAdminSnapshot;
+                pub const routingSnapshot = Adapter.observedRoutingSnapshot;
+                pub const linearizableRoutingSnapshot = Adapter.deadlineRoutingSnapshot;
+                pub const freeRoutingSnapshot = Adapter.freeSnapshot;
+                pub const getRestoreStagingAuthority = Adapter.getRestoreStagingAuthority;
+                pub const privacyAuthority = Adapter.privacyAuthority;
+                pub const nextPrivacyWork = Adapter.nextPrivacyWork;
+                pub const replacePrivacyDefinition = Adapter.replacePrivacyDefinition;
+
+                pub fn acquireJoinPlanning(raw: *anyopaque, route: @import("../api/table_router.zig").RouteBudget) !?*@import("../api/join_planning.zig").Generation {
+                    const self: *Group = @ptrCast(@alignCast(raw));
+                    try route.check();
+                    var clock = route.clock;
+                    if (route.cancellation) |cancellation| clock.cancellation = cancellation;
+                    var view = try Adapter.adminSnapshotWithBudget(raw, clock);
+                    defer Adapter.freeAdminSnapshot(raw, &view);
+                    return try @import("../api/join_planning.zig").Generation.create(self.peer.alloc, view, route);
+                }
+            };
+
+            pub fn openPublicSession(ptr: *anyopaque, request: operation.RequestContext) @This() {
+                var session = init(@ptrCast(@alignCast(ptr)), request);
+                session.catalog_worker = request.metadata_work;
+                return session;
+            }
+
+            pub fn executePublicRequest(self: *@This(), request: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror!@typeInfo(@TypeOf(@call(.auto, handler, .{self} ++ args))).error_union.payload {
+                if (self.catalog_worker) |owner| {
+                    if (!request.setting_admin or owner.group != self.metadata_group_id) return error.Forbidden;
+                }
+                return retryUnapplied(self, request, handler, args);
+            }
+
+            pub fn prepareRestoreChange(self: *@This(), request: operation.RequestContext) !void {
+                self.restore_control = true;
+                try self.ensureCatalogMutationReadWithContext(request);
+            }
+
+            pub fn captureTableRestoreAdmission(self: *@This(), a: std.mem.Allocator, expected: manager.TableRecord) !storage.raft_apply_store.TableRestoreAdmission {
+                return topology_projection.captureRestore(self.group.store, a, self.metadata_group_id, expected);
+            }
+
+            // The apply receipt already includes the durable local projection.
+            // Reconciliation has its own assigned worker.
+            pub fn runControlRoundOnly(_: *@This()) !void {}
+
+            pub fn runRound(self: *@This()) !void {
+                return self.ensureLinearizableReadWithContext(self.request);
+            }
+
+            pub fn waitForCatalog(self: *@This(), input: @import("catalog_convergence.zig").Request) !void {
+                return @import("catalog_convergence.zig").waitLocal(self, input);
+            }
+
+            pub fn retryContendedCatalogMutation(self: *@This(), context: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror![]u8 {
+                return retryAtCut(self, context, handler, args, self.group.peer.io);
+            }
+
+            pub fn catalogPopulationJobs(self: *@This()) ?@import("query_population_job.zig").Port {
+                return self.group.query_population_jobs;
+            }
+
+            pub fn nativeReturnDecoder(_: *@This()) u16 {
+                return topology_protocol.lake_index_catalog_version;
+            }
+
+            pub fn projectCatalogRead(session: *@This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                const reads = @import("../system_catalog/replicated_reads.zig");
+                const self = session.group;
+                if (input.requiresSqlSnapshotCapability()) {
+                    if (self.ranked_sql) |gate| {
+                        if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
+                        defer gate.readers.unlockShared(self.peer.io);
+                        const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                        return gate.project(self, a, request, input, index);
+                    }
+                }
+                const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
+                if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
+                const cfg = self.peer.log.config;
+                // Check before projecting. A later activation cannot certify a
+                // route built without live grant confirmation. Ordinary tables
+                // still return null without requiring a managed decoder.
+                const require_grants = input == .managed_table_point_route or input == .managed_table_range_plan;
+                const grants_ready = if (require_grants) blk: {
+                    const active = (try self.store.topologyActivation(cfg.group)) orelse break :blk false;
+                    break :blk active.satisfies(self.topologyActivation(topology_protocol.managed_document_confirmation_version));
+                } else true;
+                const result = try reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
+                errdefer a.free(result);
+                if (!grants_ready and !std.mem.eql(u8, result, "null")) return error.TableTopologyProtocolUpgradeRequired;
+                return result;
+            }
+
+            /// These commands address the voter configuration, a signed
+            /// worker assignment, or the replicated transaction journal.
+            pub fn protocolCommand(session: *@This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                const self = session.group;
+                switch (input) {
+                    .transaction_session_read => |query| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        // The first read establishes the quorum cut. A continuation
+                        // can serve only the same incarnation and session epoch
+                        // from its pinned local projection.
+                        if (query.cut == null) try Adapter.read(self, request);
+                        try request.ensureActive();
+                        const config = self.peer.log.config;
+                        var txn = try self.store.openSessionRead(a, config.group);
+                        defer txn.abort();
+                        return transaction_sessions.read(a, &txn, .{ .group = config.group, .incarnation = config.incarnation.? }, query);
+                    },
+                    .transaction_session_compare => |compare| {
+                        if (!request.setting_admin or request.metadata_work != null) return error.Forbidden;
+                        return retryUnapplied(session, request, compareTransactionSession, .{ a, request, compare });
+                    },
+                    .reserve_quepaxa_successor => |plan| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        const digest = runRequest([32]u8, self, request, Group.reserveSuccessor, .{ self, plan }) catch |err| switch (err) {
+                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                            else => return err,
+                        };
+                        return std.json.Stringify.valueAlloc(a, .{ .digest = digest }, .{});
+                    },
+                    .quepaxa_replacement_candidate => |shard| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(shard)) return error.InvalidSuccessorPlan;
+                        try read(self, request);
+                        var scratch = std.heap.ArenaAllocator.init(a);
+                        defer scratch.deinit();
+                        var query: @import("quepaxa_successor_plan.zig").RepairQuery = .{};
+                        if (self.tenant_profile) |profile| try query.attach(scratch.allocator(), profile);
+                        return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard, query);
+                    },
+                    .quepaxa_successor_plan => |query| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
+                            return error.InvalidSuccessorPlan;
+                        try read(self, request);
+                        var found = (try self.store.getQuePaxaSuccessorPlan(a, self.peer.log.config.group, query.group, query.predecessor_epoch)) orelse
+                            return a.dupe(u8, "null");
+                        defer found.deinit();
+                        return std.json.Stringify.valueAlloc(a, found.value, .{});
+                    },
+                    .record_quepaxa_successor_readiness => |evidence| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        const ready = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.recordSuccessorReadiness, .{ self, evidence }) catch |err| switch (err) {
+                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                            else => return err,
+                        };
+                        return std.json.Stringify.valueAlloc(a, ready, .{});
+                    },
+                    .quepaxa_successor_ready_cut => |query| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
+                            return error.InvalidSuccessorReadiness;
+                        try read(self, request);
+                        const group = self.peer.log.config.group;
+                        const cut = if (query.active)
+                            try self.store.quepaxaSuccessorActiveCut(group, query.group, query.predecessor_epoch)
+                        else
+                            try self.store.quepaxaSuccessorReadyCut(group, query.group, query.predecessor_epoch);
+                        // An exact activation receipt is already durable. Only
+                        // probing a cut that could still seal checks decoder support.
+                        if (query.check_activation_decoder and (!query.active or cut == null)) {
+                            self.requireSuccessorDecoder() catch |err| switch (err) {
+                                error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                                else => return err,
+                            };
+                        }
+                        return std.json.Stringify.valueAlloc(a, cut, .{});
+                    },
+                    .activate_quepaxa_successor => |ready| {
+                        if (!request.setting_admin) return error.Forbidden;
+                        const active = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.activateSuccessor, .{ self, ready }) catch |err| switch (err) {
+                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                            else => return err,
+                        };
+                        return std.json.Stringify.valueAlloc(a, active, .{});
+                    },
+
+                    else => unreachable,
+                }
+            }
+
+            pub fn initialFkTransition(self: *@This(), a: std.mem.Allocator, context: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
+                return Adapter.mutateFkInitialCreate(self, a, context, command);
+            }
+
+            pub fn prepareMaintenanceScan(self: *@This(), request: operation.RequestContext) !void {
+                try self.ensureLinearizableReadWithContext(request);
+            }
+
+            pub fn acquireCatalogWork(self: *@This(), request: operation.RequestContext) !WorkToken {
+                try request.ensureActive();
+                return self.group.localWork() orelse error.NotLeader;
+            }
+
+            pub fn lifecycleProgress(self: *@This()) ?*@import("catalog_watch.zig").Signal {
+                const watch = self.group.routing_watch orelse return null;
+                return &watch.notifications.visibility;
+            }
+
+            pub fn catalogRoutingChangeToken(self: *@This()) !api.CatalogRoutingChangeToken {
+                return localRoutingToken(self.group);
+            }
+
+            pub fn catalogReplicaTransport(self: *@This()) !@import("managed_cohort_coordinator.zig").ReplicaTransport {
+                return self.group.replica_transport orelse error.MetadataSnapshotUnavailable;
+            }
+
+            pub fn catalogSnapshot(self: *@This(), request: operation.RequestContext) !api.AdminSnapshot {
+                return adminSnapshotAtCut(self.group, request, &self.cut);
+            }
+
+            pub fn retryCatalogMutation(self: *@This(), request: operation.RequestContext, comptime handler: anytype, args: anytype) anyerror![]u8 {
+                return retryUnapplied(self, request, handler, args);
             }
 
             fn lane(self: *@This(), name: []const u8) *std.Io.Mutex {
@@ -389,7 +647,7 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == topology_protocol.parent_boot_loss_version or ready == ProofPolicy.fk_generation.version()) {
+                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == topology_protocol.parent_boot_loss_version) {
                     const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
                     if (!active.satisfies(self.group.topologyActivation(@max(ready, ProofPolicy.native_initial_child.version())))) return error.TableTopologyProtocolUpgradeRequired;
                     return;
@@ -397,6 +655,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Hybrid root enrollment requires the full SQL proof decoder.
                 // Neither a restore nor a lower intermediate floor enables it.
                 const proof = ready == topology_protocol.pq_store_root_version or ready == ProofPolicy.sql_binding.version() or
+                    ready == ProofPolicy.initial_fk_retirement.version() or
                     (self.restore_control and ready == ProofPolicy.native_restore.version());
                 if (ready == topology_protocol.sql_external_completion_version) {
                     // The graph registry decoder includes SQL history plans.
@@ -414,7 +673,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.catalog_worker orelse self.restore_worker) |owner|
+                const read_cut = if (self.catalog_worker) |owner|
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
@@ -445,9 +704,29 @@ fn AdapterFor(comptime Group: type) type {
                 if (self.cut == null) try self.ensureLinearizableReadWithContext(request);
             }
 
+            pub const lifecycle_activation = Catalog.lifecycle_activation;
+
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 try self.ensureCatalogMutationReadWithContext(request);
                 _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
+            }
+
+            pub fn bindCatalogWork(self: *@This(), assignment: WorkToken) !void {
+                if (self.catalog_worker) |held| {
+                    if (!std.meta.eql(held, assignment)) return error.NotLeader;
+                    return;
+                }
+                // An ordinary read cannot be retroactively certified as a
+                // read of the worker assignment at that same prefix.
+                if (self.cut != null) return error.NotLeader;
+                self.catalog_worker = assignment;
+            }
+
+            pub fn requirePublicationAssignment(self: *@This(), request: operation.RequestContext) !void {
+                const owner = self.catalog_worker orelse return error.Forbidden;
+                if (!std.meta.eql(owner, request.metadata_work orelse return error.Forbidden))
+                    return error.Forbidden;
+                try @import("catalog_session.zig").validateWorkAuthority(self, request);
             }
 
             pub fn requirePopulationDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
@@ -458,7 +737,7 @@ fn AdapterFor(comptime Group: type) type {
                     return error.TableTopologyProtocolUpgradeRequired;
             }
 
-            fn ensureSubmissionDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
+            pub fn ensureSubmissionDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
                 self.ensureCatalogDecoderActivation(request, required) catch |err| switch (err) {
                     // Only protocol activation may have been proposed yet.
                     error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
@@ -471,17 +750,23 @@ fn AdapterFor(comptime Group: type) type {
                     try self.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
             }
 
+            fn sequenceDecoderActive(self: *@This(), version: u16) !bool {
+                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return false;
+                return Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version));
+            }
+
+            pub fn sqlSequenceDecoderActive(self: *@This(), request: operation.RequestContext) !bool {
+                try request.ensureActive();
+                return self.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version);
+            }
+
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
                 try request.ensureActive();
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
                 // A durable activation proves decoder readiness for this
                 // membership. Mutations still acquire a fresh applied cut
                 // before previewing and proposing the user's command.
-                if (try self.group.store.topologyActivation(self.metadata_group_id)) |active| {
-                    if (Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version))) {
-                        return request.ensureActive();
-                    }
-                }
+                if (try self.sequenceDecoderActive(version)) return request.ensureActive();
                 return self.ensureCatalogDecoderActivation(request, version);
             }
 
@@ -502,6 +787,19 @@ fn AdapterFor(comptime Group: type) type {
             pub fn tableRecord(self: *@This(), a: std.mem.Allocator, name: []const u8) !?manager.TableRecord {
                 try self.ensureCatalogMutationReadWithContext(self.request);
                 return self.group.store.tableByName(a, self.metadata_group_id, name);
+            }
+
+            /// Capture the full physical definition and its ownership evidence at
+            /// one applied prefix. Do not spend its lifetime finishing an admin
+            /// snapshot while store reports compete for the next catalog slot.
+            pub fn tableDefinitionSnapshot(self: *@This(), name: []const u8) !api.AdminSnapshot {
+                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name });
+            }
+
+            pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
+                var request = try self.request.platformDeadline();
+                if (limit.deadline_ns) |end| request.deadline_ns = @min(request.deadline_ns orelse end, end);
+                return adminSnapshotAtCut(self.group, request, &self.cut);
             }
 
             pub fn adminSnapshot(self: *@This()) !api.AdminSnapshot {
@@ -564,10 +862,18 @@ fn AdapterFor(comptime Group: type) type {
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
                 const source_payload = self.catalog_worker != null and isSourcePayloadDecoder(required_version);
+                // A restore may be the first operation to bind its source and
+                // target tables. Requiring the binding floor before proposing
+                // its activation would leave a fresh catalog unable to advance.
+                const restore_binding = self.restore_control and
+                    (required_version == topology_protocol.restore_audience_bindings_version or
+                        required_version == topology_protocol.restore_single_audience_binding_version);
                 // Graph and schema admission may activate their own decoder.
                 // The voter rechecks the live membership before publishing it.
-                if (!Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                if (!restore_binding and !@import("catalog_lifecycle.zig").supportsDecoder(required_version) and !Catalog.isProofDecoder(required_version) and !source_payload and required_version != topology_protocol.graph_definition_version and
+                    required_version != topology_protocol.split_vector_bootstrap_version and
                     required_version != Catalog.graph_topology_version and required_version != Catalog.graph_receipt_topology_version and
+                    required_version != topology_protocol.graph_publication_journal_version and
                     required_version != topology_protocol.graph_unadmitted_abort_version and
                     required_version != topology_protocol.graph_history_completion_version and
                     required_version != topology_protocol.relational_retirement_retry_version and
@@ -651,18 +957,15 @@ fn AdapterFor(comptime Group: type) type {
                     else => false,
                 };
                 const limit = Catalog.table_topology_version;
-                // Proof enrollment raises a membership-bound floor only for
-                // commands in that proof family. It never widens DDL support.
-                const proof_command = switch (command) {
-                    .ack_relational_index_publication, .complete_relational_index_source, .accept_relational_index_delivery => required == ProofPolicy.index_publication.version(),
-                    .apply_schema_validation => required == ProofPolicy.schema_validation.version() or required == topology_protocol.fenced_schema_validation_version,
-                    .apply_fk_initial_create => required == GroupFloor.initial_child.version(),
-                    .apply_fk_generation_publication => required == ProofPolicy.fk_generation.version(),
-                    .apply_sql_prepared_transaction => required == ProofPolicy.logical_capture.version() or required == GroupFloor.replication_bootstrap.version() or required == GroupFloor.replication_receipts.version(),
-                    .apply_system_catalog => required == ProofPolicy.logical_collection.version(),
-                    else => false,
-                };
-                const supported = if (proof_command)
+                // A matching command family still needs a live proof for
+                // this exact voter set. An ordinary catalog admission or a
+                // prepared command cannot bypass a missing activation.
+                if (proof_decoder.membershipFloor(command, required)) |floor| {
+                    try proof_decoder.requireActivation(activation, self.group.topologyActivation(floor));
+                    if (Catalog.catalogDecoderVersion(activation.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
+                    return cut;
+                }
+                const supported = if (Catalog.splitVectorRegistration(command) and required == topology_protocol.split_vector_bootstrap_version)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (private_relation)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))
@@ -670,9 +973,6 @@ fn AdapterFor(comptime Group: type) type {
                     // Capture, voting and terminal delivery share the publisher
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
-                else if (command == .apply_fk_initial_create and
-                    (required == ProofPolicy.native_initial_child.version() or required == topology_protocol.lost_initial_child_version or required == topology_protocol.remote_parent_loss_version or required == topology_protocol.parent_boot_loss_version or required == ProofPolicy.fk_generation.version()))
-                    activation != null and activation.?.satisfies(self.group.topologyActivation(@max(required, ProofPolicy.native_initial_child.version())))
                 else if ((command == .apply_sql_relation_boot or command == .apply_store_root_enrollment) and (required == ProofPolicy.sql_binding.version() or required == topology_protocol.pq_store_root_version))
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (self.restore_control and command == .apply_restore_staging and required == ProofPolicy.native_restore.version())
@@ -691,7 +991,7 @@ fn AdapterFor(comptime Group: type) type {
                 const graph_receipt_admission = command == .apply_sql_prepared_transaction and
                     (required == Catalog.graph_receipt_topology_version or required == topology_protocol.graph_unadmitted_abort_version);
                 const graph_definition = command == .apply_system_catalog and required == topology_protocol.graph_definition_version;
-                const prepared_catalog = required > limit and Catalog.preparedCatalogDecoder(command) == required;
+                const prepared_catalog = required > limit and (try Catalog.preparedCatalogDecoder(self.group.peer.alloc, command)) == required;
                 const partition_membership = (command == .apply_fk_initial_create or command == .apply_schema_validation) and
                     required == topology_protocol.sql_partition_membership_version;
                 const schema_prefix = command == .apply_schema_validation and
@@ -709,6 +1009,15 @@ fn AdapterFor(comptime Group: type) type {
                 if ((!supported and !graph_receipt_admission and !graph_definition and !prepared_catalog and !partition_membership and !schema_prefix and !index_delivery and !index_receipt and !fenced_fk_publication and !root_replacement and !source_payload) or
                     (activation != null and Catalog.catalogDecoderVersion(activation.?.version) == null)) return error.TableTopologyProtocolUpgradeRequired;
                 return cut;
+            }
+
+            /// Read off-lock, then validate the grant's physical route at the
+            /// exact certified prefix used by each conditional submission.
+            pub fn resetChangefeedPressure(self: *@This(), state: changefeed_control.State, write: changefeed_control.Write, now: u64, request: operation.RequestContext) !void {
+                const observation = try @import("catalog_pressure.zig").observe(self, catalogSource(self.group), try self.catalogReplicaTransport(), self.alloc, state, now, request) orelse return;
+                self.pressure_guard = .{ .state = state, .observation = observation };
+                defer self.pressure_guard = null;
+                try retryUnapplied(self, request, changefeed_control.mutateOnService, .{ self.alloc, write, request });
             }
 
             pub fn proposeChangefeedControl(self: *@This(), _: std.mem.Allocator, state: changefeed_control.State, mutation: changefeed_control.Mutation, command: []const u8, _: operation.RequestContext) !Catalog.CommittedReceipt {
@@ -818,6 +1127,34 @@ fn AdapterFor(comptime Group: type) type {
                     return proposalError(err);
             }
 
+            fn applyProgress(self: *@This(), request: operation.RequestContext, command: storage.TransitionCommand) !void {
+                try self.ensureCatalogMutationReadWithContext(request);
+                _ = try transition_commit.apply(self, request, command);
+            }
+
+            pub fn applyRestoreProgressCommands(self: *@This(), request: operation.RequestContext, commands: []const storage.TransitionCommand) !void {
+                // A receipt supplies the next conditional prefix. Reacquire
+                // it only for a proven conflict. Never replay a completed
+                // prefix or report the whole batch as rejected afterwards.
+                for (commands, 0..) |command, i| {
+                    retryUnapplied(self, request, applyProgress, .{ request, command }) catch |err| {
+                        if (i != 0) return error.MetadataMutationOutcomeUnknown;
+                        return err;
+                    };
+                }
+            }
+
+            pub fn commitExtensionMutation(self: *@This(), command: storage.TransitionCommand) !void {
+                // Install, update and drop captured the cut while planning.
+                // Restore can enter without a preceding catalog snapshot.
+                try self.ensureCatalogMutationReadWithContext(self.request);
+                _ = try transition_commit.apply(self, self.request, command);
+            }
+
+            pub fn verifyExtensionLifecycleProjection(self: *@This(), delta: storage.ExtensionLifecycleDelta) !bool {
+                return self.group.store.extensionLifecycleDeltaApplied(self.alloc, self.metadata_group_id, delta);
+            }
+
             pub fn commitSourceControlWithContext(self: *@This(), encoded: []const u8, request: operation.RequestContext) !void {
                 const command: storage.TransitionCommand = .{ .apply_source_control = encoded };
                 // The source actor's revision and projected state are its
@@ -852,27 +1189,12 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                const operations = @import("../system_catalog/operations.zig");
-                if (!request.index_publication_authority) return error.Forbidden;
+                if (call.policy().worker != .index) return error.UnsupportedOperation;
                 if ((try self.currentAuthority()) == null) return error.NotLeader;
                 const held = self.source.session;
                 var session = CatalogMutation.init(held.group, request);
                 session.catalog_worker = held.catalog_worker;
-                return switch (call) {
-                    .relational_index_owner_ack_status,
-                    .relational_index_publish_status,
-                    .relational_index_cancel_status,
-                    .relational_index_owner_decision,
-                    .relational_index_source_accept_status,
-                    => operations.callRelationalIndex(&session, a, request, call),
-                    .relational_index_owner_ack,
-                    .relational_index_publish_decide,
-                    .relational_index_cancel,
-                    .relational_index_source_accept,
-                    .relational_index_source_complete,
-                    => retryUnapplied(&session, request, Adapter.submitRelationalIndex, .{ a, request, call }),
-                    else => error.UnsupportedOperation,
-                };
+                return maintenance.callAssigned(&session, held.catalog_worker orelse return error.NotLeader, a, request, call);
             }
 
             fn route(self: *@This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, request: operation.RequestContext) ![]const u8 {
@@ -939,27 +1261,9 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, request: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                const operations = @import("../system_catalog/operations.zig");
-                return switch (call) {
-                    .schema_validation_work => |query| operations.schemaValidationWork(&self.session, a, request, query),
-                    .schema_validation_submit => |command| retryUnapplied(&self.session, request, Adapter.submitSchemaValidation, .{ a, request, command }),
-                    .sql_lock_read, .sql_lock_mutate => blk: {
-                        var owned = request;
-                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
-                        break :blk operations.callSqlLockAuthority(&self.session, a, owned, call);
-                    },
-                    .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
-                    .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
-                    .scope_retirement_submit => |submission| retryUnapplied(&self.session, request, Adapter.submitScopeRetirement, .{ a, request, submission }),
-                    .table_retirement_receipt, .table_retirement_owner_work => operations.callTableRetirement(&self.session, a, request, call),
-                    .table_retirement_submit => |submission| retryUnapplied(&self.session, request, Adapter.submitTableRetirement, .{ a, request, submission }),
-                    else => error.UnsupportedOperation,
-                };
-            }
-
-            fn dispatch(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                return self.systemCatalog(a, request, input);
+                if (call.policy().worker != .maintenance) return error.UnsupportedOperation;
+                const owner = self.session.catalog_worker orelse return error.NotLeader;
+                return maintenance.callAssigned(&self.session, owner, a, request, call);
             }
         };
 
@@ -1108,184 +1412,6 @@ fn AdapterFor(comptime Group: type) type {
             return source_scopes.wire.capture.readOnService(&session, a, request.query, context);
         }
 
-        fn supportsOrdinaryCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation) bool {
-            return switch (mutation.kind) {
-                .table => switch (mutation.action) {
-                    .create, .rename, .drop, .set_tablespace => true,
-                    else => false,
-                },
-                .database => switch (mutation.action) {
-                    // HTTP DELETE uses the ordinary restricted drop. The
-                    // shared catalog admission checks contents and live owners.
-                    .create, .rename, .comment, .drop, .set_tablespace => true,
-                    else => false,
-                },
-                .namespace => switch (mutation.action) {
-                    .create, .rename, .comment, .drop, .set_tablespace => true,
-                    else => false,
-                },
-                .tablespace => switch (mutation.action) {
-                    .create, .rename, .drop => true,
-                    else => false,
-                },
-                .graph => switch (mutation.action) {
-                    .create, .rename, .set_definition, .drop => true,
-                    else => false,
-                },
-                .query_source => switch (mutation.action) {
-                    .create, .rename, .drop => true,
-                    else => false,
-                },
-                else => false,
-            };
-        }
-
-        fn mutateOrdinaryCatalog(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, mutation: @import("antfly_local_sources").system_catalog_domain.Request) ![]u8 {
-            if (mutation.mutation.kind == .graph)
-                try session.ensureSubmissionDecoder(request, topology_protocol.graph_definition_version);
-            return @import("../system_catalog/operations.zig").mutate(session, a, request, mutation);
-        }
-
-        fn mutateView(session: *CatalogMutation, a: std.mem.Allocator, context: operation.RequestContext, request: @import("../system_catalog/views.zig").Request) ![]u8 {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.mutation.validate();
-            const view = request.mutation.operation;
-            if (view == .publish and view.publish.definition.requiredFormat() >= 3)
-                try session.ensureSubmissionDecoder(context, topology_protocol.sql_document_view_indexes_version);
-            return @import("../system_catalog/operations.zig").mutateSqlView(session, a, context, request);
-        }
-
-        fn supportsPreparedCatalogMutation(
-            mutation: @import("antfly_local_sources").system_catalog_domain.Mutation,
-            view: ?@import("../system_catalog/views.zig").Mutation,
-            relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
-        ) bool {
-            if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
-            // SQL DROP DATABASE must use coordinated scope retirement,
-            // including its durable admission and owner-drain receipts.
-            if (mutation.kind == .database and mutation.action == .drop) return false;
-            if (mutation.kind == .graph) return false;
-            if (mutation.kind == .query_source) return view == null and supportsOrdinaryCatalogMutation(mutation);
-            if (mutation.kind == .subscription) return view == null and switch (mutation.action) {
-                .create, .alter, .drop => true,
-                else => false,
-            };
-            if (mutation.kind == .collation) return view == null and switch (mutation.action) {
-                .create, .rename, .drop => true,
-                else => false,
-            };
-            if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
-            return view != null;
-        }
-
-        fn submitPreparedSqlCatalog(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: storage.raft_apply_store.SystemCatalogCommand) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            if (command.sql_view) |view| {
-                if (view.operation == .publish and view.operation.publish.definition.requiredFormat() >= 3)
-                    try session.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
-            }
-            return @import("../system_catalog/operations.zig").mutateSqlCatalog(session, a, request, command);
-        }
-
-        fn submitRelationalIndex(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (!request.index_publication_authority) return error.Forbidden;
-            if ((input == .relational_index_prepare or input == .relational_index_begin) and !request.setting_admin) return error.Forbidden;
-            const required = switch (input) {
-                .relational_index_source_accept => |value| value.decoderVersion(),
-                .relational_index_source_complete => |value| value.decoderVersion(),
-                .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
-                .relational_index_owner_ack => |ack| if (ack.signed.mldsa87 != null or ack.owner_mldsa87 != null) ProofPolicy.index_publication.version() else if (ack.signed.quepaxa != null) topology_protocol.quepaxa_index_receipt_version else topology_protocol.index_publication_head_version,
-                .relational_index_prepare => |prepare| tbl: {
-                    try session.ensureLinearizableReadWithContext(request);
-                    break :tbl try session.group.store.relationalIndexPlacementDecoder(session.metadata_group_id, prepare.guard.owner.table_id);
-                },
-                .relational_index_begin => |begin| tbl: {
-                    try session.ensureLinearizableReadWithContext(request);
-                    break :tbl try session.group.store.relationalIndexPlacementDecoder(session.metadata_group_id, begin.begin.plan.before.table_id);
-                },
-                .relational_index_cancel => topology_protocol.index_publication_head_version,
-                else => unreachable,
-            };
-            try session.ensureSubmissionDecoder(request, required);
-            return @import("../system_catalog/operations.zig").callRelationalIndex(session, a, request, input);
-        }
-
-        fn submitTableRetirement(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: []const u8) ![]u8 {
-            const operations = @import("../system_catalog/operations.zig");
-            if (!request.setting_admin or !request.schema_validation_authority) return error.Forbidden;
-            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_table_retirement = command });
-            // A document source also needs the scope-retirement decoder
-            // when the manifest has no explicit mode marker.
-            try session.ensureSubmissionDecoder(request, @max(required, topology_protocol.sql_scope_retirement_version));
-            return operations.submitTableRetirement(session, a, request, command);
-        }
-
-        fn submitScopeRetirement(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("retirement/scope/wire.zig").Request) ![]u8 {
-            if (!request.setting_admin or !request.schema_validation_authority) return error.Forbidden;
-            try command.validate(a);
-            const bytes = try command.encodeAlloc(a);
-            defer a.free(bytes);
-            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_scope_retirement = bytes });
-            try session.ensureSubmissionDecoder(request, required);
-            return @import("../system_catalog/operations.zig").submitScopeRetirementEncoded(session, a, request, bytes);
-        }
-
-        fn submitSchemaValidation(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: []const u8) ![]u8 {
-            const ledger = @import("schema_validation/ledger.zig");
-            if (!request.schema_validation_authority or (ledger.requiresAdmissionAuthority(command) and !request.setting_admin)) return error.Forbidden;
-            if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
-            if (session.catalog_worker == null and try ledger.requiresCoordinatorAuthority(a, command)) return error.Forbidden;
-            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_schema_validation = command });
-            try session.ensureSubmissionDecoder(request, required);
-            return @import("../system_catalog/operations.zig").submitSchemaValidation(session, a, request, command);
-        }
-
-        fn callSqlLockAuthority(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            const required = switch (input) {
-                .sql_lock_read => |query| blk: {
-                    try query.validate();
-                    if (query.standalone) return error.InvalidCatalogMutation;
-                    break :blk query.requiredDecoderVersion();
-                },
-                .sql_lock_mutate => |command| blk: {
-                    try command.validate();
-                    if (command.standalone) return error.InvalidCatalogMutation;
-                    break :blk command.requiredDecoderVersion();
-                },
-                .sql_lock_outcome => unreachable,
-                else => unreachable,
-            };
-            try session.ensureSubmissionDecoder(request, required);
-            return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
-        }
-
-        fn callSqlPublicationCompletion(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (!request.fk_generation_publication_authority) return error.Forbidden;
-            const required = @import("../system_catalog/operations.zig").sqlPublicationCompletionDecoder(input);
-            if (required != 0) try session.ensureSubmissionDecoder(request, required);
-            return @import("../system_catalog/operations.zig").callSqlPublicationCompletion(session, a, request, input);
-        }
-
-        fn callSqlRelationLifecycle(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            if (input == .sql_relation_boot_submit and request.sql_command_fence != null) return error.Forbidden;
-            try session.ensureSubmissionDecoder(request, topology_protocol.sql_relation_persistence_version);
-            return @import("../system_catalog/operations.zig").callSqlRelationLifecycle(session, a, request, input);
-        }
-
-        fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            try session.ensureSubmissionDecoder(request, if (input.store_root_enroll.mldsa87 != null) ProofPolicy.sql_binding.version() else if (input.store_root_enroll.replaces_root != null) topology_protocol.store_root_replacement_version else topology_protocol.store_root_enrollment_version);
-            return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
-        }
-
-        fn prepareFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, prepare: @import("fk_generation_publication.zig").InitialCreatePrepareRequest) ![]u8 {
-            if (!request.fk_generation_publication_authority) return error.Forbidden;
-            if (prepare.partition_by != null or prepare.partition_of != null)
-                try session.ensureSubmissionDecoder(request, topology_protocol.sql_partition_membership_version);
-            return @import("../system_catalog/operations.zig").prepareFkInitialCreate(session, a, request, prepare);
-        }
-
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
@@ -1297,8 +1423,8 @@ fn AdapterFor(comptime Group: type) type {
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
             // Partition birth can outlive the current catalog quorum. Enable
-            // its parent owner's prefix receipts before accepting a plan that
-            // will need them during recovery.
+            // its parent owner's signed replay assignments before accepting a
+            // plan that will need them during recovery.
             const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
             const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
                 command.action == .begin and command.plan.?.partition_birth != null;
@@ -1307,7 +1433,7 @@ fn AdapterFor(comptime Group: type) type {
                 // A clean successor can then recover on a surviving quorum.
                 @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
             else if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
+                @max(command_decoder, topology_protocol.consensus_proof_version)
             else
                 command_decoder;
             const operations = @import("../system_catalog/operations.zig");
@@ -1377,42 +1503,6 @@ fn AdapterFor(comptime Group: type) type {
             unreachable;
         }
 
-        fn submitFkGenerationPublication(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").Command) ![]u8 {
-            if (!request.fk_generation_publication_authority) return error.Forbidden;
-            if (command.action == .begin) {
-                const plan = command.plan orelse return error.InvalidGenerationPublication;
-                try plan.requireAdmissionCoverage();
-                const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
-                defer a.free(bytes);
-                if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
-                const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_generation_publication = bytes });
-                const floor = if (plan.isDocumentSource() or plan.table_retirement != null)
-                    topology_protocol.sql_scope_retirement_version
-                else if (plan.sql_drop != null)
-                    topology_protocol.sql_drop_generation_version
-                else
-                    topology_protocol.fk_generation_column_addition_version;
-                try session.ensureSubmissionDecoder(request, @max(floor, required));
-            }
-            return @import("../system_catalog/operations.zig").mutateFkGenerationPublication(session, a, request, command);
-        }
-
-        fn submitBackupRestore(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            session.restore_control = input == .restore_coordinator_apply or input == .restore_coordinator_ack;
-            // Mutations condition their proposal on a current catalog prefix.
-            try session.ensureCatalogMutationReadWithContext(request);
-            return @import("../system_catalog/operations.zig").callBackupRestore(session, a, request, input);
-        }
-
-        fn submitRestoreWorker(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").RestoreWorkerMutation) ![]u8 {
-            if (!request.setting_admin) return error.Forbidden;
-            session.restore_control = true;
-            session.restore_worker = input.owner;
-            try session.ensureCatalogMutationReadWithContext(request);
-            return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
-        }
-
         fn readPgPublication(raw: *anyopaque, a: std.mem.Allocator, database: changefeed_control.Digest, name: []const u8, request: operation.RequestContext) !?std.json.Parsed(pg_publication.Record) {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return pg_publication.readOnService(&session, a, database, name, request);
@@ -1441,37 +1531,6 @@ fn AdapterFor(comptime Group: type) type {
         fn scanChangefeeds(raw: *anyopaque, a: std.mem.Allocator, query: changefeed_metadata.ScanRequest, request: operation.RequestContext) !changefeed_control.MaintenanceScan {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return changefeed_metadata.ScanPort.fromService(&session).scan(a, query, request);
-        }
-
-        fn probePressureForFeed(session: *CatalogMutation, credentials: @import("../api/internal_service_auth.zig").Config, id: changefeed_control.Id, now: u64) !void {
-            const a = session.alloc;
-            const request = session.request;
-            const bytes = try session.group.store.getChangefeedControl(a, session.metadata_group_id, id);
-            defer a.free(bytes);
-            var parsed = try changefeed_control.parse(a, bytes);
-            defer parsed.deinit();
-            const state = parsed.value;
-            if (!state.needsPressureProbe(now)) return;
-            if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
-
-            const source = catalogSource(session.group);
-            var admin_view = try adminSnapshotAtCut(session.group, request, null);
-            defer source.freeAdminSnapshot(&admin_view);
-            var peers: changefeed_pressure.PeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
-            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = changefeed_pressure.PeerSource.read }, &peers, a, state, now, request) orelse return;
-            session.pressure_guard = .{ .state = state, .observation = observation };
-            defer session.pressure_guard = null;
-            const definition = state.definition.?;
-            const write: changefeed_control.Write = .{
-                .id = id,
-                .authority = state.authority,
-                .owner = definition.owner,
-                .authorization = definition.authorization,
-                .expected_revision = state.revision,
-                .expected_epoch = state.epoch,
-                .mutation = .{ .reset = .quota },
-            };
-            try retryUnapplied(session, request, changefeed_control.mutateOnService, .{ a, write, request });
         }
 
         const ExtensionPublisher = struct {
@@ -1561,397 +1620,6 @@ fn AdapterFor(comptime Group: type) type {
             return result;
         }
 
-        fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            const reads = @import("../system_catalog/replicated_reads.zig");
-            const operations = @import("../system_catalog/operations.zig");
-            const self: *Group = @ptrCast(@alignCast(raw));
-            const input = try unbound.requireCommandFence(request.sql_command_fence);
-            var session = CatalogMutation.init(self, request);
-            if (request.metadata_work) |owner| {
-                if (!request.setting_admin or owner.group != session.metadata_group_id) return error.Forbidden;
-                session.catalog_worker = owner;
-            }
-            switch (input) {
-                .snapshot => return operations.snapshotJson(&session, a, request),
-                .transaction_session_read => |query| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    // The first read establishes the quorum cut. A continuation
-                    // can serve only the same incarnation and session epoch
-                    // from its pinned local projection.
-                    if (query.cut == null) try read(self, request);
-                    try request.ensureActive();
-                    const config = self.peer.log.config;
-                    var txn = try self.store.openSessionRead(a, config.group);
-                    defer txn.abort();
-                    return transaction_sessions.read(a, &txn, .{ .group = config.group, .incarnation = config.incarnation.? }, query);
-                },
-                .transaction_session_compare => |compare| {
-                    if (!request.setting_admin or request.metadata_work != null) return error.Forbidden;
-                    return retryUnapplied(&session, request, compareTransactionSession, .{ a, request, compare });
-                },
-                .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
-                .sql_lock_read, .sql_lock_mutate => return retryAtCut(&session, request, callSqlLockAuthority, .{ a, request, input }, self.peer.io),
-                .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
-                .sql_restore_progress, .sql_restore_reserve => return retryUnapplied(&session, request, operations.callSqlRestoreControl, .{ a, request, input }),
-                .sql_view_mutate => |view| return retryUnapplied(&session, request, mutateView, .{ a, request, view }),
-                .sql_completion_ready, .sql_completion_reference, .sql_completion_reference_mutate, .fk_publication_completion => return retryUnapplied(&session, request, callSqlPublicationCompletion, .{ a, request, input }),
-                .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => return retryUnapplied(&session, request, callSqlRelationLifecycle, .{ a, request, input }),
-                .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
-                .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
-                .sql_graph_preparation_read, .sql_graph_preparation_outcome => return operations.callGraphPreparation(&session, a, request, input),
-                .sql_graph_preparation_admit => return retryUnapplied(&session, request, operations.callGraphPreparation, .{ a, request, input }),
-                .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
-                .sql_publication_capture_work => return operations.callSqlPublication(&session, a, request, input),
-                .sql_publication_slot_control => return retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
-                .sql_publication_collection_ack, .sql_publication_advance => return error.Forbidden,
-                .query_population_job => |job| return operations.callQueryPopulationJob(&session, a, request, job, self.query_population_jobs) catch |err| {
-                    std.log.debug("QuePaxa SQL population job operation={s} error={s}", .{ @tagName(job), @errorName(err) });
-                    return err;
-                },
-                .query_population_prepare => |population| return operations.prepareQueryPopulation(&session, a, request, population, .require_active) catch |err| {
-                    std.log.debug("QuePaxa SQL population prepare error={s}", .{@errorName(err)});
-                    return err;
-                },
-                .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
-                .setting_mutate => |change| return retryUnapplied(&session, request, operations.mutateSetting, .{ a, request, change }),
-                .resolver_catalog_read => |query| return operations.readResolverCatalog(&session, a, request, query),
-                .resolver_authority_mutate => |write| return retryUnapplied(&session, request, @import("resolver_authority.zig").mutateOnService, .{ a, write, request }),
-                .lake_source_owner_read => |table_id| return @import("lake_source_owner_view.zig").readOnService(&session, a, table_id, request),
-                .lake_index_lifecycle_read => |table_id| return @import("lake_index_lifecycle.zig").readOnService(&session, a, table_id, request),
-                .lake_index_lifecycle_work => |after| return @import("lake_index_lifecycle.zig").workOnService(&session, a, after, request),
-                .lake_index_lifecycle_mutate => |write| return retryUnapplied(&session, request, operations.mutateLakeIndexLifecycle, .{ a, request, write }),
-                .policy_definition_read => |query| return operations.policyDefinitionReadJson(&session, a, request, query),
-                .policy_snapshot => |query| return operations.policySnapshotJson(&session, a, request, query),
-                .policy_install_snapshot => |query| return operations.policyInstallSnapshotJson(&session, a, request, query),
-                .policy_publication_work => |cursor| return operations.policyPublicationWorkJson(&session, a, request, cursor),
-                .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => {
-                    if (!request.setting_admin or (input != .policy_definition_mutate and !request.row_policy_install_authority)) return error.Forbidden;
-                    try session.ensureSubmissionDecoder(request, topology_protocol.sql_row_policy_intent_version);
-                    // A conflicting prefix is retried only before application.
-                    // The shared operations also check the schema, revision,
-                    // immutable owner set and receipt of the committed command.
-                    return switch (input) {
-                        .policy_definition_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyDefinition, .{ a, request, command }),
-                        .policy_publication_begin => |begin| retryUnapplied(&session, request, operations.beginPolicyPublication, .{ a, request, begin }),
-                        .policy_publication_mutate => |command| retryUnapplied(&session, request, operations.mutatePolicyPublication, .{ a, request, command }),
-                        else => unreachable,
-                    };
-                },
-                .backup_cohort_read,
-                .backup_cohort_first,
-                .restore_coordinator_read,
-                .restore_coordinator_progress,
-                .restore_coordinator_receipt,
-                => return operations.callBackupRestore(&session, a, request, input),
-                .backup_cohort_write,
-                .restore_coordinator_apply,
-                .restore_coordinator_ack,
-                => return retryUnapplied(&session, request, submitBackupRestore, .{ a, request, input }),
-                .native_memory_create => |create| return retryUnapplied(&session, request, operations.createNativeMemory, .{ a, request, create }),
-                .native_memory_drop => |drop| return retryUnapplied(&session, request, operations.dropNativeMemory, .{ a, request, drop }),
-                .mutate => |mutation| {
-                    if (!supportsOrdinaryCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, mutateOrdinaryCatalog, .{ a, request, mutation });
-                },
-                .relational_index_status,
-                .relational_index_admission_status,
-                .relational_index_owner_decision,
-                .relational_index_owner_ack_status,
-                .relational_index_publish_status,
-                .relational_index_cancel_status,
-                .relational_index_source_accept_status,
-                => return operations.callRelationalIndex(&session, a, request, input),
-                .relational_index_prepare,
-                .relational_index_begin,
-                .relational_index_owner_ack,
-                .relational_index_publish_decide,
-                .relational_index_cancel,
-                .relational_index_source_accept,
-                .relational_index_source_complete,
-                => return retryUnapplied(&session, request, submitRelationalIndex, .{ a, request, input }),
-                .constraint_name_prepare, .constraint_name_check => return operations.readConstraintNames(&session, a, request, input),
-                .relation_schema_mutate, .relation_description_mutate, .relation_replace => return retryUnapplied(&session, request, operations.callRelationMutation, .{ a, request, input }),
-                .sql_catalog_prepare => |prepare| {
-                    if (prepare.security_label == null and
-                        !supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, operations.prepareSqlCatalog, .{ a, request, prepare });
-                },
-                .sql_catalog_mutate => |command| {
-                    if (command.sql_publication_ddl == null and command.sql_security_label == null and
-                        !supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, submitPreparedSqlCatalog, .{ a, request, command });
-                },
-                .sql_extension_mutate,
-                .sql_extension_snapshot,
-                => return retryUnapplied(&session, request, operations.callSqlExtension, .{ a, request, input }),
-                .sql_extension_outcome => return operations.callSqlExtension(&session, a, request, input),
-                .sql_native_index_mutate => return retryUnapplied(&session, request, operations.callSqlNativeIndex, .{ a, request, input }),
-                .sql_native_index_prepare, .sql_native_index_outcome => return operations.callSqlNativeIndex(&session, a, request, input),
-                .sql_authorization_mutate => return retryUnapplied(&session, request, operations.callSqlAuthorization, .{ a, request, input }),
-                .sql_authorization_read, .sql_authorization_outcome => return operations.callSqlAuthorization(&session, a, request, input),
-                .sql_type_mutate,
-                .sql_cast_mutate,
-                .sql_routine_mutate,
-                => return retryUnapplied(&session, request, operations.callSqlTypeCatalog, .{ a, request, input }),
-                .sql_type_snapshot,
-                .sql_type_bindings,
-                .sql_type_outcome,
-                .sql_collation_snapshot,
-                // Cast and routine snapshots must reach the authorized ranked read below.
-                .sql_cast_outcome,
-                .sql_routine_outcome,
-                => return operations.callSqlTypeCatalog(&session, a, request, input),
-                .sql_sequence_prepare,
-                .sql_sequence_mutate,
-                .sql_sequence_counter_mutate,
-                => return retryUnapplied(&session, request, operations.callSqlSequence, .{ a, request, input }),
-                .sql_column_sequence_handoffs,
-                .sql_sequence_snapshot,
-                .sql_sequence_admission_head,
-                .sql_sequence_outcome,
-                .sql_sequence_counter_outcome,
-                => return operations.callSqlSequence(&session, a, request, input),
-                .table_retirement_prepare,
-                .table_retirement_receipt,
-                .table_retirement_queue,
-                .table_retirement_effects,
-                .table_retirement_owner_work,
-                => return operations.callTableRetirement(&session, a, request, input),
-                .table_retirement_submit => |command| return retryUnapplied(&session, request, submitTableRetirement, .{ a, request, command }),
-                .scope_retirement_prepare,
-                .scope_retirement_work,
-                .scope_retirement_manifest,
-                .scope_retirement_observation,
-                => return operations.callScopeRetirement(&session, a, request, input),
-                .scope_retirement_submit => |command| return retryUnapplied(&session, request, submitScopeRetirement, .{ a, request, command }),
-                .schema_validation_owner_read,
-                .schema_validation_discover,
-                .schema_validation_work,
-                .schema_validation_status,
-                .schema_validation_prepare,
-                .schema_validation_receipt_read,
-                => return operations.callSchemaValidation(&session, a, request, input),
-                .schema_validation_submit => |command| return retryUnapplied(&session, request, submitSchemaValidation, .{ a, request, command }),
-                .store_root_enroll => {
-                    if (!request.setting_admin) return error.Forbidden;
-                    try input.store_root_enroll.validate();
-                    return retryUnapplied(&session, request, submitStoreRootEnrollment, .{ a, request, input });
-                },
-                .store_root_pq_pins => |identities| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    for (identities) |identity| try identity.validate();
-                    try request.ensureActive();
-                    try read(self, request);
-                    return self.store.storeRootControlJson(a, self.peer.log.config.group, .{ .pq_pins = identities });
-                },
-                .published_table_listing => |listing| {
-                    try read(self, request);
-                    const result = try self.store.listPublishedSystemCatalogTables(a, self.peer.log.config.group, listing);
-                    errdefer a.free(result);
-                    try request.ensureActive();
-                    return result;
-                },
-                // These placement and lifecycle operations require the Raft
-                // catalog's managed cohort or native primary authority.
-                .managed_table_file,
-                .advance_managed_table,
-                .reserve_managed_cohort_files,
-                .managed_file_offer_assignment,
-                .assemble_managed_replica_cohort,
-                .managed_cohort_attestation_scope,
-                .native_primary_preparation_cut,
-                .native_primary_writer_cut,
-                .native_primary_writer_resume_cut,
-                .native_primary_reclaim_cut,
-                .native_primary_canceled_restore_reclaim_cut,
-                .prepare_native_primary_mounts,
-                .publish_native_primary_routes,
-                .advance_native_canceled_restore_range,
-                .confirm_native_canceled_restore_drained_voter,
-                .confirm_native_restore_range,
-                .publish_native_restore_table,
-                .observe_native_restore_publication,
-                .native_primary_point_route,
-                .native_primary_backup_route,
-                .native_primary_backup_plan,
-                .native_primary_restore_route,
-                .native_primary_drop_target,
-                .begin_native_primary_retirement,
-                .native_primary_retirement_route,
-                .native_primary_canceled_restore_range,
-                .native_primary_canceled_restore_mount,
-                .native_primary_drain_scope,
-                .verify_native_primary_retirement_support,
-                .fence_native_primary_range,
-                .advance_native_primary_retirement,
-                .drain_native_primary_table,
-                .release_native_primary_name,
-                .drop_native_primary_table,
-                .prepare_native_primary_create,
-                .managed_file_provision_ticket,
-                .managed_file_work_page,
-                .managed_table_readiness,
-                .managed_table_enrollment_status,
-                .managed_table_point_route,
-                .managed_table_range_plan,
-                .seal_managed_table,
-                .publish_managed_table,
-                .advance_managed_table_grants,
-                .reserve_managed_table,
-                .admit_managed_replica_cohort,
-                .managed_checkpoint_authority,
-                .start_managed_checkpoint_policy,
-                .activate_managed_checkpoint_policy,
-                .managed_raft_bootstrap_ticket,
-                => return error.UnsupportedOperation,
-                .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
-                .fk_initial_retirement_signed_page => |page| return operations.storeRootPage(&session, a, request, page),
-                .fk_initial_retirement_ack => return retryUnapplied(&session, request, operations.storeRootMutation, .{ a, request, input }),
-                .native_raft_return_cutover => |command| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    try session.ensureSubmissionDecoder(request, topology_protocol.lake_index_catalog_version);
-                    return retryUnapplied(&session, request, operations.commitNativeRaftReturn, .{ a, request, command, topology_protocol.lake_index_catalog_version });
-                },
-                .reserve_quepaxa_successor => |plan| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    const digest = runRequest([32]u8, self, request, Group.reserveSuccessor, .{ self, plan }) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                        else => return err,
-                    };
-                    return std.json.Stringify.valueAlloc(a, .{ .digest = digest }, .{});
-                },
-                .quepaxa_replacement_candidate => |shard| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(shard)) return error.InvalidSuccessorPlan;
-                    try read(self, request);
-                    var scratch = std.heap.ArenaAllocator.init(a);
-                    defer scratch.deinit();
-                    var query: @import("quepaxa_successor_plan.zig").RepairQuery = .{};
-                    if (self.tenant_profile) |profile| try query.attach(scratch.allocator(), profile);
-                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard, query);
-                },
-                .quepaxa_successor_plan => |query| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
-                        return error.InvalidSuccessorPlan;
-                    try read(self, request);
-                    var found = (try self.store.getQuePaxaSuccessorPlan(a, self.peer.log.config.group, query.group, query.predecessor_epoch)) orelse
-                        return a.dupe(u8, "null");
-                    defer found.deinit();
-                    return std.json.Stringify.valueAlloc(a, found.value, .{});
-                },
-                .record_quepaxa_successor_readiness => |evidence| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    const ready = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.recordSuccessorReadiness, .{ self, evidence }) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                        else => return err,
-                    };
-                    return std.json.Stringify.valueAlloc(a, ready, .{});
-                },
-                .quepaxa_successor_ready_cut => |query| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
-                        return error.InvalidSuccessorReadiness;
-                    try read(self, request);
-                    const group = self.peer.log.config.group;
-                    const cut = if (query.active)
-                        try self.store.quepaxaSuccessorActiveCut(group, query.group, query.predecessor_epoch)
-                    else
-                        try self.store.quepaxaSuccessorReadyCut(group, query.group, query.predecessor_epoch);
-                    // An exact activation receipt is already durable. Only
-                    // probing a cut that could still seal checks decoder support.
-                    if (query.check_activation_decoder and (!query.active or cut == null)) {
-                        self.requireSuccessorDecoder() catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                            else => return err,
-                        };
-                    }
-                    return std.json.Stringify.valueAlloc(a, cut, .{});
-                },
-                .activate_quepaxa_successor => |ready| {
-                    if (!request.setting_admin) return error.Forbidden;
-                    const active = runRequest(@import("quepaxa_successor_plan.zig").ReadyCut, self, request, Group.activateSuccessor, .{ self, ready }) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
-                        else => return err,
-                    };
-                    return std.json.Stringify.valueAlloc(a, active, .{});
-                },
-                .fk_initial_create_prepare => |prepare| return retryUnapplied(&session, request, prepareFkInitialCreate, .{ a, request, prepare }),
-                .fk_initial_create_begin => |plan| return mutateFkInitialCreate(&session, a, request, .{
-                    .catalog_coverage = plan.catalog_coverage,
-                    .plan_id = plan.id,
-                    .child_table_id = plan.child.table_id,
-                    .expected_revision = 0,
-                    .action = .begin,
-                    .plan = plan,
-                }),
-                .fk_initial_create_mutate => |command| {
-                    if (command.action == .begin or command.action == .cancel_unpublished) return error.UnsupportedOperation;
-                    return mutateFkInitialCreate(&session, a, request, command.*);
-                },
-                .fk_generation_publication_begin => |plan| return retryUnapplied(&session, request, submitFkGenerationPublication, .{ a, request, @import("fk_generation_publication.zig").Command{
-                    .plan_id = plan.id,
-                    .child_table_id = plan.child_before.table_id,
-                    .expected_revision = 0,
-                    .action = .begin,
-                    .plan = plan,
-                    .catalog_coverage = plan.catalog_coverage,
-                } }),
-                .fk_generation_publication_mutate => |command| {
-                    if (command.action == .begin) return error.UnsupportedOperation;
-                    return retryUnapplied(&session, request, submitFkGenerationPublication, .{ a, request, command });
-                },
-                // A node grant cannot authorize enumeration of a physical
-                // store's tickets. Only the signed page route binds the store.
-                .fk_initial_retirement_page => return error.InitialFkRetirementNotActivated,
-                // Keep this switch exhaustive. A new command must choose its
-                // submission or read path before the server can expose it.
-                .store_report_basis,
-                .write_validation_revision,
-                .write_validation,
-                .query_definition,
-                .table_record_read,
-                .resolve,
-                .resolve_many,
-                .sql_cast_snapshot,
-                .sql_routine_snapshot,
-                .sql_trigger_snapshot,
-                .sql_index_annotations,
-                .sql_catalog_outcome,
-                .sql_population_lineage,
-                .policy_publication_status,
-                .quepaxa_replica_admission,
-                .table_status,
-                .list_tables,
-                .fk_initial_child_decision,
-                .fk_initial_create_status,
-                .fk_generation_table_locked,
-                .fk_initial_create_work,
-                .fk_initial_parent_decision,
-                .fk_generation_publication_status,
-                .fk_generation_publication_work,
-                .fk_generation_publication_decision,
-                .fk_generation_publication_source_decision,
-                .export_snapshot,
-                .graph_authority,
-                .read,
-                => {},
-            }
-            try reads.authorize(request, input);
-            if (input.requiresSqlSnapshotCapability()) {
-                if (self.ranked_sql) |gate| {
-                    if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
-                    defer gate.readers.unlockShared(self.peer.io);
-                    const index = try runRequest(u64, self, request, rankedQuorum, .{self});
-                    return gate.project(self, a, request, input, index);
-                }
-            }
-            const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
-            if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
-            const cfg = self.peer.log.config;
-            return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
-        }
-
         fn reseedReplicationSource(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, ordinal: u32) !http.ReseedExactCutoverResult {
             const group: *Group = @ptrCast(@alignCast(raw));
             // A mounted worker is required to finish destination retirement.
@@ -1969,16 +1637,6 @@ fn AdapterFor(comptime Group: type) type {
             try @import("native_source_stream.zig").awaitReseedRetirement(&session, a, table, ordinal, request);
             try retryUnapplied(&session, request, CatalogMutation.replaceTableDefinition, .{ table, updated.table });
             return .{ .slot_name = updated.slot_name, .publication_name = updated.publication_name };
-        }
-
-        fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, topology.create, .{ a, request, name, definition });
-        }
-
-        fn dropTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8) !topology.DropResult {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, topology.drop, .{ a, request, name });
         }
 
         fn requestSplit(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
@@ -2119,20 +1777,7 @@ fn AdapterFor(comptime Group: type) type {
             var session = CatalogMutation.init(group, .{});
             // Keep the original fence through cut retries and conditional publication.
             session.catalog_worker = authority.replicated;
-            _ = try retryUnapplied(&session, .{}, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
-        }
-
-        fn replaceTableDefinition(raw: *anyopaque, request: operation.RequestContext, expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            // An unrelated catalog slot can invalidate the cut. Revalidate
-            // the original compare-and-replace pair, including its expected
-            // generation, only when the proposal provably did not apply.
-            return retryUnapplied(&session, request, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
-        }
-
-        fn mutateSchema(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, mode: tables.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables.SchemaMutationResult {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return http.AdminSource.mutateSchemaOnService(&session, a, name, mode, body, expected_version);
+            _ = try retryUnapplied(&session, .{}, @import("table_definition_mutations.zig").replaceStamped, .{ expected, replacement });
         }
 
         fn upsertSchemaProgressBatch(raw: *anyopaque, request: operation.RequestContext, records: []const manager.SchemaProgressRecord) !void {
@@ -2145,33 +1790,27 @@ fn AdapterFor(comptime Group: type) type {
             return upsertSchemaProgressBatch(raw, .{}, &.{record});
         }
 
-        fn updateSchema(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, body: []const u8) !void {
-            var result = try mutateSchema(raw, a, .{}, name, .replace, body, null);
-            result.deinit(a);
-        }
-
-        fn mutateIndex(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, definition: ?[]const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
-            return retryUnapplied(&session, request, http.AdminSource.mutateIndexOnService, .{ a, table_name, index_name, definition });
-        }
-
-        fn putArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8, definition: []const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
-            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, definition) });
-        }
-
-        fn deleteArtifactEnrichment(raw: *anyopaque, a: std.mem.Allocator, table_name: []const u8, name: []const u8) !void {
-            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), .{});
-            return retryUnapplied(&session, session.request, http.AdminSource.mutateArtifactEnrichmentOnService, .{ a, table_name, name, @as(?[]const u8, null) });
-        }
-
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
+            return decoderReadiness(required_version, api.StoreDecoderReadiness);
+        }
+
+        fn decoderReadiness(comptime required_version: u16, comptime Result: type) *const fn (*anyopaque, operation.RequestContext) anyerror!Result {
             return struct {
-                fn call(raw: *anyopaque, request: operation.RequestContext) !api.StoreDecoderReadiness {
+                fn call(raw: *anyopaque, request: operation.RequestContext) !Result {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    return .{ .activated_version = try session.ensureDecoderActivation(required_version) };
+                    // A definite decoder refusal leaves an older voter at
+                    // its prior floor. All other errors stop this enrollment.
+                    const activated = if (comptime required_version == topology_protocol.privacy_version)
+                        session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version) catch |err| switch (err) {
+                            error.TableTopologyProtocolUpgradeRequired => try session.ensureDecoderActivation(required_version),
+                            else => return err,
+                        }
+                    else
+                        try session.ensureDecoderActivation(required_version);
+                    const cfg = self.peer.log.config;
+                    return api.decoderReadinessResult(Result, activated, cfg.group, cfg.incarnation orelse return error.MetadataIncarnationUnavailable);
                 }
             }.call;
         }
@@ -2237,7 +1876,11 @@ fn AdapterFor(comptime Group: type) type {
             try node_operations.preserveLifecycleAndDrainIntent(a, nodes, stores, registration);
             if (registration.store) |record| {
                 const command_version = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .register_store = record });
-                if (command_version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (command_version > Catalog.table_topology_version) {
+                    if (command_version != topology_protocol.split_vector_bootstrap_version or
+                        !Catalog.splitVectorRegistration(.{ .register_store = record })) return error.TableTopologyProtocolUpgradeRequired;
+                    try session.requirePopulationDecoder(request, command_version);
+                }
                 const version = try service.requiredStoreRegistrationDecoderVersion(&source, record);
                 try service.validateStoreRegistrationAdmission(&source, stores, record);
                 for (stores) |prior| {
@@ -2269,11 +1912,9 @@ fn AdapterFor(comptime Group: type) type {
 
         fn head(raw: *anyopaque) !api.MetadataHead {
             const self: *Group = @ptrCast(@alignCast(raw));
-            const cfg = self.peer.log.config;
-            const point = try self.store.captureCatalogCursor(cfg.group);
-            if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
+            const point = try localRoutingToken(self);
             return .{
-                .metadata_group_id = cfg.group,
+                .metadata_group_id = point.metadata_group_id,
                 .metadata_incarnation = point.metadata_incarnation,
                 .metadata_epoch = point.revision,
             };
@@ -2344,24 +1985,6 @@ fn AdapterFor(comptime Group: type) type {
             return routingSnapshot(raw, .{ .deadline_ns = deadline });
         }
 
-        fn getRestoreStaging(raw: *anyopaque, a: std.mem.Allocator, id: restore_staging.Id, request: operation.RequestContext) !?[]u8 {
-            const self: *Group = @ptrCast(@alignCast(raw));
-            try read(self, request);
-            return @import("restore_coordinator_control.zig").read(self.store, a, self.peer.log.config.group, id);
-        }
-
-        fn getRestoreStagingProgress(raw: *anyopaque, _: std.mem.Allocator, id: restore_staging.Id, request: operation.RequestContext) !?restore_staging.Progress {
-            const self: *Group = @ptrCast(@alignCast(raw));
-            try read(self, request);
-            return self.store.loadRestoreStagingProgress(self.peer.alloc, self.peer.log.config.group, id);
-        }
-
-        fn getRestoreStagingReceipt(raw: *anyopaque, a: std.mem.Allocator, id: restore_staging.Id, phase: restore_staging.State, owner: u64, request: operation.RequestContext) !?[]u8 {
-            const self: *Group = @ptrCast(@alignCast(raw));
-            try read(self, request);
-            return self.store.loadRestoreStagingReceipt(a, self.peer.log.config.group, id, phase, owner);
-        }
-
         fn nativeOwnerDataUri(raw: *anyopaque, a: std.mem.Allocator, node: u64, store: u64, request: operation.RequestContext) !?[]u8 {
             var view = try linearizableAdminSnapshot(raw, request);
             defer freeAdminSnapshot(raw, &view);
@@ -2391,7 +2014,7 @@ fn AdapterFor(comptime Group: type) type {
         fn runtimeTopology(raw: *anyopaque) !api.MetadataRuntimeTopology {
             const self: *Group = @ptrCast(@alignCast(raw));
             const cfg = self.peer.log.config;
-            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation };
+            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation, .catalog_endpoint = .command };
         }
         fn snapshotSource(self: *Group, index: u64) AdminSnapshotSource {
             const cfg = self.peer.log.config;
@@ -2416,7 +2039,9 @@ fn AdapterFor(comptime Group: type) type {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
             if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
+                const version = if (active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version)))
+                    topology_protocol.split_vector_bootstrap_version
+                else if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
                     ProofPolicy.native_initial_child.version()
                 else
                     ProofPolicy.sql_binding.version();
@@ -2427,8 +2052,16 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         const AdminCapture = struct {
+            const View = union(enum) {
+                full,
+                compact: compact_snapshot.View,
+                definition: []const u8,
+            };
+
             group: *Group,
             budget: RoutingBudget,
+            view: View,
+            inputs: ?compact_snapshot.Inputs = null,
             result: ?api.AdminSnapshot = null,
 
             pub fn open(self: *@This(), index: u64) !void {
@@ -2439,7 +2072,46 @@ fn AdapterFor(comptime Group: type) type {
                 // cancellation hooks that may acquire other storage locks.
                 var capture_budget = self.budget;
                 capture_budget.cancellation = .none;
-                self.result = try api.captureSnapshotProjection(self.group.peer.alloc, try activatedSnapshotSource(self.group, index), capture_budget);
+                const source = try activatedSnapshotSource(self.group, index);
+                const a = self.group.peer.alloc;
+                if (self.view == .definition) {
+                    try capture_budget.checkpoint();
+                    const table = (try source.store.tableByName(a, cfg.group, self.view.definition)) orelse return error.TableNotFound;
+                    errdefer manager.freeTable(a, table);
+                    const owned_tables = try a.alloc(manager.TableRecord, 1);
+                    errdefer a.free(owned_tables);
+                    owned_tables[0] = table;
+                    try capture_budget.checkpoint();
+                    self.result = .{
+                        .status = source.snapshot_status,
+                        .tables = owned_tables,
+                        .extension_members = try source.listProjectedExtensionMembers(a),
+                        .ranges = &.{},
+                        .stores = &.{},
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                    };
+                    return;
+                }
+                if (self.view == .full) {
+                    self.result = try api.captureSnapshotProjection(a, source, capture_budget);
+                    return;
+                }
+                const view = self.view.compact;
+                try capture_budget.checkpoint();
+                self.result = compact_snapshot.init(view, try source.status());
+                const intents = try source.listProjectedPlacementIntents(a);
+                self.inputs = compact_snapshot.Inputs.capture(a, source.store, cfg.group, intents) catch |err| {
+                    source.freeProjectedPlacementIntents(a, intents);
+                    return err;
+                };
+                if (view == .planning) {
+                    try capture_budget.checkpoint();
+                    self.result.?.tables = try source.store.listPlanningTables(a, cfg.group);
+                    try capture_budget.checkpoint();
+                    self.result.?.ranges = try source.listProjectedRanges(a);
+                }
             }
         };
 
@@ -2461,19 +2133,39 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            var capture: AdminCapture = .{ .group = self, .budget = try budget(request) };
+            return captureSnapshot(self, request, cut, .full);
+        }
+
+        fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            return captureSnapshot(self, request, null, .{ .compact = view });
+        }
+
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View) !api.AdminSnapshot {
+            var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .view = view };
+            defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
             const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
-            self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
-            try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            if (view == .definition) {
+                // The point read has no deferred projections. Check the
+                // original cancellation hook now that the mutex is free.
+                try capture.budget.checkpoint();
+            } else if (capture.inputs) |*inputs| {
+                try capture.budget.checkpoint();
+                try inputs.finish(self.peer.alloc, result);
+                try capture.budget.checkpoint();
+            } else {
+                self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
+                try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            }
             if (cut) |out| out.* = observed;
             return result.*;
         }
 
         fn sqlRelationBoot(raw: *anyopaque, a: std.mem.Allocator, query: @import("sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("sql/relation_lifecycle/boots.zig").Observation {
             const group: *Group = @ptrCast(@alignCast(raw));
-            return @import("../api/table_catalog.zig").readSqlRelationBoot(restoreStatusSource(group), a, query, deadline_ns);
+            return @import("../api/table_catalog.zig").readSqlRelationBoot(catalogStatusSource(group).forHostedSessions(false), a, query, deadline_ns);
         }
 
         fn adminSnapshot(raw: *anyopaque) !api.AdminSnapshot {
@@ -2514,7 +2206,7 @@ pub fn nodeRegistrationBackend(group: anytype) node_operations.RegistrationBacke
 pub fn adminSource(group: anytype) http.AdminSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
     const Dispatch = struct {
-        const methods: http.AdminSource.VTable = .{
+        const methods = http.AdminSource.withCatalogSession(Adapter.CatalogMutation, .{
             .head = Adapter.head,
             .linearizable_head = Adapter.linearizableHead,
             .status = Adapter.status,
@@ -2529,15 +2221,16 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .upsert_schema_progress = Adapter.upsertSchemaProgress,
             .report_store_baseline = Adapter.reportStoreBaseline,
             .catalog_identity = Adapter.catalogIdentity,
-            .system_catalog = Adapter.systemCatalog,
             .provisioning_snapshot = Adapter.provisioningSnapshot,
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
+            .compact_snapshot = Adapter.compactSnapshot,
             .control_snapshot = Adapter.adminSnapshot,
             .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
             .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),
             .ensure_schema_reader_readiness = Adapter.storeDecoderReadiness(topology_protocol.clock_defaults_reader_version),
+            .ensure_graph_publication_journal_readiness = Adapter.decoderReadiness(topology_protocol.graph_publication_journal_version, api.GraphPublicationJournalReadiness),
             .free_admin_snapshot = Adapter.freeAdminSnapshot,
             .table_routing_snapshot = Adapter.observedTableSnapshot,
             .privacy_policy_binding = Adapter.privacyPolicyBinding,
@@ -2546,23 +2239,17 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
             .linearizable_table_projection = Adapter.tableProjection,
             .linearizable_routing_token = Adapter.token,
+            .wait_for_routing_change = Adapter.waitForRoutingChange,
+            .validate_group_retirement = Adapter.validateGroupRetirement,
             .free_routing_snapshot = Adapter.freeSnapshot,
             .owner_readiness = Adapter.ownerReadiness,
             .decision_admission = Adapter.decisionAdmission,
             .validate_publication = Adapter.validatePublication,
             .validate_table_publication = Adapter.validateTablePublication,
-            .create_table_with_context = Adapter.createTable,
             .request_split = Adapter.requestSplit,
             .request_merge = Adapter.requestMerge,
-            .drop_table_exact_with_context = Adapter.dropTable,
-            .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,
-            .update_schema = Adapter.updateSchema,
-            .mutate_schema_with_context = Adapter.mutateSchema,
-            .mutate_index_with_context = Adapter.mutateIndex,
             .reseed_replication_source_exact_cutover = Adapter.reseedReplicationSource,
-            .put_artifact_enrichment = Adapter.putArtifactEnrichment,
-            .delete_artifact_enrichment = Adapter.deleteArtifactEnrichment,
-        };
+        });
     };
     return .{
         .ptr = group,
@@ -2579,19 +2266,59 @@ pub fn adminSource(group: anytype) http.AdminSource {
     };
 }
 
-pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {
-    const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
-    var session = Mutation.init(group, request);
-    session.catalog_worker = owner;
-    try session.ensureLinearizableReadWithContext(request);
-    const page = try group.store.scanChangefeedMaintenance(session.alloc, owner.group, now, after);
-    for (page.items()) |id| {
-        changefeed_control.expireOnService(&session, group.store, session.alloc, id, now, request) catch |err| switch (err) {
-            error.ChangefeedConflict => continue,
-            else => return err,
-        };
-    }
-    return page.next;
+pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenance.Host(AdapterFor(@TypeOf(group.*)).CatalogMutation) {
+    const Recovery = struct {
+        fn catalog(raw: *anyopaque) @TypeOf(group) {
+            return @ptrCast(@alignCast(raw));
+        }
+
+        fn relations(raw: *anyopaque, prefer_gc: *bool, request: operation.RequestContext) !@import("relation_reconciliation_worker.zig").Progress {
+            return catalog(raw).reconcileRelations(prefer_gc, @import("antfly_platform").time.monotonicNs(), request);
+        }
+
+        fn placement(raw: *anyopaque, cursor: ?u64, request: operation.RequestContext) !?u64 {
+            const mounted = catalog(raw);
+            const backend = mounted.initial_placement_backend orelse return null;
+            return mounted.reconcileInitialPlacements(cursor, backend, request);
+        }
+
+        fn prepareSource(raw: *anyopaque, owner: WorkToken, after: *u96, request: operation.RequestContext) !void {
+            const transport = catalog(raw).replica_transport orelse return error.MetadataSnapshotUnavailable;
+            try reconcilePreparedReplicationSource(catalog(raw), owner, .{
+                .secret = transport.secret orelse return error.MissingInternalServiceAuth,
+                .issuer = transport.issuer orelse return error.MissingInternalServiceAuth,
+            }, after, request);
+        }
+
+        fn activateDecoders(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !void {
+            try activateSchemaPublicationDecoders(catalog(raw), owner, request);
+        }
+
+        fn resolverPage(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !bool {
+            return catalog(raw).reconcileResolverNamespacesWithContext(owner, request);
+        }
+
+        fn finalizeMigration(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !void {
+            try catalog(raw).finalizeOneSchemaMigrationWithContext(owner, request);
+        }
+    };
+    return .{
+        .ptr = group,
+        .io = group.peer.io,
+        .stop = stop,
+        .transport = if (group.replica_transport) |replica|
+            @import("catalog_capabilities.zig").peerMaintenanceReady(replica.secret, replica.issuer)
+        else
+            false,
+        .prefix = .{
+            .relations = Recovery.relations,
+            .placement = Recovery.placement,
+            .prepare_source = Recovery.prepareSource,
+            .activate_decoders = Recovery.activateDecoders,
+            .resolver_page = Recovery.resolverPage,
+            .finalize_migration = Recovery.finalizeMigration,
+        },
+    };
 }
 
 fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).CatalogWorkerSource {
@@ -2601,7 +2328,7 @@ fn catalogWorkerSource(group: anytype, owner: WorkToken, request: operation.Requ
     return .{ .session = session };
 }
 
-pub const ReplicationSourceRound = enum { snapshot, streaming };
+const source_schedule = @import("replication_source_schedule.zig");
 
 pub fn prepareNativeSourceCheckpointTransfer(
     group: anytype,
@@ -2639,15 +2366,15 @@ pub fn prepareNativeSourceCheckpointTransfer(
 
 pub fn runReplicationSourceRound(
     group: anytype,
-    owner: WorkToken,
     hosted: *@import("../api/hosted_completion.zig").Hosted,
     runner: @import("replication_backfill.zig").SnapshotBackfillRunner,
     retained: ?@import("../api/source_payload_retention.zig").Store,
     lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver,
-    phase: ReplicationSourceRound,
+    phase: source_schedule.Phase,
     cursor: *@import("replication_backfill.zig").SourceRoundCursor,
     request: operation.RequestContext,
 ) !void {
+    const owner = request.metadata_work orelse return error.NotLeader;
     const Adapter = AdapterFor(@TypeOf(group.*));
     var session = Adapter.CatalogMutation.init(group, request);
     session.catalog_worker = owner;
@@ -2669,20 +2396,7 @@ pub fn runReplicationSourceRound(
     guarded_runner.external_destination = if (lake_resolver != null) lake_owner.port() else null;
     guarded_runner.work_permit = worker.permit();
     guarded_runner.native_bootstrap_admission = Adapter.ReplicationSourceWorker.native_bootstrap_admission;
-    const backfill = @import("replication_backfill.zig");
-    switch (phase) {
-        .snapshot => _ = try backfill.runSnapshotRound(runner.alloc, &worker, guarded_runner, backfill.default_runtime_quantum_ns, cursor),
-        .streaming => _ = try backfill.runStreamingRound(runner.alloc, &worker, .{
-            .alloc = runner.alloc,
-            .io = runner.io,
-            .registry = runner.registry,
-            .write_source = runner.write_source,
-            .external_destination = guarded_runner.external_destination,
-            .secret_store = runner.secret_store,
-            .destination_authorizer = runner.destination_authorizer,
-            .work_permit = guarded_runner.work_permit,
-        }, backfill.default_runtime_quantum_ns, cursor),
-    }
+    return source_schedule.runPhase(&worker, guarded_runner, phase, cursor, request);
 }
 
 /// Finish installing the actor for a snapshot whose last page and cleanup
@@ -2768,32 +2482,12 @@ pub fn activateSchemaPublicationDecoders(group: anytype, owner: WorkToken, reque
     try activateMaintenanceDecoder(group, owner, request, topology_protocol.native_fk_loss_version);
 }
 
-fn activateMaintenanceDecoder(group: anytype, owner: WorkToken, request: operation.RequestContext, version: u16) !void {
+pub fn activateMaintenanceDecoder(group: anytype, owner: WorkToken, request: operation.RequestContext, version: u16) !void {
     const group_id = group.peer.log.config.group;
     const activation = try group.store.topologyActivation(group_id);
     if (activation) |current| if (current.satisfies(group.topologyActivation(version))) return;
     var source = catalogWorkerSource(group, owner, request);
     try source.session.ensureSubmissionDecoder(request, version);
-}
-
-pub fn reclaimSqlNotifications(group: anytype, owner: WorkToken, cursor: *notification_maintenance.Cursor, request: operation.RequestContext) !void {
-    const id = group.peer.log.config.group;
-    const activation = (try group.store.topologyActivation(id)) orelse return;
-    if (activation.version < topology_protocol.sql_notifications_version) return;
-    var source = catalogWorkerSource(group, owner, request);
-    // Share the maintenance deadline across a productive round. Leave the
-    // cursor at the last applied page when the runtime's slice expires.
-    while (try notification_maintenance.advanceCatalog(group.peer.alloc, group.peer.io, &source, request, id, false, cursor)) {
-        try request.ensureActive();
-    }
-}
-
-pub fn retireAbandonedTemporaryNamespace(group: anytype, owner: WorkToken, after: *u64, request: operation.RequestContext) !void {
-    const id = group.peer.log.config.group;
-    const activation = (try group.store.topologyActivation(id)) orelse return;
-    if (activation.version < topology_protocol.sql_relation_persistence_version) return;
-    var source = catalogWorkerSource(group, owner, request);
-    try abandoned_temporary.stepCatalog(group.peer.alloc, &source, id, after, request);
 }
 
 fn makeIndexWorker(group: anytype, owner: WorkToken, credentials: @import("../api/internal_service_auth.zig").Config, request: operation.RequestContext) AdapterFor(@TypeOf(group.*)).IndexWorker {
@@ -2802,67 +2496,18 @@ fn makeIndexWorker(group: anytype, owner: WorkToken, credentials: @import("../ap
     return .{ .source = catalogWorkerSource(group, owner, request), .client = client };
 }
 
-pub fn reconcileRelationalIndex(group: anytype, owner: WorkToken, coordinator: *@import("relational_index/worker.zig").Coordinator, credentials: @import("../api/internal_service_auth.zig").Config) !bool {
-    const now_ns = platform_time.monotonicNs();
-    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .index_publication_authority = true };
-    var worker = makeIndexWorker(group, owner, credentials, request);
-    return coordinator.step(group.peer.io, group.peer.alloc, null, &worker, &worker, now_ns);
-}
-
-pub fn reconcileSchema(group: anytype, owner: WorkToken, coordinator: *@import("schema_validation/coordinator.zig").Coordinator, now_ns: u64) !void {
-    const request: operation.RequestContext = .{ .deadline_ns = now_ns +| std.time.ns_per_s, .schema_validation_authority = true };
-    var source = catalogWorkerSource(group, owner, request);
-    _ = try coordinator.step(group.peer.alloc, owner.group, &source, now_ns);
-}
-
-pub fn advanceScopeRetirement(group: anytype, owner: WorkToken, after: u64, request: operation.RequestContext) !u64 {
-    const Source = AdapterFor(@TypeOf(group.*)).CatalogWorkerSource;
-    var source = catalogWorkerSource(group, owner, request);
-    const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
-        .alloc = group.peer.alloc,
-        .io = group.peer.io,
-        .source = &source,
-        .call = Source.dispatch,
-        .group = group.peer.log.config.group,
-    };
-    return driver.step(after, request);
-}
-
-/// Poll one page of candidates. Recheck the observed physical route at the
-/// fenced catalog prefix used to publish a pressure reset.
-pub fn probeChangefeedPressure(
+pub fn reconcilePublication(
     group: anytype,
     owner: WorkToken,
+    scheduler: *@import("catalog_publication.zig").Scheduler,
     credentials: @import("../api/internal_service_auth.zig").Config,
-    now: u64,
-    after: ?changefeed_control.Id,
-    request: operation.RequestContext,
-) !?changefeed_control.Id {
-    const Adapter = AdapterFor(@TypeOf(group.*));
-    var session = Adapter.CatalogMutation.init(group, request);
-    session.catalog_worker = owner;
-    try session.ensureLinearizableReadWithContext(request);
-    const page = try group.store.scanChangefeedCandidates(session.alloc, session.metadata_group_id, now, after, true);
-    var visited = after;
-    for (page.items()) |id| {
-        request.ensureActive() catch |err| switch (err) {
-            error.DeadlineExceeded => return visited,
-            else => return err,
-        };
-        Adapter.probePressureForFeed(&session, credentials, id, now) catch |err| switch (err) {
-            error.ChangefeedConflict,
-            error.ChangefeedResynchronizationRequired,
-            error.HistoryResynchronizationRequired,
-            error.HistoryConsumerConflict,
-            error.MetadataMutationNotApplied,
-            error.TopologyChanged,
-            => {},
-            error.DeadlineExceeded => return visited,
-            else => return err,
-        };
-        visited = id;
-    }
-    return page.next;
+    resources: ?*@import("antfly_local_sources").storage_resource_manager.ResourceManager,
+    cancellation: operation.CancellationToken,
+) !bool {
+    const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+    var worker = makeIndexWorker(group, owner, credentials, .{ .deadline_ns = deadline, .cancellation = cancellation, .index_publication_authority = true });
+    var schema_host = catalogWorkerSource(group, owner, .{ .deadline_ns = deadline, .cancellation = cancellation, .schema_validation_authority = true });
+    return scheduler.step(group.peer.io, group.peer.alloc, owner.group, resources, &schema_host, &worker, &worker);
 }
 
 pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {
@@ -2916,56 +2561,18 @@ pub fn ensureRestoreAdmissionReady(group: anytype) !void {
     try group.ensureRestorePlacementReady();
 }
 
-fn PublicationWorkerSource(comptime Group: type) type {
-    return struct {
-        group: *Group,
-        owner: @import("job_state.zig").WorkToken,
-
-        pub fn systemCatalog(self: @This(), a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            const Adapter = AdapterFor(Group);
-            const operations = @import("../system_catalog/operations.zig");
-            var session = Adapter.CatalogMutation.init(self.group, request);
-            session.catalog_worker = self.owner;
-            return switch (input) {
-                .sql_publication_capture_work => operations.callSqlPublication(&session, a, request, input),
-                .sql_publication_collection_ack, .sql_publication_advance => retryUnapplied(&session, request, operations.callSqlPublication, .{ a, request, input }),
-                else => error.Forbidden,
-            };
-        }
-    };
-}
-
-pub fn publicationWorkerSource(group: anytype, owner: @import("job_state.zig").WorkToken) PublicationWorkerSource(@TypeOf(group.*)) {
-    return .{ .group = group, .owner = owner };
-}
-
-pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
-    return catalogStatusSource(group, false);
-}
-
-pub fn catalogStatusSource(group: anytype, comptime replicated_sessions: bool) @import("../api/http_server.zig").StatusSource {
+pub fn catalogStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
-    return .{ .ptr = group, .vtable = &.{
-        .status = Adapter.status,
-        .system_catalog = Adapter.systemCatalog,
-        .tracks_sql_submission = true,
-        .supports_sql_command_ownership = replicated_sessions,
-        .supports_query_definitions = true,
-        .supports_sql_types = true,
-        .admin_snapshot = Adapter.adminSnapshot,
-        .control_snapshot = Adapter.adminSnapshot,
-        .linearizable_snapshot = Adapter.optionalAdminSnapshot,
-        .free_admin_snapshot = Adapter.freeAdminSnapshot,
-        .native_owner_data_uri = Adapter.nativeOwnerDataUri,
-        .routing_snapshot = Adapter.observedRoutingSnapshot,
-        .linearizable_routing_snapshot = Adapter.deadlineRoutingSnapshot,
-        .free_routing_snapshot = Adapter.freeSnapshot,
-        .privacy_authority = Adapter.privacyAuthority,
-        .privacy_work = Adapter.nextPrivacyWork,
-        .replace_privacy_definition = Adapter.replacePrivacyDefinition,
-        .get_restore_staging = Adapter.getRestoreStaging,
-        .get_restore_staging_progress = Adapter.getRestoreStagingProgress,
-        .get_restore_staging_receipt = Adapter.getRestoreStagingReceipt,
-        .get_restore_staging_authority = Adapter.getRestoreStagingAuthority,
-    } };
+    return @import("../api/http_server.zig").StatusSource.fromCatalogSession(
+        Adapter.CatalogMutation,
+        group,
+        catalogSource(group),
+        .{
+            .ptr = group,
+            .read_fn = Adapter.readChangefeed,
+            .mutate_fn = Adapter.mutateChangefeed,
+            .authority_fn = Adapter.changefeedAuthority,
+        },
+        pgPublicationPort(group),
+    );
 }

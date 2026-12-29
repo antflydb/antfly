@@ -25,6 +25,7 @@
 // for better cache hit rates.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ml = @import("ml");
 
 const Graph = ml.graph.Graph;
@@ -1006,7 +1007,7 @@ test "GraphCache stable entry insertion and replacement clean up every allocatio
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "GraphCache switches same-kind contexts without reusing device bindings" {

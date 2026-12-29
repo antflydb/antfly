@@ -377,7 +377,7 @@ test "observed compute allocation bookkeeping is failure atomic" {
             try std.testing.expect(snapshot.requested_lifetime_peak_bytes >= snapshot.requested_live_bytes);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "late observed allocators forward unknown resize remap and retirement without claiming history" {

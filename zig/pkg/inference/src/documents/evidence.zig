@@ -16,6 +16,7 @@
 //! Schema execution remains task-owned. This layer verifies literal support
 //! against exactly the text submitted and maps it back to original page spans.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 pub const SourceIndex = @import("source_evidence.zig").Index;
@@ -406,5 +407,5 @@ test "document evidence indexing and emitted paths release every allocation fail
             try std.testing.expectEqual(@as(i64, 11), path[1].integer);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }

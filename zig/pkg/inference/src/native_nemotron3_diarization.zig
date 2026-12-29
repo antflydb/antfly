@@ -182,7 +182,10 @@ pub const Model = struct {
         const opened = switch (backend) {
             .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names),
-            .cuda => try openCuda(allocator, tensor_store, names),
+            .cuda => blk: {
+                @import("native_parakeet.zig").readAheadCheckpoint(allocator, weights_path);
+                break :blk try openCuda(allocator, tensor_store, names);
+            },
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);

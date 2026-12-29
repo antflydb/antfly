@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `diffusiongemma-ops <model dir> <prompt | @file> [--backend cuda] [--seed N]
+//! `antfly-inference-dev diffusion_gemma generate --model <dir> <prompt | @file> [--backend cuda] [--seed N]
 //! [--repeat N] [--full-generate] [--max-tokens N]`: loads one
 //! DiffusionGemma checkpoint on the resident BF16 text path the server
 //! takes, then runs the same raw prompt (no chat template, no BOS) through
@@ -115,7 +115,7 @@ fn firstDivergence(a: []const u32, b: []const u32) ?usize {
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: diffusiongemma-ops <model dir> <prompt> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers] [--max-tokens N]\n", .{});
+        std.debug.print("usage: antfly-inference-dev diffusion_gemma generate --model <dir> <prompt> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers] [--max-tokens N]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];

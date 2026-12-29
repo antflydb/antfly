@@ -814,10 +814,16 @@ must be nonempty but the source file may be offline.
 `antfly_db_protected_pending_migrations` takes the operator secret and
 an output buffer. It returns a JSON array of authenticated catalog
 reservations ordered by table ID. Each item contains `state`, `table`, `table_id`,
-`rows`, `source_sha256`, `file_sha256` and `file_id`. While `state` is `copying`,
-`rows` is zero and `file_sha256` is null. Repeat the call with the original
-source available to resume. Only `verified` candidates support publication
-with the source offline. Discovery works without opening the candidates. For each name use
+`rows`, `source_sha256`, `file_sha256`, `file_id` and `stage_id`. The last two
+fields each contain 32 lowercase hexadecimal characters. The candidate file
+has a `file_id`. The recovery worker uses `stage_id` to track its private
+staging directory across retries and confirm cleanup after cancellation.
+
+While `state` is `copying`, `rows` is zero and `file_sha256` is null.
+Repeat `antfly_db_protected_stage_plaintext` with the original source
+available to resume the copy. Only `verified` candidates support publication
+with the source offline. Discovery authenticates the catalog without
+opening the candidates. For each name use
 `antfly_db_protected_inventory_files` and
 `antfly_db_protected_key_dependencies` to check the pending copy and
 its providers. Treat a failed check as an unresolved key dependency.

@@ -2798,18 +2798,6 @@ pub const ModelManager = struct {
         expired_only: bool,
         admission_pressure: ?runtime.tier.memory.AdmissionPressure,
     ) ?EvictedModel {
-        return self.takeLruModelWithWorkspaceLocked(now_ns, expired_only, admission_pressure, session_factory.glinerBoundaryWorkspaceAdmissionAmounts);
-    }
-
-    /// The private compile-time reader permits model-free ownership tests.
-    /// Production always selects the concrete session factory reader above.
-    fn takeLruModelWithWorkspaceLocked(
-        self: *ModelManager,
-        now_ns: u64,
-        expired_only: bool,
-        admission_pressure: ?runtime.tier.memory.AdmissionPressure,
-        workspace_amounts: anytype,
-    ) ?EvictedModel {
         const ttl_ns = std.math.mul(
             u64,
             self.keep_alive_ms,
@@ -2826,15 +2814,7 @@ pub const ModelManager = struct {
                 continue;
             }
             if (admission_pressure) |pressure| {
-                if (!loadedModelAdmissionReclaimRelevant(model, pressure)) {
-                    // This slot can change during execution. Only inspect it
-                    // after proving no active/pending owner under this cache
-                    // lock, which also prevents any new handle acquisition.
-                    const amounts = workspace_amounts(model.session);
-                    var by_backend: @FieldType(runtime.tier.memory.AdmissionLease, "amounts_by_backend") = @splat(.{});
-                    by_backend[@backingInt(runtime.tier.memory.BackendClass.gpu)] = amounts;
-                    if (!admissionAmountsReclaimRelevant(amounts, by_backend, pressure)) continue;
-                }
+                if (!loadedModelAdmissionReclaimRelevant(model, pressure)) continue;
             }
             const age_ns = if (now_ns >= model.last_used_ns)
                 now_ns - model.last_used_ns
@@ -7026,76 +7006,6 @@ test "admission eviction skips older models outside the rejected domain" {
     try std.testing.expect(no_relevant_victim == null);
     try std.testing.expectEqual(@as(usize, 1), manager.loaded.count());
     try std.testing.expect(manager.loaded.get("older-cpu") == &older_cpu);
-}
-
-test "admission eviction selects idle GPU workspace and never reads active workspace state" {
-    const Snapshot = struct {
-        amounts: runtime.tier.memory.AdmissionAmounts = .{},
-        readable: bool = true,
-        reads: usize = 0,
-
-        pub fn read(session: backends.Session) runtime.tier.memory.AdmissionAmounts {
-            const self: *@This() = @ptrCast(@alignCast(session.ptr));
-            std.debug.assert(self.readable);
-            self.reads += 1;
-            return self.amounts;
-        }
-    };
-    const allocator = std.testing.allocator;
-    var manager = ModelManager.init(allocator, backends.SessionManager.init(allocator));
-    defer {
-        var it = manager.loaded.iterator();
-        while (it.next()) |entry| allocator.free(entry.key_ptr.*);
-        manager.loaded.deinit(allocator);
-        var aliases = manager.loaded_aliases.iterator();
-        while (aliases.next()) |entry| allocator.free(entry.key_ptr.*);
-        manager.loaded_aliases.deinit(allocator);
-        manager.in_flight_loads.deinit(allocator);
-    }
-    const owned_workspace = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = 8, .backend_scratch_bytes = 64 };
-    var active_snapshot = Snapshot{ .amounts = owned_workspace, .readable = false };
-    var idle_snapshot = Snapshot{ .amounts = owned_workspace };
-    var empty_snapshot = Snapshot{};
-    var active = admissionEvictionTestModel(1);
-    active.session.ptr = &active_snapshot;
-    active.active_handles = 1;
-    var idle = admissionEvictionTestModel(2);
-    idle.session.ptr = &idle_snapshot;
-    var empty = admissionEvictionTestModel(0);
-    empty.session.ptr = &empty_snapshot;
-    try manager.loaded.put(allocator, try allocator.dupe(u8, "active"), &active);
-    try manager.loaded.put(allocator, try allocator.dupe(u8, "idle"), &idle);
-    try manager.loaded.put(allocator, try allocator.dupe(u8, "empty"), &empty);
-    try manager.loaded_aliases.put(allocator, try allocator.dupe(u8, "idle-alias"), &idle);
-    // GPU workspace cannot relieve CPU-domain or KV pressure. Active state
-    // must remain unread even while these unsuccessful searches scan the map.
-    for ([_]runtime.tier.memory.AdmissionPressure{ .{ .domain_scratch = .cpu }, .{ .domain_backend = .cpu }, .{ .domain_kv = .gpu } }) |pressure| {
-        manager.lockLoadedModels();
-        const absent = manager.takeLruModelWithWorkspaceLocked(100, false, pressure, Snapshot.read);
-        manager.unlockLoadedModels();
-        defer if (absent) |found| allocator.free(found.key);
-        try std.testing.expect(absent == null);
-    }
-    manager.lockLoadedModels();
-    const chosen = manager.takeLruModelWithWorkspaceLocked(100, false, .{ .domain_scratch = .gpu }, Snapshot.read);
-    manager.unlockLoadedModels();
-    defer if (chosen) |found| allocator.free(found.key);
-    try std.testing.expect(chosen != null and chosen.?.model == &idle);
-    try std.testing.expectEqual(@as(usize, 0), manager.loaded_aliases.count());
-    try std.testing.expectEqual(@as(usize, 0), active_snapshot.reads);
-    try std.testing.expect(idle_snapshot.reads > 0);
-    // Release through the real handle owner; only then may eviction inspect
-    // the formerly active model's stable workspace accounting.
-    var handle = ModelHandle{ .manager = &manager, .model = &active };
-    handle.release();
-    active_snapshot.readable = true;
-    manager.lockLoadedModels();
-    const released = manager.takeLruModelWithWorkspaceLocked(100, false, .{ .domain_scratch = .gpu }, Snapshot.read);
-    manager.unlockLoadedModels();
-    defer if (released) |found| allocator.free(found.key);
-    try std.testing.expect(released != null and released.?.model == &active);
-    try std.testing.expectEqual(@as(usize, 1), active_snapshot.reads);
-    try std.testing.expectEqual(@as(usize, 1), manager.loaded.count());
 }
 
 test "model cache idle expiration can be disabled" {

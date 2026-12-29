@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const admission_mod = @import("pjrt_admission.zig");
 const ml = @import("ml");
 const pjrt_lib = @import("pjrt");
@@ -951,8 +952,8 @@ test "managed PJRT semantic binding builders refund names at every allocation fa
             try std.testing.expectEqual(@as(usize, 2), result.len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.inputs, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.outputs, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.inputs, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.outputs, .{});
 }
 
 test "managed PJRT rejects aliased native output ownership" {

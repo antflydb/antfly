@@ -15,6 +15,7 @@
 
 //! Model configuration and geometry validation without execution backends.
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 pub const checkpoint_revision = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 pub const recipe_version = "embeddinggemma2-f32-mean-v4-logical-timestamps";
@@ -33,6 +34,11 @@ pub const Config = struct {
     per_layer_input_dim: usize = 512,
     sliding_window: u32 = 512,
     rms_norm_eps: f32 = 1e-6,
+    /// Each layer's `layer_scalar`, read before a planned forward (a plan
+    /// cannot read a host value mid-forward without ending a segment).
+    layer_scalars: ?*const [max_layers]f32 = null,
+
+    pub const max_layers = 32;
 
     pub fn headDim(_: Config, layer: usize) usize {
         return if ((layer + 1) % 6 == 0) 512 else 256;
@@ -174,5 +180,5 @@ test "resident config propagates allocation failures from the nested model parse
             try std.testing.expect(cfg.resident != null);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -1256,8 +1256,8 @@ test "graph fallback Native factory preserves numerical owner identity and disab
 test "graph fallback Native factory required allocations and observed numerics unwind all faults" {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.run, .{});
-    try std.testing.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.observed, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(backing.allocator(), ObservedGraphFallbackFixture.observed, .{});
 }
 
 test "decoder cleanup borrows current call only and rejects foreign retired outside or reused epochs" {

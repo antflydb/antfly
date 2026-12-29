@@ -16,10 +16,11 @@
 
 # DSpark timing on a shared Mac: waits until at least half the memory is
 # free, takes ~/laptop-gpu.lock, then runs each item: ours:<prompt> and
-# oursplan:<prompt> (inkling2-ops --dspark --rounds 2, eager or --plan),
+# oursplan:<prompt> (`inkling2 generate --dspark --rounds 2`, eager or --plan),
 # llama:<prompt> and llamaspec:<prompt> (llama-server without or with
 # draft-dspark, timed by llama_spec_bench.py). Prompts are
-# $WORK/<prompt>_prompt.txt. ANTFLY_BIN is antfly-inference-dev.
+# $WORK/<prompt>_prompt.txt. ANTFLY_BIN is antfly-inference-dev (a
+# `-Ddev-architectures=inkling2` build is enough).
 S=${WORK:?set WORK}
 here=$(cd "$(dirname "$0")" && pwd)
 BIN=${ANTFLY_BIN:?set ANTFLY_BIN}
@@ -35,7 +36,7 @@ for item in "$@"; do
   echo "$(date) start $item swap=$(sysctl -n vm.swapusage)" >> $S/timing.status
   case $kind in
     ours|oursplan) pl=(); [ $kind = oursplan ] && pl=(--plan)
-          $BIN inkling2-ops $M x --prompt-file $S/${name}_prompt.txt --backend metal --max-tokens 128 --dspark --prefill-rows 8 --rounds 2 "${pl[@]}" > $S/t-$kind-$name-$(date +%H%M).log 2>&1 &
+          $BIN inkling2 generate --model $M x --prompt-file $S/${name}_prompt.txt --backend metal --max-tokens 128 --dspark --prefill-rows 8 --rounds 2 "${pl[@]}" > $S/t-$kind-$name-$(date +%H%M).log 2>&1 &
           pid=$!; sleep 200; footprint $pid 2>/dev/null | sed -n 2p >> $S/timing.status; wait $pid;;
     llama|llamaspec)
       extra=(); [ $kind = llamaspec ] && extra=(-md $D --spec-type draft-dspark --spec-draft-n-max 7)

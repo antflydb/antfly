@@ -168,6 +168,7 @@ pub const RequestContext = struct {
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,
+    model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
 
@@ -179,6 +180,9 @@ pub const RequestContext = struct {
     catalog_compare_rejected: ?*bool = null,
     /// Optional capability from the same authoritative prepared snapshot.
     sql_scope_supersession_ready: ?*bool = null,
+    /// Output for one sequence snapshot. Only elides redundant decoder
+    /// preparation. The mutation still verifies current membership.
+    sql_sequence_decoder_ready: ?*bool = null,
     /// Background artifact producers cannot turn a declarer's decrypt
     /// privilege into reusable plaintext. Set by trusted execution ingress.
     forbid_managed_field_decryption: bool = false,

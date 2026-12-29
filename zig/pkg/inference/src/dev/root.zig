@@ -1,0 +1,185 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Development CLI: `antfly-inference-dev <architecture> <subcommand> --model <dir> ...`.
+//!
+//! Architectures are the families in `architectures/built.zig`; the model is a
+//! flag. Subcommands share names across architectures where they apply
+//! (generate, check-rows, extract, transcribe, ...). Every subcommand opens the
+//! architecture's session directly, never through the server's model manager
+//! or loaded runtime, so `-Ddev-architectures=<families>` builds only those
+//! families. None of this is reachable from the `antfly` CLI or the serving
+//! library: only antfly-inference-dev's main dispatches here.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const built = @import("../architectures/built.zig");
+const direct = @import("direct.zig");
+
+pub const Family = built.Family;
+/// False in a `-Ddev-architectures` build: only architecture subcommands exist.
+pub const all_architectures = built.all;
+
+const Run = *const fn (std.mem.Allocator, std.Io, direct.Args) anyerror!void;
+const Subcommand = struct { name: []const u8, summary: []const u8, run: Run };
+
+fn forward(comptime cli: type, comptime inject: []const []const u8) Run {
+    return struct {
+        fn run(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+            // The ops tools take the model directory first, then their own flags.
+            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer argv.deinit(allocator);
+            try argv.append(allocator, args.model);
+            try argv.appendSlice(allocator, args.rest);
+            try argv.appendSlice(allocator, inject);
+            try cli.main(allocator, io, argv.items);
+        }
+    }.run;
+}
+
+fn checkRows(comptime cli: type) Run {
+    return struct {
+        fn run(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+            // `check-rows --model M <prompt> <rows> [flags]`.
+            if (args.rest.len < 2) return usageError("check-rows needs <prompt> <rows>");
+            var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer argv.deinit(allocator);
+            try argv.appendSlice(allocator, &.{ args.model, args.rest[0], "--check-rows", args.rest[1] });
+            try argv.appendSlice(allocator, args.rest[2..]);
+            try cli.main(allocator, io, argv.items);
+        }
+    }.run;
+}
+
+fn subcommands(comptime family: Family) []const Subcommand {
+    return switch (family) {
+        .inkling2 => &.{
+            .{ .name = "generate", .summary = "<prompt> [--backend metal|cuda] [--max-tokens N] [--plan] [--dspark] [--image PATH]... [--repeat N] [--check-ops N]: ops-path greedy decode", .run = forward(@import("../native_inkling2_ops.zig"), &.{}) },
+            .{ .name = "check-rows", .summary = "<prompt> <rows> [flags]: compare a multi-row step with row-by-row steps", .run = checkRows(@import("../native_inkling2_ops.zig")) },
+        },
+        .qwen4 => &.{
+            .{ .name = "generate", .summary = "<prompt> [--backend native|metal|cuda] [--max-tokens N] [--prefill-chunk N] [--image PATH]: ops-path decode with load/prefill/decode timing", .run = forward(@import("../native_qwen4_ops.zig"), &.{}) },
+        },
+        .diffusion_gemma => &.{
+            .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers]: ops path against the hand-built session", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
+        },
+        .gpt => &.{
+            .{ .name = "generate", .summary = "<prompt> [--backend native|metal|cuda] [--max-tokens N] [--raw]: decode through the architecture session", .run = @import("gpt.zig").generate },
+            .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
+        },
+        .gliner => &.{
+            .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
+        },
+        .embedding_gemma2 => &.{
+            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident)", .run = @import("embedding_gemma2.zig").embed },
+        },
+        .whisper => &.{
+            .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
+        },
+        .parakeet => &.{
+            .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },
+        },
+        else => &.{},
+    };
+}
+
+fn parakeetTranscribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, args.model);
+    try argv.appendSlice(allocator, args.rest);
+    try @import("../native_parakeet.zig").transcribeMain(allocator, io, argv.items);
+}
+
+fn usageError(message: []const u8) error{InvalidArguments} {
+    std.debug.print("{s}\n", .{message});
+    return error.InvalidArguments;
+}
+
+/// A trap (`brk`, e.g. a pruned build reaching an excluded family's `noreturn`
+/// payload) prints where it happened, as a segfault does, instead of ending
+/// the process with no message.
+fn reportTraps() void {
+    const posix = std.posix;
+    if (comptime !std.debug.have_segfault_handling_support or builtin.os.tag == .windows) return;
+    const Handler = struct {
+        fn handle(_: posix.SIG, info: *const posix.siginfo_t, ctx_ptr: ?*anyopaque) callconv(.c) noreturn {
+            _ = info;
+            const context = std.debug.cpu_context.fromPosixSignalContext(ctx_ptr);
+            std.debug.defaultHandleSegfault(null, "Trap (a pruned build's excluded architecture payload, or @trap)", if (context) |*value| value else null);
+        }
+    };
+    const action: posix.Sigaction = .{
+        .handler = .{ .sigaction = Handler.handle },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.SIGINFO | posix.SA.RESETHAND,
+    };
+    posix.sigaction(.TRAP, &action, null);
+}
+
+/// Runs `args` when it names an architecture family; false otherwise.
+pub fn run(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, args: []const []const u8) !bool {
+    if (args.len == 0) return false;
+    const family = std.meta.stringToEnum(Family, args[0]) orelse return false;
+    reportTraps();
+    inline for (comptime std.enums.values(Family)) |known| {
+        if (family == known) {
+            if (comptime !built.has(known)) return built.notBuilt(known);
+            const table = comptime subcommands(known);
+            if (args.len < 2 or isHelp(args[1])) {
+                printFamilyUsage(usage_name, known, table);
+                return true;
+            }
+            inline for (table) |subcommand| {
+                if (std.mem.eql(u8, args[1], subcommand.name)) {
+                    const parsed = direct.Args.parse(allocator, args[2..]) catch |err| {
+                        printFamilyUsage(usage_name, known, table);
+                        return err;
+                    };
+                    defer parsed.deinit(allocator);
+                    try subcommand.run(allocator, io, parsed);
+                    return true;
+                }
+            }
+            std.debug.print("unknown {s} subcommand: {s}\n", .{ @tagName(known), args[1] });
+            printFamilyUsage(usage_name, known, table);
+            return error.InvalidArguments;
+        }
+    }
+    unreachable;
+}
+
+fn isHelp(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help");
+}
+
+fn printFamilyUsage(usage_name: []const u8, comptime family: Family, table: []const Subcommand) void {
+    std.debug.print("Usage: {s} {s} <subcommand> --model <dir> ...\n\nSubcommands:\n", .{ usage_name, @tagName(family) });
+    if (table.len == 0) std.debug.print("  (none yet)\n", .{});
+    for (table) |subcommand| std.debug.print("  {s} {s}\n", .{ subcommand.name, subcommand.summary });
+}
+
+/// One help line per built family that has subcommands.
+pub fn printUsage(usage_name: []const u8) void {
+    std.debug.print("Architecture commands ({s} <architecture> <subcommand> --model <dir> ...):\n", .{usage_name});
+    inline for (comptime std.enums.values(Family)) |family| {
+        if (comptime built.has(family) and subcommands(family).len != 0) {
+            std.debug.print("  {s}:", .{@tagName(family)});
+            inline for (comptime subcommands(family)) |subcommand| std.debug.print(" {s}", .{subcommand.name});
+            std.debug.print("\n", .{});
+        }
+    }
+    if (!built.all) std.debug.print("This build includes only the architectures above (-Ddev-architectures).\n", .{});
+}

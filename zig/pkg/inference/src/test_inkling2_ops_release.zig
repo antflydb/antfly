@@ -1,0 +1,475 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Released-weight checks of the Inkling 2 ops forward
+//! (`architectures/inkling2_ops.zig`) on the build's GPU backend: a
+//! multi-row append against one-token steps, chunked and planned appends,
+//! and decoder input rows against token ids. Needs
+//! `ANTFLY_INKLING2_MODEL_DIR` (the safetensors checkpoint); skipped
+//! without it.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const platform = @import("antfly_platform");
+const ops = @import("ops/ops.zig");
+const cli = @import("native_inkling2_ops.zig");
+const checkpoint = @import("architectures/inkling2_checkpoint.zig");
+const inkling2 = @import("architectures/inkling2_ops.zig");
+const plan_mod = @import("plan/root.zig");
+
+const CT = ops.CT;
+
+fn backendKind() cli.Backend {
+    return if (build_options.enable_cuda) .cuda else .metal;
+}
+
+/// Logits of one forward on the host.
+fn hostLogits(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: CT, vocab: usize) ![]f32 {
+    defer cb.free(logits);
+    const values = try cb.toFloat32(logits, allocator);
+    if (values.len < vocab) {
+        allocator.free(values);
+        return error.InvalidShape;
+    }
+    return values;
+}
+
+const Comparison = struct {
+    max_difference: f32,
+    reference_best: usize,
+    candidate_best: usize,
+    /// The reference's margin between its winner and the candidate's.
+    margin: f32,
+
+    fn of(reference: []const f32, candidate: []const f32, vocab: usize) Comparison {
+        var result: Comparison = .{ .max_difference = 0, .reference_best = 0, .candidate_best = 0, .margin = 0 };
+        for (reference[0..vocab], candidate[0..vocab], 0..) |a, b, i| {
+            result.max_difference = @max(result.max_difference, @abs(a - b));
+            if (a > reference[result.reference_best]) result.reference_best = i;
+            if (b > candidate[result.candidate_best]) result.candidate_best = i;
+        }
+        result.margin = reference[result.reference_best] - reference[result.candidate_best];
+        return result;
+    }
+
+    /// Same winner, or a different one only where the reference ranks the
+    /// pair within 0.25 nats (the near-tie rule of the CUDA decoder's
+    /// batched checks), and every logit within `bound`.
+    fn agrees(self: Comparison, bound: f32) bool {
+        return self.max_difference <= bound and (self.reference_best == self.candidate_best or self.margin <= 0.25);
+    }
+};
+
+const Harness = struct {
+    allocator: std.mem.Allocator,
+    source: checkpoint.Checkpoint,
+    opened: cli.Opened,
+    model: inkling2.Model,
+
+    fn init(allocator: std.mem.Allocator, dir: []const u8) !*Harness {
+        const self = try allocator.create(Harness);
+        errdefer allocator.destroy(self);
+        self.allocator = allocator;
+        self.source = try checkpoint.Checkpoint.open(allocator, dir);
+        errdefer self.source.deinit();
+        self.opened = try cli.open(allocator, std.testing.io, backendKind());
+        errdefer self.opened.close(allocator);
+        self.model = try inkling2.Model.load(&self.opened.cb, allocator, &self.source);
+        return self;
+    }
+
+    fn deinit(self: *Harness) void {
+        self.model.deinit(&self.opened.cb);
+        self.opened.close(self.allocator);
+        self.source.deinit();
+        self.allocator.destroy(self);
+    }
+
+    fn cb(self: *Harness) *const ops.ComputeBackend {
+        return &self.opened.cb;
+    }
+
+    fn vocab(self: *const Harness) usize {
+        return self.model.text.unpadded_vocab_size;
+    }
+};
+
+/// Deterministic prompt ids spread over the vocabulary.
+fn promptIds(buffer: []u32) void {
+    for (buffer, 0..) |*id, i| id.* = @intCast(100 + (i * 7919) % 150_000);
+}
+
+fn expectAgreement(label: []const u8, reference: []const f32, candidate: []const f32, vocab: usize, bound: f32) !void {
+    const result = Comparison.of(reference, candidate, vocab);
+    std.debug.print("Inkling ops {s}: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}\n", .{ label, result.max_difference, result.reference_best, result.candidate_best, result.margin });
+    try std.testing.expect(result.agrees(bound));
+}
+
+test "Inkling 2 ops appends prompt rows at once as it steps them one at a time" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+
+    // 40 prompt rows cross two KV pages; six teacher-forced steps after
+    // them read the histories and pages the append left.
+    var prompt: [40]u32 = undefined;
+    promptIds(&prompt);
+    const suffix = [_]u32{ 72, 1883, 13, 42, 600, 9 };
+    const capacity: u32 = prompt.len + suffix.len + 1;
+
+    var serial_logits: [suffix.len + 1][]f32 = undefined;
+    var serial_count: usize = 0;
+    defer for (serial_logits[0..serial_count]) |values| allocator.free(values);
+    {
+        var seq = try inkling2.Sequence.initRows(cb, allocator, &h.model, capacity, 1);
+        defer seq.deinit(cb);
+        var last: ?[]f32 = null;
+        for (prompt) |id| {
+            if (last) |values| allocator.free(values);
+            last = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+        }
+        serial_logits[0] = last.?;
+        serial_count = 1;
+        for (suffix) |id| {
+            serial_logits[serial_count] = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            serial_count += 1;
+        }
+    }
+
+    // The whole prompt in one append, then the same steps.
+    {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, prompt.len);
+        defer seq.deinit(cb);
+        const wide = try hostLogits(cb, allocator, try inkling2.append(cb, allocator, &h.model, &seq, .{ .tokens = &prompt }), vocab);
+        defer allocator.free(wide);
+        try std.testing.expectEqual(@as(usize, prompt.len), seq.position());
+        try expectAgreement("40-row append", serial_logits[0], wide, vocab, 4);
+        for (suffix, 1..) |id, i| {
+            const values = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            defer allocator.free(values);
+            try expectAgreement("step after the 40-row append", serial_logits[i], values, vocab, 4);
+        }
+    }
+
+    // Decoder input rows (each token's embedding row with its norm) enter
+    // the stack as the token append's rows do. CUDA's routed experts sum
+    // in an order that can change between runs, so the logits agree, not
+    // bit for bit.
+    {
+        var by_ids = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, prompt.len);
+        defer by_ids.deinit(cb);
+        const ids_logits = try hostLogits(cb, allocator, try inkling2.append(cb, allocator, &h.model, &by_ids, .{ .tokens = &prompt }), vocab);
+        defer allocator.free(ids_logits);
+        var by_rows = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, prompt.len);
+        defer by_rows.deinit(cb);
+        const rows = try inkling2.embedTokens(cb, &h.model, &prompt);
+        defer cb.free(rows);
+        const rows_logits = try hostLogits(cb, allocator, try inkling2.append(cb, allocator, &h.model, &by_rows, .{ .rows = .{ .tensor = rows, .count = prompt.len } }), vocab);
+        defer allocator.free(rows_logits);
+        try expectAgreement("40 input rows against 40 token ids", ids_logits, rows_logits, vocab, 4);
+    }
+
+    // Planned appends of 16, 16 and 8 rows: the second 16-row append
+    // reuses the first one's recording; the 8-row one records its own.
+    {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 16);
+        defer seq.deinit(cb);
+        var plan_options = plan_mod.optionsFor(cb);
+        plan_options.adopt_foreign = true;
+        const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+        defer plan.destroy();
+        var last: ?[]f32 = null;
+        defer if (last) |values| allocator.free(values);
+        var offset: usize = 0;
+        while (offset < prompt.len) {
+            const rows = @min(16, prompt.len - offset);
+            if (last) |values| allocator.free(values);
+            last = null;
+            last = try hostLogits(cb, allocator, try inkling2.appendPlanned(cb, plan, allocator, &h.model, &seq, .{ .tokens = prompt[offset..][0..rows] }), vocab);
+            offset += rows;
+        }
+        try expectAgreement("planned 16/16/8-row appends", serial_logits[0], last.?, vocab, 4);
+        for (suffix, 1..) |id, i| {
+            const values = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, id), vocab);
+            defer allocator.free(values);
+            try expectAgreement("planned step after chunked appends", serial_logits[i], values, vocab, 4);
+        }
+        std.debug.print("Inkling ops planned appends: {d} forwards, {d} guided\n", .{ plan.stats.forwards, plan.stats.guided_forwards });
+    }
+}
+
+test "Inkling 2 ops prompt lookup verification after a wide append agrees with one-row steps" {
+    // The ops session's prompt lookup: a sequence of 8-row steps whose
+    // prompt goes in as one planned wide append, a several-row
+    // verification step of which only a prefix is kept, then one-row
+    // steps from the kept position.
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    var prompt: [40]u32 = undefined;
+    promptIds(&prompt);
+    const forced = [_]u32{ 72, 1883, 13, 42, 600, 9, 311, 2048 };
+    const kept = 5;
+    const capacity: u32 = prompt.len + forced.len + 1;
+
+    // Reference: one-row steps of the prompt, then of the forced tokens.
+    var serial: [forced.len][]f32 = undefined;
+    var serial_count: usize = 0;
+    defer for (serial[0..serial_count]) |values| allocator.free(values);
+    {
+        var seq = try inkling2.Sequence.initRows(cb, allocator, &h.model, capacity, 1);
+        defer seq.deinit(cb);
+        for (prompt) |id| allocator.free(try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab));
+        for (forced) |id| {
+            serial[serial_count] = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            serial_count += 1;
+        }
+    }
+
+    var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, inkling2.max_step_rows, prompt.len);
+    defer seq.deinit(cb);
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    cb.free(try inkling2.appendPlanned(cb, plan, allocator, &h.model, &seq, .{ .tokens = &prompt }));
+    {
+        var rows = try inkling2.stepRowsPlanned(cb, plan, allocator, &h.model, &seq, &forced, null);
+        defer rows.deinit();
+        const values = try cb.toFloat32(rows.logits.?, allocator);
+        defer allocator.free(values);
+        for (0..forced.len) |row| {
+            var label_buffer: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buffer, "8-row verification row {d}", .{row});
+            try expectAgreement(label, serial[row], values[row * vocab ..][0..vocab], vocab, 4);
+        }
+        try rows.commit(kept);
+    }
+    try std.testing.expectEqual(@as(usize, prompt.len + kept), seq.position());
+    for (forced[kept..], kept..) |id, row| {
+        const values = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, id), vocab);
+        defer allocator.free(values);
+        try expectAgreement("one-row step after a partly kept verification", serial[row], values, vocab, 4);
+    }
+}
+
+test "Inkling 2 ops wide appends past the local window agree with narrower ones" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    // 1,300 rows: the local layers' 1,024-token window slides inside the
+    // later appends, and the length scale of global queries takes hold.
+    var prompt: [1300]u32 = undefined;
+    promptIds(&prompt);
+    const suffix = [_]u32{ 72, 1883, 13, 42 };
+    const capacity: u32 = prompt.len + suffix.len + 1;
+    var results: [2][suffix.len + 1][]f32 = undefined;
+    var filled: [2]usize = .{ 0, 0 };
+    defer for (results, filled) |set, count| for (set[0..count]) |values| allocator.free(values);
+    for ([_]u32{ 650, 100 }, 0..) |chunk, variant| {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, chunk);
+        defer seq.deinit(cb);
+        var offset: usize = 0;
+        var last: ?[]f32 = null;
+        while (offset < prompt.len) {
+            const rows = @min(chunk, prompt.len - offset);
+            if (last) |values| allocator.free(values);
+            last = try hostLogits(cb, allocator, try inkling2.append(cb, allocator, &h.model, &seq, .{ .tokens = prompt[offset..][0..rows] }), vocab);
+            offset += rows;
+        }
+        results[variant][0] = last.?;
+        filled[variant] = 1;
+        for (suffix) |id| {
+            results[variant][filled[variant]] = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            filled[variant] += 1;
+        }
+    }
+    try expectAgreement("650-row against 100-row appends at 1,300 rows", results[1][0], results[0][0], vocab, 4);
+    for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
+}
+
+const vision_ops = @import("architectures/inkling2_vision_ops.zig");
+const vision_schema = @import("architectures/inkling2_vision.zig");
+
+/// The synthetic image of the CUDA decoder's batched image check.
+fn fixtureImage(comptime x: u32, comptime y: u32) [x * y * 3]u8 {
+    var pixels: [x * y * 3]u8 = undefined;
+    for (&pixels, 0..) |*value, i| value.* = @truncate(i * 17);
+    return pixels;
+}
+
+fn bf16Value(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+fn deviceBf16(h: *Harness, allocator: std.mem.Allocator, tensor: CT, count: usize) ![]u16 {
+    const bits = try allocator.alloc(u16, count);
+    errdefer allocator.free(bits);
+    if (comptime build_options.enable_cuda) {
+        const cuda = @import("ops/cuda/cuda_compute.zig");
+        const compute = h.opened.cuda_compute.?;
+        try compute.ctx.synchronize();
+        try cuda.tensorFromCt(tensor).buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(bits));
+        try compute.ctx.synchronize();
+    } else {
+        const MetalCompute = @import("ops/metal_compute.zig").MetalCompute;
+        const source = MetalCompute.metalTensorOf(tensor) orelse return error.UnsupportedTensorType;
+        try source.downloadBytesInto(std.mem.sliceAsBytes(bits));
+    }
+    return bits;
+}
+
+/// The resident encoder's rows for the same image, on the build's backend.
+fn residentImageRows(h: *Harness, allocator: std.mem.Allocator, pixels: []const u8, x: u32, y: u32, count: usize) ![]u16 {
+    const cb = h.cb();
+    if (comptime build_options.enable_cuda) {
+        const vision = @import("architectures/inkling2_vision_cuda.zig");
+        const compute = h.opened.cuda_compute.?;
+        var encoder = try vision.Vision.load(&compute.ctx, &h.source);
+        defer encoder.deinit();
+        var image = try encoder.encodeRgb(&compute.cublaslt.?, pixels, x, y);
+        defer image.deinit(&compute.ctx);
+        const bits = try allocator.alloc(u16, count);
+        errdefer allocator.free(bits);
+        try image.device.copyToHost(&compute.ctx, std.mem.sliceAsBytes(bits));
+        try compute.ctx.synchronize();
+        return bits;
+    } else {
+        const vision = @import("architectures/inkling2_vision_metal.zig");
+        const MetalCompute = @import("ops/metal_compute.zig").MetalCompute;
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+        var encoder = try vision.Vision.load(allocator, runtime, &h.source);
+        defer encoder.deinit();
+        var image = try encoder.encodeRgb(allocator, runtime, pixels, x, y);
+        defer image.tensor.deinit();
+        const bits = try allocator.alloc(u16, count);
+        errdefer allocator.free(bits);
+        try image.tensor.downloadBytesInto(std.mem.sliceAsBytes(bits));
+        return bits;
+    }
+}
+
+test "Inkling 2 ops vision tower gives the resident encoder's image rows" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    var tower = try vision_ops.Vision.load(cb, &h.source);
+    defer tower.deinit(cb);
+    inline for (.{ .{ 57, 62 }, .{ 201, 123 } }) |size| {
+        const x = size[0];
+        const y = size[1];
+        const pixels = fixtureImage(x, y);
+        const geometry = vision_schema.Geometry.fromDimensions(x, y);
+        const count = @as(usize, geometry.mergedRows()) * vision_schema.text_width;
+        const rows = try vision_ops.encode(cb, &tower, &pixels, x, y);
+        defer cb.free(rows);
+        const ours = try deviceBf16(h, allocator, rows, count);
+        defer allocator.free(ours);
+        const resident = try residentImageRows(h, allocator, &pixels, x, y, count);
+        defer allocator.free(resident);
+        var differing: usize = 0;
+        var largest: f32 = 0;
+        var worst: f32 = 0;
+        var total: f64 = 0;
+        for (resident, ours) |a, b| {
+            differing += @intFromBool(a != b);
+            largest = @max(largest, @abs(bf16Value(a)));
+            const difference = @abs(bf16Value(a) - bf16Value(b));
+            worst = @max(worst, difference);
+            total += difference;
+        }
+        std.debug.print("Inkling ops vision {d}x{d}: {d} rows, {d} of {d} values differ from the resident encoder; largest difference {d:.5} (mean {d:.6}) against a largest value of {d:.4}\n", .{ x, y, geometry.mergedRows(), differing, count, worst, total / @as(f64, @floatFromInt(count)), largest });
+        // The ops projections may take other cuBLASLt reductions (their
+        // workspace differs), so rows agree to BF16 rounding: about one
+        // step of the largest values (measured 0.032 at 1.98), mean one
+        // step of typical values.
+        try std.testing.expect(worst <= largest / 32.0);
+        try std.testing.expect(total / @as(f64, @floatFromInt(count)) <= largest / 256.0);
+
+        // Planned: the same rows.
+        var plan_options = plan_mod.optionsFor(cb);
+        plan_options.adopt_foreign = true;
+        const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+        defer plan.destroy();
+        for (0..2) |_| {
+            const planned = try vision_ops.encodePlanned(cb, plan, &tower, &pixels, x, y);
+            defer cb.free(planned);
+            const planned_bits = try deviceBf16(h, allocator, planned, count);
+            defer allocator.free(planned_bits);
+            try std.testing.expectEqualSlices(u16, ours, planned_bits);
+        }
+    }
+}
+
+test "Inkling 2 ops image prompt in one wide append agrees with one-row appends" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    var tower = try vision_ops.Vision.load(cb, &h.source);
+    defer tower.deinit(cb);
+    const x = 201;
+    const y = 123;
+    const pixels = fixtureImage(x, y);
+    const image = try vision_ops.encode(cb, &tower, &pixels, x, y);
+    defer cb.free(image);
+    const image_rows: u32 = 24;
+    const prefix = [_]u32{ 200006, 1428, 200008 };
+    const forced = [_]u32{ 72, 1883, 13, 42, 600, 9, 3, 77 };
+    const head = try inkling2.embedTokens(cb, &h.model, &prefix);
+    defer cb.free(head);
+    const tail = try inkling2.embedTokens(cb, &h.model, forced[0..3]);
+    defer cb.free(tail);
+    const joined = try inkling2.joinRows(cb, allocator, &h.model, &.{ head, image, tail }, &.{ prefix.len, image_rows, 3 });
+    defer cb.free(joined);
+    const total: u32 = prefix.len + image_rows + 3;
+    const capacity: u32 = total + forced.len;
+    var variants: [2]std.ArrayList([]f32) = .{ .empty, .empty };
+    defer for (&variants) |*list| {
+        for (list.items) |values| allocator.free(values);
+        list.deinit(allocator);
+    };
+    for ([_]u32{ 1, total }, &variants) |chunk, *results| {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, chunk);
+        defer seq.deinit(cb);
+        var offset: u32 = 0;
+        var last: ?[]f32 = null;
+        while (offset < total) {
+            const rows = @min(chunk, total - offset);
+            const part = try cb.elementView(&.{ .tensor = joined, .first = @as(usize, offset) * h.model.text.hidden_size, .rows = rows, .cols = h.model.text.hidden_size });
+            defer cb.free(part.?);
+            if (last) |values| allocator.free(values);
+            last = try hostLogits(cb, allocator, try inkling2.append(cb, allocator, &h.model, &seq, .{ .rows = .{ .tensor = part.?, .count = rows } }), vocab);
+            offset += rows;
+        }
+        try results.append(allocator, last.?);
+        for (forced[3..]) |id| try results.append(allocator, try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab));
+    }
+    for (variants[0].items, variants[1].items) |serial, wide| try expectAgreement("image prompt, 30-row append against one-row appends", serial, wide, vocab, 4);
+}

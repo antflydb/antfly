@@ -184,7 +184,7 @@ pub fn create(ctx: Context) Suite {
         var imports = tests.root_module.import_table.iterator();
         while (imports.next()) |entry| attention_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
         attention_root.link_libc = true;
-        const attention_tests = b.addTest(.{ .root_module = attention_root, .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple }, .filters = &.{ "GLiNER FP32 attention", "GLiNER fast FP32", "GLiNER BF16 attention", "GLiNER BF16 projections", "GLiNER BF16 relative cache", "GLiNER BF16 bias", "GLiNER BF16 norm", "GLiNER CUDA long document", "gliner boundary shared pool stable ties", "GLiNER experimental banded", "GLiNER experimental parallel", "GLiNER shared pool", "GLiNER BF16 FFN", "GLiNER BF16 encoder upload", "GLiNER BF16 optional", "CUDA vendor cache descriptor destruction", "CUDA vendor captured GEMM", "BF16 deferred", "DeBERTa native bucketed relative", "GPU boundary request groups distinct ragged inputs within physical limits", "gliner boundary optimized required outputs preserve only requested record work", "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs", "LightOnOCR3 CUDA bounded GEMM" } });
+        const attention_tests = b.addTest(.{ .root_module = attention_root, .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple }, .filters = &.{ "GLiNER FP32 attention", "GLiNER fast FP32", "GLiNER BF16 projections", "GLiNER CUDA long document", "gliner boundary shared pool stable ties", "GLiNER shared pool", "GLiNER BF16 encoder upload", "GLiNER BF16 optional", "CUDA vendor cache descriptor destruction", "CUDA vendor captured GEMM", "BF16 deferred", "DeBERTa native bucketed relative", "GPU boundary request groups distinct ragged inputs within physical limits", "gliner boundary optimized required outputs preserve only requested record work", "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs", "LightOnOCR3 CUDA bounded GEMM" } });
         ctx.step("gliner25-fp32-attention-test-build", "Build focused GLiNER CUDA tests for a serialized GPU run").dependOn(&b.addInstallArtifact(attention_tests, .{}).step);
         const attention_run = ctx.addRunArtifact(attention_tests);
         attention_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
@@ -438,6 +438,22 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const run_inkling2 = ctx.addRunArtifact(inkling2_tests);
     run_inkling2.has_side_effects = true;
     ctx.step("test-inkling2-checkpoint", "Validate the Inkling 2 Mini decoder geometry against the released header").dependOn(&run_inkling2.step);
+    if (ctx.backend.enable_cuda or ctx.backend.enable_metal) {
+        const inkling_ops_root = b.createModule(.{ .root_source_file = ctx.path("src/test_inkling2_ops_release.zig"), .target = ctx.target, .optimize = ctx.optimize });
+        var inkling_ops_imports = suite.tests.root_module.import_table.iterator();
+        while (inkling_ops_imports.next()) |entry| inkling_ops_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        inkling_ops_root.link_libc = true;
+        const inkling_ops_test = b.addTest(.{
+            .root_module = inkling_ops_root,
+            .filters = &.{"Inkling 2 ops"},
+            .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
+        });
+        const run_inkling_ops = ctx.addRunArtifact(inkling_ops_test);
+        run_inkling_ops.has_side_effects = true;
+        ctx.step("test-inkling2-ops-release", "Run the Inkling 2 ops forward with the released weights on the GPU backend").dependOn(&run_inkling_ops.step);
+        const install_inkling_ops = b.addInstallArtifact(inkling_ops_test, .{ .dest_sub_path = "test-inkling2-ops-release" });
+        ctx.step("install-test-inkling2-ops-release", "Install the Inkling 2 ops released-weight test binary").dependOn(&install_inkling_ops.step);
+    }
     if (ctx.backend.enable_cuda) {
         const inkling_attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_inkling2_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var inkling_attention_imports = suite.tests.root_module.import_table.iterator();

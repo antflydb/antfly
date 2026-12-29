@@ -294,8 +294,8 @@ fn widthCase(a: std.mem.Allocator, cb: *const ops.ComputeBackend, dimension: u32
     defer a.free(actual_output);
     const actual_gradient = try a.alloc(f32, expected_gradient.len);
     defer a.free(actual_gradient);
-    try cb.glinerBoundaryDownload(output, actual_output);
-    try cb.glinerBoundaryDownload(gradient, actual_gradient);
+    try cb.boundaryDownload(output, actual_output);
+    try cb.boundaryDownload(gradient, actual_gradient);
     try widthClose(expected_output, actual_output, config, mask, "context");
     var offset: usize = 0;
     var masked_dv_nonzero = false;

@@ -22,7 +22,7 @@
 //!
 //! Only this module's ops-path entry point (`buildPrompt` plus the caller's
 //! own use of `encode`, `partialMrope`/`mrope_sections`) is exercised today,
-//! through `qwen4-ops --image` and `architectures/qwen4_ops.zig`'s
+//! through `qwen4 generate --image` and `architectures/qwen4_ops.zig`'s
 //! `Sequence.image`. The resident CUDA-graph session
 //! (`qwen4_session.zig`/`qwen4_graph.zig`, used by `generate`/chat/server)
 //! still rejects image parts; see that file's `prompt()`.

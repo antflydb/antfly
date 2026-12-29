@@ -16,6 +16,7 @@
 //! Benchmark-only public transcription task: encoded audio, existing bounded
 //! preprocessing and loaded prompt/tokenizer assets, through real token output.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const inference = @import("inference_internal");
 const memory = inference.runtime.tier.memory;
 const Control = inference.execution_control.InferenceExecutionControl;
@@ -186,7 +187,8 @@ pub fn run(init: std.process.Init, model: anytype, allocator: std.mem.Allocator,
         const lifecycle_start = inference.platform.time.monotonicNs();
         const timeout_seconds: u64 = if (iteration == 0) options.transcribe_cold_timeout_seconds else 120;
         const control = Control{ .io = init.io, .deadline_ns = inference.platform.time.monotonicNs() + timeout_seconds * std.time.ns_per_s, .hard_cancellation = watchdog.boundary(), .native_call_policy = .require_supervision, .cancellation_grace_ns = std.time.ns_per_s };
-        const initial_definition_bytes = try inference.execution.architecture_session.whisperRetainedDefinitionHostBytes(session);
+        // Whisper's decoder retains no shared definitions across requests.
+        const initial_definition_bytes: usize = 0;
         const initial = try transient(domain.controller().snapshot(), initial_definition_bytes);
         var arena = std.heap.ArenaAllocator.init(allocator);
         var arena_open = true;
@@ -255,7 +257,7 @@ pub fn run(init: std.process.Init, model: anytype, allocator: std.mem.Allocator,
         pipeline_open = false;
         arena.deinit();
         arena_open = false;
-        const retained_definition_bytes = try inference.execution.architecture_session.whisperRetainedDefinitionHostBytes(session);
+        const retained_definition_bytes: usize = 0;
         try waitRetired(domain.controller(), initial, retained_definition_bytes, control);
         const retired = inference.platform.time.monotonicNs();
         const record = try std.json.Stringify.valueAlloc(allocator, .{
@@ -370,5 +372,5 @@ test "transcription qualification publication ownership unwinds every allocation
             try std.testing.expect(!std.mem.eql(f32, vector, truncated));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -1318,14 +1318,8 @@ pub const Reconciler = struct {
                 // still need fresh placement evidence, admission and cooldown.
                 const boundary = if (partitioned) tenant_plan.cut(range.start_key, range.end_key orelse "") else null;
                 if (boundary == null and (self.config.max_shard_size_bytes == 0 or status.disk_bytes <= self.config.max_shard_size_bytes)) continue;
-                // QuePaxa source preparation and destination bootstrap both
-                // reject coordinated integrity handoff. An admitted transition
-                // would fence the table without a voter able to prepare it.
-                if (self.config.automatic_transition_backend == .quepaxa) {
-                    const integrity = @import("relational_topology_admission.zig");
-                    if (try integrity.coordinated(self.alloc, table.schema_json) or
-                        try integrity.coordinated(self.alloc, table.read_schema_json)) break;
-                }
+                // The shared transition preparation checks the integrity
+                // decoder floor and binds a quiescent handoff before admission.
                 if (guard) |g| {
                     if (!try g.allows(table.table_id)) continue :table_loop;
                     guard = null;
@@ -2153,28 +2147,79 @@ pub const StoreEvidenceIndex = struct {
         return topology.quepaxa;
     }
 
+    // Merged readiness can reflect a different voter. A replica that has
+    // not finished replay cannot contribute to either engine's ready set.
+    fn freshVoterReport(report: *const table_manager.GroupStatusReport, relocation_generation: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return report.relocation_generation == relocation_generation and report.local_voter and
+            !report.joint_consensus and !report.transition_pending and
+            (!report.replay_required or report.replay_caught_up) and
+            observationFresh(config, report.updated_at_millis, now_ms);
+    }
+
+    /// Count each placed voter once at its current relocation generation.
+    /// A merged status alone can outlive a move, including a move back to the
+    /// original store. Only the current leader and a fresh majority qualify.
+    pub fn hasFreshRaftQuorum(
+        self: *const StoreEvidenceIndex,
+        intents: []const raft_reconciler.PlacementIntent,
+        status: MergedGroupStatus,
+        config: Reconciler.Config,
+        now_ms: u64,
+    ) bool {
+        const topology = self.placement_topology_by_group.get(status.group_id) orelse return false;
+        if (topology.quepaxa or !topology.initialized or topology.ambiguous or topology.member_count == 0 or
+            topology.voter_count != topology.member_count or !status.leader_known or status.leader_store_id == 0)
+            return false;
+        if ((status.voter_count_known and status.voter_count != topology.voter_count) or
+            (status.voter_set_known and !std.meta.eql(status.voter_set_fingerprint, topology.voter_set_fingerprint)))
+            return false;
+        var leader = false;
+        var healthy: usize = 0;
+        for (intents) |intent| {
+            if (intent.record.group_id != status.group_id) continue;
+            if (intent.record.bootstrap_mode == .quepaxa_genesis or intent.serving_state != .serving) return false;
+            const store = self.storeForIntent(intent) orelse continue;
+            if (!healthyStore(store.*) or store.drain_requested) continue;
+            const report = self.statusForStore(status.group_id, store.store_id) orelse continue;
+            if (!freshVoterReport(report, intent.relocation_generation, config, now_ms) or
+                (report.voter_count != 0 and report.voter_count != topology.voter_count) or
+                (report.voter_set_known and !std.meta.eql(report.voter_set_fingerprint, topology.voter_set_fingerprint)))
+                continue;
+            if (store.store_id == status.leader_store_id and report.local_leader) leader = true;
+            healthy += 1;
+        }
+        return leader and healthy >= topology.voter_count / 2 + 1;
+    }
+
     pub fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return self.freshQuePaxaVoters(group_id, config, now_ms, false);
+    }
+
+    pub fn hasFreshQuePaxaQuorum(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+        return self.freshQuePaxaVoters(group_id, config, now_ms, true);
+    }
+
+    fn freshQuePaxaVoters(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64, quorum_only: bool) bool {
         const topology = self.placement_topology_by_group.get(group_id) orelse return false;
-        if (topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
+        if (!topology.quepaxa or topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
         const nodes = topology.quepaxa_nodes[0..topology.member_count];
         const fingerprint = table_manager.voterSetFingerprint(nodes, null);
         if (!std.mem.eql(u8, &fingerprint, &topology.voter_set_fingerprint)) return false;
+        var healthy: usize = 0;
         for (nodes) |node_id| {
             if (node_id == 0) return false;
             const intent = self.placementForMember(group_id, node_id) orelse return false;
-            const store = self.storeForIntent(intent) orelse return false;
-            if (!healthyStore(store.*) or store.drain_requested) return false;
-            const report = self.statusForStore(group_id, store.store_id) orelse return false;
-            if (report.relocation_generation != intent.relocation_generation or report.local_leader or
-                report.raft_term != 0 or !report.local_voter or !report.voter_set_known or
-                report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint) or
-                !observationFresh(config, report.updated_at_millis, now_ms))
-            {
-                return false;
-            }
+            const store = self.storeForIntent(intent) orelse continue;
+            if (!healthyStore(store.*) or store.drain_requested) continue;
+            const report = self.statusForStore(group_id, store.store_id) orelse continue;
+            if (!freshVoterReport(report, intent.relocation_generation, config, now_ms) or
+                report.local_leader or report.raft_term != 0 or !report.voter_set_known or
+                report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint))
+                continue;
+            healthy += 1;
         }
-        return true;
+        return healthy >= if (quorum_only) nodes.len / 2 + 1 else nodes.len;
     }
 
     /// A forced scan may only consume its level-trigger after every placed
@@ -7481,16 +7526,18 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
 
     const original_report = reports[count - 1];
     var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
-    // Even a full roster with the Raft handoff decoder cannot perform
-    // coordinated integrity handoff through QuePaxa's split commands.
     for (&voters) |*store| {
         store.reporter_incarnation = 1;
         store.relational_topology_protocol_version = table_manager.relational_topology_protocol_version;
     }
-    const Case = enum { stale, wrong_roster, original, replacement, unversioned, unique, foreign };
-    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned, .unique, .foreign }) |case| {
+    const Case = enum { stale, wrong_roster, original, replacement, unversioned, unique, foreign, legacy_decoder };
+    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned, .unique, .foreign, .legacy_decoder }) |case| {
+        const last_voter = &voters[count - 1];
+        if (case == .legacy_decoder) last_voter.relational_topology_protocol_version = 0;
+        defer last_voter.relational_topology_protocol_version = table_manager.relational_topology_protocol_version;
+        defer tables[0].schema_json = "";
         tables[0].schema_json = switch (case) {
-            .unique => "{\"unique_constraints\":[{\"name\":\"pk\"}]}",
+            .unique, .legacy_decoder => "{\"unique_constraints\":[{\"name\":\"pk\"}]}",
             .foreign => "{\"foreign_keys\":[{\"name\":\"fk\"}]}",
             else => "",
         };
@@ -7506,7 +7553,7 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         switch (case) {
             .stale => reports[count - 1].updated_at_millis = now_ms -| 120_000,
             .wrong_roster => reports[count - 1].voter_set_fingerprint = table_manager.voterSetFingerprint(&wrong_roster, null),
-            .original, .replacement, .unversioned, .unique, .foreign => {},
+            .original, .replacement, .unversioned, .unique, .foreign, .legacy_decoder => {},
         }
         var manager = table_manager.TableManager.init(a);
         defer manager.deinit();
@@ -7532,9 +7579,11 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
             }},
         });
         defer plan.deinit(a);
-        const expected = case == .original or case == .replacement;
+        const coordinated = case == .unique or case == .foreign;
+        const expected = case == .original or case == .replacement or coordinated;
         try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+        if (coordinated) try std.testing.expectEqual(.distributed_quiescent_v1, plan.split_admissions[0].record.table_contract.integrity_protocol);
     }
 
     // A forced scan must observe this exact request from every placed voter.

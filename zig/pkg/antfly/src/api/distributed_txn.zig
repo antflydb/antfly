@@ -1865,12 +1865,12 @@ pub const ExternalPreparation = struct {
     /// pending. Only its durable decision may authorize subsequent cleanup;
     /// ordinary coordinator status probes and best-effort aborts are forbidden.
     pub fn prepare(self: *const ExternalPreparation, a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, identity: ExternalIdentity, options: ExecuteOptions) !ExternalRecord {
-        var phase: enum { admission, begin, locks, vote, prepared } = .admission;
+        var phase: enum { admission, begin, locks, vote, ordinary_vote, observe_vote, capture_plan, capacity_request, capacity_reserve, capacity_verify, capacity_record, capture_vote, capture_receipt, prepared } = .admission;
         errdefer if (comptime @import("builtin").mode == .debug) {
             const Diagnostics = struct {
-                var reported: std.atomic.Value(u8) = .init(0);
+                var reported: std.atomic.Value(u16) = .init(0);
             };
-            const bit = @as(u8, 1) << @as(u3, @backingInt(phase));
+            const bit = @as(u16, 1) << @as(u4, @backingInt(phase));
             if (Diagnostics.reported.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
@@ -1881,6 +1881,7 @@ pub const ExternalPreparation = struct {
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
+        if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var record = try authority.admit(authority.ptr, a, identity, self.manifest);
         try record.validate(a);
         if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
@@ -1914,23 +1915,32 @@ pub const ExternalPreparation = struct {
             // Cold recovery can then complete the cohort from retained evidence.
             const ordinary = record.mask() & ~record.publicationCaptureMask() & ~record.votes;
             if (ordinary != 0) {
+                phase = .ordinary_vote;
                 try runExternalFanout(a, worker, authority, record, self, .vote_ordinary, &slots, options);
                 record = try authority.advance(authority.ptr, a, record, .{ .vote = ordinary });
             }
+            phase = .observe_vote;
             record = try collectPublicationVotes(a, authority, record, options.external_deadline_ns);
             const reserve = authority.reserve_capture orelse return error.UnsupportedOperation;
             for (record.participants, 0..) |part, index| {
+                phase = .capture_plan;
                 const demand = (try self.captureDemand(a, record, owner, index)) orelse continue;
                 if (demand.capacity != null) continue;
                 var intent = self.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
+                phase = .capacity_request;
                 const request = try publication_wire.Capacity.Request.init(a, demand, intent);
                 defer a.free(request.frame);
+                phase = .capacity_reserve;
                 const receipt = try reserve(authority.ptr, a, part, request);
+                phase = .capacity_verify;
                 try receipt.value.require(a, demand);
+                phase = .capacity_record;
                 record = try authority.advance(authority.ptr, a, record, .{ .publication_capacity = receipt });
             }
+            phase = .capture_vote;
             try runExternalFanout(a, worker, authority, record, self, .vote_capture, &slots, options);
+            phase = .capture_receipt;
             record = try collectPublicationVotes(a, authority, record, options.external_deadline_ns);
             if (record.votes != record.mask()) return error.LogicalCaptureReceiptPending;
         }
@@ -10936,6 +10946,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         local_acknowledgements: usize = 0,
         lose_local_ack: bool = false,
         unknown_local_ack: bool = false,
+        admissions: usize = 0,
         begins: usize = 0,
         votes: usize = 0,
         visibility_calls: usize = 0,
@@ -10960,6 +10971,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         }
         fn admit(raw: *anyopaque, a: std.mem.Allocator, identity: ExternalIdentity, manifest: []const ExternalParticipant) anyerror!ExternalRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            self.admissions += 1;
             try std.testing.expect((try identity.owner(a)).eql(try self.record.identity.owner(a)));
             try std.testing.expectEqualDeep(self.record.participants, manifest);
             return self.record;
@@ -11156,6 +11168,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         const resumed = try recoverExternalTransaction(a, harness.worker(), harness.authority(), scoped.operation_id, 1000, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, resumed.phase);
         try std.testing.expectEqual(@as(usize, 2), harness.catalog_attempts);
+    }
+    {
+        var expired: Harness = .{ .record = .{ .identity = identity, .participants = &manifest } };
+        try std.testing.expectError(error.CommitDecisionUnknown, preparation.prepare(a, expired.worker(), expired.authority(), identity, .{ .external_deadline_ns = 0 }));
+        try std.testing.expectEqual(@as(usize, 0), expired.admissions);
+        try std.testing.expectEqual(@as(usize, 0), expired.begins);
     }
     const losses = [_]?ExternalAction{ null, .prepare, .{ .activate = 3 }, .{ .resolve = 3 }, .handoff };
     for (losses) |loss| {

@@ -306,6 +306,88 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
     return error.KvStorageCompactionNotSupported;
 }
 
+/// How `antfly inference generate` runs a decoder request on a loaded
+/// session: the prepared Metal runtime, an explicit compiled partition, or
+/// the eager route. The dev CLI's `gpt generate` takes the same selection,
+/// prewarm and KV pool, so both decode through one route.
+pub const GenerationRoute = struct {
+    automatic_prepared_runtime: bool,
+    explicit_partition_backend: ?ops.BackendKind,
+    compiled_attachment_target: CompiledTarget,
+    graph_mode: bool,
+
+    pub const Request = struct {
+        backend: BackendChoice = .auto,
+        mode: ?ExecutionMode = null,
+        compiled_target: ?CompiledTarget = null,
+        /// The requested KV dtype; null takes the session's recommendation.
+        cache_dtype: ?runtime.kv.pool.KvDType = null,
+        prompt_cache_enabled: bool = false,
+        speculation_requested: bool = false,
+        has_draft: bool = false,
+    };
+
+    pub fn select(session: backends.Session, gpt_config: gpt_mod.Config, request: Request) GenerationRoute {
+        // Qualified prepared native execution shares the same pipeline for text and
+        // media. Explicit modes and diagnostic live execution keep their policies.
+        const compiled_mode_requested = if (request.mode) |mode| mode == .compiled else false;
+        const automatic_prepared_runtime = build_options.enable_metal and session.backend() == .metal and
+            request.mode == null and request.compiled_target == null and
+            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
+            platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
+            @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, request.cache_dtype orelse session_factory.recommendedKvDTypeForSession(session, .metal)) and graph_mod.metal_executor.supportsSession(session) and !forcePrefillHostLogits() and
+            !request.prompt_cache_enabled and !request.speculation_requested and !request.has_draft and
+            (request.backend == .auto or request.backend == .metal);
+        const explicit_partition_backend = blk: {
+            const requested = native_backend_choice.compiledPartitionBackendForMode(
+                request.backend,
+                compiled_mode_requested,
+            );
+            if (requested) |backend| break :blk backend;
+            if (automatic_prepared_runtime) break :blk ops.BackendKind.metal;
+            if (compiled_mode_requested and request.backend == .auto and build_options.enable_metal and session.backend() == .metal) {
+                break :blk ops.BackendKind.metal;
+            }
+            break :blk @as(?ops.BackendKind, null);
+        };
+        const compiled_attachment_target: CompiledTarget = request.compiled_target orelse blk: {
+            if (automatic_prepared_runtime or explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
+            break :blk .partitioned;
+        };
+        return .{
+            .automatic_prepared_runtime = automatic_prepared_runtime,
+            .explicit_partition_backend = explicit_partition_backend,
+            .compiled_attachment_target = compiled_attachment_target,
+            .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or
+                automatic_prepared_runtime or compiled_mode_requested or graphModeEnabled(),
+        };
+    }
+
+    /// Prepares the shared Metal decoder runtime (its weight slots) for a
+    /// whole-model text route; a failure leaves the first request to do it.
+    pub fn prewarm(self: GenerationRoute, allocator: std.mem.Allocator, session: backends.Session, gpt_config: gpt_mod.Config, model_dir: []const u8, request: struct { has_draft: bool = false, media: bool = false }) void {
+        if (build_options.enable_metal and
+            self.graph_mode and
+            self.explicit_partition_backend == .metal and
+            self.compiled_attachment_target == .whole_model and
+            !request.has_draft and !request.media and
+            graph_mod.metal_executor.supportsSession(session))
+        {
+            _ = graph_mod.metal_executor.prewarmSharedDecoderRuntime(allocator, session, gpt_config) catch |err| {
+                std.log.warn("metal decoder-runtime prewarm failed for {s}: {s}", .{ model_dir, @errorName(err) });
+            };
+        }
+    }
+
+    /// The KV pool this route decodes with: a backend-owned (PJRT) or
+    /// whole-model Metal route keeps no host copy.
+    pub fn poolPlan(self: GenerationRoute, backend: runtime.kv.pool.BackendKind, dtype: runtime.kv.pool.KvDType, gpt_config: *const gpt_mod.Config) runtime.kv.pool.KvPoolConfig {
+        var plan = decoder_storage.generationPoolPlan(backend, dtype, gpt_config);
+        if (self.explicit_partition_backend == .pjrt or (self.explicit_partition_backend == .metal and self.compiled_attachment_target == .whole_model)) plan.store_cpu_bytes = false;
+        return plan;
+    }
+};
+
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (generateHelpRequested(args)) {
         printUsage();
@@ -660,52 +742,27 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         print("\n", .{});
     }
 
-    // Qualified prepared native execution shares the same pipeline for text and
-    // media. Explicit modes and diagnostic live execution keep their policies.
-    const compiled_mode_requested = if (opts.mode) |mode| mode == .compiled else false;
-    const automatic_prepared_runtime = build_options.enable_metal and model.session.backend() == .metal and
-        opts.mode == null and opts.compiled_target == null and
-        platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
-        platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
-        @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse .f32 else session_factory.recommendedKvDTypeForSession(model.session, .metal)) and graph_mod.metal_executor.supportsSession(model.session) and !forcePrefillHostLogits() and
-        !config.prompt_cache_enabled and !config.speculation_requested and effective_draft_model == null and
-        (opts.backend == .auto or opts.backend == .metal);
-    const explicit_partition_backend = blk: {
-        const requested = native_backend_choice.compiledPartitionBackendForMode(
-            opts.backend,
-            compiled_mode_requested,
-        );
-        if (requested) |backend| break :blk backend;
-        if (automatic_prepared_runtime) break :blk ops.BackendKind.metal;
-        if (compiled_mode_requested and opts.backend == .auto and build_options.enable_metal and model.session.backend() == .metal) {
-            break :blk ops.BackendKind.metal;
-        }
-        break :blk @as(?ops.BackendKind, null);
-    };
+    const route = GenerationRoute.select(model.session, gpt_config, .{
+        .backend = opts.backend,
+        .mode = opts.mode,
+        .compiled_target = opts.compiled_target,
+        .cache_dtype = if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse .f32 else null,
+        .prompt_cache_enabled = config.prompt_cache_enabled,
+        .speculation_requested = config.speculation_requested,
+        .has_draft = effective_draft_model != null,
+    });
+    const automatic_prepared_runtime = route.automatic_prepared_runtime;
+    const explicit_partition_backend = route.explicit_partition_backend;
     try native_backend_choice.validateRequiredCompiledBackend(&session_manager, explicit_partition_backend);
-    const compiled_attachment_target: graph_mod.compiled_backend.AttachmentTarget = opts.compiled_target orelse blk: {
-        if (automatic_prepared_runtime or explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
-        break :blk .partitioned;
-    };
-    const graph_mode = native_backend_choice.forcesGraphMode(opts.backend) or
-        automatic_prepared_runtime or compiled_mode_requested or graphModeEnabled();
+    const compiled_attachment_target = route.compiled_attachment_target;
+    const graph_mode = route.graph_mode;
     if (graph_mode and generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) {
         return error.DeepSeekV4CompressedGraphModeNotSupported;
     }
-
-    if (build_options.enable_metal and
-        graph_mode and
-        explicit_partition_backend == .metal and
-        compiled_attachment_target == .whole_model and
-        effective_draft_model == null and
-        opts.video_path == null and opts.image_count == 0 and
-        opts.audio_count == 0 and
-        graph_mod.metal_executor.supportsSession(model.session))
-    {
-        _ = graph_mod.metal_executor.prewarmSharedDecoderRuntime(allocator, model.session, gpt_config) catch |err| {
-            std.log.warn("metal decoder-runtime prewarm failed for {s}: {s}", .{ opts.model_dir, @errorName(err) });
-        };
-    }
+    route.prewarm(allocator, model.session, gpt_config, opts.model_dir, .{
+        .has_draft = effective_draft_model != null,
+        .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
+    });
 
     const backend_kind: runtime.kv.pool.BackendKind = switch (model.session.backend()) {
         .native => .native,
@@ -852,8 +909,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .metal => .metal,
         .native => .native,
     }, gpt_config, draft_gpt_config, config);
+    // Opted-in planned rounds read only rows inside the window, so their
+    // storage is the whole-model route's (its window ring): a full history
+    // made an assistant's 18,291-token prefill 3.3 times the GPU time of the
+    // same prompt without one.
+    const planned_rounds_ring = backend_kind == .metal and config.planned_speculation and generation.plannedSpeculationOptIn();
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or live_whole_model_route)
+        if (compiled_whole_model_route or live_whole_model_route or planned_rounds_ring)
             .metal_whole_model
         else if (backend_kind == .cuda)
             .cuda_device
@@ -989,7 +1051,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // operation. Re-admit the actual fallback route before it allocates a cache;
     // a split-ring estimate must never leak into a full-history execution.
     const fallback_kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
+        if (compiled_whole_model_route or planned_rounds_ring) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
         gpt_config,
         config,
         kv_dtype,
@@ -1069,12 +1131,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         null;
     defer if (draft_cb) |*backend| backend.deinit();
 
-    var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
-    if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
-    // As the server's resident Metal pools: the device KV is the only copy.
-    // A host mirror would read rows a planned frame has not run yet, and
-    // a pipelined step writes one row past the host's block table.
-    if (backend_kind == .metal and @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype)) kv_pool_config.store_cpu_bytes = false;
+    const kv_pool_config = route.poolPlan(backend_kind, kv_dtype, &gpt_config);
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();

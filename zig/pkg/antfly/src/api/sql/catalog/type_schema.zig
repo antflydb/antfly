@@ -50,7 +50,7 @@ pub fn recordsForIdsLeaky(server: *http.ApiHttpServer, a: A, identity: ?http.Aut
     try context.ensureActive();
     if (ids.len == 0) return &.{};
     if (server.cfg.auth_enabled and identity == null) return error.Forbidden;
-    if (!server.source.vtable.supports_sql_types) return error.MetadataCapabilityUnavailable;
+    if (!server.source.supports(.sql_types)) return error.MetadataCapabilityUnavailable;
     const request: types.BindingsRequest = .{ .ids = ids };
     var private = context;
     private.setting_admin = true;
@@ -291,7 +291,7 @@ pub fn bindDeclaredColumns(raw: *anyopaque, a: A, create: local.sql_ast.CreateTa
     const execution = @import("../execution/execution.zig");
     const root: *execution.Adapter = @ptrCast(@alignCast(raw));
     try root.context.ensureActive();
-    if (!root.server.source.vtable.supports_sql_types) return error.UnsupportedSqlExecution;
+    if (!root.server.source.supports(.sql_types)) return error.UnsupportedSqlExecution;
     if (root.server.cfg.auth_enabled and root.identity.* == null) return error.Forbidden;
     var names: std.ArrayList([]const local.system_catalog_domain.Target) = .empty;
     const ordinals = try a.alloc(?usize, create.columns.len);

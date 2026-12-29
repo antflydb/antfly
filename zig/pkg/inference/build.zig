@@ -115,6 +115,8 @@ fn configureNativeTool(
 }
 
 pub fn build(b: *std.Build) void {
+    const support = b.lazyImport(@This(), "cache_records") orelse return;
+    defer support.cache_records.add(b);
     const product_licenses = b.lazyImport(@This(), "product_licenses") orelse return;
     b.getInstallStep().dependOn(product_licenses.installApache(b, b.path("../../.."), "antfly-inference", "share/licenses/antfly-inference"));
     defer @import("antfly_platform").finalizeMacosSdk(b);
@@ -246,6 +248,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .skip_openapi = skip_openapi,
             .enable_native_quant_dispatch_stats = enable_native_quant_dispatch_stats,
+            .dev_architectures = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all",
         },
     };
     const runtime_graph = runtime_build.create(runtime_config);
@@ -309,7 +312,9 @@ pub fn build(b: *std.Build) void {
 
     const exe = @import("build/commands.zig").addCommands(workflow_ctx, true);
     const compile_check = b.addExecutable(.{ .name = "antfly-inference-check", .root_module = exe.root_module });
-    b.step("check", "Type-check the inference executable without emitting a binary").dependOn(&compile_check.step);
+    const check_step = b.step("check", "Type-check the inference executable without emitting a binary");
+    check_step.dependOn(&compile_check.step);
+    check_step.dependOn(&@import("build/commands.zig").addArchConfigAudit(workflow_ctx).step);
 
     exe.root_module.strip = strip;
     const kernel_jit_package_exe = b.addExecutable(.{

@@ -16,6 +16,8 @@
 //! The result journal records each completed command, including rejections.
 //! The separately synced checkpoint determines its published prefix.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
+const CheckpointFile = @import("checkpoint_file.zig").Kind;
 const raft = @import("raft_engine");
 const membership = @import("quepaxa").membership;
 const PrefixProof = membership.PrefixProof;
@@ -48,39 +50,38 @@ pub const TagCodec = struct {
     /// during compilation rather than giving an existing ID a new meaning.
     pub fn fromEnum(comptime Tags: type) TagCodec {
         const Codec = struct {
-            fn id(name: []const u8) u31 {
-                return @truncate(std.hash.Crc32.hash(name));
-            }
+            const entries = blk: {
+                @setEvalBranchQuota(200_000);
+                const names = @typeInfo(Tags).@"enum".field_names;
+                var items: [names.len]struct { []const u8, u31 } = undefined;
+                for (names, 0..) |name, i| {
+                    const code: u31 = @truncate(@import("antfly_hash").Crc32.hash(name));
+                    if (code == 0) @compileError("QuePaxa rejection tag uses the success ID");
+                    for (items[0..i]) |previous| if (code == previous[1]) @compileError("QuePaxa rejection tag ID collision");
+                    items[i] = .{ name, code };
+                }
+                break :blk items;
+            };
+            const codes = std.StaticStringMap(u31).initComptime(entries);
 
             fn encode(name: []const u8) ?u31 {
-                const tag = std.meta.stringToEnum(Tags, name) orelse return null;
-                return id(@tagName(tag));
+                return codes.get(name);
             }
 
             fn decode(code: u31) ?[]const u8 {
-                inline for (@typeInfo(Tags).@"enum".field_names) |name| {
-                    if (id(name) == code) return name;
-                }
+                for (entries) |entry| if (entry[1] == code) return entry[0];
                 return null;
             }
         };
-        comptime {
-            @setEvalBranchQuota(200_000);
-            const names = @typeInfo(Tags).@"enum".field_names;
-            var ids: [names.len]u31 = undefined;
-            for (names, 0..) |name, i| {
-                const code = Codec.id(name);
-                if (code == 0) @compileError("QuePaxa rejection tag uses the success ID");
-                for (ids[0..i]) |previous| if (code == previous) @compileError("QuePaxa rejection tag ID collision");
-                ids[i] = code;
-            }
-        }
         return .{ .encode = Codec.encode, .decode = Codec.decode };
     }
 };
 
 pub const Observer = struct {
     ptr: *anyopaque,
+    // The projection and its result stream travel together through reopen,
+    // compaction and installation. A new observer must choose a transfer policy.
+    native_policy: @import("application_snapshot.zig").Snapshot.NativePolicy,
     native_first_application: ?u64 = null,
     // Apply the composite state machine once. Infrastructure errors propagate.
     apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,
@@ -398,10 +399,10 @@ pub const Results = struct {
     pub fn pinSnapshotPrefix(self: Results, a: std.mem.Allocator, dir: std.Io.Dir, log: anytype, index: u64) !PinnedPrefix {
         try self.requireScope(log);
         if (index < self.tailBase()) return error.InvalidApplicationResult;
-        const file = try dir.openFile(self.io, filenameFor(self.format), .{ .follow_symlinks = false });
+        const file = try CheckpointFile.result.open(self.io, dir, filenameFor(self.format), .read_only);
         errdefer file.close(self.io);
         const archive: ?Archive = if (self.archive) |existing| .{
-            .file = try dir.openFile(self.io, Archive.filename, .{ .follow_symlinks = false }),
+            .file = try CheckpointFile.result.open(self.io, dir, Archive.filename, .read_only),
             .index = existing.index,
             .layout = existing.layout,
             .scope = existing.scope,
@@ -555,7 +556,7 @@ pub const Results = struct {
         var input_buffer: [64 * 1024]u8 = undefined;
         var input = source.reader(io, &input_buffer);
         try input.seekTo(position);
-        const file = try dir.createFile(io, Archive.filename, .{ .exclusive = true });
+        const file = try snapshot_files.create(io, dir, Archive.filename, .exclusive);
         defer file.close(io);
         writeArchive(log, index, io, file, &input.interface, len, encoding, observer, .sparse_prefix) catch |err|
             return journalReadError(input, err);
@@ -564,7 +565,7 @@ pub const Results = struct {
     /// Build the archive before publishing the restored cursor. On recovery,
     /// a pending claim can replace an archive left by the same snapshot.
     pub fn installSnapshotArchive(self: *Results, dir: std.Io.Dir, log: anytype, index: u64, bytes: []const u8, encoding: SnapshotEncoding) !void {
-        var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .replace = true });
+        var atomic = try dir.createFileAtomic(self.io, Archive.filename, .{ .permissions = snapshot_files.permissions, .replace = true });
         defer atomic.deinit(self.io);
         var input = std.Io.Reader.fixed(bytes);
         try writeArchive(log, index, self.io, atomic.file, &input, bytes.len, encoding, self.observer, .sparse_prefix);
@@ -790,7 +791,7 @@ pub const Results = struct {
         };
 
         pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype) !Archive {
-            const file = try dir.openFile(io, Archive.filename, .{ .follow_symlinks = false });
+            const file = try CheckpointFile.result.open(io, dir, Archive.filename, .read_only);
             errdefer file.close(io);
             var header: [header_size]u8 = undefined;
             if (try file.readPositionalAll(io, &header, 0) != header.len) return error.InvalidApplicationResult;
@@ -832,15 +833,7 @@ pub const Results = struct {
         }
 
         pub fn reuse(io: std.Io, source: std.Io.Dir, target: std.Io.Dir) !void {
-            std.Io.Dir.hardLink(source, Archive.filename, target, Archive.filename, io, .{}) catch |err| switch (err) {
-                error.AccessDenied, error.PermissionDenied, error.OperationUnsupported, error.CrossDevice, error.LinkQuotaExceeded => {
-                    try std.Io.Dir.copyFile(source, Archive.filename, target, Archive.filename, io, .{ .replace = false });
-                    const copy = try target.openFile(io, Archive.filename, .{ .follow_symlinks = false });
-                    defer copy.close(io);
-                    try copy.sync(io);
-                },
-                else => return err,
-            };
+            try snapshot_files.retain(io, source, Archive.filename, target, Archive.filename);
         }
 
         const SparseCodes = struct {
@@ -1362,6 +1355,12 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try std.testing.expectError(error.InvalidApplicationResult, prefix.writePackedTo(&changed_writer.writer));
 
     const tags = TagCodec.fromEnum(enum { Conflict });
+    const expanded = TagCodec.fromEnum(enum { Busy, Conflict, Timeout });
+    try std.testing.expectEqual(@as(?u31, 0x340cfff9), tags.encode("Conflict"));
+    try std.testing.expectEqual(tags.encode("Conflict"), expanded.encode("Conflict"));
+    try std.testing.expectEqualStrings("Conflict", expanded.decode(0x340cfff9).?);
+    try std.testing.expectEqual(null, tags.encode("Busy"));
+    try std.testing.expectEqual(null, expanded.decode(0));
     const compact_file = try dir.dir.createFile(io, "compact", .{ .read = true });
     defer compact_file.close(io);
     var compact_buffer: [128]u8 = undefined;
@@ -1379,7 +1378,7 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     const compact_results: Results = .{
         .io = io,
         .file = compact_file,
-        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = Log.rejection, .compact_tags = tags },
+        .observer = .{ .ptr = &context, .native_policy = .allow_native, .apply = ObserverStub.apply, .rejection = Log.rejection, .compact_tags = tags },
         .group = 7,
         .application = 8,
         .base_index = 4,
@@ -1487,9 +1486,13 @@ test "packed receipt snapshots reconstruct original success and rejection outcom
     try dir.dir.createDir(io, "reused", .default_dir);
     const reused_dir = try dir.dir.openDir(io, "reused", .{});
     defer reused_dir.close(io);
+    try std.testing.expect(snapshot_files.canLink(try archive.file.stat(io)));
+    if (@import("builtin").os.tag != .windows) try archive.file.setPermissions(io, .fromMode(0o644));
     try Results.Archive.reuse(io, dir.dir, reused_dir);
     const reused = try Results.Archive.open(io, reused_dir, log);
     defer reused.file.close(io);
+    try std.testing.expect(snapshot_files.canLink(try reused.file.stat(io)));
+    if (@import("builtin").os.tag != .windows) try std.testing.expect(!snapshot_files.canLink(try archive.file.stat(io)));
     const retained = try reused.read(io, 7, 8, 4, 7, try log.prefixHash(7), tags);
     try std.testing.expectEqualSlices(u8, original[512..768], &retained);
     try dir.dir.createDir(io, "legacy-archive", .default_dir);
@@ -1681,7 +1684,7 @@ test "QuePaxa sparse snapshot restores expired and retained outcomes against the
     const original: Results = .{
         .io = io,
         .file = source_file,
-        .observer = .{ .ptr = &context, .apply = ObserverStub.apply, .rejection = ObserverStub.rejection, .compact_tags = TagCodec.fromEnum(enum { Conflict }) },
+        .observer = .{ .ptr = &context, .native_policy = .allow_native, .apply = ObserverStub.apply, .rejection = ObserverStub.rejection, .compact_tags = TagCodec.fromEnum(enum { Conflict }) },
         .group = config.group,
         .application = config.application,
         .base_index = base,

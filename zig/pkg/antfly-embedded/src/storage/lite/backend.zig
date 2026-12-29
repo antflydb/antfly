@@ -1826,6 +1826,7 @@ test "lite backend namespaced db options isolate tables in one file" {
     try handle.configureDbOpenOptionsForNamespace(&opts_b, "table/b");
     const runtime_a = try handle.runtimeStoreForNamespace("table/a");
     try std.testing.expect(runtime_a == try handle.runtimeStoreForNamespace("table/a"));
+    try std.testing.expectEqual(.plaintext, runtime_a.artifact_protection);
     try std.testing.expectEqual(@as(usize, 2), handle.namespace_runtimes.count());
     // A document facade adopts any advertised gate, so advertising one here
     // would serialize ordinary table writes even through a direct open.
@@ -2157,6 +2158,9 @@ test "encrypted full text scratch uses protected runs for root and named Lite bu
         else
             try Handle.createWithOptions(a, path, .{ .resource_manager = &resources, .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
         defer handle.deinit();
+        try std.testing.expectEqual(.protected, handle.native_runtime_store.?.artifact_protection);
+        const catalog = try handle.runtimeStoreForNamespace("system/metadata");
+        try std.testing.expectEqual(.protected, catalog.artifact_protection);
         for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
             var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
             if (namespace) |name| try handle.configureDbOpenOptionsForNamespace(&opts, name) else try handle.configureDbOpenOptions(&opts);

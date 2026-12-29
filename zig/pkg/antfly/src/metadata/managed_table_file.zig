@@ -279,7 +279,11 @@ pub const ReservationWork = struct {
     cohort_digest: [32]u8,
     missing: []const Destination,
 
-    pub const max_bytes = 512 * 1024;
+    // Recovery may need every voter in one response. Keep the identity and
+    // scope budget, plus each endpoint and ML-DSA verifier. JSON may encode
+    // bytes as decimal arrays or strings with six-byte escapes.
+    pub const max_bytes = 512 * 1024 + replica_cohort.max_replicas * 6 *
+        (birth.PointRoute.max_data_url_bytes + @sizeOf(signing.PqPublicKey));
 
     pub const Destination = struct {
         slot: FileSlot,
@@ -454,8 +458,19 @@ pub const WorkItem = struct {
     file_id: [16]u8,
     installed_reporter: ?u64,
     rotation_work: ?u64 = null,
+    // Derived only for a live work-page response. The durable installation
+    // reporter remains intact for reconciliation and restart.
+    replacement_pending: bool = false,
 
     pub fn jsonStringify(self: WorkItem, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.replacement_pending) return stream.write(.{
+            .range_group = self.range_group,
+            .table_id = self.table_id,
+            .file_id = self.file_id,
+            .installed_reporter = self.installed_reporter,
+            .rotation_work = self.rotation_work,
+            .replacement_pending = true,
+        });
         if (self.rotation_work != null) return stream.write(.{
             .range_group = self.range_group,
             .table_id = self.table_id,
@@ -575,13 +590,32 @@ pub const Ticket = struct {
     }
 };
 
-pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 2048;
+pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 4096;
 
 pub const BootstrapTicket = struct {
     file: Ticket,
     /// Preserve the exact committed bytes for verification against the file
     /// reservation's digest, even across JSON readers and catalog upgrades.
     cohort_json: []const u8,
+    /// Control and recovery may still verify the predecessor enrollment.
+    /// The ordinary serving owner cannot be resumed under this observation.
+    replacement_pending: bool = false,
+    /// Only a committed replacement carries an archive receipt. A pending
+    /// predecessor can only recover its history under the next operation.
+    handoff: ?@import("managed_checkpoint_policy.zig").Handoff = null,
+
+    pub fn nativeJsonSkipField(self: *const BootstrapTicket, comptime name: []const u8) bool {
+        return (std.mem.eql(u8, name, "replacement_pending") and !self.replacement_pending) or
+            (std.mem.eql(u8, name, "handoff") and self.handoff == null);
+    }
+
+    pub fn jsonStringify(self: BootstrapTicket, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
+
+    pub fn requireOrdinary(self: *const BootstrapTicket) !void {
+        if (self.replacement_pending) return error.ReadUnavailable;
+    }
 
     /// Authenticate the ordered cohort against the file commitment and
     /// the original store request.
@@ -598,6 +632,15 @@ pub const BootstrapTicket = struct {
         if (self.cohort_json.len == 0 or self.cohort_json.len > replica_cohort.max_bytes or
             !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
             return error.StoreRootEnrollmentChanged;
+        if (self.handoff) |receipt| {
+            if (self.replacement_pending != (receipt.operation != null)) return error.CheckpointActivationChanged;
+            if (receipt.operation) |operation| if (std.mem.allEqual(u8, &operation, 0)) return error.CheckpointActivationChanged;
+            _ = try receipt.published.encode();
+            if (receipt.published.scope.data_group != request.range_group or
+                !std.meta.eql(receipt.published.scope.metadata_incarnation, request.identity.metadata_incarnation) or
+                !std.meta.eql(receipt.published.cohort, plan.cohort_digest.?) or std.mem.allEqual(u8, &receipt.checksum, 0))
+                return error.CheckpointActivationChanged;
+        }
         const parsed = try replica_cohort.checked(a, self.cohort_json);
         errdefer parsed.deinit();
         try parsed.value.requireAuthority(a, self.file.authority);
@@ -1154,6 +1197,34 @@ pub const Entry = struct {
         return self.installed != null;
     }
 
+    /// Match the physical owner of an already admitted file. Callers must
+    /// separately verify any new signature with the enrolled key.
+    pub fn pinnedInstallation(self: *const Entry, plan: *const Plan, generation: u64) !*const Acknowledgment {
+        const ack = if (self.installed) |*value| value else return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(self.plan, plan.*) or !std.meta.eql(ack.root.identity, plan.identity) or
+            ack.root.authority != .raft or ack.root.authority.raft != plan.replica_id or
+            ack.root.native_pin != null or ack.root.quepaxa_prefix != null or ack.root.root_generation != generation)
+            return error.StoreRootEnrollmentChanged;
+        try plan.expected.confirm(plan.expected.owner_binding, ack.file);
+        return ack;
+    }
+
+    /// Registration after a restart may replace the acknowledgment of an
+    /// unchanged file. The original acknowledgment still identifies the
+    /// voters that approved publication. Authenticate both reporters with
+    /// the independently enrolled key, without rewriting the archive.
+    pub fn requireRetainedInstallation(self: *const Entry, prior: *const Entry, public: *const signing.PqPublicKey) !void {
+        const generation = if (prior.installed) |*ack| ack.root.root_generation else return error.CheckpointActivationChanged;
+        const old = prior.pinnedInstallation(&prior.plan, generation) catch return error.CheckpointActivationChanged;
+        const current = self.pinnedInstallation(&prior.plan, generation) catch return error.CheckpointActivationChanged;
+        if (!std.meta.eql(current.file, old.file)) return error.CheckpointActivationChanged;
+        try old.verifyEnrollment(public);
+        if (!std.meta.eql(old.*, current.*)) try current.verifyEnrollment(public);
+        // A live rotation pins the precise predecessor signature. Normal
+        // re-registration may never replace an acknowledgment it commits.
+        try self.requireSnapshotRetainsRotation(prior.*);
+    }
+
     pub fn hasHybridRotationProofs(self: Entry) bool {
         if (self.previous_selection != null) return true;
         const state = self.rotation orelse return false;
@@ -1370,6 +1441,46 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
     try txn.put(try plan.key(&buf), bytes);
 }
 
+test "managed table file initial cohort checks enrolled voter keys against the reservation byte budget" {
+    const a = std.testing.allocator;
+    const missing = try a.alloc(ReservationWork.Destination, replica_cohort.max_replicas);
+    defer a.free(missing);
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    const work: ReservationWork = .{
+        .scope = .{
+            .range = .{ .metadata_incarnation = cluster, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } },
+            .primary_policy = @splat(11),
+            .field_policy = @splat(12),
+            .definition_digest = @splat(13),
+            .transition_generation = 1,
+        },
+        .cohort_digest = @splat(14),
+        .missing = missing,
+    };
+    // Exercise both the binary and escaped-string encodings without
+    // allocating a second copy of a maximum-size response.
+    const url_prefix = "https://store/";
+    var url: [birth.PointRoute.max_data_url_bytes]u8 = @splat('a');
+    @memcpy(url[0..url_prefix.len], url_prefix);
+    for ([_]u8{ 0xff, 0 }) |byte| {
+        for (missing, 1..) |*destination, id| {
+            destination.* = .{
+                .slot = .{
+                    .identity = .{ .metadata_incarnation = cluster, .node_id = id, .store_id = id, .root_incarnation = id, .public_key = @splat(byte), .pq_key_id = @as([32]u8, @splat(byte)) },
+                    .replica_id = id,
+                },
+                .api_url = &url,
+                .verifier = @as(signing.PqPublicKey, @splat(byte)),
+            };
+        }
+        var buffer: [4096]u8 = undefined;
+        var count = std.Io.Writer.Discarding.init(&buffer);
+        try std.json.Stringify.value(work, .{}, &count.writer);
+        try std.testing.expect(count.fullCount() > 512 * 1024);
+        try std.testing.expect(count.fullCount() <= ReservationWork.max_bytes);
+    }
+}
+
 test "managed table file acknowledgment authenticates the physical owner and current registered replica" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1431,6 +1542,22 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null));
         const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(20))).public_key.toBytes();
         try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other));
+
+        const original: Entry = .{ .plan = plan, .installed = hybrid };
+        var later = original;
+        try later.requireRetainedInstallation(&original, &public);
+        try std.testing.expectError(error.Forbidden, later.requireRetainedInstallation(&original, &other));
+        later.installed.?.mldsa87[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.installed.?.root.root_generation += 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.installed.?.file.tag[0] ^= 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
+        later = original;
+        later.plan.replica_id += 1;
+        try std.testing.expectError(error.CheckpointActivationChanged, later.requireRetainedInstallation(&original, &public));
 
         const assignment: OfferRequest = .{
             .scope = .{

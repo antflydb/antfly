@@ -16,6 +16,7 @@
 //! Server adapter for deterministic caller-owned chat context planning.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const api = @import("inference_api");
 const generation = @import("../pipelines/generation.zig");
 const planner = @import("../pipelines/chat_context.zig");
@@ -1373,7 +1374,7 @@ fn adapterAllocationFailureExercise(allocator: std.mem.Allocator) !void {
 }
 
 test "adapter message ownership survives every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, adapterAllocationFailureExercise, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, adapterAllocationFailureExercise, .{});
 }
 
 test "context compaction preserves small tool results rather than generated arguments" {
@@ -1465,7 +1466,7 @@ fn toolOutcomeAllocationExercise(allocator: std.mem.Allocator) !void {
 
 test "tool outcomes distinguish archived evidence and reused IDs and clean up allocation failures" {
     try toolOutcomeAllocationExercise(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, toolOutcomeAllocationExercise, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, toolOutcomeAllocationExercise, .{});
 }
 
 test "compact diagnostics carry tool evidence into a checkpoint-only active suffix" {

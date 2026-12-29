@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const antfly_platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const Tensor = @import("tensor.zig").Tensor;
 const TensorInfo = @import("tensor.zig").TensorInfo;
@@ -7241,7 +7242,7 @@ test "cold model retention adoption is failure atomic" {
             try std.testing.expect(probe.closed and !probe.pinned);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.check, .{});
+    try antfly_platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.check, .{});
 }
 
 test "run request plan preserves exact protected compatibility and uncredited peaks" {
@@ -9314,7 +9315,7 @@ fn hostOutputEscrowOomCase(a: std.mem.Allocator) !void {
 }
 
 test "host output escrow all cold allocation failures preserve the original exact lease" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, hostOutputEscrowOomCase, .{});
+    try antfly_platform.allocator.checkAllAllocationFailures(std.testing.allocator, hostOutputEscrowOomCase, .{});
 }
 
 test "owned host vectors retain original quota across producer and two actual foreign cleanup epochs" {

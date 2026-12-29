@@ -270,15 +270,30 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
             return error.StorageReadTemporarilyUnavailable;
     }
     const transferable_graph = graph_proof != null;
+    var guarded = false;
+    const distributed = request.scope.authority == .raft and request.scope.fence.role == .merge_source;
     var eligible = table_facts.mode_initialized and
         integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
-        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph, transferable_graph and dag_enrollment != null);
+        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph, transferable_graph and dag_enrollment != null, if (distributed and dag_enrollment == null and integrity_binding == null) &guarded else null);
     if (eligible and request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
         if (artifact_preview) |preview| {
             // Catalog withdrawal and the successor baseline can finish in
             // separate apply turns. Keep the queued merge retryable while the
             // new catalog is being installed and its baseline is verified.
             if (!artifact_ready) return error.StorageReadTemporarilyUnavailable;
+            if (guarded) {
+                const guard = @import("guarded_vector_merge.zig");
+                const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+                try @import("artifact_inventory.zig").requireReady(alloc, &txn, namespace, preview.binding);
+                const active = guard.authority(&txn, namespace, preview.binding) catch |err| switch (err) {
+                    error.ArtifactCatalogDrift => return error.StorageReadTemporarilyUnavailable,
+                    else => return err,
+                };
+                if (request.operation.admission == .donor) guard.requireCut(&txn, active, null) catch |err| switch (err) {
+                    error.ArtifactCatalogDrift => return error.StorageReadTemporarilyUnavailable,
+                    else => return err,
+                };
+            }
             if (preview.binding.effect_protocol >= 16) {
                 const active = (try @import("artifact_publication.zig").authority(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
                 const baseline = (try @import("artifact_producer_obligations.zig").load(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
@@ -341,6 +356,7 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
         .generation_handoff = generation_handoff,
         .namespace = db.core.identity_namespace,
         .eligible = eligible,
+        .guarded_vectors = eligible and guarded,
         .catalog_digest = digest,
         .integrity = integrity_binding,
         .dag_enrollment = dag_enrollment,
@@ -908,6 +924,10 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
         }
         break :graph try graphCatalogTransferable(alloc, try inventory.catalogs(&txn), preserve_dag);
     };
+    var guarded = false;
+    const can_guard = scope.authority == .raft and scope.fence.role == .merge_source and
+        (progress == null or progress.?.guarded_vectors);
+    const transferable = try transferIndexesAssumeApply(db, alloc, scope.authority == .raft, transferable_graph, preserve_dag, if (can_guard) &guarded else null);
     const response: wire.SourceStatus = .{
         .scope = scope,
         .certificate = if (progress != null and progress.?.phase != .released) progress.?.published_certificate orelse certificate else null,
@@ -921,7 +941,7 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
             try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(alloc, &txn)
         else
             try @import("../transactions.zig").TxnManager.hasTopologySensitiveTransactionsInView(alloc, &txn),
-        .row_derived_indexes = try transferIndexesAssumeApply(db, alloc, scope.authority == .raft, transferable_graph, preserve_dag),
+        .row_derived_indexes = transferable and (progress == null or progress.?.guarded_vectors == guarded),
     };
     try cancellation.check();
     return std.json.Stringify.valueAlloc(alloc, response, .{});
@@ -965,7 +985,7 @@ pub fn requireAdmissibleSourceAtCommitAssumeApply(db: *DB, alloc: Allocator) !vo
 }
 
 fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool) !bool {
-    return transferIndexesAssumeApply(db, alloc, coordinated, false, false);
+    return transferIndexesAssumeApply(db, alloc, coordinated, false, false, null);
 }
 
 const GraphFootprintProof = struct {
@@ -1885,7 +1905,7 @@ fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_invent
     return found;
 }
 
-fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, transferable_graph: bool, preserve_dag: bool) !bool {
+fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, transferable_graph: bool, preserve_dag: bool, guarded: ?*bool) !bool {
     // Protocol support alone does not prove that this owner's backend can
     // produce and retain the immutable native source pin.
     if (db.backend_runtime.filesystemIo() == null or db.physical_root_mode != .filesystem_managed or db.local_execution.source_vectors.load(.acquire) != null) return false;
@@ -1940,7 +1960,7 @@ fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, tran
     // explicit enrichment resources; REF3 does not retain those side effects.
     const enrichments = try db.core.listEnrichments(alloc);
     defer types.freeEnrichmentConfigs(alloc, enrichments);
-    if (enrichments.len != 0) return false;
+    if (enrichments.len != 0 and guarded == null) return false;
     // Resolver decisions and promotions can materialize graph artifacts
     // independently of primary-row Raft effects. An index list alone does not
     // prove their absence: resolver configuration is a separate catalog.
@@ -1952,6 +1972,18 @@ fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, tran
     if (resolvers.len != 0) return false;
     const indexes = try db.core.listIndexes(alloc);
     defer types.freeIndexConfigs(alloc, indexes);
+    // Preserve the native, direct and graph paths. A guarded pair must
+    // additionally pass ordered source sealing before publishing a pin.
+    if (enrichments.len != 0) {
+        const out = guarded orelse return false;
+        if (!coordinated or !@import("online_vector_artifacts.zig").isEnabled()) return false;
+        var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const catalogs = try @import("artifact_inventory.zig").catalogs(&read);
+        if (!try @import("guarded_vector_merge.zig").supports(alloc, indexes, catalogs.enrichments)) return false;
+        out.* = true;
+        return true;
+    }
     for (indexes) |index| if (index.kind != .full_text) {
         if (index.kind == .graph and transferable_graph) continue;
         // Native rewrite authorities do not order vector publication through
@@ -2014,7 +2046,9 @@ pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, scope: source.Scope, id
         try inventory.requireReady(alloc, &read, scope.namespace(), binding);
         break :graph binding.supportsProducerWitnesses() and try graphCatalogTransferable(alloc, try inventory.catalogs(&read), preserve_dag);
     };
-    if (!try transferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null, transferable_graph, preserve_dag))
+    var guarded = false;
+    if (!try transferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null, transferable_graph, preserve_dag, if (progress.guarded_vectors) &guarded else null) or
+        progress.guarded_vectors != guarded or (guarded and !certificate.provenance_required))
         return error.TableTopologyProtocolUpgradeRequired;
     if (certificate.integrity != null) {
         var txn = try db.core.store.beginProbeTxn();

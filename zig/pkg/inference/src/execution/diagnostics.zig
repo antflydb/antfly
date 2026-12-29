@@ -18,6 +18,7 @@
 //! until owner retirement so escaped allocations keep a valid release path.
 //! Snapshots never expose mutable backend owners.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 pub const ExecutionStats = @import("stats.zig").ExecutionStats;
 pub const Specializations = @import("specialization_cache.zig").Stats;
@@ -569,7 +570,7 @@ test "native execution observations include nested work and unwind every failed 
             defer result.deinit(&prepared.runtime);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ &executable, @as([]const @import("../graph/interpreter.zig").RuntimeInput, &inputs) });
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{ &executable, @as([]const @import("../graph/interpreter.zig").RuntimeInput, &inputs) });
     // Child failures must not turn off the still-live outer scope.
     const before = outer.snapshot().native_assigned_dispatches;
     executable.configureExecutionDiagnostics(false);

@@ -208,7 +208,7 @@ pub const IO = struct {
         }
         const output = try self.allocator.alloc(f32, bytes / 4);
         errdefer self.allocator.free(output);
-        try self.cb.glinerBoundaryDownload(tensor, output);
+        try self.cb.boundaryDownload(tensor, output);
         try self.check();
         self.diagnostics.bytes = next;
         self.diagnostics.readback_calls += 1;

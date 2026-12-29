@@ -606,6 +606,9 @@ pub const Fence = struct {
         progress: []const u8,
         sequence: u64,
         prior_sequence: u64 = 0,
+        // The directory remains under its creation epoch. Only the
+        // current authority may renew its proof, after the reader fence.
+        renewal: ?publication.Authority = null,
         generation: u64,
         config: []const u8,
         intent: []const u8,
@@ -635,8 +638,17 @@ pub const Fence = struct {
             const state = @import("artifact_chunk_generation.zig").State.decode(raw) catch return error.ArtifactCatalogCorrupt;
             if (state.retiring or !std.meta.eql(state.spec, spec) or !std.meta.eql(state.progress, spec.output)) return error.ArtifactPublicationPending;
             if (self.extraction_directory) |directory| {
+                if (directory.renewal) |active| {
+                    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, active)) return error.EnrichmentSourceChanged;
+                }
                 const progress = txn.get(directory.progress) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
                 if (!std.mem.eql(u8, progress, &spec.output.encode())) return error.ArtifactCatalogCorrupt;
+                if (spec.output.count == 0) {
+                    // The omission command compares the old receipt and
+                    // retires its intent atomically with the head.
+                    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return error.EnrichmentSourceChanged;
+                    return;
+                }
                 // A fresh extraction may race explicit replay or page repair
                 // even when the primary revision and prior head are unchanged.
                 if (directory.sequence != 0) {
@@ -649,12 +661,20 @@ pub const Fence = struct {
                     // Later source edits inherit a completed replay sequence.
                     // Only the guarded prior root can prove it already applied.
                     if (requested < directory.generation and directory.prior_sequence != directory.sequence) return error.EnrichmentSourceChanged;
+                } else {
+                    for ([_][]const u8{ directory.intent, directory.receipt }) |key| {
+                        _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
+                        return error.EnrichmentSourceChanged;
+                    }
                 }
-                const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
-                for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {
-                    _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
-                    return error.EnrichmentSourceChanged;
-                }
+                // Every new correction changes the receipt in the same
+                // transaction. Its guarded value or absence fences the
+                // repair, including after omission retires the request but
+                // preserves the old source-bound input. Older readers
+                // still require the repair itself to be absent.
+                if (directory.renewal != null or try @import("artifact_catalog_activation.zig").repairFenced(txn, spec.authority)) return;
+                _ = txn.get(directory.repair) catch |err| if (err == error.NotFound) return else return err;
+                return error.EnrichmentSourceChanged;
             }
             return;
         }

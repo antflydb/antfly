@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+// tile-codegen:begin attention.disentangled_rows_f32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // The three strict-FP32 batched GEMMs have layouts [head,query,key] and
 // [head,query,relative]. Each CTA owns one complete softmax row. Boundary
 // descriptors supply compact bucket IDs and i32 masks; legacy Decide supplies
@@ -72,6 +73,8 @@ extern "C" __global__ void antfly_gliner25_attention_softmax_f32_v2(
     }
 }
 
+// tile-codegen:end attention.disentangled_rows_f32.0 family
+// tile-codegen:begin attention.disentangled_rows_f32.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Device pointer arrays batch interleaved heads across document boundaries,
 // without packing activations or repeating shared relative-position vectors.
 extern "C" __global__ void antfly_gliner25_attention_pointer_views_f32_v1(
@@ -95,6 +98,7 @@ extern "C" __global__ void antfly_gliner25_attention_pointer_views_f32_v1(
     arrays[8u * count + i] = (unsigned long long)(output + input_offset);
 }
 
+// tile-codegen:end attention.disentangled_rows_f32.1 family
 // One conversion pass stages all five operands. Each tensor retains its
 // interleaved head layout; no QKV packing or relative-table replication.
 extern "C" __global__ void antfly_gliner25_attention_stage_bf16_v1(

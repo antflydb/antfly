@@ -17,6 +17,7 @@
 //! and timestamp metadata use the CPU; selected NV12 surfaces and model patches
 //! stay on the GPU. Successful clips reuse decoder surfaces; errors discard them.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const media = @import("antfly_media");
@@ -544,7 +545,7 @@ test "embeddinggemma2 video container preflight shares six second sampling and c
     };
     try std.testing.expectError(error.Cancelled, inspectEmbedding(std.testing.allocator, bytes, .{ .check_fn = Cancel.check }));
     if (inspectEmbedding(std.testing.allocator, bytes[0..32], .{})) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator, source: []const u8) !void {
             _ = try inspectEmbedding(a, source, .{});
         }
@@ -1216,7 +1217,7 @@ test "video MP4 indexing releases leases on allocation failure and enforces limi
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
     for ([_]media.mp4.Limits{ .{ .max_samples = 59 }, .{ .max_dimension = 32 }, .{ .max_metadata_bytes = 8 }, .{ .max_boxes = 1 }, .{ .max_index_bytes = 8 }, .{ .max_packet_bytes = 1 } }) |limits| {
         var source = media.source.Source{ .allocator = std.testing.allocator, .storage = .{ .borrowed = @embedFile("../../testdata/video/closed.mp4") }, .identity = "fixture" };
         try std.testing.expectError(error.ResourceLimitExceeded, media.mp4.Reader.init(std.testing.allocator, &source, limits));
@@ -2687,7 +2688,7 @@ test "HEVC inband inspection preserves stream SAR and partial configuration colo
     const signal = (try @import("antfly_video").hevc_config.parse(a, reader.track.codec_config)).?;
     try std.testing.expectEqual(@as(?u8, 18), signal.transfer);
     try std.testing.expectEqual(@as(?u8, 9), signal.primaries);
-    try std.testing.checkAllAllocationFailures(a, struct {
+    try platform.allocator.checkAllAllocationFailures(a, struct {
         fn run(allocator: std.mem.Allocator) !void {
             _ = try inspectEmbedding(allocator, @embedFile("../../testdata/video/codecs/hevc-sar-inband.mp4"), .{});
         }

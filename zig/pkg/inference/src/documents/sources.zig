@@ -16,6 +16,7 @@
 //! Source adapters retain immutable encoded sources and parse each document
 //! once. Page analysis/render buffers live in a resettable per-page arena.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const pdf = @import("antfly_pdf");
 const image = @import("antfly_image");
 const audio = @import("../pipelines/audio.zig");
@@ -982,7 +983,7 @@ test "document PDF semantic regions retain replacement ordering geometry and lim
             try std.testing.expect(regions[3].bbox == null);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
     try std.testing.expectError(error.DocumentRegionLimitExceeded, nativePdfRegionsAlloc(std.testing.allocator, .{
         .text = @constCast("Label"),
         .runs = &.{},

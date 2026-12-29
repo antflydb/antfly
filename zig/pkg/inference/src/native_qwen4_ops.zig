@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N]`:
+//! `antfly-inference-dev qwen4 generate --model <dir> <prompt> [--backend native|metal|cuda] [--max-tokens N]`:
 //! greedy Qwen4 decode through `architectures/qwen4_ops.zig`, one token per
 //! step (the prompt too). It prints the generated ids and text, so a run can
 //! be checked token for token against the CUDA session's `chat`.
@@ -239,7 +239,7 @@ fn findProjectorGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1] [--prefill-chunk N] [--warm-prefill 1]\n", .{});
+        std.debug.print("usage: antfly-inference-dev qwen4 generate --model <dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1] [--prefill-chunk N] [--warm-prefill 1]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];

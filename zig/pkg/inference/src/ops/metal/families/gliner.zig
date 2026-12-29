@@ -44,152 +44,8 @@ const freeOp = MetalCompute.freeOp;
 const getWeightOp = MetalCompute.getWeightOp;
 const linearOp = MetalCompute.linearOp;
 const metal_runtime = MetalCompute.metal_runtime;
-const nextBoundaryScopeGeneration = MetalCompute.nextBoundaryScopeGeneration;
 const takeRowsOp = MetalCompute.takeRowsOp;
 const toFloat32Op = MetalCompute.toFloat32Op;
-
-pub fn glinerBoundaryPackedQkvOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.PackedQkvRequest) anyerror!ops.gliner_boundary_device.PackedQkvResult {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryPackedQkv;
-    errdefer self.boundaryCancelOwnedScope() catch {};
-    try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
-    if (request.rows == 0 or request.hidden == 0 or request.rows > std.math.maxInt(i32) or request.hidden > std.math.maxInt(i32))
-        return error.InvalidBoundaryDeviceShape;
-    const packed_hidden = try std.math.mul(usize, 3, request.hidden);
-    if (packed_hidden > std.math.maxInt(i32)) return error.InvalidBoundaryDeviceShape;
-    const elements = try std.math.mul(usize, request.rows, request.hidden);
-    const packed_elements = try std.math.mul(usize, elements, 3);
-    try self.boundaryEnsureWorkspaceElementsRoom(packed_elements);
-    try self.boundaryPreparePackedQkv(request);
-
-    const input = try boundaryFloatDevice(request.input);
-    const packed_weight = try boundaryFloatDevice(request.packed_weight);
-    var biases: [3]MetalTensor = undefined;
-    for (request.biases, 0..) |bias, index| biases[index] = try boundaryFloatDevice(bias);
-    if (input.elemCount() != try std.math.mul(usize, request.rows, request.hidden) or
-        packed_weight.elemCount() != try std.math.mul(usize, try std.math.mul(usize, 3, request.hidden), request.hidden))
-        return error.InvalidBoundaryDeviceShape;
-    for (biases) |bias| if (bias.elemCount() != request.hidden) return error.InvalidBoundaryDeviceShape;
-
-    var scratch = try self.boundaryWorkspaceProduct(packed_elements, request.rows, packed_hidden);
-    defer self.retireTemporaryWorkspaceValue(&scratch);
-    const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedGlinerBoundaryPackedQkv;
-    const shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden) };
-    var outputs: [3]MetalTensor = undefined;
-    var initialized: usize = 0;
-    var moved: [3]bool = @splat(false);
-    defer for (outputs[0..initialized], 0..) |*output, index| if (!moved[index]) output.deinit();
-    for (&outputs) |*output| {
-        output.* = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, try std.math.mul(usize, elements, 4), .private, &shape);
-        initialized += 1;
-    }
-    if (!try metal_runtime.decoderRuntimeGlinerBoundaryPackedQkvDeviceInto(
-        self.provider_impl,
-        input,
-        packed_weight,
-        biases,
-        scratch,
-        outputs,
-        request.rows,
-        request.hidden,
-    )) return error.UnsupportedGlinerBoundaryPackedQkv;
-
-    const query = try self.boundaryOwnedTensor(outputs[0]);
-    moved[0] = true;
-    errdefer freeOp(ctx, query);
-    const key = try self.boundaryOwnedTensor(outputs[1]);
-    moved[1] = true;
-    errdefer freeOp(ctx, key);
-    const value = try self.boundaryOwnedTensor(outputs[2]);
-    moved[2] = true;
-    self.boundary_scope.stats.workspace_products +|= 1;
-    self.boundary_scope.stats.workspace_product_bytes +|= @intCast(packed_elements * 4);
-    self.boundary_scope.stats.dispatches +|= 3;
-    return .{ .query = query, .key = key, .value = value };
-}
-
-pub fn glinerBoundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.FusedFfnRequest) anyerror!CT {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryFusedFfn;
-    errdefer self.boundaryCancelOwnedScope() catch {};
-    try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
-    if (request.rows == 0 or request.hidden == 0 or request.intermediate < request.hidden or
-        request.rows > std.math.maxInt(i32) or request.hidden > std.math.maxInt(i32) or request.intermediate > std.math.maxInt(i32) or
-        !std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidBoundaryDeviceShape;
-    const hidden_elements = try std.math.mul(usize, request.rows, request.hidden);
-    const intermediate_elements = try std.math.mul(usize, request.rows, request.intermediate);
-    try self.boundaryEnsureWorkspaceSequenceRoom(&.{ intermediate_elements, hidden_elements });
-
-    const inputs = [_]?CT{ request.input, request.residual, request.first_weight, request.first_bias, request.second_weight, request.second_bias, request.norm_weight, request.norm_bias, null, null };
-    var additional: [ops.gliner_boundary_device.max_inputs]?MetalTensor = @splat(null);
-    var additional_count: usize = 0;
-    var new_bytes = try std.math.mul(usize, hidden_elements, 4);
-    for (inputs) |maybe_input| {
-        const input_ct = maybe_input orelse continue;
-        const tensor = (try self.boundaryScopeInput(input_ct)) orelse continue;
-        if (self.boundaryScopeContains(tensor)) continue;
-        var duplicate = false;
-        for (additional[0..additional_count]) |held| if (held.?.device.?.ref == tensor.device.?.ref) {
-            duplicate = true;
-            break;
-        };
-        if (duplicate) continue;
-        new_bytes = try std.math.add(usize, new_bytes, tensor.device.?.ref.byte_len);
-        additional[additional_count] = tensor;
-        additional_count += 1;
-    }
-    if (additional_count + 3 > self.boundary_scope_buffers.capacity - self.boundary_scope_buffers.items.len)
-        return error.ResourceLimitExceeded;
-    try self.boundary_scope.reserve(new_bytes, 5);
-    for (additional[0..additional_count]) |tensor| self.boundary_scope_buffers.appendAssumeCapacity(try tensor.?.retainedCopy());
-
-    const input = try boundaryFloatDevice(request.input);
-    const residual = try boundaryFloatDevice(request.residual);
-    const first_weight = try boundaryFloatDevice(request.first_weight);
-    const first_bias = try boundaryFloatDevice(request.first_bias);
-    const second_weight = try boundaryFloatDevice(request.second_weight);
-    const second_bias = try boundaryFloatDevice(request.second_bias);
-    const norm_weight = try boundaryFloatDevice(request.norm_weight);
-    const norm_bias = try boundaryFloatDevice(request.norm_bias);
-    if (input.elemCount() != hidden_elements or residual.elemCount() != hidden_elements or
-        first_weight.elemCount() != try std.math.mul(usize, request.intermediate, request.hidden) or first_bias.elemCount() != request.intermediate or
-        second_weight.elemCount() != try std.math.mul(usize, request.hidden, request.intermediate) or second_bias.elemCount() != request.hidden or
-        norm_weight.elemCount() != request.hidden or norm_bias.elemCount() != request.hidden) return error.InvalidBoundaryDeviceShape;
-
-    var first_product = try self.boundaryWorkspaceProduct(intermediate_elements, request.rows, request.intermediate);
-    defer self.retireTemporaryWorkspaceValue(&first_product);
-    var second_product = try self.boundaryWorkspaceProduct(hidden_elements, request.rows, request.hidden);
-    defer self.retireTemporaryWorkspaceValue(&second_product);
-    const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedGlinerBoundaryFusedFfn;
-    const shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden) };
-    var output = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, try std.math.mul(usize, hidden_elements, 4), .private, &shape);
-    var output_moved = false;
-    defer if (!output_moved) output.deinit();
-    if (!try metal_runtime.decoderRuntimeGlinerBoundaryFusedFfnDeviceInto(self.provider_impl, .{
-        .input = input,
-        .residual = residual,
-        .first_weight = first_weight,
-        .first_bias = first_bias,
-        .second_weight = second_weight,
-        .second_bias = second_bias,
-        .norm_weight = norm_weight,
-        .norm_bias = norm_bias,
-        .first_product = first_product,
-        .second_product = second_product,
-        .output = output,
-        .rows = request.rows,
-        .hidden = request.hidden,
-        .intermediate = request.intermediate,
-        .eps = request.eps,
-    })) return error.UnsupportedGlinerBoundaryFusedFfn;
-    const result = try self.boundaryOwnedTensor(output);
-    output_moved = true;
-    self.boundary_scope.stats.fused_ffn_calls +|= 1;
-    self.boundary_scope.stats.workspace_products +|= 2;
-    self.boundary_scope.stats.workspace_product_bytes +|= @intCast(try std.math.mul(usize, try std.math.add(usize, intermediate_elements, hidden_elements), 4));
-    self.boundary_scope.stats.dispatches +|= 5;
-    return result;
-}
 
 /// `glinerBoundaryPackedQkvOp` as a planned entry (`boundaryPackedQkv`): the
 /// same program, its packed product in request-local scratch instead of a
@@ -197,7 +53,6 @@ pub fn glinerBoundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boun
 pub fn boundaryPackedQkvOp(ctx: *anyopaque, call: *const ops.gliner_boundary_device.PackedQkvCall) anyerror!ops.gliner_boundary_device.PackedQkvResult {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
     if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryPackedQkv;
-    if (self.boundary_scope.stats.active) return error.GlinerBoundaryExternalFrame;
     try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
     if (call.rows == 0 or call.hidden == 0 or call.rows > std.math.maxInt(i32) or call.hidden > std.math.maxInt(i32))
         return error.InvalidBoundaryDeviceShape;
@@ -241,7 +96,6 @@ pub fn boundaryPackedQkvOp(ctx: *anyopaque, call: *const ops.gliner_boundary_dev
 pub fn boundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.FusedFfnRequest) anyerror!CT {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
     if (!self.provider_impl.hasDecoderRuntime()) return error.UnsupportedGlinerBoundaryFusedFfn;
-    if (self.boundary_scope.stats.active) return error.GlinerBoundaryExternalFrame;
     try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
     if (request.rows == 0 or request.hidden == 0 or request.intermediate < request.hidden or
         request.rows > std.math.maxInt(i32) or request.hidden > std.math.maxInt(i32) or request.intermediate > std.math.maxInt(i32) or
@@ -289,71 +143,6 @@ pub fn boundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boundary_d
     const result = try self.boundaryOwnedTensor(output);
     output_moved = true;
     return result;
-}
-
-/// Copy each private tensor into a mapped landing buffer inside the open
-/// scope frame. A tensor that cannot be staged keeps its ordinary download.
-pub fn glinerBoundaryStageDownloadsOp(ctx: *anyopaque, tensors: []const CT) void {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!self.boundary_scope.stats.active) return;
-    const runtime = self.provider_impl.raw_decode_runtime orelse return;
-    if (!metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime)) return;
-    self.boundary_staged_download_count = 0;
-    for (tensors) |ct| {
-        const slot = self.boundary_staged_download_count;
-        if (slot == self.boundary_staged_downloads.len) return;
-        const source = MetalCompute.boundaryFloatDevice(ct) catch continue;
-        const handle = source.deviceHandle() orelse continue;
-        // Mapped storage is read in place once the frame finishes.
-        if (metal_runtime.antfly_metal_buffer_contents(handle) != null) continue;
-        const bytes = source.deviceByteLen();
-        if (bytes == 0) continue;
-        if (self.boundary_download_staging[slot] == null or self.boundary_download_staging[slot].?.deviceByteLen() < bytes) {
-            const elements = std.math.cast(i32, bytes / @sizeOf(f32)) orelse continue;
-            const grown = MetalTensor.deviceAllocateFresh(runtime, bytes, .shared, &.{elements}) catch continue;
-            if (self.boundary_download_staging[slot]) |*staging| staging.deinit();
-            self.boundary_download_staging[slot] = grown;
-        }
-        const staging = self.boundary_download_staging[slot].?.deviceHandle() orelse continue;
-        if (metal_runtime.antfly_metal_buffer_copy(runtime, handle, source.deviceByteOffset(), staging, 0, bytes) != 0) continue;
-        self.boundary_staged_downloads[slot] = .{ .handle = handle, .byte_offset = source.deviceByteOffset(), .byte_len = bytes };
-        self.boundary_staged_download_count += 1;
-    }
-}
-
-pub fn glinerBoundaryScopeOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.ScopeRequest) anyerror!ops.gliner_boundary_device.ScopeStats {
-    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    switch (request.*) {
-        .snapshot => {},
-        .begin => |limits| {
-            try limits.validate();
-            try metal_runtime.requireGlinerBoundaryReady(self.provider_impl.raw_decode_runtime);
-            if (self.boundary_scope.stats.active) return error.GlinerBoundaryScopeAlreadyActive;
-            if (self.boundary_resident_preparation) return error.GlinerBoundaryPreparationRequiresSynchronousExecution;
-            const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedGlinerBoundaryScope;
-            if (metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime))
-                return error.GlinerBoundaryExternalFrame;
-            if (@sizeOf(MetalTensor) > 256) @compileError("boundary scope metadata reservation is too small");
-            try self.boundary_scope_buffers.ensureTotalCapacityPrecise(self.allocator, try limits.maxBuffers());
-            const generation = try nextBoundaryScopeGeneration();
-            var next = self.boundary_scope;
-            try next.begin(limits);
-            next.stats.generation = generation;
-            try metal_runtime.beginFrame(runtime);
-            self.boundary_scope = next;
-            // A staged copy describes a tensor as the previous scope left it.
-            self.boundary_staged_download_count = 0;
-        },
-        .finish => |finish| {
-            try self.boundary_scope.validateGeneration(finish.generation);
-            try self.boundaryFinishOwnedScope();
-        },
-        .cancel => |cancel| {
-            try self.boundary_scope.validateGeneration(cancel.generation);
-            try self.boundaryCancelOwnedScope();
-        },
-    }
-    return self.boundaryScopeSnapshot();
 }
 
 pub fn glinerWordEmbeddingsOp(ctx: *anyopaque, request: *const ops.GlinerWordEmbeddingsRequest) anyerror!?CT {

@@ -20,6 +20,7 @@
 // delegates heavy ops to WebGPU via JS extern imports.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const build_options = @import("build_options");
 const ops = @import("ops.zig");
 const CT = ops.CT;
@@ -6249,7 +6250,7 @@ test "wasm compute conv2d releases partially allocated output on failure" {
             try std.testing.expectEqualSlices(f32, &.{ 3, 5, 7, 9 }, toBuf(output).data);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
 
 test "wasm_compute: acquired weights preserve independent identity and shared residency" {
@@ -6797,5 +6798,5 @@ test "wasm compute kernel output consumes GPU ownership even on allocation failu
             try std.testing.expect(!buf.host_data_valid);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }

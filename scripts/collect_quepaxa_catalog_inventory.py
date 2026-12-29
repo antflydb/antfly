@@ -21,7 +21,7 @@ from functools import partial
 import json
 import sys
 
-from recovery import replica_envelopes
+from recovery import metadata_auth, replica_envelopes
 from recovery.evidence import check_catalog_generation
 from recovery.quepaxa import catalog_targets
 from recovery.quepaxa_inventory import collect_replicas
@@ -37,9 +37,12 @@ def collect(
     voter_generation=None,
     retired_members=(),
     replica_envelopes_pin=None,
+    auth_roots=(),
 ):
     """Bind every live voter and separately supplied historical disk to trusted owners."""
 
+    if agent_group is not None and auth_roots:
+        raise ValueError("an agent cannot own metadata auth")
     if agent_group is not None and len(members) != 3:
         raise ValueError("expected three QuePaxa agent voters")
 
@@ -64,6 +67,7 @@ def collect(
         ),
         retired_members=retired_members,
         replica_envelopes_pin=replica_envelopes_pin,
+        auth_roots=auth_roots,
     )
 
 
@@ -90,6 +94,7 @@ def main():
             default=[],
             metavar=("NODE", "REPLICA_ROOT", "WAL_PROFILE", "METADATA_PROFILE"),
         )
+    metadata_auth.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
     args = parser.parse_args()
     try:
@@ -102,6 +107,7 @@ def main():
             voter_generation=args.voter_generation,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
+            auth_roots=args.auth_root,
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

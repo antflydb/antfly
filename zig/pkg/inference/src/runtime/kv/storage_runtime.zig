@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 const block = @import("block.zig");
 const writable = @import("writable_blocks.zig");
@@ -2182,7 +2183,7 @@ test "storage runtime noncontiguous sequence retirement and reuse require no all
     try exerciseRuntimeRetiredSequenceMetadata(std.testing.allocator);
 }
 test "storage runtime sequence and recycler publication unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseRuntimeRetiredSequenceMetadata, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exerciseRuntimeRetiredSequenceMetadata, .{});
 }
 
 test "storage runtime cold recycler metadata failure publishes no sequence or ID gap" {
@@ -2401,7 +2402,7 @@ test "unpublished storage attachment abort skips hooks and full prefill publishe
         }
     };
     try Fixture.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
 test "prepared storage truncate notifies backend while old logical owner is coherent" {

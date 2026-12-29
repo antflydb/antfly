@@ -33,6 +33,7 @@ pub fn apply(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, r
     };
 }
 
+const session = @import("catalog_session.zig");
 const CatalogParticipant = @import("../system_catalog/prepared_transactions.zig").CatalogParticipant;
 
 /// Submit only after the SQL session has durably sealed this participant.
@@ -45,10 +46,8 @@ pub fn reserveCatalog(svc: anytype, alloc: std.mem.Allocator, plan: staging.Plan
     const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
     defer alloc.free(bytes);
     if (bytes.len > staging.max_encoded_bytes) return error.InvalidRestoreStaging;
-    request.markSQLSubmission();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .reserve_sql_catalog_restore = bytes });
-    try svc.waitForTransitionAppliedWithContext(receipt, request);
-    try svc.ensureLinearizableReadWithContext(request);
+    const receipt = try session.commitConditional(svc, request, .{ .reserve_sql_catalog_restore = bytes });
+    try session.awaitApplied(svc, request, receipt);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return observeCatalogReservation(store, alloc, svc.metadata_group_id, participant);
 }
@@ -60,10 +59,8 @@ pub fn acceptCatalogProgress(svc: anytype, alloc: std.mem.Allocator, command: st
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     _ = try staging.parseCatalogProgress(arena.allocator(), bytes);
-    request.markSQLSubmission();
-    const proposal = try svc.proposeTransitionCommandWithReceipt(.{ .accept_sql_catalog_progress = bytes });
-    try svc.waitForTransitionAppliedWithContext(proposal, request);
-    try svc.ensureLinearizableReadWithContext(request);
+    const proposal = try session.commitConditional(svc, request, .{ .accept_sql_catalog_progress = bytes });
+    try session.awaitApplied(svc, request, proposal);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     if (command.receipt) |owner| {
         const expected = try command.receiptIdentity(alloc);
@@ -102,15 +99,14 @@ var diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gat
 
 fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool) ![]u8 {
     try request.ensureActive();
-    var command = try staging.parseCommand(alloc, command_json);
+    var command = try staging.parseSubmission(alloc, command_json);
     defer command.deinit();
+    if (@hasDecl(@TypeOf(svc.*), "prepareRestoreChange")) try svc.prepareRestoreChange(request);
     try metadata_service.ensureQueryPopulationDecoderWithContext(svc, command_json, request);
     try metadata_service.ensureRestoreStagingDecoderWithContext(svc, command.value.action, command_json, request);
     if (compact and !staging.Command.isProgressOnly(command.value.action)) return error.InvalidRestoreStaging;
-    request.markSQLSubmission();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_restore_staging = command_json });
-    try svc.waitForTransitionAppliedWithContext(receipt, request);
-    try svc.ensureLinearizableReadWithContext(request);
+    const receipt = try session.commitConditional(svc, request, .{ .apply_restore_staging = command_json });
+    try session.awaitApplied(svc, request, receipt);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return appliedResponse(store, alloc, svc.metadata_group_id, command.value);
 }

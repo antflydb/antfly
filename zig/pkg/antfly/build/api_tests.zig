@@ -297,6 +297,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx antfly scan reports a stale owner descriptor as temporarily unavailable",
         "httpx multi batch route uses the batch commit hook and public response contract",
         "httpx stable transaction commit durably hands off recovery before acknowledgement",
+        "httpx model replacement owns responses and fences the observed catalog",
         "public transaction preparation generation transition is retryable without outcome claims",
         "httpx shared registrar keeps root probes and rejects removed data aliases",
         "httpx storage maintenance routes call typed operations directly",
@@ -852,7 +853,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     api_session_maintenance_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const retained_quota_tests = b.addTest(.{
         .root_module = api_session_maintenance_test_mod,
-        .filters = &.{ "read admission bounds forwarded timeouts", "read admission preserves the tighter", "read admission never downgrades", "stateless retry requires evidence", "transport failure preserves possible delivery", "httpx multi batch route uses the batch commit hook", "retained quota", "api http server routes table batches through the batch commit hook", "api http client preserves public batch retry safety classifications", "api http point lookup retries bounded local readiness races", "internal routed batch preserves typed validation across the HTTP forwarding hop", "typed routed batch preserves forwarding cancellation and identity conflicts", "httpx antfly reads preserve availability and terminal failures" },
+        .filters = &.{ "read admission bounds forwarded timeouts", "read admission preserves the tighter", "read admission never downgrades", "stateless retry requires evidence", "transport failure preserves possible delivery", "httpx multi batch route uses the batch commit hook", "retained quota", "api http server routes table batches through the batch commit hook", "api http client preserves public batch retry safety classifications", "api http point lookup retries bounded local readiness races", "internal routed batch preserves typed validation across the HTTP forwarding hop", "typed routed batch preserves forwarding cancellation and identity conflicts", "httpx antfly reads preserve availability and terminal failures", "httpx antfly scan" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-retained-quota-test", "Run retained-effects pressure outcome and retry contracts").dependOn(&addFilteredTestRunArtifact(b, retained_quota_tests).step);
@@ -1497,6 +1498,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http client preserves stale hierarchy cursor conflicts",
             "api http client preserves storage read contention across group read endpoints",
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
             "typed routed batch preserves forwarding cancellation and identity conflicts",
             "typed internal query workers preserve identity generation validation",
             "remote shard query phases propagate deadline and request cancellation",
@@ -1719,6 +1721,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
             "typed internal group reads preserve retryable resident storage failures",
+            "typed internal group reads discard a manifest list",
+            "api http client model rotation observes manifest absence",
             "api http client preserves remote storage read contention",
         },
         .test_runner = .{
@@ -2164,6 +2168,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned table write source runtime status serves cached snapshot during active same-table work",
             "provisioned table write source runtime status still serves unrelated table snapshot while source mutex is busy",
             "provisioned table write source best effort publish does not advertise lock contention as an empty table",
+            "artifact repair shard run request",
             "hosted repair defers work without draining replay on a resumed page",
             "hosted repair observes a real terminal shard without dispatching it",
             "hosted repair dispatch reaches a later shard with document replay parked",

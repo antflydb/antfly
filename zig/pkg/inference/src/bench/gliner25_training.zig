@@ -210,7 +210,7 @@ const TraceCapture = struct {
                 if (elements > (128 * 1024 * 1024 -| self.written) / 4) return error.TraceLimitExceeded;
                 const host = try a.alloc(f32, elements);
                 defer a.free(host);
-                try self.owner.?.cb.glinerBoundaryDownload(tensor, host);
+                try self.owner.?.cb.boundaryDownload(tensor, host);
                 try file.writeStreamingAll(self.io, std.mem.sliceAsBytes(host));
                 try self.tensors.append(a, .{ .name = module, .kind = if (role == 0) "input" else "output", .elements = elements, .offset = self.written });
                 self.written += elements * 4;
@@ -231,7 +231,7 @@ const TraceCapture = struct {
             if (elements > (128 * 1024 * 1024 -| self.backward_written) / 4) return error.TraceLimitExceeded;
             const host = try a.alloc(f32, elements);
             defer a.free(host);
-            try self.owner.?.cb.glinerBoundaryDownload(tensor, host);
+            try self.owner.?.cb.boundaryDownload(tensor, host);
             offset.* = self.backward_written;
             try file.writeStreamingAll(self.io, std.mem.sliceAsBytes(host));
             self.backward_written += elements * 4;

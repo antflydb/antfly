@@ -1183,5 +1183,5 @@ fn exerciseTranscriptClone(allocator: std.mem.Allocator) !void {
 
 test "long transcription clones workspace results with allocation failure cleanup" {
     try exerciseTranscriptClone(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseTranscriptClone, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, exerciseTranscriptClone, .{});
 }

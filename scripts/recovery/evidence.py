@@ -15,12 +15,14 @@
 
 """Shared recovery evidence validation and manifest receipt attribution."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import time
 import zlib
 from contextlib import suppress
@@ -34,7 +36,11 @@ from .key_dependency import (
     raft_transfer_roles,
     validate_wal_owner,
 )
-from .replica_directories import table_owners as table_owners
+from .replica_directories import (
+    ISSUER_JOBS,
+    WORKFLOW_ROLES,
+    table_owners as table_owners,
+)
 
 
 class VerificationError(Exception):
@@ -81,23 +87,63 @@ def audit_timestamp():
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def canonical_json_sha256(value):
-    """Hash the existing sorted ASCII JSON representation incrementally.
+_JSON_ENCODER = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+)
+_STRING_CHARS = 16 * 1024
 
-    The encoder still sorts each object and can emit a whole string token.
-    Bound the additional byte copy even for a single large document field.
-    """
-    encoder = json.JSONEncoder(
-        sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
+
+def _hash_json_string(update, text):
+    # ASCII JSON escapes each code point independently. Keep the enclosing
+    # quotes only once, even for surrogate pairs split across chunks.
+    if len(text) <= _STRING_CHARS:
+        update(_JSON_ENCODER.encode(text).encode("ascii"))
+        return
+    update(b'"')
+    for start in range(0, len(text), _STRING_CHARS):
+        quoted = _JSON_ENCODER.encode(text[start : start + _STRING_CHARS])
+        update(memoryview(quoted.encode("ascii"))[1:-1])
+    update(b'"')
+
+
+def _hash_json(update, value, active):
+    if isinstance(value, str):
+        _hash_json_string(update, value)
+        return
+    if not isinstance(value, (dict, list, tuple)):
+        update(_JSON_ENCODER.encode(value).encode("ascii"))
+        return
+    identity = id(value)
+    if identity in active:
+        raise ValueError("Circular reference detected")
+    active.add(identity)
+    if isinstance(value, dict):
+        update(b"{")
+        for index, (key, child) in enumerate(sorted(value.items())):
+            if index:
+                update(b",")
+            if not isinstance(key, str):
+                if key is not None and not isinstance(key, (int, float)):
+                    raise TypeError("invalid JSON object key")
+                key = _JSON_ENCODER.encode(key)
+            _hash_json_string(update, key)
+            update(b":")
+            _hash_json(update, child, active)
+        update(b"}")
+    else:
+        update(b"[")
+        for index, child in enumerate(value):
+            if index:
+                update(b",")
+            _hash_json(update, child, active)
+        update(b"]")
+    active.remove(identity)
+
+
+def canonical_json_sha256(value):
+    """Hash sorted ASCII JSON with bounded string escaping and per-object sorting."""
     digest = hashlib.sha256()
-    chunk = 64 * 1024
-    for token in encoder.iterencode(value):
-        if len(token) <= chunk:
-            digest.update(token.encode("ascii"))
-        else:
-            for start in range(0, len(token), chunk):
-                digest.update(token[start : start + chunk].encode("ascii"))
+    _hash_json(digest.update, value, set())
     return digest.hexdigest()
 
 
@@ -111,6 +157,22 @@ def validate_data_root(root, generations, cache, root_id, *_profiles):
     raw, _ = pin_inventory_file(path, generation, cache)
     if data_root_id(raw).hex() != root_id:
         raise ValueError("data root checkpoint disagrees with enrollment")
+
+
+def auth_root_id(owner):
+    if not isinstance(owner, str) or not owner.startswith("antfly/auth-store/"):
+        return None
+    if not re.fullmatch(r"antfly/auth-store/v1/[0-9a-f]{32}", owner) or owner.endswith(
+        "0" * 32
+    ):
+        raise ValueError("invalid auth directory owner")
+    return owner.rsplit("/", 1)[1]
+
+
+def root_checkpoint_digest(root_id):
+    """Match the fixed AFROOTI1 encoding used by the storage owner."""
+    prefix = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
+    return hashlib.sha256(prefix + zlib.crc32(prefix).to_bytes(4, "little")).hexdigest()
 
 
 def data_root_id(raw):
@@ -162,6 +224,16 @@ def frozen_checkpoint(directory):
 
 def table_primary(directory):
     return mutable_table_primary(directory) or frozen_checkpoint(directory)
+
+
+def split_shadow_primary(directory):
+    """DB.createShadowIndexManager uses the decimal u64 monotonic timestamp."""
+    if not directory.name.startswith(".shadow-") or not table_primary(directory.parent):
+        return directory
+    suffix = directory.name.removeprefix(".shadow-")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,19}", suffix) or int(suffix) >= 1 << 64:
+        raise ValueError("invalid split shadow directory")
+    return directory.parent
 
 
 def enrollment_envelopes(marker):
@@ -216,10 +288,13 @@ def enrollment_envelopes(marker):
             table = table.parent
         elif table.name.startswith(".repair-shadow-"):
             return (directory / "directory.key",)
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     independent = {
-        "api-transaction-sessions",
+        *WORKFLOW_ROLES,
+        *ISSUER_JOBS,
         "data-apply-store",
         "metadata-apply-store",
         "table-db",
@@ -245,11 +320,33 @@ def unique_fields(pairs):
 
 
 def timestamp(value):
+    # Some receipts select the earliest observation by sorting UTC strings.
+    # Accept only the canonical ASCII spelling so that order is chronological.
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value, re.ASCII
     ):
         raise ValueError("expected a UTC audit timestamp")
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def audit_interval(report, *, not_after, not_before=None, error):
+    """Require the entire run inside the inclusive evidence window."""
+    if not isinstance(report, dict):
+        raise ValueError(error)
+    start = timestamp(report.get("started_at"))
+    end = timestamp(report.get("completed_at"))
+    if not start <= end <= not_after or (not_before is not None and start < not_before):
+        raise ValueError(error)
+    return start, end
+
+
+def fresh_observation(observed, now, max_age_seconds):
+    """Age the earliest observation against the verifier's current clock."""
+    return (
+        type(max_age_seconds) is int
+        and max_age_seconds > 0
+        and 0 <= (now - observed).total_seconds() <= max_age_seconds
+    )
 
 
 def string_set(values):
@@ -276,6 +373,37 @@ def process_ids(processes, roster=None):
 def file_generation(info):
     """Identify the file generation through verification, ignoring access time."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _publish_new_checkpoint(directory, staged, target):
+    """Install a single-link checkpoint atomically without replacing a prior cut."""
+    # A link followed by unlink leaves two names if the worker exits between
+    # calls. Such a receipt cannot pass private-file validation on restart.
+    import ctypes
+
+    staged, target = os.fsencode(staged), os.fsencode(target)
+    if b"\0" in staged or b"\0" in target:
+        raise ValueError("embedded null byte in checkpoint name")
+    if sys.platform == "darwin":
+        symbol, flags = "renameatx_np", 4  # RENAME_EXCL
+    elif sys.platform == "linux":
+        symbol, flags = "renameat2", 1  # RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "exclusive checkpoint rename unavailable")
+    rename = getattr(ctypes.CDLL(None, use_errno=True), symbol, None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "exclusive checkpoint rename unavailable")
+    rename.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename.restype = ctypes.c_int
+    if rename(directory, staged, directory, target, flags):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
 
 
 def publish_checkpoint_bytes(
@@ -307,8 +435,7 @@ def publish_checkpoint_bytes(
             ):
                 raise ValueError("checkpoint changed during staging")
             if replace_if is None:
-                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-                os.unlink(name, dir_fd=directory)
+                _publish_new_checkpoint(directory, name, path.name)
             else:
                 os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
@@ -352,15 +479,17 @@ def verify_checkpoint_publication(
         os.fsync(stream.fileno())
     os.fsync(directory)
     # Sync may outlast the approved evidence window or a mounted generation.
-    if check_current is not None:
-        check_current()
-    # Check through the caller's path too. The open directory can outlive
-    # its name, and a replacement can even contain identical progress.
-    if (
-        file_generation(os.fstat(stream.fileno())) != generation
-        or file_generation(path.lstat()) != generation
-    ):
-        raise ValueError("checkpoint changed during sync")
+    try:
+        if check_current is not None:
+            check_current()
+    finally:
+        # The open directory can outlive its name. Always check the caller's
+        # path so a retryable cursor race cannot mask a replaced checkpoint.
+        if (
+            file_generation(os.fstat(stream.fileno())) != generation
+            or file_generation(path.lstat()) != generation
+        ):
+            raise ValueError("checkpoint changed during sync")
     return generation
 
 
@@ -560,6 +689,11 @@ def _quepaxa_snapshot_uses(copy):
     )
 
 
+def nested_voter_use(use):
+    """A transfer or restore spool depends on its parent voter envelope."""
+    return "transfer_role" in use or "restore_scope" in use
+
+
 def voter_key_index(
     pins,
     planned,
@@ -590,12 +724,40 @@ def voter_key_index(
         pin = pins[cluster]
         if not isinstance(pin, dict) or string_set(pin.get("order")) != voters:
             raise ValueError("invalid rolling cluster plan")
+    # Each scoped envelope has exactly one restart owner. Auxiliary evidence
+    # is a claim on a live store, never a free-standing historical dependency.
+    pending = set()
+    for claims in (snapshot_pins, raft_packages, decoder_pins, data_owners):
+        if claims:
+            pending.update(claims)
+    assigned = set()
     uses = {}
     for cluster in sorted(pins):
         for position, voter in enumerate(pins[cluster]["order"]):
             member = planned[cluster, voter]
 
             def record(scope, ref, copy, *, retained=False):
+                identity = scope, ref
+                if identity in assigned:
+                    raise ValueError("duplicate voter restart store")
+                assigned.add(identity)
+                if retained:
+                    if identity in pending:
+                        raise ValueError(
+                            "live restart evidence targets a retained store"
+                        )
+                else:
+                    if member["stores"][ref] != copy["wrapping_key_id"]:
+                        raise ValueError("restart key differs from audited envelope")
+                    if identity in pending:
+                        packages = (raft_packages or {}).get(identity)
+                        if identity in (snapshot_pins or {}) and not packages:
+                            raise ValueError(
+                                "Raft rotation lacks snapshot dependencies"
+                            )
+                        if packages and identity in (data_owners or {}):
+                            raise ValueError("mixed consensus evidence for one WAL")
+                        pending.remove(identity)
                 use = {
                     "cluster": cluster,
                     "voter": voter,
@@ -652,6 +814,8 @@ def voter_key_index(
                     history.get((cluster, voter), {}).items()
                 ):
                     record(source, ref, copy, retained=True)
+    if pending:
+        raise ValueError("restart evidence lacks a live voter store")
     return uses
 
 

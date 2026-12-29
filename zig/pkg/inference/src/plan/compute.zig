@@ -432,6 +432,20 @@ pub const Stats = struct {
     /// Of `rewrite_ns`, resolving resident slots (`Match.linearSlot`).
     slot_ns: u64 = 0,
     submit_ns: u64 = 0,
+    /// Recording deferred calls (signature, guide check, operand copies),
+    /// running nodes (backend calls included), and freeing their tensors
+    /// on the wrapped backend.
+    record_ns: u64 = 0,
+    exec_ns: u64 = 0,
+    free_ns: u64 = 0,
+    /// Relaunching recorded frames, and opening frames to record.
+    relaunch_ns: u64 = 0,
+    frame_begin_ns: u64 = 0,
+    /// A flush before its first node runs (frame keys, the relaunch
+    /// check, uploads hoisted out of the frame), and the bookkeeping after
+    /// each node (results produced, inputs released, scratch reset).
+    pre_ns: u64 = 0,
+    post_ns: u64 = 0,
 };
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
@@ -518,6 +532,16 @@ pub const Options = struct {
     regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
+    /// Keep `persistent` entries' results bound while the plan is idle in a
+    /// cache, for the next request on the same backend instance. Only for a
+    /// cache whose owner frees it before that backend goes (a model's own
+    /// cache); a plan rebound to another instance frees them on the old one.
+    keep_persistent: bool = false,
+    /// A guided forward runs its pending calls every this many nodes
+    /// instead of only where the host needs an answer, so the device starts
+    /// while the host is still recording the rest. 0 waits for the end of
+    /// each segment.
+    segment_nodes: usize = 0,
     /// Place the forward's device allocations in the backend's planned
     /// arena (`regions.plan_segment.begin_forward`), which recorded segments
     /// need. A forward whose segments run unframed can turn it off, so its
@@ -629,8 +653,13 @@ pub const PlanCompute = struct {
     declined_op: ?Op = null,
     declined_error: ?anyerror = null,
     /// Scalars of this forward that change under its key (`beginDynamic`).
-    dynamic: [4]u64 = undefined,
+    dynamic: [4 * 3]u64 = undefined,
     dynamic_len: u8 = 0,
+    /// A batched step's dynamic scalars per lane (`beginStepLanes`): lane
+    /// `l`'s are `dynamic[l * lane_stride ..][0..lane_stride]`. 0 otherwise.
+    lane_stride: u8 = 0,
+    /// The lane of the call being hashed (its request's `lane` field).
+    sig_lane: u8 = 0,
     /// The forward is a decode step (`beginStep`).
     step: ?ops.ComputeBackend.PlanStep = null,
     /// Entries the backend runs from device scalars in a step's frame
@@ -662,6 +691,9 @@ pub const PlanCompute = struct {
     /// False while the backend records this forward's device allocations
     /// (`regions.plan_segment.begin_forward`): its segments run unframed.
     frames_ready: bool = true,
+    /// What the backend's device arena keys this plan's forwards by besides
+    /// their own key (`setArenaScope`): 0 for the forward key alone.
+    arena_scope: u64 = 0,
     /// The backend's temporaries scope (`plan_segment.begin_temporaries`)
     /// is open for the current forward.
     temporaries_open: bool = false,
@@ -677,6 +709,8 @@ pub const PlanCompute = struct {
     /// Calls between handing a command frame's encoded part to the device
     /// (`streamInterval`); null until first asked.
     stream_interval: ?usize = null,
+    /// Profiling: where the current flush's preparation ended.
+    pre_end: u64 = 0,
     /// The value the call ending this segment reads to the host.
     readback: ?*Handle = null,
     /// Frames submit without waiting; each waits for its predecessor first
@@ -753,8 +787,7 @@ pub const PlanCompute = struct {
         self.static_keys.deinit(allocator);
         self.outcomes.deinit(allocator);
         self.remembered_slots.deinit(allocator);
-        var weight_it = self.weights.valueIterator();
-        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
+        self.dropWeights();
         self.weights.deinit(allocator);
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
@@ -774,10 +807,29 @@ pub const PlanCompute = struct {
     /// request). What the plan learned about its forwards stays: local
     /// schedules, optional outcomes, frame declines and relaunch keys.
     pub fn unbind(self: *PlanCompute) void {
+        const unbind_start = if (self.options.profile) monotonicNs() else 0;
+        const weight_count = self.weights.count();
+        defer if (self.options.profile) std.log.info("plan unbind us: {d} ({d} weights)", .{ (monotonicNs() -| unbind_start) / 1000, weight_count });
         self.abandon();
-        var weight_it = self.weights.valueIterator();
-        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
-        self.weights.clearRetainingCapacity();
+        if (self.options.keep_persistent) {
+            // `weight` lookups belong to the request; persistent results
+            // stay with the plan for the next request on this backend.
+            var stale: std.ArrayList(u64) = .empty;
+            defer stale.deinit(self.allocator);
+            var it = self.weights.iterator();
+            const listed = while (it.next()) |entry| {
+                if (entry.value_ptr.*.external) stale.append(self.allocator, entry.key_ptr.*) catch break false;
+            } else true;
+            if (listed) {
+                for (stale.items) |id| if (self.weights.fetchRemove(id)) |removed| self.destroyHandle(removed.value);
+            } else {
+                self.dropWeights();
+                self.weights.clearRetainingCapacity();
+            }
+        } else {
+            self.dropWeights();
+            self.weights.clearRetainingCapacity();
+        }
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.clearRetainingCapacity();
@@ -792,8 +844,14 @@ pub const PlanCompute = struct {
     /// has, stays right. Per-request state starts over, as in a new plan.
     pub fn rebind(self: *PlanCompute, inner: ComputeBackend) void {
         std.debug.assert(self.key == null and self.nodes.items.len == 0);
-        std.debug.assert(self.weights.count() == 0 and self.foreign.count() == 0);
+        std.debug.assert(self.foreign.count() == 0);
         std.debug.assert(inner.vtable == self.inner.vtable);
+        // Kept persistent results are this backend instance's; another
+        // instance frees them on the one that made them.
+        if (inner.ptr != self.inner.ptr) {
+            self.dropWeights();
+            self.weights.clearRetainingCapacity();
+        }
         self.inner = inner;
         self.unsupported = null;
         self.deferred_error = null;
@@ -923,6 +981,7 @@ pub const PlanCompute = struct {
     /// happened to equal a dynamic value is recorded again by the next.
     pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
         self.begin(key);
+        self.lane_stride = 0;
         self.match_undeclared = stepMatchAny();
         const count = @min(dynamic.len, self.dynamic.len);
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
@@ -944,8 +1003,27 @@ pub const PlanCompute = struct {
         const shifted: i64 = @as(i64, @intCast(position)) + delta;
         if (delta == 0 or shifted < 0) {
             self.beginDynamic(key, &.{ position, length });
-        } else self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
-        self.step = .{ .position = position, .length = length };
+            self.step = .{ .position = position, .length = length };
+        } else {
+            self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
+            self.step = .{ .position = position, .length = length, .rope_position = @intCast(shifted) };
+        }
+    }
+
+    /// A batched decode step of up to `max_step_lanes` sequences, each with
+    /// its own cache row, live length and local window start. A call names
+    /// its lane in its request (`lane`); its step operands stand for that
+    /// lane's values only, so lanes whose values coincide on one step still
+    /// bind their own slots, and one recording serves every step.
+    pub fn beginStepLanes(self: *PlanCompute, key: u64, lanes: []const ops.ComputeBackend.StepLane) void {
+        std.debug.assert(lanes.len >= 1 and lanes.len <= ops.ComputeBackend.max_step_lanes);
+        var buf: [4 * 3]u64 = undefined;
+        for (lanes, 0..) |lane, i| buf[3 * i ..][0..3].* = .{ lane.position, lane.length, lane.window_start };
+        self.beginDynamic(key, buf[0 .. 3 * lanes.len]);
+        self.lane_stride = 3;
+        var step: ops.ComputeBackend.PlanStep = .{ .position = lanes[0].position, .length = lanes[0].length, .lane_count = @intCast(lanes.len) };
+        for (lanes, 0..) |lane, i| step.lanes[i] = lane;
+        self.step = step;
     }
 
     /// `beginStep` plus extra per-step dynamic scalars a model's calls
@@ -1018,10 +1096,13 @@ pub const PlanCompute = struct {
     /// guided call asks its record; a call being recorded takes the first
     /// dynamic scalar of the same value.
     fn dynamicSlot(self: *const PlanCompute, index: u8, value: u64) ?u8 {
-        const dynamic = self.dynamic[0..self.dynamic_len];
+        const all = self.dynamic[0..self.dynamic_len];
+        // A lane's call matches its own lane's values only.
+        const base: usize = @as(usize, self.sig_lane) * self.lane_stride;
+        const dynamic = if (self.lane_stride == 0) all else all[@min(base, all.len)..@min(base + self.lane_stride, all.len)];
         if (self.guide) |guide| if (self.guide_ok and self.trace.items.len < guide.len and index < max_slot_scalars) {
             const slots = guide[self.trace.items.len].slots;
-            if (slots >> 60 == dynamic.len) {
+            if (slots >> 60 == all.len) {
                 const code: u8 = @intCast((slots >> @intCast(@as(u32, index) * 3)) & 7);
                 if (code == 0) return null;
                 return if (code <= dynamic.len and dynamic[code - 1] == value) code - 1 else null;
@@ -1116,10 +1197,27 @@ pub const PlanCompute = struct {
         if (self.inner.vtable.regions.plan_segment.end_temporaries) |end_temporaries| end_temporaries(self.inner.ptr);
     }
 
+    /// Key the backend's device arena layouts of this plan's forwards by
+    /// `scope` too. The arena outlives the plan: a server request's plan
+    /// meets the layouts an earlier request recorded under the same forward
+    /// key, and when the two requests' sizes differ (their KV bound) its
+    /// first replay misses a place and is recorded again. A plan scoped by
+    /// what its allocation sizes follow records its own layout at once, and
+    /// a later plan of the same scope replays it.
+    pub fn setArenaScope(self: *PlanCompute, scope: u64) void {
+        std.debug.assert(self.key == null);
+        self.arena_scope = scope;
+    }
+
+    fn arenaKey(self: *const PlanCompute, key: u64) u64 {
+        if (self.arena_scope == 0) return key;
+        return std.hash.Wyhash.hash(self.arena_scope, std.mem.asBytes(&key));
+    }
+
     fn beginArenas(self: *PlanCompute, key: u64) void {
         if (self.options.arena) |arena| arena.begin(key);
         if (!self.options.device_arena) return;
-        if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, key);
+        if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, self.arenaKey(key));
     }
 
     fn endArenas(self: *PlanCompute, keep: bool) void {
@@ -1132,7 +1230,7 @@ pub const PlanCompute = struct {
     pub fn forget(self: *PlanCompute, key: u64) void {
         if (self.options.guides) |guides| guides.forget(key) else if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
         if (self.options.arena) |arena| arena.forget(key);
-        if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, key);
+        if (self.inner.vtable.regions.plan_segment.forget_forward) |forget_forward| forget_forward(self.inner.ptr, self.arenaKey(key));
         if (self.key == key) {
             self.guide = null;
             self.guide_ok = false;
@@ -1627,6 +1725,11 @@ pub const PlanCompute = struct {
             node.done = true;
             self.produced(node.out, true);
         };
+        const pre_start = if (self.options.profile) monotonicNs() else 0;
+        defer if (self.options.profile) {
+            self.stats.pre_ns += self.pre_end -| pre_start;
+        };
+        self.pre_end = pre_start;
         var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = place };
         var survivors: []*Handle = &.{};
         if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) static: {
@@ -1634,6 +1737,10 @@ pub const PlanCompute = struct {
             if (try self.segmentBoundary(nodes, &frame, &survivors)) {
                 frame.key = key;
                 frame.step = self.step;
+                const relaunch_start = if (self.options.profile) monotonicNs() else 0;
+                defer if (self.options.profile) {
+                    self.stats.relaunch_ns += monotonicNs() -| relaunch_start;
+                };
                 const relaunched = self.relaunch(nodes, &frame, survivors) catch |err| {
                     for (nodes) |other| if (!other.done) self.discard(other);
                     return err;
@@ -1653,8 +1760,19 @@ pub const PlanCompute = struct {
             self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
             if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
         }
+        const begin_start = if (self.options.profile) monotonicNs() else 0;
+        if (self.options.profile) self.pre_end = begin_start;
         const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
+        if (self.options.profile) self.stats.frame_begin_ns += monotonicNs() -| begin_start;
         errdefer if (framed) self.cancelFrame();
+        // The forward that records the device arena's layout runs unframed;
+        // its step segments run as their frames will (`rehearse`), so the
+        // replayed steps ask for what it recorded.
+        const rehearsing = !framed and self.rehearses(nodes) and rehearse: {
+            self.inner.vtable.regions.plan_segment.rehearse.?(self.inner.ptr, self.step) catch break :rehearse false;
+            break :rehearse true;
+        };
+        defer if (rehearsing) self.inner.vtable.regions.plan_segment.rehearse.?(self.inner.ptr, null) catch {};
 
         var failure: ?anyerror = null;
         var failed_op: ?Op = null;
@@ -1707,12 +1825,14 @@ pub const PlanCompute = struct {
                 self.discard(node);
                 continue;
             };
+            const post_start = if (self.options.profile) monotonicNs() else 0;
             _ = self.scratch.reset(.retain_capacity);
             if (!fused) {
                 self.produced(node.out, index + 1 < nodes.len);
                 for (node.extra) |other| self.produced(other, index + 1 < nodes.len);
             }
             self.releaseInputs(node, index + 1 < nodes.len);
+            if (self.options.profile) self.stats.post_ns += monotonicNs() -| post_start;
             unstreamed += 1;
         }
         if (failure) |err| {
@@ -1752,6 +1872,10 @@ pub const PlanCompute = struct {
             };
             self.stats.frames += 1;
             if (self.key != null) _ = self.no_frame.remove(place);
+        } else {
+            // An unframed segment (the forward that records the backend's
+            // arena layout) stages where the backend can outside a frame.
+            self.stageSubmittedToken();
         }
     }
 
@@ -1820,6 +1944,16 @@ pub const PlanCompute = struct {
             std.log.info("plan: segment not offered for relaunch: only {d} live node(s) of {d}", .{ live, nodes.len });
         }
         return live >= 2;
+    }
+
+    /// Whether a segment of a forward recording the device arena runs as a
+    /// decode step's frame would (`PlanSegmentRegion.rehearse`): a guided
+    /// step segment a replayed forward may relaunch.
+    fn rehearses(self: *PlanCompute, nodes: []*Node) bool {
+        if (self.step == null or self.frames_ready or !self.options.device_arena or !self.options.frames) return false;
+        if (self.key == null or self.options.executor.begin_segment != null) return false;
+        if (self.inner.vtable.regions.plan_segment.rehearse == null or self.inner.vtable.regions.plan_segment.relaunch == null) return false;
+        return self.segmentStatic(nodes);
     }
 
     /// The key of a relaunchable frame: the segment's place in its forward
@@ -1901,6 +2035,7 @@ pub const PlanCompute = struct {
         const launch = self.inner.vtable.regions.plan_segment.relaunch.?;
         if (!try launch(self.inner.ptr, frame, outputs)) return false;
         for (survivors, outputs) |handle, tensor| handle.inner = tensor;
+        self.stageSubmittedToken();
         for (nodes, 0..) |node, index| {
             const early = index + 1 < nodes.len;
             if (!node.done) {
@@ -1974,6 +2109,14 @@ pub const PlanCompute = struct {
         return true;
     }
 
+    /// A backend that launches a segment without waiting for it (a CUDA
+    /// graph) stages the token behind the launch, on the same stream.
+    fn stageSubmittedToken(self: *PlanCompute) void {
+        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
+            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        };
+    }
+
     fn endFrameScope(self: *PlanCompute) void {
         if (!self.frame_scope) return;
         self.frame_scope = false;
@@ -1984,7 +2127,8 @@ pub const PlanCompute = struct {
     fn submitFrame(self: *PlanCompute, outputs: ?[]const CT) !void {
         if (self.segment_submission) {
             self.segment_submission = false;
-            if (self.inner.vtable.regions.plan_segment.submit) |submit| return submit(self.inner.ptr, outputs);
+            if (self.inner.vtable.regions.plan_segment.submit) |submit| try submit(self.inner.ptr, outputs);
+            self.stageSubmittedToken();
             return;
         }
         self.endFrameScope();
@@ -2023,8 +2167,14 @@ pub const PlanCompute = struct {
     /// slot `slot` (`decoderRuntimeStageToken`). `tokenStaged` says whether
     /// it did; the value is read once that frame has finished.
     pub fn stageToken(self: *PlanCompute, tensor: CT, slot: usize) !void {
-        self.token_stage = .{ .handle = try handleOf(tensor), .slot = slot };
+        const handle = try handleOf(tensor);
+        self.token_stage = .{ .handle = handle, .slot = slot };
         self.token_staged = false;
+        // Computed already (an unguided forward runs an optional entry at
+        // once): a backend that stages outside a frame stages it now.
+        if (!handle.pending) if (handle.inner) |inner| {
+            self.token_staged = self.inner.decoderRuntimeStageToken(inner, slot);
+        };
     }
 
     /// Whether the frame took the token staged with `stageToken`, and forget
@@ -2161,7 +2311,10 @@ pub const PlanCompute = struct {
         defer running_op = null;
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
-        defer self.noteProfile(node.op, start);
+        defer {
+            self.noteProfile(node.op, start);
+            self.stats.exec_ns += monotonicNs() -| start;
+        }
         return node.exec(self, node);
     }
 
@@ -2470,7 +2623,11 @@ pub const PlanCompute = struct {
     fn release(self: *PlanCompute, handle: *Handle, early: bool) void {
         if (handle.magic != handle_magic or handle.persistent) return;
         if (handle.inner) |tensor| {
-            if (!handle.external) self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            if (!handle.external) {
+                const free_start = if (self.options.profile) monotonicNs() else 0;
+                self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+                if (self.options.profile) self.stats.free_ns += monotonicNs() -| free_start;
+            }
             if (self.guide == null) self.lifetimes.released(self.allocator, handle.id) catch {};
             if (early) self.stats.early_frees += 1;
         }
@@ -2498,6 +2655,25 @@ pub const PlanCompute = struct {
         handle.* = .{ .id = self.next_id };
         self.next_id += 1;
         return handle;
+    }
+
+    /// The plan's weight handles. A `persistent` entry's result is the
+    /// plan's own tensor of the wrapped backend, freed here.
+    fn dropWeights(self: *PlanCompute) void {
+        var it = self.weights.valueIterator();
+        while (it.next()) |handle| {
+            if (!handle.*.external) if (handle.*.inner) |tensor| self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            self.destroyHandle(handle.*);
+        }
+    }
+
+    /// A `persistent` entry: run once per plan for its operands, then the
+    /// same handle. Its operands are host data only (checked at comptime).
+    fn persistentHandle(self: *PlanCompute, id: u64, tensor: CT) !CT {
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{ .id = id, .inner = tensor, .persistent = true };
+        try self.weights.put(self.allocator, id, handle);
+        return @ptrCast(handle);
     }
 
     fn destroyHandle(self: *PlanCompute, handle: *Handle) void {
@@ -3033,7 +3209,7 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (behavior == .immediate) {
+    if (behavior == .immediate or behavior == .persistent) {
         inline for (info.param_types[1..]) |param| switch (comptime paramKind(param.?)) {
             .tensor, .opt_tensor, .tensors, .opt_tensors => @compileError("an immediate entry reads no tensor: " ++ name),
             .request => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
@@ -3400,9 +3576,19 @@ fn Wrapper(comptime op: Op) type {
             self.sig_host = 0;
             self.sig_scalars = 0;
             self.sig_slots = @as(u64, self.dynamic_len) << 60;
+            self.sig_lane = laneOf(args);
             var hasher = std.hash.Wyhash.init(@backingInt(op));
             inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, op, std.fmt.comptimePrint("#{d}", .{i}), P(i), args[i]);
             return hasher.final();
+        }
+
+        /// The lane a request names (`lane`), else 0.
+        fn laneOf(args: *const Args) u8 {
+            inline for (1..info.param_types.len) |i| {
+                const T = P(i);
+                if (comptime paramKind(T) == .request and @hasField(@typeInfo(T).pointer.child, "lane")) return @intCast(args[i].lane);
+            }
+            return 0;
         }
 
         fn shapeKey(args: *const Args) u64 {
@@ -3624,6 +3810,10 @@ fn Wrapper(comptime op: Op) type {
         }
 
         fn lazy(self: *PlanCompute, args: *const Args) R {
+            const record_start = if (self.options.profile) monotonicNs() else 0;
+            defer if (self.options.profile) {
+                self.stats.record_ns += monotonicNs() -| record_start;
+            };
             if (self.deferred_error) |err| {
                 self.deferred_error = null;
                 return err;
@@ -3680,6 +3870,10 @@ fn Wrapper(comptime op: Op) type {
             self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
+            if (self.options.segment_nodes != 0 and self.guide != null and self.guide_ok and self.nodes.items.len >= self.options.segment_nodes) {
+                self.flush_cause = "segment_nodes";
+                try self.flush();
+            }
             return value;
         }
 
@@ -3724,6 +3918,20 @@ fn Wrapper(comptime op: Op) type {
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {
+                    if (comptime traits.entry(op).behavior == .persistent) {
+                        if (comptime info.param_types.len != 2 or paramKind(P(1)) != .request or R != anyerror!CT)
+                            @compileError("a persistent entry takes one request of host data and returns a tensor: " ++ name);
+                        var hasher = std.hash.Wyhash.init(0x70657273 ^ @as(u64, @backingInt(op)));
+                        std.hash.autoHashStrat(&hasher, args[1].*, .Deep);
+                        // Tagged apart from `weight`'s names and the forward's own ids.
+                        const id = (hasher.final() >> 3) | (@as(u64, 3) << 61);
+                        if (self.weights.get(id)) |handle| return @ptrCast(handle);
+                        var direct = args;
+                        direct[0] = self.inner.ptr;
+                        const tensor = try @call(.auto, innerFn(self), direct);
+                        errdefer self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+                        return self.persistentHandle(id, tensor);
+                    }
                     // A frame that holds its buffers (Metal) takes a host
                     // copy as one more command; run outside it, the copy
                     // would be a command buffer and a wait of its own.
@@ -3886,6 +4094,44 @@ test "a declared step operand nested in a plain struct takes the step's slot" {
     }
     try std.testing.expectEqual(query[0], query[1]);
     try std.testing.expectEqual(range[0], range[1]);
+}
+
+test "a batched step's call binds its own lane's step values, even where lanes coincide" {
+    const a = std.testing.allocator;
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
+    }
+    const Lane = ops.ComputeBackend.StepLane;
+    const query = struct {
+        fn at(position: usize) ops.PagedRelativeQuery {
+            return .{ .rows = 1, .start = @intCast(position), .q_heads = 8, .kv_heads = 2, .relative_extent = 64, .score_scale = 1 };
+        }
+    }.at;
+    // Step one: both lanes at row 40. Step two: lane 0 at 41, lane 1 at 90.
+    t.plan.beginStepLanes(0, &[_]Lane{ .{ .position = 40, .length = 41 }, .{ .position = 40, .length = 41 } });
+    try std.testing.expectEqual(@as(u8, 2), t.plan.step.?.lane_count);
+    t.plan.sig_lane = 1;
+    const lane1_first = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(40));
+    t.plan.sig_lane = 0;
+    const lane0_first = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(40));
+    t.plan.beginStepLanes(0, &[_]Lane{ .{ .position = 41, .length = 42 }, .{ .position = 90, .length = 91 } });
+    t.plan.sig_lane = 1;
+    const lane1_second = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(90));
+    t.plan.sig_lane = 0;
+    const lane0_second = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(41));
+    // Each lane's call takes its lane's slot at both steps.
+    try std.testing.expectEqual(lane1_first, lane1_second);
+    try std.testing.expectEqual(lane0_first, lane0_second);
+    // Lane 0 does not take lane 1's value: 90 is no slot of lane 0.
+    t.plan.sig_lane = 0;
+    try std.testing.expect(lane0_second != try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, query(90)));
+    // A single-sequence step afterwards is unaffected.
+    t.plan.beginStep(0, 7, 8);
+    try std.testing.expectEqual(@as(u8, 0), t.plan.lane_stride);
 }
 
 test "an undeclared scalar that equals the step's position is hashed by value" {

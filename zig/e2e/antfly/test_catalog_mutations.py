@@ -95,6 +95,59 @@ def test_uncertain_create_only_observes_and_checks_owned_resource(monkeypatch, w
     assert events == ["GET", "POST", "GET", "GET", "GET"]
 
 
+def test_alias_swap_retains_identity_when_catalog_supersedes_it(monkeypatch):
+    from collections import Counter
+    from unittest.mock import Mock
+
+    from index_alias_qualification import swap
+
+    harness(monkeypatch, [], [])
+    session = Mock()
+    session.put.side_effect = [
+        response(503, headers={"X-Antfly-Raft-Mutation-Outcome": "not-applied-v1"}),
+        response(409, {"error": "IndexAliasTargetNotReady"}),
+        response(200, {"index": "new"}),
+    ]
+    admission = Counter()
+    swap(session, "http://cluster", "docs", "new", "publish", "old", admission)
+    assert admission == {"MetadataMutationNotApplied": 1, "IndexAliasTargetNotReady": 1}
+    assert session.put.call_count == 3
+    for call in session.put.call_args_list:
+        assert call.kwargs["json"] == {
+            "index": "new",
+            "expected_index": "old",
+            "idempotency_key": "publish",
+            "require": "queryable",
+        }
+    assert mutations.time.monotonic() == 1.05
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        response(503, {"error": "MetadataMutationNotApplied"}),
+        response(503, headers={"X-Antfly-Raft-Mutation-Outcome": "unknown-v1"}),
+        response(
+            409,
+            {"error": "TableGenerationChanged"},
+            {"X-Antfly-Raft-Mutation-Outcome": "unknown-v1"},
+        ),
+        response(500, headers={"X-Antfly-Raft-Mutation-Outcome": "not-applied-v1"}),
+        requests.Timeout("reply lost"),
+    ],
+)
+def test_alias_swap_requires_definite_nonapplication(rejection):
+    from unittest.mock import Mock
+
+    from index_alias_qualification import swap
+
+    session = Mock()
+    session.put.side_effect = [rejection, response(200, {"index": "new"})]
+    with pytest.raises((AssertionError, requests.Timeout)):
+        swap(session, "http://cluster", "docs", "new", "publish")
+    session.put.assert_called_once()
+
+
 def test_proven_non_admission_permits_replay(monkeypatch):
     session, events = harness(
         monkeypatch,

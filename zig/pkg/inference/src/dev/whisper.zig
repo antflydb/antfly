@@ -1,0 +1,63 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `whisper transcribe --model <dir> <audio>`: Whisper transcription through
+//! the architecture session (encoder and decoder on one backend).
+
+const std = @import("std");
+const direct = @import("direct.zig");
+const session_factory = @import("../architectures/session_factory.zig");
+const transcription = @import("../pipelines/transcription.zig");
+const whisper_prompt = @import("../pipelines/whisper_prompt.zig");
+const c_file = @import("../util/c_file.zig");
+
+pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
+    var common = try direct.Common.parse(args.rest);
+    const positional = common.positionals();
+    if (positional.len != 1) {
+        std.debug.print("whisper transcribe needs <audio>\n", .{});
+        return error.InvalidArguments;
+    }
+    const audio = try c_file.readFile(allocator, positional[0]);
+    defer allocator.free(audio);
+    const model = try direct.Model.open(allocator, io, args.model, common.backend);
+    defer model.deinit();
+    const config = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
+    var prompt = try whisper_prompt.PromptCache.init(allocator, args.model, model.tokenizer());
+    defer prompt.deinit();
+    var scratch: [3]whisper_prompt.ForcedDecoderId = undefined;
+    const forced_ids = try prompt.resolve(&scratch, common.language);
+    var pipeline = transcription.TranscriptionPipeline.init(allocator, model.session, model.session, model.tokenizer(), .{
+        .vocab_size = config.vocab_size,
+        .max_length = @intCast(config.max_target_positions),
+        .decoder_start_token_id = config.decoder_start_token_id,
+        .eos_token_id = config.eos_token_id,
+        .n_mels = config.num_mel_bins,
+        .language = common.language,
+        .forced_decoder_ids = forced_ids,
+        .language_tokens = prompt.language_tokens,
+        .decode = prompt.decode,
+        .no_timestamps_id = prompt.no_timestamps_id,
+    });
+    pipeline.execution_control = .{ .io = io, .native_call_policy = .in_process };
+    std.debug.print("whisper: backend={s} load_ms={d:.1}\n", .{ @tagName(model.session.backend()), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms });
+    for (0..common.repeat) |pass| {
+        const started = std.Io.Clock.awake.now(io);
+        var result = try pipeline.transcribe(audio);
+        defer result.deinit();
+        std.debug.print("whisper: pass={d} transcribe_ms={d:.2} language={s}\n", .{ pass, direct.elapsedMs(io, started), result.language orelse "-" });
+        if (pass == 0) std.debug.print("text: {s}\n", .{result.text});
+    }
+}

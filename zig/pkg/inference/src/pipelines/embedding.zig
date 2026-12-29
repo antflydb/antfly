@@ -1976,7 +1976,7 @@ pub const EmbeddingPipeline = struct {
                 defer alloc.free(mask);
                 for (mask, all_mask) |*dest, source| dest.* = source;
                 const embeddings = if (@import("../architectures/embedding_gemma2.zig").compactRowsEnabled(managed.backend.kind() == .metal) or batch * effective_len <= 8192)
-                    try @import("embedding_gemma2.zig").preparedTexts(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions)
+                    try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions, try session_factory.getEmbeddingGemma2PlanCache(self.session))
                 else blk: {
                     const vectors = try alloc.alloc([]f32, batch);
                     var initialized: usize = 0;
@@ -7098,7 +7098,7 @@ test "Qwen committed hidden pooling refusal consumes actual Native output once a
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     try qwenSameResultAllocationCase(std.testing.allocator, false);
     try qwenSameResultAllocationCase(std.testing.allocator, true);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, qwenSameResultAllocationCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, qwenSameResultAllocationCase, .{false});
 }
 
 test "Qwen selected graph row host fallback preserves completed normalization boundary" {
@@ -9638,7 +9638,7 @@ test "declared normalized host text producer keeps original bytes rejects malfor
         }
     };
     try Probe.check(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.check, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.check, .{});
     var probe = Probe{};
     const session = session_mod.Session{ .ptr = &probe, .vtable = &Probe.table, .model_contract = .{ .normalized_text_host_output_width = 2 } };
     var permit = session_mod.RunPermit{ .session = session, .lease = null };

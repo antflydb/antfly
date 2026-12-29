@@ -17,6 +17,7 @@
 //! The parent charge remains alive through the actual invocation boundary;
 //! returning a loan never refunds external quota between decoder layers.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const memory = @import("../runtime/tier/memory.zig");
 const admission = @import("../runtime/tier/admission_domain.zig");
 const retirement = @import("resource_retirement.zig");
@@ -429,7 +430,7 @@ test "Native recurrent cold owner and slab construction unwind every owned alloc
     };
     // Existing cleanup Owner/Sink constructor OOM tests cover its independent
     // process metadata; this enumerates every new owner/slab allocation here.
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "Native recurrent header-only cache owns exact cold storage and current B through reset and actual final header free" {

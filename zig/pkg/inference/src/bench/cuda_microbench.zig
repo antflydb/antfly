@@ -952,7 +952,7 @@ test "cuda microbench llama Q8_1 differential ignores only typed raw-sum field" 
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference bench-cuda [--warmup-iters N] [--measure-iters N]
+        \\usage: antfly-inference-dev bench-cuda [--warmup-iters N] [--measure-iters N]
         \\                         [--model <clipclap-model-dir>] [--text <prompt>] [--full-iters N]
         \\                         [--gemma4-shapes] [--json-out PATH]
         \\                         [--q4-0-tc-hmma-e2b]

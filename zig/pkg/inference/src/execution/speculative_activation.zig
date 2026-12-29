@@ -16,6 +16,7 @@
 //! Request-owned predictor activation provenance and retained embeddings.
 //! Task policy controls drafting/acceptance; actual tensor/cache state lives here.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const ComputeBackend = ops.ComputeBackend;
 const gpt_mod = @import("../models/gpt.zig");
@@ -569,7 +570,7 @@ fn checkActualActivationOwner(draft_value: ComputeBackend, reference_value: Comp
             try std.testing.expectEqualSlices(f32, &.{ -2, 4, 6, 8 }, owned.host.?);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, CopyOom.run, .{ target, hidden, draft });
+    try platform.allocator.checkAllAllocationFailures(a, CopyOom.run, .{ target, hidden, draft });
 
     // Failure while growing a populated cache must preserve every retained
     // tensor; ownership of the rejected new tensor stays with its caller.
@@ -603,7 +604,7 @@ fn checkActualActivationOwner(draft_value: ComputeBackend, reference_value: Comp
             _ = try owned.rememberDraftEmbedding(1, tensor, 2);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Oom.run, .{draft});
+    try platform.allocator.checkAllAllocationFailures(a, Oom.run, .{draft});
 }
 
 test "speculative activation owner preserves actual host device provenance and bounded embedding tensors" {

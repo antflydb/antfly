@@ -14,9 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Greedy token ids of `inkling2-ops` against an OpenAI-compatible reference server.
+"""Greedy token ids of `antfly-inference-dev inkling2 generate` against an OpenAI-compatible reference server.
 
-    reference_ids.py <url> <model> <max tokens> <prompt> <inkling2-ops output file>
+    reference_ids.py <url> <model> <max tokens> <prompt> <inkling2 generate output file>
 
 <model> `llama` reads a llama-server (the GGUF reference, the one on Metal)
 through its own endpoints; any other name is a vLLM served model. The

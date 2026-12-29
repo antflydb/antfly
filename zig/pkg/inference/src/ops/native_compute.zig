@@ -4087,7 +4087,7 @@ test "native dense input leases unwind converted aliased and borrowed inputs" {
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn borrowTensorF32IfAligned(tensor: *const tensor_mod.Tensor) ?[]const f32 {
@@ -10598,7 +10598,7 @@ test "native owned dense output adapters release every partial allocation" {
             defer freeTensor(&compute, result);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn layerNormOp(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!CT {
@@ -10995,7 +10995,7 @@ test "native layer norm backward short scratch cleans partial output ownership" 
             try std.testing.expectEqualSlices(f32, &dy, data[26..]);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "native layer norm backward rejects malformed geometry before allocation" {
@@ -11311,7 +11311,7 @@ test "native packed GeGLU releases output on every allocation failure" {
             try std.testing.expectEqualSlices(f32, &values, try getDataChecked(input));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 fn geluNewOp(ctx: *anyopaque, input: CT) anyerror!CT {
@@ -12509,8 +12509,8 @@ test "native grouped projection outputs release every partial allocation and han
             return run(a, 3);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.pair, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.triple, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.pair, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.triple, .{});
 }
 
 fn linearNoBiasPairOp(
@@ -41965,7 +41965,7 @@ test "embeddinggemma2 CPU segment attention output transfer frees data on alloca
             for (try getDataChecked(output)) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.75), value, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 fn cacheOutputBacking(value: CT) ?*const Buf {
@@ -54553,7 +54553,7 @@ test "embeddinggemma2 fused vision allocation failures release output ownership 
             try std.testing.expectEqual(@as(usize, 4), getData(result).len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 // Paired diagnostic benchmark; opt-in so ordinary correctness runs do not
@@ -54624,7 +54624,7 @@ test "embeddinggemma2 packed GELU product preserves tanh arithmetic and allocati
             for (getData(expected), getData(output)) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 dense vision calibration bounds exploration ignores failures and isolates geometry" {
@@ -54673,7 +54673,7 @@ test "embeddinggemma2 sliced projection rows survive reshape producer release an
             for (getData(reshaped)) |value| try std.testing.expect(std.math.isFinite(value));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 typed position lookup flattens axes without full F32 mirrors and survives OOM" {
@@ -54703,7 +54703,7 @@ test "embeddinggemma2 typed position lookup flattens axes without full F32 mirro
             return error.TestUnexpectedResult;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 fused head preparation drains OOM invalid shape cancellation and retry" {
@@ -54730,7 +54730,7 @@ test "embeddinggemma2 fused head preparation drains OOM invalid shape cancellati
             return error.Canceled;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{std.testing.io});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{std.testing.io});
     var table = std.testing.io.vtable.*;
     table.checkCancel = Case.cancel;
     var io = std.testing.io;
@@ -54869,7 +54869,7 @@ test "embeddinggemma2 fused epilogues unwind allocation failures" {
             defer cb.free(activated);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 panel admission protects unwarmed dense weights" {
@@ -54920,7 +54920,7 @@ test "embeddinggemma2 retained row slices survive parent release and nested resh
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "embeddinggemma2 video host borrows avoid copies and writable views reject shared ownership" {
@@ -55739,7 +55739,7 @@ test "native allocating layout adapters release every partial output allocation"
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "K16 shared owner independent F64 tails guards and timing" {
@@ -57916,7 +57916,7 @@ test "native owned imports and foreign dense aliases unwind every allocation fai
             try std.testing.expect(source.records.count() == 0 and destination.records.count() == 0);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "native empty scalar and trailing-dimension broadcasts preserve shape and owned publication" {
@@ -60014,7 +60014,7 @@ test "Native assigned concat slice and exact typed gather share allocating math 
     try nativeAssignedLayoutParity(std.testing.allocator);
 }
 test "Native assigned layout route and payload owners unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeAssignedLayoutParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeAssignedLayoutParity, .{});
 }
 test "Native transpose broadcast and full slice retain lazy alias schedules" {
     const a = std.testing.allocator;
@@ -60229,7 +60229,7 @@ test "Native planned typed input owners preserve original free alignment full wi
     try nativeTypedPhysicalOwner(std.testing.allocator);
 }
 test "Native aligned typed banks unwind every owner and metadata allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeTypedPhysicalOwner, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeTypedPhysicalOwner, .{});
 }
 
 test "Native concrete negative slice limit preserves declared partial geometry while symbolic full range stays alias" {
@@ -60770,7 +60770,7 @@ test "Native affine metadata and direct export preserve retained backing without
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6 }, &spans);
 }
 test "Native affine metadata and export unwind every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeAffineMetadataParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeAffineMetadataParity, .{});
 }
 
 const NativeOperationProvider = struct {
@@ -61145,7 +61145,7 @@ test "Native packed GELU observed all-fault unwind preserves original output own
             for (getData(expected), getData(output)) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-6);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 fn nativeResidentColdPreparationOomCase(a: std.mem.Allocator) !void {
@@ -62253,7 +62253,7 @@ test "Native canonical panel cold transaction exact cap and cap minus one preser
 
 test "Native canonical panel cold transaction unwinds every allocation failure without false ready" {
     if (native.useBlas()) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativePanelColdTransactionCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelColdTransactionCase, .{false});
 }
 
 test "Native canonical panel shared pack preserves original F32 BF16 and F16 byte decoding" {
@@ -62345,7 +62345,7 @@ test "Native canonical panel cold named siblings publish exact typed mapped lazy
 
 test "Native canonical panel cold typed mapped lazy sources unwind every allocation failure" {
     if (native.useBlas()) return error.SkipZigTest;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativePanelMappedLazyCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativePanelMappedLazyCase, .{});
 }
 
 fn nativeF32MirrorColdCase(a: std.mem.Allocator, raw_first: bool, below: bool, grow: bool) !void {
@@ -62546,8 +62546,8 @@ test "Native F32 mirror cold key payload map and raw metadata upgrade unwind eve
             try nativeF32MirrorColdCase(a, true, false, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
 }
 
 test "Native F32 mirror receiving miss preserves original BF16 and F16 request conversion without cache growth" {
@@ -62705,7 +62705,7 @@ test "Native joined F32 cache staged key values map and source pin unwind every 
             try nativeF32JoinedColdCase(a, 3, false, original);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{expected});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{expected});
 }
 test "Native weight cache failed pre-scope control releases pending source claim and preserves unrelated readers" {
     const a = std.testing.allocator;
@@ -62832,8 +62832,8 @@ test "Native prepared audio constant SAME recipe shape key map payload and consu
             try nativePreparedConstantColdCase(a, true, false);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.fresh, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.raw, .{});
 }
 
 test "Native prepared audio constant original count byte and zero payload ceilings are independent" {
@@ -63046,7 +63046,7 @@ test "Native assigned dense attention prefix preserves original mask arithmetic 
 }
 
 test "Native assigned dense attention prefix unwinds all cold metadata allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeDensePrefixParity, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeDensePrefixParity, .{});
 }
 
 fn nativeOrdinaryProjectionIntoCase(a: std.mem.Allocator) !void {
@@ -63142,7 +63142,7 @@ test "Native ordinary projection into cache-owned tensors preserves original F32
 }
 
 test "Native ordinary projection into cold cache unwinds all allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeOrdinaryProjectionIntoCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeOrdinaryProjectionIntoCase, .{});
 }
 
 fn nativeHeldSourceCase(a: std.mem.Allocator) !void {
@@ -63248,7 +63248,7 @@ test "Native held F32 source stamps revalidate actual resident and pinned lazy o
 }
 
 test "Native held F32 source witnesses unwind every cold allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeHeldSourceCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeHeldSourceCase, .{});
 }
 
 fn nativeHeldGatherDiscardCase(a: std.mem.Allocator) !void {
@@ -63364,7 +63364,7 @@ fn nativeHeldGatherDiscardCase(a: std.mem.Allocator) !void {
 
 test "Direct F32 gather keeps original pinned mapped-source discard policy counts without allocations" {
     try nativeHeldGatherDiscardCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeHeldGatherDiscardCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeHeldGatherDiscardCase, .{});
 }
 
 fn nativeDeclaredAttentionRowsCase(a: std.mem.Allocator) !void {
@@ -63432,7 +63432,7 @@ test "Native static causal and multiquery cross attention retain exact routes ma
     try nativeDeclaredAttentionRowsCase(std.testing.allocator);
 }
 test "Native declared multiquery attention cold owner allocation failures release every route and physical root" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeDeclaredAttentionRowsCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeDeclaredAttentionRowsCase, .{});
 }
 
 test "Native compact current spans retain exact complete ownership shape alignment and view checks" {
@@ -63765,7 +63765,7 @@ fn nativeGqaOutputTransferFailureCase(a: std.mem.Allocator) !void {
 
 test "Native GQA flash and sink output transfer retains ownership until metadata succeeds" {
     try nativeGqaOutputTransferFailureCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeGqaOutputTransferFailureCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeGqaOutputTransferFailureCase, .{});
 }
 
 fn nativeOwnedPublicationFailureCase(a: std.mem.Allocator) !void {
@@ -63846,7 +63846,7 @@ fn nativeOwnedPublicationFailureCase(a: std.mem.Allocator) !void {
 
 test "Native owning publication adapters unwind raw handle and shape allocation failures" {
     try nativeOwnedPublicationFailureCase(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeOwnedPublicationFailureCase, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeOwnedPublicationFailureCase, .{});
 }
 
 test "native recurrent decoder projections use bounded BF16 workspace without dense weight copies" {
@@ -63979,7 +63979,7 @@ fn checkLinearScratchAllocationFailures(a: std.mem.Allocator) !void {
 }
 
 test "native linear conversion scratch rolls back every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkLinearScratchAllocationFailures, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkLinearScratchAllocationFailures, .{});
 }
 
 test "native BF16 narrowing preserves ties signed zero NaNs shape and source ownership" {

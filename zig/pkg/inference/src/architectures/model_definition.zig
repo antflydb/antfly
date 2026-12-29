@@ -36,6 +36,7 @@ const manifest_mod = @import("../models/manifest.zig");
 const tensor_store_mod = @import("../models/tensor_store.zig");
 const gguf_mod = @import("../gguf/root.zig");
 const c_file = @import("../util/c_file.zig");
+const built = @import("built.zig");
 
 pub const ArchType = enum {
     bert,
@@ -55,24 +56,58 @@ pub const ArchType = enum {
     layoutlmv3,
 };
 
-/// Architecture-specific config, tagged union.
+/// Architecture-specific config, tagged union. A family excluded from a
+/// development build (`built.zig`) has a `noreturn` payload.
 pub const ArchConfig = union(ArchType) {
-    bert: bert.Config,
-    modern_bert: modern_bert_arch.Config,
-    nomic_bert: nomic_bert_arch.Config,
-    embedding_gemma2: embedding_gemma2_arch.Config,
-    deberta: deberta_mod.Config,
-    t5: t5_mod.Config,
-    gpt: gpt_mod.Config,
-    whisper: whisper_mod.Config,
-    florence: florence_mod.Config,
-    clip: clip_mod.Config,
-    clap: clap_mod.Config,
-    gliner: deberta_mod.Config,
-    gliner_modern_bert: modern_bert_arch.Config,
-    gliner_boundary: gliner_boundary_model.Config,
-    layoutlmv3: layoutlmv3_mod.Config,
+    bert: built.Payload(&.{.bert}, bert.Config),
+    modern_bert: built.Payload(&.{ .modern_bert, .gliner }, modern_bert_arch.Config),
+    nomic_bert: built.Payload(&.{.nomic_bert}, nomic_bert_arch.Config),
+    embedding_gemma2: built.Payload(&.{.embedding_gemma2}, embedding_gemma2_arch.Config),
+    deberta: built.Payload(&.{ .deberta, .gliner }, deberta_mod.Config),
+    t5: built.Payload(&.{.t5}, t5_mod.Config),
+    gpt: built.Payload(&.{.gpt}, gpt_mod.Config),
+    whisper: built.Payload(&.{.whisper}, whisper_mod.Config),
+    florence: built.Payload(&.{.florence}, florence_mod.Config),
+    clip: built.Payload(&.{.clip}, clip_mod.Config),
+    clap: built.Payload(&.{.clap}, clap_mod.Config),
+    gliner: built.Payload(&.{.gliner}, deberta_mod.Config),
+    gliner_modern_bert: built.Payload(&.{.gliner}, modern_bert_arch.Config),
+    gliner_boundary: built.Payload(&.{.gliner}, gliner_boundary_model.Config),
+    layoutlmv3: built.Payload(&.{.layoutlmv3}, layoutlmv3_mod.Config),
 };
+
+const arch_families = std.EnumArray(ArchType, built.Family).init(.{
+    .bert = .bert,
+    .modern_bert = .modern_bert,
+    .nomic_bert = .nomic_bert,
+    .embedding_gemma2 = .embedding_gemma2,
+    .deberta = .deberta,
+    .t5 = .t5,
+    .gpt = .gpt,
+    .whisper = .whisper,
+    .florence = .florence,
+    .clip = .clip,
+    .clap = .clap,
+    .gliner = .gliner,
+    .gliner_modern_bert = .gliner,
+    .gliner_boundary = .gliner,
+    .layoutlmv3 = .layoutlmv3,
+});
+
+/// Whether this build includes `tag`'s payload. A function that reads a
+/// payload through a `*ArchConfig` must return early when this is false:
+/// Zig 0.17 lowers a pointer access of a `noreturn` union payload to an
+/// unconditional trap at the access, even behind a runtime tag check, so the
+/// tag check alone does not protect a pruned development build.
+pub fn hasPayload(comptime tag: ArchType) bool {
+    return comptime @FieldType(ArchConfig, @tagName(tag)) != noreturn;
+}
+
+/// Builds `ArchConfig.tag`, or fails when this build excludes the family.
+fn arch(comptime tag: ArchType, value: anytype) error{ArchitectureNotBuilt}!ArchConfig {
+    if (comptime @FieldType(ArchConfig, @tagName(tag)) == noreturn) return built.notBuilt(comptime arch_families.get(tag));
+    return @unionInit(ArchConfig, @tagName(tag), value);
+}
 
 /// Backend-independent load result. Owns artifact metadata and the original
 /// typed weight source; preparation selects residency, packing and schedules.
@@ -199,7 +234,7 @@ pub fn detectArchitectureWithGgufFile(
     try mf.requireRecognizedGlinerArchitecture();
     if (mf.gliner_architecture == .boundary) {
         const config = mf.gliner_boundary_config orelse return error.InvalidGlinerBoundaryConfig;
-        return .{ .gliner_boundary = config };
+        return try arch(.gliner_boundary, config);
     }
     // Try to read config.json for model_type
     const config_path: ?[]u8 = if (mf.config_path) |selected|
@@ -224,7 +259,7 @@ pub fn detectArchitectureWithGgufFile(
                     try verifyGlinerDecisionSnapshot(config_bytes, mf.gliner_span_config_digest);
                 const wrapper = try parseLegacyGlinerWrapper(allocator, config_bytes);
                 if (mf.gliner_span_encoder_family == .modern_bert) {
-                    return .{ .modern_bert = try loadGlinerModernBertEncoderConfigVerified(allocator, model_path, mf.gliner_span_encoder_digest) };
+                    return try arch(.modern_bert, try loadGlinerModernBertEncoderConfigVerified(allocator, model_path, mf.gliner_span_encoder_digest));
                 }
                 // Original Fastino checkpoints keep wrapper metadata here and
                 // the actual DeBERTa geometry/activation in a local sidecar.
@@ -232,7 +267,7 @@ pub fn detectArchitectureWithGgufFile(
                 cfg.gliner_count_layer = wrapper.count_layer;
                 cfg.gliner_quantized_weights = try glinerGgufMatricesQuantized(allocator, mf, parsed_gguf);
                 try applyGlinerLabelTokenIds(allocator, model_path, mf, &cfg);
-                return .{ .gliner = cfg };
+                return try arch(.gliner, cfg);
             }
             if (mf.gliner_model_type.len > 0) {
                 // Split GLiNER bundles keep the DeBERTa encoder config in
@@ -241,23 +276,23 @@ pub fn detectArchitectureWithGgufFile(
                 var cfg = try deberta_mod.parseConfig(allocator, config_bytes);
                 cfg.gliner_quantized_weights = try glinerGgufMatricesQuantized(allocator, mf, parsed_gguf);
                 try applyGlinerLabelTokenIds(allocator, model_path, mf, &cfg);
-                return .{ .gliner = cfg };
+                return try arch(.gliner, cfg);
             }
             if (embedding_gemma2_arch.isModel(model_type)) {
                 if (mf.usesGgufWeights()) return error.UnsupportedEmbeddingGemma2Precision;
-                return .{ .embedding_gemma2 = try embedding_gemma2_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.embedding_gemma2, try embedding_gemma2_arch.parseConfig(allocator, config_bytes));
             }
             if (modern_bert_arch.isModernBertModel(model_type)) {
-                return .{ .modern_bert = try modern_bert_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.modern_bert, try modern_bert_arch.parseConfig(allocator, config_bytes));
             }
             if (nomic_bert_arch.isNomicBertModel(model_type)) {
-                return .{ .nomic_bert = try nomic_bert_arch.parseConfig(allocator, config_bytes) };
+                return try arch(.nomic_bert, try nomic_bert_arch.parseConfig(allocator, config_bytes));
             }
             if (deberta_mod.isDebertaModel(model_type)) {
-                return .{ .deberta = try deberta_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.deberta, try deberta_mod.parseConfig(allocator, config_bytes));
             }
             if (t5_mod.isT5Model(model_type)) {
-                return .{ .t5 = try t5_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.t5, try t5_mod.parseConfig(allocator, config_bytes));
             }
             if (gpt_mod.isGenerativeModel(model_type) or
                 std.mem.eql(u8, model_type, "colqwen2") or
@@ -280,7 +315,7 @@ pub fn detectArchitectureWithGgufFile(
                         _ = try @import("projector_format.zig").inspectQwen35ClipContract(&projector.parsed, &cfg);
                         cfg.norm_weight_offset = 0;
                         cfg.weight_prefix = "";
-                        return .{ .gpt = cfg };
+                        return try arch(.gpt, cfg);
                     }
                     const gguf_path = mf.gguf_path.?;
                     if (try detectArchitectureFromOptionalGgufFile(allocator, gguf_path, parsed_gguf)) |gguf_config| {
@@ -292,25 +327,25 @@ pub fn detectArchitectureWithGgufFile(
                 } else if (cfg.weight_prefix.len != 0) {
                     if (try checkpointWeightPrefix(allocator, model_path, cfg.weight_prefix)) |prefix| cfg.weight_prefix = prefix;
                 }
-                return .{ .gpt = cfg };
+                return try arch(.gpt, cfg);
             }
             if (whisper_mod.isWhisperModel(model_type)) {
-                return .{ .whisper = try whisper_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.whisper, try whisper_mod.parseConfig(allocator, config_bytes));
             }
             if (florence_mod.isFlorenceModel(model_type)) {
-                return .{ .florence = try florence_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.florence, try florence_mod.parseConfig(allocator, config_bytes));
             }
             if (clip_mod.isClipModel(model_type)) {
-                return .{ .clip = try clip_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.clip, try clip_mod.parseConfig(allocator, config_bytes));
             }
             if (clap_mod.isClapModel(model_type)) {
-                return .{ .clap = try clap_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.clap, try clap_mod.parseConfig(allocator, config_bytes));
             }
             if (std.mem.eql(u8, model_type, "layoutlmv3")) {
-                return .{ .layoutlmv3 = try layoutlmv3_mod.parseConfig(allocator, config_bytes) };
+                return try arch(.layoutlmv3, try layoutlmv3_mod.parseConfig(allocator, config_bytes));
             }
             if (bert.isBertModel(model_type)) {
-                return .{ .bert = try bert.parseConfig(allocator, config_bytes) };
+                return try arch(.bert, try bert.parseConfig(allocator, config_bytes));
             }
         }
     }
@@ -323,7 +358,7 @@ pub fn detectArchitectureWithGgufFile(
     }
 
     // Default: BERT
-    return .{ .bert = makeBertConfig(mf) };
+    return try arch(.bert, makeBertConfig(mf));
 }
 
 pub const legacy_gliner_encoder_config_max_bytes: usize = 1024 * 1024;
@@ -643,7 +678,7 @@ pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []con
             if (store.mmap_region) |region| {
                 refineRopeDimFromFreqs(&refined, file, region.data);
             }
-            break :blk .{ .gpt = refined };
+            break :blk try arch(.gpt, refined);
         },
         else => detected,
     };
@@ -654,33 +689,33 @@ fn detectArchitectureFromGgufFile(file: *const gguf_mod.format.File) !?ArchConfi
     if (gpt_mod.parseGgufMetadata(meta)) |cfg| {
         var refined = cfg;
         refineGptConfigFromGgufFile(&refined, file);
-        return .{ .gpt = refined };
+        return try arch(.gpt, refined);
     }
     if (bert.parseGgufMetadata(meta)) |cfg| {
         var refined = cfg;
         refineBertConfigFromGgufTensorInfo(&refined, file);
-        return .{ .bert = refined };
+        return try arch(.bert, refined);
     }
     if (t5_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .t5 = cfg };
+        return try arch(.t5, cfg);
     }
     if (whisper_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .whisper = cfg };
+        return try arch(.whisper, cfg);
     }
     if (deberta_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .deberta = cfg };
+        return try arch(.deberta, cfg);
     }
     if (layoutlmv3_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .layoutlmv3 = cfg };
+        return try arch(.layoutlmv3, cfg);
     }
     if (florence_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .florence = cfg };
+        return try arch(.florence, cfg);
     }
     if (clip_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .clip = cfg };
+        return try arch(.clip, cfg);
     }
     if (clap_mod.parseGgufMetadata(meta)) |cfg| {
-        return .{ .clap = cfg };
+        return try arch(.clap, cfg);
     }
     return null;
 }
@@ -1134,7 +1169,8 @@ test "context generation keeps GGUF EOS defaults with a minimal model sidecar" {
 
 pub fn applyQualifiedGlinerSpecialtyExecutionPolicy(arch_config: *ArchConfig, profile: gliner_specialty.Profile) !void {
     if (profile != .pii) return;
-    if (arch_config.* != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
+    if (comptime !hasPayload(.gliner)) return error.UnsupportedGlinerSpecialtyArtifact;
+    if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
 }
 

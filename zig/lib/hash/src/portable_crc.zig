@@ -18,7 +18,9 @@ const std = @import("std");
 /// Reflected CRC update with raw (uncomplemented) state. Eight tables allow
 /// independent lookups for each byte of a word, with no alignment requirement.
 pub fn update(comptime T: type, comptime polynomial: T, initial: T, bytes: []const u8) T {
-    const tables = comptime slicingTables(T, polynomial);
+    // A declaration is evaluated once per polynomial. An inline comptime
+    // expression rebuilds all eight tables for every compile-time input.
+    const tables = &Lookup(T, polynomial).tables;
     var crc = initial;
     var remaining = bytes;
     while (remaining.len >= 8) {
@@ -29,6 +31,12 @@ pub fn update(comptime T: type, comptime polynomial: T, initial: T, bytes: []con
     }
     for (remaining) |byte| crc = tables[0][@as(u8, @truncate(crc ^ byte))] ^ (crc >> 8);
     return crc;
+}
+
+fn Lookup(comptime T: type, comptime polynomial: T) type {
+    return struct {
+        const tables = slicingTables(T, polynomial);
+    };
 }
 
 fn slicingTables(comptime T: type, comptime polynomial: T) [8][256]T {

@@ -74,7 +74,6 @@ fn ownershipSnapshot(node: *Node) OwnershipSnapshot {
                 }
                 result.weight_cache = result.weight_cache.merge(cache.amounts) catch result.weight_cache;
             }
-            result.workspace = result.workspace.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session)) catch result.workspace;
         }
     }
     result.tokenizer_cache = node.model_manager.tokenizerCacheAdmissionAmounts() catch .{};
@@ -452,10 +451,6 @@ fn expectIdleWithActiveHandles(node: *Node, active_handles: usize) !memory.Admis
                 }
                 retained = try retained.merge(cache.amounts);
             }
-            // Currently zero for ModernBERT span sessions; retaining this
-            // architecture-aware reader keeps the ownership assertion valid
-            // if a boundary session ever shares this helper.
-            retained = try retained.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session));
         }
     }
     retained = try retained.merge(try node.model_manager.tokenizerCacheAdmissionAmounts());
@@ -1203,7 +1198,7 @@ fn directKernelPerformance() !void {
     defer if (handle_live) handle.release();
     const loaded = handle.get();
     const session_config = try factory.getGlinerSpanConfig(loaded.session);
-    if (session_config != .modern_bert) return error.InvalidFamilyReference;
+    if (std.meta.activeTag(session_config) != .modern_bert) return error.InvalidFamilyReference;
     const config = span_executor.EncoderConfig{ .modern_bert = session_config.modern_bert };
     const cached = try expectCachedWithActiveHandles(&node, directory, .metal, 1);
     const resident_model = try modelOwned(&node);

@@ -692,7 +692,7 @@ test "qwen prompt expansion owns both transferred arrays through allocation fail
             try std.testing.expectEqualSlices(usize, &.{ 1, 5 }, expanded.image_offsets);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "qwen prepared images retire once when later prompt preparation fails" {
@@ -725,7 +725,7 @@ test "qwen prepared images retire once when later prompt preparation fails" {
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "model processor resampling is declared independently of PDF sampling" {

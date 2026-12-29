@@ -51,6 +51,9 @@ pub const Client = struct {
         defer response.deinit(a);
         if (response.status == 503 and std.mem.eql(u8, response.body, "TransitionDestinationProvisioningBusy"))
             return error.TransitionDestinationProvisioningBusy;
+        if (command.action == .seal and response.status == 426 and
+            std.mem.eql(u8, response.body, "ApplicationDecoderUnavailable"))
+            return error.ApplicationDecoderUnavailable;
         if (response.status != 200) return error.SuccessorControlUnavailable;
         return std.json.parseFromSliceLeaky(T, a, response.body, .{});
     }
@@ -63,7 +66,7 @@ pub const Client = struct {
         var retry: usize = 0;
         while (true) {
             return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
-                error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                error.Canceled, error.Cancelled, error.OutOfMemory, error.ApplicationDecoderUnavailable => return err,
                 error.TransitionDestinationProvisioningBusy => {
                     if (retry == delays.len) return null;
                     try self.io.sleep(.fromMilliseconds(@intCast(delays[retry])), .awake);
@@ -301,10 +304,19 @@ pub const Reconciler = struct {
         var staged: [@import("initial_placement.zig").max_hosted_voters]bool = @splat(false);
         var count: usize = 0;
         var sealed: ?successor.ReadyCut = null;
+        var decoder_unavailable = false;
         for (plan.predecessor) |donor| {
             const donor_endpoint = (try endpointFor(a, group.store, cut.group, donor, .donor)) orelse continue;
             request.action = .{ .seal = {} };
-            const ready = (try client.attempt(successor.ReadyCut, a, donor_endpoint, path, request)) orelse continue;
+            // A single voter can lack the decoder during a rolling upgrade.
+            // Try every donor before reporting a blocked seal to the operator.
+            const ready = (client.attempt(successor.ReadyCut, a, donor_endpoint, path, request) catch |err| switch (err) {
+                error.ApplicationDecoderUnavailable => {
+                    decoder_unavailable = true;
+                    continue;
+                },
+                else => return err,
+            }) orelse continue;
             if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
             if (sealed) |previous| {
                 if (!std.meta.eql(previous, ready)) return error.InvalidSuccessorReadiness;
@@ -345,7 +357,7 @@ pub const Reconciler = struct {
                 return true;
             }
         }
-        if (sealed == null) return error.SuccessorControlUnavailable;
+        if (sealed == null) return if (decoder_unavailable) error.ApplicationDecoderUnavailable else error.SuccessorControlUnavailable;
         return error.IncompleteSuccessorReadiness;
     }
 
@@ -425,6 +437,8 @@ test "metadata QuePaxa learner pre-copy tries another donor after a failed trans
             .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "" },
             .{ .uri = "http://second/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":14}" },
             .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 2, .index = 14 } }, .status = 200, .body = "{\"index\":14}" },
+            .{ .uri = "http://first/internal/v1/test", .action = .{ .seal = {} }, .status = 426, .body = "ApplicationDecoderUnavailable" },
+            .{ .uri = "http://second/internal/v1/test", .action = .{ .seal = {} }, .status = 503, .body = "ApplicationDecoderUnavailable" },
         };
         next: usize = 0,
         mismatched: bool = false,
@@ -456,13 +470,16 @@ test "metadata QuePaxa learner pre-copy tries another donor after a failed trans
     var fixture: Fixture = .{};
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try precopyLearners(arena.allocator(), &fixture, plan, .{
+    const client: Client = .{
         .io = std.testing.io,
         .executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
         .service = .{ .secret = secret, .issuer = "test" },
         .setting_secret = secret,
         .setting_issuer = "test",
-    }, "/internal/v1/test", command);
+    };
+    try precopyLearners(arena.allocator(), &fixture, plan, client, "/internal/v1/test", command);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, client.attempt(successor.ReadyCut, arena.allocator(), Fixture.urls[0], "/internal/v1/test", command));
+    try std.testing.expect(try client.attempt(successor.ReadyCut, arena.allocator(), Fixture.urls[1], "/internal/v1/test", command) == null);
     try std.testing.expectEqual(Fixture.calls.len, fixture.next);
     try std.testing.expect(!fixture.mismatched);
 }

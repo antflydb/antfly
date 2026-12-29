@@ -387,12 +387,40 @@ pub const Session = struct {
         return result;
     }
 
+    fn sendStartupError(self: *Session, err: anyerror) !void {
+        // The settings read can fail directly, while native enrollment can
+        // supply the generic SQL diagnostic. Preserve specific diagnostics
+        // and receipts. A reconnect never authorizes replay of a statement.
+        const generic = if (self.diagnostic.code) |*code| std.mem.eql(u8, code, "XX000") and self.diagnostic.retryable == null else true;
+        if (self.identity != null and self.replication_mode == .normal and generic and self.diagnostic.transaction_id == null) {
+            switch (err) {
+                error.QuorumUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal => {
+                    self.diagnostic.set("57P03", "The database is temporarily unavailable for new connections.", null, true);
+                },
+                error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.SourceOutcomeUnresolved => {
+                    self.completion.unknown = true;
+                    self.diagnostic.set("40003", "The connection enrollment outcome is unknown.", null, false);
+                },
+                else => {},
+            }
+        }
+        const code: []const u8 = if (self.diagnostic.code) |*value| value else sqlstate(err);
+        if (!@import("builtin").is_test and self.identity != null and std.mem.eql(u8, code, "XX000")) {
+            switch (err) {
+                error.EndOfStream, error.ReadFailed, error.WriteFailed => {},
+                else => std.log.err("pgwire startup failed internally err={s}", .{@errorName(err)}),
+            }
+        }
+        if (self.diagnostic.code != null) return self.sendDiagnostic('E', self.diagnostic, null);
+        try self.sendError(code, sqlMessage(err));
+    }
+
     pub fn run(self: *Session) !void {
         self.armDeadline(self.limits.startup_timeout_ms, .startup);
         const started = self.startup() catch |err| {
             if (err == error.AdminShutdown) return self.shutdownResponse();
             if (err == error.Canceled) return err;
-            if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
+            try self.sendStartupError(err);
             try self.writer.flush();
             return err;
         };
@@ -640,7 +668,13 @@ pub const Session = struct {
                     self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
                 }
                 var accepted = false;
-                for (0..8) |_| {
+                for (0..8) |attempt| {
+                    if (attempt != 0) {
+                        // A PID collision belongs only to the previous attempt.
+                        // It must not mask an admission or lease error on retry.
+                        self.diagnostic.clearNotices();
+                        self.diagnostic = .{ .notice_allocator = self.alloc };
+                    }
                     start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
                         if (err != error.SqlBackendPidInUse) return err;
                         if (self.hooks) |hooks| {
@@ -1875,7 +1909,7 @@ pub const Session = struct {
                 const count = try cursor.int(u16);
                 if (count > self.limits.parameters) return error.ProgramLimitExceeded;
                 if (name.len != 0 and self.prepared.contains(name)) return error.DuplicatePreparedStatement;
-                if (!self.prepared.contains(name) and self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
+                if (!self.prepared.contains(name)) try self.requirePreparedSlot();
                 var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 var transferred = false;
                 errdefer if (!transferred) arena.deinit();
@@ -2204,7 +2238,7 @@ pub const Session = struct {
         switch (parsed_command) {
             .prepare => |prepare| {
                 if (self.prepared.contains(prepare.name)) return error.DuplicatePreparedStatement;
-                if (self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
+                try self.requirePreparedSlot();
                 var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 errdefer arena.deinit();
                 const a = arena.allocator();
@@ -2661,6 +2695,14 @@ pub const Session = struct {
             entry.value_ptr.arena.deinit();
         }
         self.sql_cursors.clearRetainingCapacity();
+    }
+
+    // SQL PREPARE and protocol Parse share a session quota. An Execute
+    // error does not deallocate a successfully parsed named statement.
+    fn requirePreparedSlot(self: *Session) !void {
+        if (self.prepared.count() < self.limits.prepared_statements) return;
+        self.diagnostic.set("54000", "Prepared statement limit reached for this session. Close or deallocate an existing statement before preparing another.", null, false);
+        return error.ProgramLimitExceeded;
     }
 
     fn removePrepared(self: *Session, name: []const u8) void {

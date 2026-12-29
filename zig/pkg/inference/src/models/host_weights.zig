@@ -242,7 +242,7 @@ pub fn requiresModernBertSpanClassifier(manifest: manifest_mod.ModelManifest) bo
 
 /// Whether a Laya checkpoint serves its linear weights as Q8_0 (LAYA.md 1d).
 pub fn layaQuantizesWeights(arch_config: ArchConfig) !bool {
-    if (arch_config != .modern_bert) return false;
+    if (std.meta.activeTag(arch_config) != .modern_bert) return false;
     const config = arch_config.modern_bert.laya orelse return false;
     return try config.effectiveWeightQuantization() == .q8_0;
 }
@@ -962,6 +962,7 @@ pub fn maybeInferGptAttentionLayoutFromStore(
     all_names: [][]const u8,
     arch_config: *ArchConfig,
 ) !void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     var cfg = switch (arch_config.*) {
         .gpt => |value| value,
         else => return,
@@ -1407,6 +1408,7 @@ fn normalizeGgufMoeExpertWeight(layer: usize, suffix: []const u8, prefix: []cons
 }
 
 fn refineArchConfigFromWeights(arch_config: *ArchConfig, weights: *const std.StringHashMapUnmanaged(LoadedWeight)) void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     switch (arch_config.*) {
         .gpt => |*cfg| refineGptConfigFromWeights(cfg, weights),
         else => {},
@@ -1980,7 +1982,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
     const source = (try store.weightSource()) orelse return error.NoDenseWeightSource;
     const is_gliner_span_modern = mf.gliner_architecture == .span and mf.gliner_span_encoder_family == .modern_bert;
 
-    const prefix = switch (arch_config) {
+    const prefix: []const u8 = switch (arch_config) {
         .bert => |cfg| cfg.effectivePrefix(),
         .modern_bert => if (is_gliner_span_modern) "encoder" else "",
         .gliner_modern_bert => "",
@@ -2353,7 +2355,7 @@ pub fn loadGlideHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifes
     const head = try glide_mod.loadHead(allocator, model_path, hidden_size);
     errdefer destroyGlideHead(allocator, head);
     if (head.config.joint != mf.decider_joint) return error.UnsupportedGlideCheckpoint;
-    if (head.config.midloop and (backend != .cuda or arch_config != .gpt or arch_config.gpt.num_hidden_layers != 64 or hidden_size != 5120))
+    if (head.config.midloop and (backend != .cuda or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.num_hidden_layers != 64 or hidden_size != 5120))
         return error.UnsupportedGlideLoopedCheckpoint;
     return head;
 }
@@ -2379,6 +2381,6 @@ pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []con
     defer file.deinit(allocator);
     try gguf_mod.format.validateTensorDataRanges(&file, mapped.data.len);
     const arch = try model_definition.detectArchitectureWithGgufFile(allocator, model_path, manifest, &file);
-    if (arch != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
+    if (std.meta.activeTag(arch) != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
     return ple.estimateParsedBytes(&file);
 }

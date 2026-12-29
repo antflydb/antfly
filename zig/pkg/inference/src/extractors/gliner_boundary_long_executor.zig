@@ -66,6 +66,7 @@ pub const Limits = struct {
 };
 pub const Options = struct {
     compiled_session: ?@import("../backends/session.zig").Session = null,
+    plan_cache: ?*@import("../plan/root.zig").Cache = null,
     preparations: ?*PreparationStore = null,
     identity: artifact.Identity,
     processor: processor.Options = .{},
@@ -602,7 +603,7 @@ fn prepareDocument(backend: compute.BackendKind, allocator: Allocator, config: *
     const process_options = qualification.windowProcessor(item, options.processor, planning, qualification.sequenceLimit(config, @min(options.engine.limits.max_sequence_tokens, options.engine.limits.max_batch_tokens, options.processor.max_batch_tokens)), options.control);
     var engine_options = options.engine;
     engine_options.control = options.control;
-    var device_options = device_request.Options{ .backend = backend, .precision = options.identity.precision, .execution_policy = options.metal_execution_policy, .limits = options.device, .pipeline = options.pipeline };
+    var device_options = device_request.Options{ .backend = backend, .precision = options.identity.precision, .execution_policy = options.metal_execution_policy, .limits = options.device, .pipeline = options.pipeline, .plan_cache = options.plan_cache };
     // The service encoder policy is shared by both execution backends.
     device_options.limits.encoder = options.engine.limits;
     device_options.pipeline.max_output_values = options.limits.merge.max_input_candidates;
@@ -1086,6 +1087,9 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
         start += n;
         if (start == group_end) group_index += 1;
     }
+    // The last completed window is a cut too: a request cancelled during
+    // the final group stops before merging.
+    try check(options);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     observation.emit(options.observer, .{ .phase = .merging });

@@ -39,12 +39,17 @@ from .key_dependency import (
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_DIRECTORY_ROLES,
     RAFT_SNAPSHOT_OWNER,
     RAFT_TRANSFER_FIELDS,
     quepaxa_package_digest,
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
+    restore_spool_slot,
 )
+from .managed_generations import SELECTOR, selector_cut
+from .standby_seed import SEEDS
+from .manifest_trust import policy_binding, trust_pin
 from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -87,6 +92,13 @@ ROOT_EVIDENCE = (
     "logical_bytes",
     "physical_bytes",
 )
+
+
+def root_evidence(row):
+    fields = {field: row[field] for field in ROOT_EVIDENCE}
+    if row["format"] == "workflow_artifacts":
+        fields["owner"] = row["owner"]
+    return fields
 
 
 def load_destruction_records(path):
@@ -210,26 +222,63 @@ def directory_bindings(item, row):
             owner = owners[primary["group_id"]]
             yield digest, ("directory_key", owner, primary["wrapping_key_id"])
         return
+    index_format = None
     if fmt == "directory_key":
-        for scope, spool in row.get("restore_spools", {}).items():
+        for slot, spool in row.get("restore_spools", {}).items():
+            scope, role = restore_spool_slot(slot)
+            # A published decoder can hard-link its working vector tree.
+            # Other envelopes have independent identities, even in one scope.
+            identity = scope + ".vectors" if role.startswith("vectors") else slot
             yield (
                 spool["sha256"],
-                ("restore_spool_key", item["owner"], scope, spool["wrapping_key_id"]),
+                (
+                    "restore_spool_key",
+                    item["owner"],
+                    identity,
+                    spool["wrapping_key_id"],
+                ),
             )
         digest = item["sha256"]
+        index_format = row.get("index_format")
     elif fmt.startswith("directory_") and "envelope_sha256" in row:
         digest = row["envelope_sha256"]
+        # Match indexProtection and deriveEnrolled in the native verifier.
+        # Parent runs, repair intents, online source archives and the fixed
+        # change journal can use a primary without named index enrollment.
+        if (
+            row.get("lsm_scope") not in (None, "change_journal")
+            or fmt
+            in (
+                "directory_index_wal",
+                "directory_index_control",
+                "directory_source_control",
+            )
+            or (
+                fmt == "directory_index_artifact"
+                and row["kind"] not in ("directory_run", "index_repair", "lsm_run")
+            )
+        ):
+            index_format = "graph"
     else:
         return
     owner = item["owner"]
     store = row["object_id"]
     if not re.fullmatch("[0-9a-f]{32}", store):
         raise ValueError("invalid directory store identity")
-    yield digest, ("directory_key", owner, row["wrapping_key_id"])
+    yield from directory_identity(
+        digest, owner, row["wrapping_key_id"], store, index_format
+    )
+
+
+def directory_identity(digest, owner, key, store, index_format=None):
+    """Use one namespace for standalone, checkpoint and Raft directory keys."""
+    yield digest, ("directory_key", owner, key)
     yield ("store_id", digest), store
-    # A rewrap preserves physical identity and owner. An owner may have
-    # several retained generations with different store IDs.
+    # A rewrap preserves physical identity, owner and index enrollment.
+    # Data-key replacement creates a new store with an independent policy.
     yield ("store_owner", store), owner
+    if index_format is not None:
+        yield ("store_index_format", store), index_format
 
 
 def history_bindings(item, row):
@@ -298,7 +347,7 @@ def raft_binding(copy):
         }
     else:
         identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
-        if fmt == "raft_cohort_selection":
+        if fmt == SELECTOR:
             identity["phase"] = copy["phase"]
         wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
     return fmt, identity, wrappers
@@ -338,10 +387,50 @@ def local_copy_bindings(copy):
                 copy.get("index_name"),
             ),
         )
+        # Rewrapping changes the aggregate digest. Identical sealed manifests
+        # still authenticate the same store, derivation and ordered run IDs.
+        manifest = ("checkpoint_manifest", copy["manifest_sha256"])
+        yield (
+            manifest,
+            (
+                fmt,
+                copy["object_id"],
+                copy.get("lsm_scope"),
+                copy.get("index_name"),
+                copy["run_ids"],
+            ),
+        )
+        if "manifest_cipher" in copy:
+            yield (*manifest, "cipher"), copy["manifest_cipher"]
         # Compare manifest and run evidence even on key-only audits.
-        for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
+        for field in (
+            "manifest_sha256",
+            "manifest_cipher",
+            "run_cipher_counts",
+            "run_ids",
+        ):
             if field in copy:
                 yield (field, copy["expected_sha256"]), copy[field]
+        return
+    if fmt in SEEDS:
+        proof = {
+            k: copy[k]
+            for k in (
+                "generation",
+                "object_id",
+                "wrapping_key_id",
+                "key_dependency",
+                "size_bytes",
+                "payload_bytes",
+                SEEDS[fmt].validation,
+                "archive_cipher",
+                "envelope_cipher",
+            )
+        }
+        if fmt == "metadata_seed":
+            proof["manifest_bytes"] = copy["manifest_bytes"]
+        yield copy["expected_sha256"], (fmt, proof)
+        yield (fmt, copy["object_id"]), copy["expected_sha256"]
         return
     if fmt == LAKE_CACHE_FORMAT:
         # Different nodes may use the same cache root and owner. Only
@@ -351,10 +440,19 @@ def local_copy_bindings(copy):
         return
     if fmt in ARTIFACT_ROOTS:
         # Rewraps can change every envelope byte without changing the
-        # root key. A spool key can also bind different inventory IDs.
+        # root key.
         yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
-        if fmt == "artifact_root":
-            yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
+        if fmt == "workflow_artifacts":
+            yield ("workflow_owner", copy["namespace"]), copy["owner"]
+        # A spool namespace can change with the inventory incarnation.
+        # Its data key still belongs exclusively to that envelope family.
+        yield (
+            ("artifact_data", copy["data_key_id"]),
+            (
+                fmt,
+                None if fmt == "pgwire_spool" else copy["namespace"],
+            ),
+        )
         # An envelope may span many generations. Only a complete tree
         # digest pins the payload counts and observed page ciphers.
         yield (
@@ -367,7 +465,7 @@ def local_copy_bindings(copy):
                 copy["envelope_cipher"],
             ),
         )
-        yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
+        yield copy["expected_sha256"], (fmt, root_evidence(copy))
         return
     if fmt == "raft_snapshot":
         # An offline voter can retain a different cut. A fleet cannot
@@ -467,6 +565,11 @@ def local_copy_bindings(copy):
     if fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS:
         digest = copy["expected_sha256"]
         yield digest, raft_binding(copy)
+        if fmt == SELECTOR:
+            # The same authenticated marker cannot select different physical
+            # generations on independent recovery mounts or archived mirrors.
+            if cut := selector_cut(copy, required=False):
+                yield ("raft_selector_cut", digest), cut
         if fmt in RAFT_DIRECTORY_FORMATS:
             for name in (*RAFT_DIRECTORY_SCANS, "files"):
                 if name in copy:
@@ -474,10 +577,40 @@ def local_copy_bindings(copy):
         for wrapper in copy["wrappers"]:
             role = wrapper["role"]
             member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+            if "envelope_sha256" in wrapper:
+                # A retained generation pins the exact envelopes, which may
+                # also appear in another generation, live store or archive.
+                envelope = wrapper["envelope_sha256"]
+                yield ("envelope_sha256", digest, role, member), envelope
+                if role in RAFT_DIRECTORY_ROLES:
+                    # Scan.auditDirectoryKey accepts only primary enrollment
+                    # for the WAL, projection sentinel and apply group.
+                    yield from directory_identity(
+                        envelope,
+                        wrapper["key_dependency"]["member"],
+                        wrapper["wrapping_key_id"],
+                        wrapper["store_id"],
+                        "primary",
+                    )
+                    yield ("envelope_cipher", envelope), wrapper["cipher"]
+                else:
+                    yield envelope, ("managed_envelope", wrapper["key_dependency"])
             for field in raft_wrapper_cipher_fields(role):
                 if field in wrapper:
                     yield (field, digest, role, member), wrapper[field]
         return
+    if fmt == "native_repository":
+        # A canonical manifest carries its backup ID. Independent signers
+        # may re-attest the same manifest, but identical detached signatures
+        # must describe one manifest, repository, generation and verifier pair.
+        manifest = copy["expected_sha256"]
+        if "backup_id" in copy:
+            yield ("native_manifest_backup", manifest), copy["backup_id"]
+        trust = trust_pin(copy)
+        yield (
+            ("native_signature_set", trust["signature_set_sha256"]),
+            (manifest, policy_binding(trust)),
+        )
     if fmt in BACKUP_FORMATS:
         yield from retained_archive_bindings(copy, fmt, local=True)
 
@@ -539,27 +672,37 @@ def reconcile_index_control_members(copies, results, inventory_dir=None):
     )
 
     def validate_native(control_path, entries):
-        if (
-            control_path.name != "CURRENT"
-            or control_path.parent.name not in INDEX_DIRECTORIES
-        ):
-            return  # Detached archives may rename files.
+        native_control = (
+            control_path is not None and control_path.parent.name in INDEX_DIRECTORIES
+        )
         inventory = VectorInventory()
         for entry, audit in entries:
             path = physical_path(entry)
+            if native_control and path.parent != control_path.parent:
+                raise ValueError("displaced native index member")
+            if path.parent.name not in INDEX_DIRECTORIES:
+                continue  # Detached archives may rename files.
             identity = native_member(path)
-            if (
-                identity is None
-                or path.parent != control_path.parent
-                or physical_counts[path] != 1
-            ):
-                raise ValueError("ambiguous or displaced native index member")
+            if identity is None or physical_counts[path] != 1:
+                raise ValueError("ambiguous native index member")
             inventory.register(path, identity, entry, audit)
         inventory.validate()
 
     for copy, result in zip(copies, results, strict=True):
         if "control_ref" in copy:
             linked.setdefault(copy["control_ref"], []).append((copy, result))
+        elif (
+            copy["format"] in ("directory_index_wal", "directory_index_artifact")
+            and "disposition" not in copy
+            and result["status"] != "unverified"
+            and physical_path(copy).parent.name in INDEX_DIRECTORIES
+        ):
+            # A retained generation may outlive its CURRENT. Its native
+            # filename, store and posting owner remain authoritative.
+            try:
+                validate_native(None, [(copy, result)])
+            except ValueError:
+                mark_unverified(result, "index_member_path_mismatch")
         if copy["format"] == "directory_index_wal" and "disposition" not in copy:
             physical_wals.setdefault(physical_path(copy), []).append((copy, result))
 

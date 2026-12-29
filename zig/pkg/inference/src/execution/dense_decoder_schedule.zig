@@ -232,6 +232,9 @@ pub fn preparationBackingSupported(a: std.mem.Allocator) bool {
             const owner: *const std.testing.FailingAllocator = @ptrCast(@alignCast(a.ptr));
             return preparationBackingSupported(owner.internal_allocator);
         }
+        // platform.allocator.checkAllAllocationFailures interposes its
+        // stateless stable wrapper between the FailingAllocator and its backing.
+        if (@import("antfly_platform").allocator.StableTestAllocator.backingOf(a)) |backing| return preparationBackingSupported(backing);
     }
     return false;
 }

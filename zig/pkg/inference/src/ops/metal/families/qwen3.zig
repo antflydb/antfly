@@ -24,6 +24,7 @@ const metal_command_planner = @import("../../../graph/metal_command_planner.zig"
 const metal_runtime_mod = @import("../../../backends/metal_runtime.zig");
 const ops = @import("../../ops.zig");
 const std = @import("std");
+const platform = @import("antfly_platform");
 const metal_compute_mod = @import("../../metal_compute.zig");
 const MetalCompute = metal_compute_mod.MetalCompute;
 const getenvBool = metal_compute_mod.getenvBool;
@@ -346,5 +347,5 @@ test "Qwen cold frame metadata all OOM and move preserve allocator custody witho
             try std.testing.expect(receiver.active_prefill_frame_contract_storage.command_ops.len > 0);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

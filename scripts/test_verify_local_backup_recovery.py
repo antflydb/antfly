@@ -175,6 +175,7 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("reopened", "document_sha256", "b" * 64),
         ("staged", "manifest_policy_generation", True),
         ("staged", "manifest_trust", {}),
+        ("staged", "verified_object_count", 1),
         ("job", "manifest_policy_generation", 2),
         ("job", "manifest_repository_id", "ef" * 32),
         ("job", "manifest_mldsa_key_sha256", "ba" * 32),
@@ -244,6 +245,7 @@ def test_native_recovery_requires_pinned_cold_observations(
         staged=dict(
             version=1,
             status="staged",
+            reference_revision=dict(generation=1, updated_at_unix_ns=123),
             inventory_sha256=pin,
             manifest_sha256=row["sha256"],
             generation_sha256="ed" * 32,
@@ -388,6 +390,12 @@ def test_native_recovery_requires_pinned_cold_observations(
         "absent",
         "wrong_target",
         "inconsistent_policy",
+        "reused_signature",
+        "empty_sibling_manifest",
+        "missing_sibling_revision",
+        "invalid_sibling_generation",
+        "invalid_target_timestamp",
+        "invalid_sibling_name",
         "unchanged_write",
         "missing_write",
     ],
@@ -406,19 +414,21 @@ def test_batch_receipt_rejected_before_native_restore(fault):
     first = dict(
         version=1,
         status="staged",
+        reference_revision=dict(generation=1, updated_at_unix_ns=123),
         inventory_sha256=inventory,
         ref="one",
         backup_id="daily",
         manifest_sha256="ab" * 32,
         generation_sha256="ed" * 32,
         manifest_policy_generation=1,
-        manifest_trust=trust,
+        manifest_trust=dict(trust, signature_set_sha256="15" * 32),
         verified_object_count=2,
     )
     second = dict(
         first,
         ref="two",
         backup_id="weekly",
+        manifest_trust=trust,
         manifest_sha256="bc" * 32,
         generation_sha256="ef" * 32,
     )
@@ -447,14 +457,26 @@ def test_batch_receipt_rejected_before_native_restore(fault):
         first["ref"] = "two"
     elif fault == "absent":
         copy["ref"] = "unknown"
+    elif fault == "missing_sibling_revision":
+        del first["reference_revision"]
+    elif fault == "invalid_sibling_generation":
+        first["reference_revision"] = dict(generation=True, updated_at_unix_ns=123)
+    elif fault == "invalid_target_timestamp":
+        second["reference_revision"] = dict(generation=2, updated_at_unix_ns=2**127)
+    elif fault == "invalid_sibling_name":
+        first["backup_id"] = ".."
     elif fault == "wrong_target":
         expected["generation_sha256"] = first["generation_sha256"]
     elif fault == "unchanged_write":
         expected["successor_document_sha256"] = expected["document_sha256"]
     elif fault == "missing_write":
         del expected["successor_document_sha256"]
+    elif fault == "reused_signature":
+        first["manifest_trust"] = trust
+    elif fault == "empty_sibling_manifest":
+        first["manifest_sha256"] = hashlib.sha256(b"").hexdigest()
     else:
-        first["manifest_trust"] = dict(trust, slhdsa_key_sha256="ff" * 32)
+        first["manifest_trust"]["slhdsa_key_sha256"] = "ff" * 32
 
     def unexpected(*args):
         pytest.fail("invalid staging selection reached the recovery controller")
@@ -927,3 +949,62 @@ def test_archive_mount_checked_across_authentication(
     assert len(calls) == 1
     assert not capsys.readouterr().out
     assert not list(tmp_path.glob("antfly-local-*"))
+
+
+def test_local_copy_retry_keeps_authority_and_uses_fresh_work(
+    files, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from recovery import drills
+
+    scope, _, row, _ = files
+    options = SimpleNamespace(
+        plan=tmp_path / "plan.json",
+        scratch_dir=tmp_path,
+        antfly=__file__,
+        timeout_seconds=10,
+    )
+    prepared = local.prepare_copy(
+        options, row, tmp_path / row["path"], scope["probes"]["one"]
+    )
+    late = tmp_path / "extra"
+    late.touch()
+    grant = drills.recovery_generation(late)
+    attempts = []
+
+    def restore(args, work, archive, source, target, observed):
+        attempts.append(work)
+        assert set(prepared.pins) <= set(observed)
+        assert drills.scratch_identity(work, private=True) in observed
+        dest = work / "recovered.aflite"
+        dest.touch()
+        observed.extend(
+            [
+                drills.recovery_generation(archive),
+                drills.recovery_generation(dest),
+                grant,
+            ]
+        )
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        return {"lite_restore": valid_restore(prepared)}
+
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    observed = list(prepared.pins)
+    with pytest.raises(KeyboardInterrupt):
+        local.recover_copy(options, prepared, observed)
+    assert observed == list(prepared.pins)
+    for _ in range(2):
+        observed = list(prepared.pins)
+        assert local.recover_copy(options, prepared, observed) == valid_restore(
+            prepared
+        )
+        assert observed == [*prepared.pins, grant]
+        assert not list(tmp_path.glob("antfly-local-*"))
+    assert len(set(attempts)) == 3
+    late.write_bytes(b"rotated")
+    with pytest.raises(
+        local.VerificationError, match="changed during archive acquisition"
+    ):
+        local.recover_copy(options, prepared, observed)
+    assert len(attempts) == 3

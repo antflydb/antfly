@@ -18,6 +18,7 @@
 //! the final session. No serving or session implementation dependency.
 const backend_factory = @import("../backends/compute_factory.zig");
 const std = @import("std");
+const built = @import("../architectures/built.zig");
 const backend_compatibility = @import("backend_compatibility.zig");
 const host_weights = @import("host_weights.zig");
 const build_options = @import("build_options");
@@ -254,6 +255,7 @@ fn refineArchConfigFromStore(
     all_names: [][]const u8,
     arch_config: *ArchConfig,
 ) !void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     switch (arch_config.*) {
         .gpt => |*cfg| try refineGptConfigFromStore(allocator, store, all_names, cfg),
         else => {},
@@ -711,7 +713,7 @@ pub fn sessionDirectQuantEnabled(
             .fp32, .fp16_encoder => false,
         } else false;
     }
-    return direct_quant_enabled and arch_config != .embedding_gemma2 and !usesDenseF32EncoderBudget(manifest, arch_config);
+    return direct_quant_enabled and std.meta.activeTag(arch_config) != .embedding_gemma2 and !usesDenseF32EncoderBudget(manifest, arch_config);
 }
 
 pub fn recommendedGpuHostedBgeM3BudgetFloor(model_weight_bytes: u64) runtime.tier.memory.Limits {
@@ -842,7 +844,8 @@ fn prepareMetalReaderPageSources(
     weights: *std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry),
     cache: *runtime.tier.cache.SharedCache,
 ) !usize {
-    if (!manifest.isLightOnOcr3() or arch != .gpt) return 0;
+    if (!manifest.isLightOnOcr3() or std.meta.activeTag(arch) != .gpt) return 0;
+    if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const cfg = arch.gpt;
     const store = source orelse return 0;
     if (store.kind() != .safetensors or !cfg.hasQwen35VisionArchitectureContract() or !cfg.weight_tying or
@@ -1215,7 +1218,7 @@ pub fn prepare(
     // retain the existing direct-quant policy.
     const memorilla_metal_q4 = if (mf.memorilla_profile) |profile| memorilla_qualification.metalQ4Decoder(profile) else false;
     const memorilla_generation = if (mf.memorilla_profile) |profile| blk: {
-        if (backend_type != .metal or override != null or a4b_request != null or arch_config != .gpt or arch_config.gpt.family != .qwen3)
+        if (backend_type != .metal or override != null or a4b_request != null or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.family != .qwen3)
             return error.UnsupportedMemorillaArtifact;
         if (memorilla_qualification.researchFastPrefill()) return error.UnsupportedMemorillaPrecision;
         if ((memorilla_metal_q4 or memorilla_qualification.researchBf16Matrices()) and
@@ -1292,7 +1295,7 @@ pub fn prepare(
         gpuHostedBudgetPolicy(backend_type, model_weight_bytes, mf, arch_config, quant_mode);
     // Boundary artifacts have an exact per-tensor precision contract. Keep
     // original F16 matrix bytes available to the strict resident operations.
-    const prefer_f32_dense_tensors = mf.memorilla_profile != null or (arch_config != .gliner_boundary and budget_policy.prefer_f32_dense_tensors);
+    const prefer_f32_dense_tensors = mf.memorilla_profile != null or (std.meta.activeTag(arch_config) != .gliner_boundary and budget_policy.prefer_f32_dense_tensors);
     const budget_floor = budget_policy.budget_floor;
     var shared_cache_floor = budget_policy.shared_cache_floor;
     if (mf.memorilla_profile != null)
@@ -1571,7 +1574,8 @@ fn disablePrefetchWorkerDebug() bool {
 /// `language_model.*`, without the `model.` root of the conditional
 /// generation wrapper its config's model type implies.
 fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []const u8) void {
-    if (arch_config.* != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
+    if (comptime !model_definition.hasPayload(.gpt)) return;
+    if (std.meta.activeTag(arch_config.*) != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
     var wrapped = false;
     var bare = false;
     for (names) |name| {
@@ -1594,7 +1598,8 @@ pub const glide_decoder_prepared_bytes: usize = 256 * 1024 * 1024;
 pub fn applyGlinerDecideMetalExecutionPolicy(arch_config: *ArchConfig, backend: BackendType, identity: ?gliner_decide_qualification.Identity) !void {
     if (backend != .metal) return;
     _ = gliner_decide_qualification.metalExecutionPolicy(identity orelse return) orelse return;
-    if (arch_config.* != .gliner) return error.UnsupportedGlinerDecisionArtifact;
+    if (comptime !model_definition.hasPayload(.gliner)) return error.UnsupportedGlinerDecisionArtifact;
+    if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerDecisionArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
     arch_config.gliner.metal_decide_execution_policy = true;
 }

@@ -24,6 +24,7 @@ const backfill = @import("replication_backfill.zig");
 const LakeOwner = @import("../serverless/lake_ingestion.zig").StreamOwner;
 const LakeOptions = @import("../api/lake_source_owner.zig").Options;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
+const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
 const Hosted = @import("../api/hosted_completion.zig").Hosted;
 const Retained = @import("../api/source_payload_retention.zig").Store;
 const Authorizer = @import("antfly_local_sources").api_stored_destination_authorization.Authorizer;
@@ -51,7 +52,7 @@ pub fn Worker(comptime Session: type) type {
         request: Context,
 
         pub fn permit(self: *Self) backfill.WorkPermit {
-            return .{ .ptr = self, .checkpoint_fn = checkpoint, .deadline_fn = deadline };
+            return .{ .ptr = self, .catalog_work = self.session.catalog_worker, .checkpoint_fn = checkpoint, .deadline_fn = deadline };
         }
 
         pub fn policyGuard(self: *Self) @import("../api/history_policy_provisioning.zig").Guard {
@@ -180,12 +181,28 @@ pub fn Worker(comptime Session: type) type {
                 return error.SourcePendingWork;
         }
 
+        fn requireAssignment(self: *Self, owner: Token) !void {
+            try self.request.ensureActive();
+            if (!std.meta.eql(owner, self.request.metadata_work orelse return error.NotLeader) or
+                !std.meta.eql(owner, self.session.catalog_worker orelse return error.NotLeader)) return error.NotLeader;
+        }
+
+        pub fn upsertReplicationSourceStatusOwned(self: *Self, owner: Token, record: Status) !void {
+            try self.requireAssignment(owner);
+            try self.upsertReplicationSourceStatus(record);
+        }
+
         pub fn upsertReplicationSourceStatus(self: *Self, record: Status) !void {
             const command: storage.TransitionCommand = .{ .upsert_replication_source_status = record };
             if (record.accepted_stream_checkpoint != null)
                 try self.session.ensureCatalogDecoderActivation(self.request, @import("topology_protocol.zig").iceberg_acceptance_status_version);
             try self.requireLakeStatusTarget(record);
             try self.session.commitNativeSourceWorkerTransition(command, self.request);
+        }
+
+        pub fn claimReplicationSourceCutoverDurableOwned(self: *Self, owner: Token, expected_config: []const u8, expected_authority: u64, record: Status) !void {
+            try self.requireAssignment(owner);
+            try self.claimReplicationSourceCutoverDurable(expected_config, expected_authority, record);
         }
 
         pub fn claimReplicationSourceCutoverDurable(self: *Self, expected_config: []const u8, expected_authority: u64, record: Status) !void {
@@ -206,6 +223,11 @@ pub fn Worker(comptime Session: type) type {
         pub fn replicationSourceAuthorityCurrent(self: *Self, source_config: []const u8, expected: Status) !void {
             try self.ensureLinearizableReadWithContext(self.request);
             try native.requireProviderAuthority(self.alloc, self.projectedStore().?, self.metadata_group_id, source_config, expected);
+        }
+
+        pub fn completeReplicationSourceCutoverRetirementDurableOwned(self: *Self, owner: Token, expected: Status) !void {
+            try self.requireAssignment(owner);
+            try self.completeReplicationSourceCutoverRetirementDurable(expected);
         }
 
         pub fn completeReplicationSourceCutoverRetirementDurable(self: *Self, expected: Status) !void {

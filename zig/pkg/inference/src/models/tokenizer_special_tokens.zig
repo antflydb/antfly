@@ -17,6 +17,7 @@
 //! Unknown subtrees are syntax-checked by the JSON scanner. Full tokenizer
 //! semantics and consumed artifact identity remain the model loader's job.
 const std = @import("std");
+const platform = @import("antfly_platform");
 
 pub const Fields = struct {
     added_tokens: ?std.json.Value = null,
@@ -74,5 +75,5 @@ test "tokenizer marker projection unwinds every allocation failure" {
             defer fields.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

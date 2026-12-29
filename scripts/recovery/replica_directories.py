@@ -17,7 +17,37 @@
 
 import hashlib
 import re
+import stat
+from pathlib import Path
 from typing import NamedTuple
+
+
+STANDALONE_METADATA_OWNER = "antfly/standalone/metadata/v1"
+
+
+def data_auth_path(disk):
+    """Only the default data replica path determines the host's account path."""
+    if disk.parts[-2:] == ("data", "replicas"):
+        return disk.parent.parent / "metadata" / "auth"
+    return None
+
+
+def standalone_metadata_store(store):
+    """A standalone projection has no paired consensus WAL."""
+    return store.parts[-3:] == ("metadata", "local-state", "metadata-apply-store")
+
+
+def standby_activation_root(store):
+    """Only installed catalogs and credentials use these physical locations."""
+    if standalone_metadata_store(store):
+        generation = store.parent.parent.parent
+    elif store.parts[-2:] == ("metadata", "auth"):
+        generation = store.parent.parent
+    else:
+        return None
+    if generation.parent.name == "live-generations":
+        return generation.parent.parent
+    return None
 
 
 _WAL_PATH = re.compile(
@@ -30,6 +60,27 @@ _WAL_PATH = re.compile(
 def replica_wal_path(directory):
     """Match only canonical group/node WAL locations, without normalizing staging paths."""
     return _WAL_PATH.search(str(directory))
+
+
+# The incoming learner and pre-publication successor are never serving roots.
+# Promotion moves the successor into the selected cohort directory.
+PRIVATE_HANDOFF_DIRS = {"managed-incoming", "managed-successors"}
+MANAGED_GENERATION_DIRS = {
+    *PRIVATE_HANDOFF_DIRS,
+    "cohort-rotation",
+    "cohort-rotation-input",
+    "cohort-recovery",
+}
+
+
+def managed_wal_path(directory):
+    """Private and selected generations retain a logged Raft WAL under an opaque owner."""
+    parts = Path(directory).parts
+    return (
+        len(parts) >= 4
+        and parts[-4] in MANAGED_GENERATION_DIRS
+        and parts[-2:] == ("raft-log", "state-wal")
+    )
 
 
 _TABLE_PATH = re.compile(
@@ -55,6 +106,15 @@ def replica_table_path(directory):
     return normalized, _TABLE_PATH.search(normalized)
 
 
+def physical_table_role(directory, match):
+    """Keep the physical group even when an ancestor disk is itself staged."""
+    group = directory.parents[match["table"].count("/")]
+    # The normalized role identifies a key owner. Only the current primary
+    # and journal may advance while their stopped siblings stay pinned.
+    retained = directory not in (group / "table-db", group / "table-db/change_journal")
+    return group, retained
+
+
 class Directory(NamedTuple):
     role: str
     path: str
@@ -77,10 +137,13 @@ def mount_digest(root, generations, directories, domain):
 
 
 def raft_catalog_mount_digest(root, generations, node):
+    directories = [t.path for t in raft_catalog_targets(node)]
+    if root / CATALOG_JOBS in generations:
+        directories.append(CATALOG_JOBS)
     return mount_digest(
         root,
         generations,
-        [t.path for t in raft_catalog_targets(node)],
+        directories,
         b"antfly/raft/metadata-mount/v1\x00",
     )
 
@@ -103,6 +166,8 @@ def raft_catalog_identity(owner):
 
 def raft_catalog_location(store, owner):
     """Resolve native Raft catalog pairs independently of the operator's labels."""
+    if owner == STANDALONE_METADATA_OWNER and standalone_metadata_store(store):
+        return None
     wal = replica_wal_path(store)
     journal = (
         wal and wal["raft"] and store.parents[2].name == f"group-{RAFT_CATALOG_GROUP}"
@@ -213,3 +278,132 @@ def table_directories(backend, root, group):
         Directory("primary", path, primary),
         Directory("primary", path + "/change_journal", journal),
     )
+
+
+# Keep the persisted role tags in sync with workflow_directory.Role.
+WORKFLOW_ROLES = {
+    "api-transaction-sessions": None,
+    "api-restore-jobs": "restore",
+    "api-research-jobs": "research",
+    "api-repair-jobs": "repair",
+    "incoming-graph-routes": "incoming_graph",
+}
+
+
+def workflow_owner(session, role):
+    if role is None:
+        return session
+    return hashlib.sha256(
+        f"antfly/api-workflow/v1/{role}/{session}".encode()
+    ).hexdigest()
+
+
+# Distributed issuers allocate a dedicated directory only on first use.
+# Standalone and Lite continue to share the already inventoried repair store.
+DATA_JOBS = "api-artifact-reprocess-jobs"
+CATALOG_JOBS = "metadata-api-artifact-reprocess-jobs"
+ISSUER_JOBS = {DATA_JOBS: "primary", CATALOG_JOBS: "metadata"}
+
+
+def job_directory(name, parent_owner):
+    return Directory(
+        ISSUER_JOBS[name], name, workflow_owner(parent_owner, "artifact_reprocess")
+    )
+
+
+def add_catalog_jobs(targets):
+    """The optional issuer shares the projection ring, never the QuePaxa WAL."""
+    parent = targets["apply" if "apply" in targets else "metadata"]
+    targets[CATALOG_JOBS] = job_directory(CATALOG_JOBS, parent.owner)
+
+
+def job_sibling(store, owner):
+    """Derive the local issuer only from a data session or catalog projection."""
+    if store.name == "api-transaction-sessions" and owner.startswith(
+        "antfly/data-sessions/v1/"
+    ):
+        return store.parent, job_directory(DATA_JOBS, owner)
+    if store.name == "metadata-apply-store":
+        if owner.startswith("antfly/metadata-raft/apply/v1/"):
+            return store.parent, job_directory(CATALOG_JOBS, owner)
+        parts = owner.split("/")
+        if (
+            store.parent.name == "metadata"
+            and len(parts) == 6
+            and parts[0] == "quepaxa-metadata"
+            and parts[3] == str(RAFT_CATALOG_GROUP)
+        ):
+            return store.parent.parent, job_directory(CATALOG_JOBS, owner)
+    return None
+
+
+def jobs_present(root, name):
+    """An existing issuer requires a complete logged envelope, even if empty."""
+    if any(
+        member.name.startswith(name + ".restore-stage-") for member in root.iterdir()
+    ):
+        raise ValueError("pending artifact reprocess generation")
+    try:
+        kind = (root / name).lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(kind):
+        raise ValueError("expected a physical artifact reprocess directory")
+    return True
+
+
+def validate_workflow_inventory(rosters, copies):
+    """Reconstruct each expected physical role from the independently pinned root."""
+    if not isinstance(rosters, list):
+        raise ValueError("invalid standalone workflow inventory")
+    roots = {}
+    required = set()
+    for row in rosters:
+        if (
+            not isinstance(row, dict)
+            or row.keys() != {"root", "session_owner", "lite"}
+            or type(row["lite"]) is not bool
+            or not isinstance(row["root"], str)
+            or not isinstance(row["session_owner"], str)
+            or not re.fullmatch(
+                r"antfly/data-sessions/v1/[0-9a-f]{32}", row["session_owner"]
+            )
+            or row["session_owner"].endswith("0" * 32)
+        ):
+            raise ValueError("invalid standalone workflow roster")
+        root = Path(row["root"])
+        if (
+            root.anchor != "/"
+            or str(root) != row["root"]
+            or ".." in root.parts
+            or root in roots
+            or "\x00" in row["root"]
+        ):
+            raise ValueError("invalid standalone workflow root")
+        roots[root] = row["session_owner"]
+        for name, role in WORKFLOW_ROLES.items():
+            if not row["lite"] or role not in (None, "repair"):
+                required.add(root / name / "directory.key")
+
+    seen = set()
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        path = Path(copy["path"])
+        name = path.parent.name
+        if name not in WORKFLOW_ROLES or path.name != "directory.key":
+            continue
+        root = path.parent.parent
+        if root not in roots and WORKFLOW_ROLES[name] is None:
+            # Raft and QuePaxa voter inventories also include a session store.
+            continue
+        if (
+            root not in roots
+            or path in seen
+            or str(path) != copy["path"]
+            or copy["owner"] != workflow_owner(roots[root], WORKFLOW_ROLES[name])
+        ):
+            raise ValueError("standalone workflow envelope differs from roster")
+        seen.add(path)
+    if required - seen:
+        raise ValueError("incomplete standalone workflow inventory")

@@ -47,8 +47,7 @@ fn unlock(binding: Envelope, bytes: []const u8, secret: *[key_payload_bytes]u8) 
     return dependency;
 }
 
-const max_key_bytes = record.header_bytes + key_domain.len + 2 * local.common_secret_contract.max_identity_bytes +
-    record.max_wrapped_key_bytes + key_payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+const max_key_bytes = Envelope.maxEncodedBytes(.{ .scope = key_domain.len });
 const Buffer = struct {
     sealed: [record_bytes]u8 = undefined,
     plain: [block_bytes]u8 = undefined,

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const gate_mod = @import("operation_gate.zig");
 const operation = @import("backend_operation.zig");
 const kernel = @import("kernel_route.zig");
@@ -751,7 +752,7 @@ const TerminalEvidenceFixture = struct {
 };
 test "managed operation terminal latches release bounded records across more than 64 stable frames and provider close" {
     try TerminalEvidenceFixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, TerminalEvidenceFixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, TerminalEvidenceFixture.run, .{});
 }
 
 test "unlinked mixed work and generic metadata finish never receive terminal proof" {

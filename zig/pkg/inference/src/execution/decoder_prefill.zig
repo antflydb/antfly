@@ -3237,7 +3237,7 @@ test "Native prompt replacement allocation failures preserve all source and outp
             defer cb.free(scaled);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "Native packed prompt image materializes only the unsupported source without replaying earlier rows" {

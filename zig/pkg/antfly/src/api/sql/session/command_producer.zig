@@ -387,6 +387,10 @@ pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
         error.NotFound => return null,
         else => return err,
     };
+    return try parseRecord(a, raw, id);
+}
+
+fn parseRecord(a: A, raw: []const u8, id: [32]u8) !std.json.Parsed(Record) {
     if (raw.len > max_bytes) return error.InvalidSqlConnection;
     var parsed = try std.json.parseFromSlice(Record, a, raw, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
@@ -469,7 +473,12 @@ fn putTxn(a: A, txn: anytype, value: Record) !void {
     } else try txn.put(&key(work_prefix, id), "");
 }
 pub fn load(store: *transactions.DurableSessionStore, a: A, id: [32]u8) !?std.json.Parsed(Record) {
-    return loadMode(store, a, id, false);
+    return loadControlled(store, a, id, .{});
+}
+
+pub fn loadControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
+    try context.ensureActive();
+    return loadModeControlled(store, a, id, false, context);
 }
 fn readIndexedTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
     var found = try readTxn(a, txn, id);
@@ -521,6 +530,10 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
     };
 }
 fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool) !?std.json.Parsed(Record) {
+    return loadModeControlled(store, a, id, indexed, .{});
+}
+
+fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -533,6 +546,15 @@ fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime
             // caller checks the ticket. No command has been submitted here.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
+                if (!indexed) if (store.routing_access) |access| {
+                    const result = access.getOwned(a, context, &key(prefix, id)) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                    const raw = result orelse return null;
+                    defer a.free(raw);
+                    return try parseRecord(a, raw, id);
+                };
                 var txn = try backend.beginRead();
                 defer txn.abort();
                 const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
@@ -714,16 +736,28 @@ fn digest(a: A, record: Record) ![32]u8 {
 /// executor, generation, transaction control or command must still conflict.
 pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
     if (prior.phase != .idle or prior.pending != null or prior.recovery) return false;
+    return renewalOf(a, prior, current, null);
+}
+
+// A renewal stages one request, then acknowledges it in one more source
+// revision. A finishing command regains its exact FINISH with a fresh nonce
+// and head. Compare the full record after accounting for only these changes.
+fn renewalOf(a: A, prior: Record, current: Record, observed_expiry: ?u64) !bool {
     var normalized = current;
-    if (current.pending) |request| {
-        if (request.operation != .renew or request.operation.renew.expected_expiry != prior.registration.lease.expires_at_ms or current.revision -| prior.revision != 1 or
+    if (current.pending != null and current.pending.?.operation == .renew) {
+        const renewal = current.pending.?.operation.renew;
+        if (renewal.expected_expiry != prior.registration.lease.expires_at_ms or current.revision -| prior.revision != 1 or
             current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
-        normalized.pending = null;
+        if (observed_expiry) |expiry| if (renewal.expires_at_ms != expiry) return false;
     } else {
         if (current.revision -| prior.revision != 2 or
             current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
+        if (observed_expiry) |expiry| if (current.registration.lease.expires_at_ms != expiry) return false;
+        if ((current.pending == null) != (prior.pending == null)) return false;
+        if (current.pending) |request| if (!std.meta.eql(request.operation, prior.pending.?.operation)) return false;
         normalized.registration.lease.expires_at_ms = prior.registration.lease.expires_at_ms;
     }
+    normalized.pending = prior.pending;
     normalized.revision = prior.revision;
     return std.mem.eql(u8, &try digest(a, normalized), &try digest(a, prior));
 }
@@ -937,7 +971,9 @@ pub const Port = struct {
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
         return self.snapshotMode(a, value, .strict);
     }
-    fn snapshotMode(self: Port, a: A, value: Record, mode: enum { strict, admission }) !std.json.Parsed(authority.Snapshot) {
+    const SnapshotMode = union(enum) { strict, admission, progress: *transactions.DurableSessionStore };
+
+    fn snapshotMode(self: Port, a: A, value: Record, mode: SnapshotMode) !std.json.Parsed(authority.Snapshot) {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
@@ -964,6 +1000,14 @@ pub const Port = struct {
                 // must prove the renewal in the source and obtain a new cut.
                 if (mode == .admission) return error.SqlConnectionChanged;
                 const pending = value.pending orelse return error.InvalidSqlBackendResponse;
+                if (mode == .progress and value.phase == .finishing and pending.operation == .finish) {
+                    // Upkeep may have renewed while the next request helped
+                    // FINISH. Discard this cut only for a proven renewal of
+                    // this exact command. The controller reloads before acting.
+                    var current = (try load(mode.progress, a, value.registration.connection)) orelse return error.InvalidSqlBackendResponse;
+                    defer current.deinit();
+                    if (try renewalOf(a, value, current.value, scope.registration.lease.expires_at_ms)) return error.SqlConnectionChanged;
+                }
                 if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
             }
         }
@@ -1035,7 +1079,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
     if (next.recovery) try next.retireTemporaryOwner();
     // Live idle/executing commands need no metadata round trip per worker tick.
     if (!next.recovery and prior.pending == null and (prior.phase == .idle or prior.phase == .ready or prior.phase == .executing)) return;
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotMode(a, prior, .{ .progress = store });
     defer observed.deinit();
     const cut = observed.value;
     if (prior.temporary_retirement != null) {
@@ -1417,7 +1461,10 @@ pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServ
     while (!deadline.expired()) {
         var pending = false;
         var after: ?[32]u8 = null;
-        while (!deadline.expired()) {
+        while (true) {
+            // Exhausting the budget before the first page or between pages
+            // cannot certify the unvisited suffix as free of pending sources.
+            if (deadline.expired()) return error.SqlRelationRecoveryIncomplete;
             var arena = std.heap.ArenaAllocator.init(server.alloc);
             defer arena.deinit();
             const a = arena.allocator();

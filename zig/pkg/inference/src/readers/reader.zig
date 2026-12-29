@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 const donut_mod = @import("donut.zig");
 const moondream_mod = @import("moondream.zig");
@@ -1486,5 +1487,5 @@ fn checkVisionOwnedParsing(a: std.mem.Allocator) !void {
 
 test "reader vision parsing transfers admitted output storage and unwinds all failures" {
     try checkVisionOwnedParsing(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkVisionOwnedParsing, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkVisionOwnedParsing, .{});
 }

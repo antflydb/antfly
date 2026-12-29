@@ -310,6 +310,28 @@ pub fn runFromArgs(
         return;
     }
 
+    if (try inference.dev.run(allocator, init.io, usage_name, args)) return;
+    if (std.mem.eql(u8, args[0], "gguf-merge")) return inference.native_gguf_merge.main(allocator, init.io, args[1..]);
+    // Kernel generation and CUDA kernel benchmarks are architecture
+    // independent and dev-only: they ship in no production CLI.
+    if (std.mem.eql(u8, args[0], "quant-kernel-codegen")) return inference.native_quant_kernel_codegen.main(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "bench-cuda")) return inference.cuda_microbench.main(allocator, init.io, args[1..]);
+    if (comptime inference.dev.all_architectures) return runCommand(init, allocator, usage_name, args);
+    if (std.mem.eql(u8, args[0], "version")) return printVersion(usage_name);
+    // A -Ddev-architectures build carries only the architecture subcommands:
+    // the task commands go through the server's model manager, which
+    // reaches every architecture.
+    if (!std.mem.eql(u8, args[0], "--help") and !std.mem.eql(u8, args[0], "-h") and !std.mem.eql(u8, args[0], "help"))
+        print("unknown command for a -Ddev-architectures build: {s}\n", .{args[0]});
+    printUsage(usage_name);
+}
+
+fn runCommand(
+    init: std.process.Init,
+    allocator: std.mem.Allocator,
+    usage_name: []const u8,
+    args: []const []const u8,
+) !void {
     const command = args[0];
     const command_args = args[1..];
     if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
@@ -334,8 +356,6 @@ pub fn runFromArgs(
         try inference.native_rerank.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "generate")) {
         try inference.native_generate.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "a4b-pack")) {
-        try inference.native_a4b_pack.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "chat")) {
         try inference.native_chat.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "compile-artifact")) {
@@ -344,20 +364,10 @@ pub fn runFromArgs(
         try inference.native_export.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "quantize")) {
         try inference.native_quantize.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "quant-kernel-codegen")) {
-        try inference.native_quant_kernel_codegen.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "run-artifact")) {
         try inference.native_run_artifact.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "transcribe")) {
         try inference.native_transcribe.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "qwen4-ops")) {
-        try inference.native_qwen4_ops.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "gguf-merge")) {
-        try inference.native_gguf_merge.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "inkling2-ops")) {
-        try inference.native_inkling2_ops.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "diffusiongemma-ops")) {
-        try inference.native_diffusiongemma_ops.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {
         try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "shots")) {
@@ -378,8 +388,6 @@ pub fn runFromArgs(
         try inference.cuda_info.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "metal-info")) {
         inference.printMetalInfo();
-    } else if (std.mem.eql(u8, command, "bench-cuda")) {
-        try inference.cuda_microbench.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "smoke")) {
         try inference.native_smoke.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "list")) {
@@ -861,6 +869,25 @@ pub fn printVersion(usage_name: []const u8) void {
 }
 
 fn printUsage(usage_name: []const u8) void {
+    if (comptime inference.dev.all_architectures) {
+        printTaskUsage(usage_name);
+        print("\n", .{});
+    }
+    inference.dev.printUsage(usage_name);
+    printArchitectureIndependentUsage();
+}
+
+fn printArchitectureIndependentUsage() void {
+    print(
+        \\Development commands (every build):
+        \\  gguf-merge <first-shard.gguf> <output.gguf>  Merge a split GGUF checkpoint into one file
+        \\  quant-kernel-codegen [--check|--write|...]    Verify or rewrite dev-generated quant kernel sources
+        \\  bench-cuda [options]                          Benchmark CUDA kernel shapes and record kernel evidence
+        \\
+    , .{});
+}
+
+fn printTaskUsage(usage_name: []const u8) void {
     print(
         \\Usage: {s} <command> [options]
         \\
@@ -871,12 +898,10 @@ fn printUsage(usage_name: []const u8) void {
         \\  classify  Run native text classification from the command line
         \\  rerank    Run native text reranking from the command line
         \\  generate  Run native text generation from the command line
-        \\  a4b-pack  Create a pre-sharded Gemma 4 A4B CUDA expert pack
         \\  chat      Interactive chat with a local model (pulls known models on first use)
         \\  compile-artifact Compile one or more traced generation artifacts
         \\  export    Convert a model artifact to ONNX, GGUF, or safetensors
         \\  quantize  Create a quantized model variant
-        \\  quant-kernel-codegen Verify or rewrite dev-generated quant kernel sources
         \\  run-artifact Run or validate a compiled offline artifact
         \\  transcribe Run native audio transcription from the command line
         \\  diarize    Run native speaker diarization from the command line
@@ -888,7 +913,6 @@ fn printUsage(usage_name: []const u8) void {
         \\  smoke     Run a native GGUF/SafeTensors smoke test
         \\  cuda-info Inspect CUDA Driver API availability and optionally run CUDA smoke checks
         \\  metal-info Inspect Metal device availability
-        \\  bench-cuda Benchmark CUDA Q4_K, GLiNER2, and CLIP/CLAP kernel shapes
         \\  list      List available models
         \\  pull      Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
         \\  convert   Convert a native ML model (XGBoost/LightGBM/ONNX) to the antfly tabular IR

@@ -15,6 +15,7 @@
 
 """Private, restartable workspace for native recovery publication."""
 
+import errno
 import fcntl
 import os
 import shutil
@@ -24,8 +25,12 @@ from pathlib import Path
 
 from .authority import open_pinned
 from .evidence import file_generation
+from .generations import path_absent
 
 TRANSFER_BYTES = 1024 * 1024
+INTERRUPTED_IO = frozenset(
+    (errno.EINTR, errno.EIO, errno.ENOSPC, errno.EDQUOT, errno.ESTALE, errno.ETIMEDOUT)
+)
 
 
 def sync_directory(path):
@@ -44,12 +49,14 @@ class NativeStage:
             raise ValueError("expected positive copy budget")
         self.limit = limit
         self.copied = 0
+        self._copy_started = False
         self.root = root
         self.marker = root / (".antfly-stage-v1-" + plan)
         self.verify_published = verify_published
         self.resume = resume
         self.directories = {}
         self.files = set()
+        self.references = {}
         self._buffer = None
 
     def transfer_buffer(self):
@@ -68,8 +75,65 @@ class NativeStage:
             raise ValueError("unsafe staging path")
         return info
 
-    @contextmanager
     def locked(self):
+        return self._locked(cancelling=False)
+
+    def cancel(self, validate):
+        """Close an unpublished plan without deleting partial recovery data."""
+        if not self.resume or self.limit is not None or self.verify_published:
+            raise ValueError("expected an existing, unbudgeted staging plan")
+        with self._locked(cancelling=True):
+
+            def check():
+                if not validate() or not path_absent(self.root / "refs"):
+                    raise ValueError(
+                        "recovery inputs changed or refs already published"
+                    )
+                for path, inode in self.directories.items():
+                    if self.check(path, stat.S_ISDIR).st_ino != inode:
+                        raise ValueError("staging directory changed")
+
+            # An empty directory gives us an atomic, plan-bound terminal
+            # marker. A lost reply can repeat the sync without opening any
+            # donor blob or removing work from another restore attempt.
+            check()
+            fd = os.open(self.marker, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if not os.path.samestat(
+                    os.fstat(fd), self.check(self.marker, stat.S_ISDIR)
+                ):
+                    raise ValueError("staging marker changed")
+                terminal = self.marker / "cancelled"
+
+                def check_members():
+                    with os.scandir(fd) as members:
+                        if any(entry.name != "cancelled" for entry in members):
+                            raise ValueError("unexpected staging marker contents")
+                    if terminal in self.directories:
+                        with os.scandir(terminal) as entries:
+                            if next(entries, None) is not None:
+                                raise ValueError(
+                                    "unexpected cancellation marker contents"
+                                )
+
+                check_members()
+                check()
+                try:
+                    os.mkdir("cancelled", mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                self.directories[terminal] = self.check(terminal, stat.S_ISDIR).st_ino
+                check_members()
+                os.fsync(fd)
+                check()
+                # The parent and terminal inodes can survive a namespace
+                # change during sync or final inventory validation.
+                check_members()
+            finally:
+                os.close(fd)
+
+    @contextmanager
+    def _locked(self, *, cancelling):
         creating = not self.resume and not self.verify_published
         if creating:
             self.root.mkdir(mode=0o700)
@@ -83,24 +147,44 @@ class NativeStage:
                 raise ValueError("staging directory replaced")
             if creating:
                 self.marker.mkdir(mode=0o700)
-                sync_directory(self.root)
-                sync_directory(self.root.parent)
             self.published = (self.root / "refs").exists()
             if self.verify_published:
                 # Only an already complete publication is eligible. Any
                 # staging marker will also fail the exact roster check.
                 if not self.published:
                     raise ValueError("missing published refs")
+                # A publisher can lose its final sync after removing the
+                # staging marker. Confirm that removal on the locked root
+                # before reauthenticating its contents for a new receipt.
+                os.fsync(fd)
+                if not os.path.samestat(info, self.check(self.root, stat.S_ISDIR)):
+                    raise ValueError("staging directory replaced")
             else:
                 self.directories[self.marker] = self.check(
                     self.marker, stat.S_ISDIR
                 ).st_ino
+                if not cancelling and not path_absent(self.marker / "cancelled"):
+                    raise ValueError("native staging cancelled")
+                # A previous creator may have exited after mkdir but before
+                # either sync. Persist both names before allowing any copy.
+                sync_directory(self.root)
+                sync_directory(self.root.parent)
             self.refs = Path("refs" if self.published else "refs.pending")
             try:
                 yield
-            except Exception:
+            except Exception as exc:
+                # Preserve a private partial copy on I/O interruption just
+                # as on process exit. Resume uses the actual on-disk length
+                # and authenticates every object before publishing refs.
+                interrupted = (
+                    self._copy_started
+                    and isinstance(exc, OSError)
+                    and exc.errno in INTERRUPTED_IO
+                )
                 if (
                     creating
+                    and not interrupted
+                    and not self.published
                     and not (self.root / "refs").exists()
                     and os.path.samestat(info, self.root.lstat())
                 ):
@@ -146,7 +230,38 @@ class NativeStage:
             yield stream
             if not self.published:
                 stream.flush()
+            if path.parent == self.root / self.refs:
+                # The enclosing directory will move from refs.pending to
+                # refs. Pin the file by name relative to that inode.
+                self.references[path.name] = file_generation(os.fstat(fd))
+            if not self.published:
                 os.fsync(fd)
+
+    def published_metadata(self, relative, observed, limit):
+        """Read a bounded member of a locked, published repository once."""
+        if not self.verify_published:
+            raise ValueError("expected published recovery verification")
+        path = self.root / relative
+        self.directory(path.parent)
+        size = self.check(path, stat.S_ISREG).st_size
+        if size > limit:
+            raise ValueError("oversized published metadata")
+        with self.output(relative, size) as stream:
+            generation = file_generation(os.fstat(stream.fileno()))
+            data = stream.read(size)
+            if len(data) != size or generation != file_generation(
+                os.fstat(stream.fileno())
+            ):
+                raise ValueError("published metadata changed")
+            observed.append((path, generation))
+            return data
+
+    def _write(self, stream, data):
+        # Buffered I/O can persist a prefix even when the first call raises.
+        # Never advance the copy receipt past an incomplete chunk.
+        self._copy_started = True
+        if stream.write(data) != len(data):
+            raise OSError(errno.EIO, "partial write")
 
     def metadata(self, relative, data):
         with self.output(relative, len(data)) as stream:
@@ -165,7 +280,7 @@ class NativeStage:
                         raise ValueError("staged metadata differs")
                     offset += count
             if prefix < len(view):
-                stream.write(view[prefix:])
+                self._write(stream, view[prefix:])
         return self.root / relative
 
     def blob(self, relative, pins, size):
@@ -184,7 +299,7 @@ class NativeStage:
                         count = reader.readinto(buffer[: end - offset])
                         if not count:
                             raise ValueError("short object")
-                        stream.write(buffer[:count])
+                        self._write(stream, buffer[:count])
                         offset += count
                         self.copied += count
         return offset == size
@@ -192,6 +307,33 @@ class NativeStage:
     def sync(self):
         for path in reversed(self.directories):
             sync_directory(path)
+        self.check_references()
+
+    def check_references(self):
+        refs = self.root / self.refs
+        for name, generation in self.references.items():
+            try:
+                info = self.check(refs / name, stat.S_ISREG)
+            except FileNotFoundError as exc:
+                raise ValueError("staging directory changed") from exc
+            if info.st_nlink != 1 or file_generation(info) != generation:
+                raise ValueError("staged reference changed")
+
+    def _changed_directory(self, scanned, path, names):
+        # Only the root and refs may change during publication. Keep the
+        # original inode and check exact names before accepting new timestamps.
+        info = self.check(path, stat.S_ISDIR)
+        if info.st_ino != scanned[path][1]:
+            raise ValueError("staging directory changed")
+        scanned[path] = file_generation(info)
+        remaining = set(names)
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name not in remaining:
+                    raise ValueError("unexpected staged entry")
+                remaining.remove(entry.name)
+        if remaining:
+            raise ValueError("missing staged entries")
 
     def publish(self, validate):
         # Compare actual names, including their spelling on case-folding
@@ -202,6 +344,7 @@ class NativeStage:
         # a second full tree or retaining unexpected entries in memory.
         directories = set(self.directories) - {self.root}
         scanned = {}
+        root_names = set()
         for path, inode in self.directories.items():
             info = self.check(path, stat.S_ISDIR)
             if info.st_ino != inode:
@@ -218,20 +361,43 @@ class NativeStage:
                         self.files.remove(child)
                     else:
                         raise ValueError("unexpected staged entry")
+                    if path == self.root:
+                        root_names.add(entry.name)
         if self.files or directories:
             raise ValueError("missing staged entries")
-        if not validate():
-            raise ValueError("recovery inputs changed")
-        # The verifier pins individual files, so it cannot see a new ref
-        # added after enumeration. Recheck each directory generation after
-        # the potentially long verification pass, including on receipt replay.
-        for path, generation in scanned.items():
-            if file_generation(self.check(path, stat.S_ISDIR)) != generation:
-                raise ValueError("staging directory changed")
+
+        def confirm():
+            if not validate():
+                raise ValueError("recovery inputs changed")
+            self.check_references()
+            # File pins alone cannot see an additional ref or object.
+            for path, generation in scanned.items():
+                if file_generation(self.check(path, stat.S_ISDIR)) != generation:
+                    raise ValueError("staging directory changed")
+
+        confirm()
         if self.verify_published:
             return
         if not self.published:
-            (self.root / self.refs).rename(self.root / "refs")
+            pending = self.root / self.refs
+            published = self.root / "refs"
+            pending.rename(published)
+            self.refs = Path("refs")
+            self.published = True
+            scanned[published] = scanned.pop(pending)
+            root_names.remove(pending.name)
+            root_names.add(published.name)
+            self._changed_directory(scanned, published, self.references)
+            self._changed_directory(scanned, self.root, root_names)
             sync_directory(self.root)
+            # Keep the marker for --resume until the renamed selection
+            # and its verification inputs have survived directory sync.
+            confirm()
         self.marker.rmdir()
+        del scanned[self.marker]
+        root_names.remove(self.marker.name)
+        self._changed_directory(scanned, self.root, root_names)
         sync_directory(self.root)
+        # No receipt on uncertainty here. The next process must use
+        # --verify-published and authenticate the selection from scratch.
+        confirm()

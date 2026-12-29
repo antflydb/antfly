@@ -49,8 +49,17 @@ pub const Catalog = struct {
             };
             break :blk true;
         };
+        const topology = @import("../storage/hot_standby/seed_topology.zig");
+        const metadata_ring = try topology.metadataKeyring();
         if (native_exists) {
-            var native = try NativeCatalog.init(alloc, .{ .root_dir = native_root });
+            var native = try NativeCatalog.init(alloc, .{
+                .root_dir = native_root,
+                .directory_keyring = if (metadata_ring) |ring| .{
+                    .owner = topology.metadata_owner,
+                    .keyring_path = ring,
+                    .create_if_missing = false,
+                } else null,
+            });
             var retained = false;
             defer if (!retained) native.deinit();
             if (try native.loadStandaloneCatalogSnapshot(alloc)) |raw| {
@@ -63,6 +72,9 @@ pub const Catalog = struct {
                 return .{ .alloc = alloc, .io = io, .path = path, .lock = lock, .native = native, .revision = revision, .document = document, .head = null };
             }
         }
+        // A configured protected authority must be present and populated.
+        // Never reopen obsolete plaintext rows for an offline mutation.
+        if (metadata_ring != null) return error.MissingStandaloneMetadataStore;
         const root = try std.fmt.allocPrint(alloc, "{s}.store", .{path});
         defer alloc.free(root);
         var backend = try lsm.BackendHandle.open(alloc, root, .{ .wal_sync_on_commit = true });

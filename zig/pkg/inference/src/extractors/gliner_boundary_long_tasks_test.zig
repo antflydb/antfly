@@ -295,6 +295,21 @@ fn one(cb: *const @import("../ops/ops.zig").ComputeBackend, a: Allocator, config
 
 const Backend = enum { native, metal, cuda };
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// The CPU comparison is exact FP32: open the CUDA session without the F16
+/// tensor-core attention and TF32 projections F32 boundary models default
+/// to, which move near-tie record decisions.
+fn exactF32CudaSession(a: Allocator, directory: []const u8) !@import("../backends/session.zig").Session {
+    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
+    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
+    defer for (names) |name| {
+        _ = unsetenv(name);
+    };
+    return factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+
 fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const Corpus) !*Captures {
     const on_device = backend != .native;
     const a = std.testing.allocator;
@@ -314,7 +329,7 @@ fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const C
     const session = switch (backend) {
         .native => try factory.createNativeSession(a, directory),
         .metal => try factory.createMetalSession(a, directory),
-        .cuda => try factory.createCudaSession(a, directory),
+        .cuda => try exactF32CudaSession(a, directory),
     };
     defer session.close();
     const identity = try factory.getGlinerBoundaryIdentity(session);
@@ -349,7 +364,10 @@ fn runBackend(comptime backend: Backend, directory: []const u8, corpus: *const C
             const baseline = captures.budget.live;
             progress = .{ .cancel_after = 1 };
             try expectFailed(error.Cancelled, one(&managed.backend, output, &config, tokenizer.tokenizer(), identity, case, controlled, &progress, 256));
-            try std.testing.expectEqual(@as(usize, 1), progress.windows);
+            // Windows run in groups (`window_batch_size`), so the first
+            // completed-window cut follows the whole group: all three here,
+            // and cancellation still precedes the merge.
+            try std.testing.expectEqual(@as(usize, 3), progress.windows);
             try std.testing.expectEqual(@as(usize, 0), progress.merges);
             try std.testing.expectEqual(baseline, captures.budget.live);
             progress = .{};

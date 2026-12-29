@@ -56,6 +56,7 @@ pub const Receipt = struct {
     range_start: []const u8,
     range_end: []const u8,
     root_generation: u64,
+    replicated_leann: bool = false,
 };
 
 fn rewriteCut(alloc: std.mem.Allocator, io: std.Io, src: []const u8, src_key: ?local.storage_lsm_backend.DirectoryKey, dst: []const u8, dst_key: local.storage_lsm_backend.DirectoryKey, cancellation: Cancellation) !void {
@@ -119,15 +120,16 @@ pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt
     }
     try cancellation.check();
     const applied: ?local.storage_db_types.OrderedApplyReceipt = if (expected.native_index == 0) null else .{ .term = expected.native_term, .index = expected.native_index };
-    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null);
+    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann);
     // The first read only verifies the primary. Repair creates the new
     // journal, so the second open can require its authenticated envelope.
     opts.change_journal_backend = null;
+    opts.index_backends.leann_replication = receipt.replicated_leann;
     if (managed) |keys| opts.change_journal_directory_key = keys.destination.change_journal;
     try cancellation.check();
     var candidate = try db.DB.open(alloc, stage.path(), opts);
     errdefer candidate.close();
     try verify(&candidate, expected, receipt);
-    try wire.persistInstalledOrigin(alloc, io, stage.path(), expected, native[native.len - 32 ..][0..32].*, candidate.root_incarnation);
+    try wire.persistInstalledOriginForRecipient(alloc, io, stage.path(), expected, native[native.len - 32 ..][0..32].*, candidate.root_incarnation, receipt.replicated_leann);
     return candidate;
 }

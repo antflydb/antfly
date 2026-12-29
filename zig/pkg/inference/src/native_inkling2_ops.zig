@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N]
+//! `antfly-inference-dev inkling2 generate --model <dir> <prompt> [--backend metal|cuda] [--max-tokens N]
 //! [--plan]`: greedy Inkling 2 decode through `architectures/inkling2_ops.zig`,
 //! one token per step (the prompt too). `--plan` runs each step through a
 //! recorded `PlanCompute` forward instead of dispatching every call directly,
@@ -29,6 +29,8 @@ const compute_factory = @import("backends/compute_factory.zig");
 const native = @import("ops/native_compute.zig");
 const checkpoint = @import("architectures/inkling2_checkpoint.zig");
 const inkling2 = @import("architectures/inkling2_ops.zig");
+const vision_ops = @import("architectures/inkling2_vision_ops.zig");
+const prompt_ops = @import("architectures/inkling2_ops_prompt.zig");
 const dspark = @import("architectures/inkling2_dspark_ops.zig");
 const chat = @import("architectures/inkling2_chat.zig");
 const generation = @import("pipelines/generation.zig");
@@ -36,15 +38,15 @@ const plan_mod = @import("plan/root.zig");
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
 
-const Backend = enum { metal, cuda };
+pub const Backend = enum { metal, cuda };
 
-const Opened = struct {
+pub const Opened = struct {
     cb: ops.ComputeBackend,
     native_store: ?*native.WeightStore = null,
     cuda_compute: if (build_options.enable_cuda) ?*CudaCompute else void = if (build_options.enable_cuda) null else {},
     metal_store: if (build_options.enable_metal) ?*MetalWeights else void = if (build_options.enable_metal) null else {},
 
-    fn close(self: *Opened, allocator: std.mem.Allocator) void {
+    pub fn close(self: *Opened, allocator: std.mem.Allocator) void {
         if (comptime build_options.enable_cuda) {
             if (self.cuda_compute) |compute| compute_factory.closeCuda(allocator, compute) else self.cb.deinit();
         } else self.cb.deinit();
@@ -58,7 +60,7 @@ const Opened = struct {
 
 /// A backend with no named weights: the forward uploads what it reads from
 /// the mapped checkpoint itself.
-fn open(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !Opened {
+pub fn open(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !Opened {
     switch (backend) {
         .cuda => {
             if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
@@ -85,7 +87,7 @@ fn open(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !Opened {
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N] [--plan]\n", .{});
+        std.debug.print("usage: antfly-inference-dev inkling2 generate --model <dir> <prompt> [--backend metal|cuda] [--max-tokens N] [--plan] [--image PATH]... [--append-rows N] [--repeat N]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -102,6 +104,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var prompt_file: ?[]const u8 = null;
     var rounds: usize = 1;
     var rowwise = false;
+    var append_rows: u32 = 1;
+    var repeat: usize = 1;
+    var image_paths: std.ArrayList([]const u8) = .empty;
+    defer image_paths.deinit(allocator);
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
@@ -147,6 +153,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 2;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--image") or std.mem.eql(u8, args[i], "--append-rows") or std.mem.eql(u8, args[i], "--repeat")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "--image")) {
+                try image_paths.append(allocator, args[i + 1]);
+            } else if (std.mem.eql(u8, args[i], "--repeat")) {
+                repeat = @max(1, try std.fmt.parseInt(usize, args[i + 1], 10));
+            } else append_rows = @max(1, try std.fmt.parseInt(u32, args[i + 1], 10));
+            i += 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--check-rows")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             check_rows = try std.fmt.parseInt(u32, args[i + 1], 10);
@@ -170,10 +186,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const tokenizer = hf.tokenizer();
     const file_text: ?[]u8 = if (prompt_file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited) else null;
     defer if (file_text) |t| allocator.free(t);
-    const messages = [_]generation.Message{.{ .role = "user", .content = file_text orelse prompt_text }};
+    var image_data: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (image_data.items) |bytes| allocator.free(bytes);
+        image_data.deinit(allocator);
+    }
+    for (image_paths.items) |path| {
+        try image_data.ensureUnusedCapacity(allocator, 1);
+        image_data.appendAssumeCapacity(try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited));
+    }
+    const messages = [_]generation.Message{.{ .role = "user", .content = file_text orelse prompt_text, .image_bytes = if (image_data.items.len == 0) null else image_data.items }};
     const prompt = try chat.Prompt.init(allocator, tokenizer, &messages, .{}, false);
     defer prompt.deinit(allocator);
-    if (prompt.media.len != 0) return error.InvalidArguments;
+    if (prompt.media.len != 0 and (check_rows != 0 or use_dspark)) return error.InvalidArguments;
     const turn_end = try chat.turnEndToken(allocator, tokenizer);
 
     const load_clock = @import("antfly_platform").time.monotonicNs;
@@ -268,15 +293,17 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.debug.print("\n", .{});
         return;
     }
-    var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
-    defer seq.deinit(cb);
-
+    var tower: ?vision_ops.Vision = if (prompt.media.len != 0) try vision_ops.Vision.load(cb, &source) else null;
+    defer if (tower) |*t| t.deinit(cb);
     const S = struct {
         /// Time spent choosing the token after its step, which is a second
         /// device submission where the backend frames a step.
         var sample_ns: u64 = 0;
         fn stepOne(backend_cb: *const ops.ComputeBackend, maybe_plan: ?*plan_mod.PlanCompute, a: std.mem.Allocator, m: *const inkling2.Model, s: *inkling2.Sequence, token: u32) !u32 {
             const logits = if (maybe_plan) |p| try inkling2.stepPlanned(backend_cb, p, a, m, s, token) else try inkling2.step(backend_cb, a, m, s, token);
+            return choose(backend_cb, a, m, logits);
+        }
+        fn choose(backend_cb: *const ops.ComputeBackend, a: std.mem.Allocator, m: *const inkling2.Model, logits: ops.CT) !u32 {
             defer backend_cb.free(logits);
             const sample_started = @import("antfly_platform").time.monotonicNs();
             defer sample_ns += @import("antfly_platform").time.monotonicNs() -| sample_started;
@@ -285,27 +312,52 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     };
 
     const now = @import("antfly_platform").time.monotonicNs;
-    const started = now();
-    var next: u32 = 0;
-    for (prompt.suffix) |id| next = try S.stepOne(cb, plan, allocator, &model, &seq, @intCast(id));
-    const prefilled = now();
-    S.sample_ns = 0;
+    const capacity: u32 = @intCast(prompt.count() + max_tokens + 1);
+    const rows_cap = @max(1, @min(append_rows, capacity));
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(allocator);
-    while (out.items.len < max_tokens) {
-        try out.append(allocator, next);
-        if (next == turn_end) break;
-        next = try S.stepOne(cb, plan, allocator, &model, &seq, next);
+    // The first pass warms kernels and records plans; later passes are the
+    // measured ones (`--repeat`).
+    for (0..repeat + @intFromBool(repeat > 1)) |pass| {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &model, capacity, 1, rows_cap);
+        defer seq.deinit(cb);
+        var timing: prompt_ops.Timing = .{};
+        const started = now();
+        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing);
+        var next = try S.choose(cb, allocator, &model, logits);
+        const first_token = now();
+        // The stage profile covers the prompt only.
+        inkling2.Profile.print();
+        inkling2.Profile.reset();
+        const profiling = inkling2.Profile.enabled;
+        inkling2.Profile.enabled = false;
+        defer inkling2.Profile.enabled = profiling;
+        S.sample_ns = 0;
+        out.clearRetainingCapacity();
+        while (out.items.len < max_tokens) {
+            try out.append(allocator, next);
+            if (next == turn_end) break;
+            if (out.items.len == max_tokens) break;
+            next = try S.stepOne(cb, plan, allocator, &model, &seq, next);
+        }
+        const decode_ns = now() - first_token;
+        std.debug.print("inkling2-ops: pass={d}{s} backend={s} plan={} prompt_tokens={d} image_rows={d} append_rows={d} ttft_ms={d:.1} encode_ms={d:.1} append_ms={d:.1} appends={d} decode_tok_per_s={d:.3} tokens={d}\n", .{
+            pass,
+            if (repeat > 1 and pass == 0) " (warm-up)" else "",
+            @tagName(backend),
+            use_plan,
+            prompt.count(),
+            timing.image_rows,
+            rows_cap,
+            @as(f64, @floatFromInt(first_token - started)) / 1e6,
+            @as(f64, @floatFromInt(timing.encode_ns)) / 1e6,
+            @as(f64, @floatFromInt(timing.append_ns)) / 1e6,
+            timing.appends,
+            @as(f64, @floatFromInt(out.items.len -| 1)) / (@as(f64, @floatFromInt(@max(decode_ns, 1))) / 1e9),
+            out.items.len,
+        });
     }
-    const decode_ns = now() - prefilled;
-    std.debug.print("inkling2-ops: backend={s} plan={} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3} sample_ms_per_token={d:.3}\nids:", .{
-        @tagName(backend),
-        use_plan,
-        prompt.suffix.len,
-        @as(f64, @floatFromInt(prefilled - started)) / 1e9,
-        @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(@max(decode_ns, 1))) / 1e9),
-        @as(f64, @floatFromInt(S.sample_ns)) / 1e6 / @as(f64, @floatFromInt(@max(out.items.len, 1))),
-    });
+    std.debug.print("ids:", .{});
     for (out.items) |id| std.debug.print(" {d}", .{id});
     std.debug.print("\ntext: ", .{});
     for (out.items, 0..) |id, index| {
@@ -314,7 +366,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         std.debug.print("{s}", .{piece});
     }
     std.debug.print("\n", .{});
-    if (plan) |p| if (plan_mod.stats_requested()) plan_mod.logStats(p);
+    if (plan) |p| {
+        std.debug.print("plan: forwards={d} guided={d} frames={d} declined_frames={d}\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.frames, p.stats.declined_frames });
+        if (plan_mod.stats_requested()) plan_mod.logStats(p);
+    }
 }
 
 fn hostLogits(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT) ![]f32 {

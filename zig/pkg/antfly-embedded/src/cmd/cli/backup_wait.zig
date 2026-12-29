@@ -57,6 +57,25 @@ pub fn waitForRestoreJob(
     job_id: []const u8,
     timeout_ms: u64,
 ) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
+    return pollRestore(client, io, job_id, null, timeout_ms);
+}
+
+pub fn waitForAcceptedRestore(
+    client: *antfly_client.AntflyClient,
+    io: std.Io,
+    initial: antfly_client.types.RestoreJob,
+    timeout_ms: u64,
+) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
+    return pollRestore(client, io, initial.job_id, initial, timeout_ms);
+}
+
+fn pollRestore(
+    client: *antfly_client.AntflyClient,
+    io: std.Io,
+    job_id: []const u8,
+    initial: ?antfly_client.types.RestoreJob,
+    timeout_ms: u64,
+) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
     const started_ns = platform_time.monotonicNs();
     const timeout_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
     var poll_state = RestorePollState{};
@@ -65,10 +84,10 @@ pub fn waitForRestoreJob(
         const disposition = poll_state.observe(response.status_code, response.data != null);
         if (response.data) |*data| {
             std.debug.assert(disposition == .use_data);
-            if (!std.mem.eql(u8, data.value.job_id, job_id)) {
-                response.deinit();
-                return error.InvalidRestoreResponse;
-            }
+            // The client validates job_id even for detached waits. When the
+            // admission is available, also check each intermediate response.
+            errdefer response.deinit();
+            if (initial) |accepted| try antfly_client.AntflyClient.verifyRestoreProgress(accepted, data.value);
             if (isTerminalRestorePhase(data.value.phase)) return response;
         } else if (disposition == .invalid) {
             return response;

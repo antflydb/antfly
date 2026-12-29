@@ -30,6 +30,108 @@ test "antfly client pkg compiles" {
     _ = @import("client.zig");
 }
 
+test "artifact model client distinguishes immediate and queued changes without replay" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Assert = struct {
+        fn request(info: httpx.testing_mod.RequestInfo) !void {
+            var body = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, info.body, .{});
+            defer body.deinit();
+            const fields = body.value.object;
+            try std.testing.expectEqualStrings("reviewer", fields.get("role").?.string);
+            try std.testing.expectEqualStrings("openai", fields.get("provider").?.string);
+            try std.testing.expectEqualStrings("next", fields.get("model").?.string);
+            try std.testing.expect(!fields.contains("revision"));
+            if (fields.get("reprocess")) |options| {
+                try std.testing.expectEqualStrings("previous_model", options.object.get("selection").?.string);
+            }
+        }
+    };
+    const job: types.DocumentArtifactReprocessJob = .{
+        .selection = "previous_model",
+        .job_id = 23,
+        .attempt_id = 0,
+        .table_name = "docs",
+        .artifact_name = "advice",
+        .phase = "queued",
+        .reprocess_status = "in_progress",
+        .from_key = "",
+        .to_key = "",
+        .limit = 10,
+        .scanned = 0,
+        .reprocessed = 0,
+        .skipped = 0,
+        .failed = 0,
+        .pending_shards = 0,
+        .failures = &.{},
+        .shard_cursors = &.{},
+        .cancel_requested = false,
+        .created_at_millis = 1,
+        .last_updated_at_millis = 1,
+        .expires_at_millis = 2,
+    };
+    const queued = try std.json.Stringify.valueAlloc(alloc, job, .{});
+    defer alloc.free(queued);
+    var invalid = job;
+    invalid.job_id = 0;
+    const malformed = try std.json.Stringify.valueAlloc(alloc, invalid, .{});
+    defer alloc.free(malformed);
+    const cases = [_]struct { status: u16, body: []const u8, invalid: bool = false }{
+        .{ .status = 200, .body = "{}" },
+        .{ .status = 202, .body = queued },
+        .{ .status = 200, .body = queued, .invalid = true },
+        .{ .status = 202, .body = "{}", .invalid = true },
+        .{ .status = 202, .body = malformed, .invalid = true },
+        .{ .status = 204, .body = "", .invalid = true },
+        .{ .status = 503, .body = "{\"message\":\"unknown commit\"}" },
+    };
+    for (cases) |case| {
+        const status = case.status;
+        const body = case.body;
+        var server = try httpx.TestServer.start(alloc, io, &.{.{
+            .method = .PATCH,
+            .path = "/db/v1/tables/docs/artifacts/advice/enrichment",
+            .respond = .{ .status = status, .body = body },
+            .assert_request = Assert.request,
+        }});
+        defer server.deinit();
+        var serving = try io.concurrent(httpx.TestServer.handleOne, .{&server});
+        defer serving.cancel(io) catch {};
+        var http = httpx.Client.initWithConfig(alloc, io, .{
+            .retry_policy = .{ .retry_only_idempotent = false, .max_retries = 3, .initial_delay_ms = 0 },
+            .timeouts = .{ .request_ms = 1000 },
+        });
+        defer http.deinit();
+        var client = try AntflyClient.init(alloc, &http, server.baseUrl());
+        defer client.deinit();
+        const request: types.ArtifactModelReplacement = .{
+            .role = "reviewer",
+            .provider = "openai",
+            .model = "next",
+            .reprocess = if (status == 200) null else .{ .selection = "previous_model" },
+        };
+        if (case.invalid) {
+            try std.testing.expectError(error.InvalidApiResponse, client.replaceArtifactModel("docs", "advice", request));
+        } else {
+            var response = try client.replaceArtifactModel("docs", "advice", request);
+            defer response.deinit();
+            try std.testing.expectEqual(status, response.status_code);
+            switch (status) {
+                200 => try std.testing.expect(response.data.?.value == .status_200),
+                202 => {
+                    const accepted = response.data.?.value.status_202;
+                    try std.testing.expectEqual(job.job_id, accepted.job_id);
+                    try std.testing.expectEqualStrings("previous_model", accepted.selection.?);
+                    try std.testing.expectEqualStrings(job.reprocess_status, accepted.reprocess_status);
+                },
+                else => try std.testing.expectEqualStrings(body, response.err_body.?),
+            }
+        }
+        try serving.await(io);
+        try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
+    }
+}
+
 test "SQL client preserves typed parameters receipts and forbids replay" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -409,8 +511,12 @@ test "backup and restore client preserves admission identity and rejects an unco
     const request: types.RestoreRequest = .{ .backup_id = "daily", .connection = "reader", .location = "gs://bucket/daily", .destination_primary_key_policy_id = id };
     const job =
         \\{"job_id":"123","attempt_id":1,"scope":"table","backup_id":"daily","phase":"queued","cancel_requested":false,
+        \\"table_name":"docs","idempotency_key":"recover-daily",
         \\"durability_pending_table_count":0,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1
     ;
+    const policy = ",\"destination_primary_key_policy_id\":\"" ++ id ++ "\"";
+    const pins = ",\"manifest_policy_generation\":1,\"manifest_repository_id\":\"" ++ &@as([64]u8, @splat('1')) ++
+        "\",\"manifest_mldsa_key_sha256\":\"" ++ &@as([64]u8, @splat('2')) ++ "\",\"manifest_slhdsa_key_sha256\":\"" ++ &@as([64]u8, @splat('3')) ++ "\"";
     const Assert = struct {
         fn check(info: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("recover-daily", info.header("Idempotency-Key").?);
@@ -421,9 +527,12 @@ test "backup and restore client preserves admission identity and rejects an unco
         }
     };
     for ([_][]const u8{
-        job ++ ",\"destination_primary_key_policy_id\":\"" ++ id ++ "\"}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"" ++ &@as([64]u8, @splat('4')) ++ "\"}",
         job ++ "}",
         job ++ ",\"destination_primary_key_policy_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+        job ++ policy ++ "}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"" ++ &@as([64]u8, @splat('0')) ++ "\"}",
+        job ++ policy ++ pins ++ ",\"native_manifest_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}",
     }, 0..) |response, i| {
         var server = try httpx.TestServer.start(a, io, &.{.{
             .method = .POST,
@@ -450,7 +559,20 @@ test "backup and restore client preserves admission identity and rejects an unco
             var accepted = try result;
             defer accepted.deinit();
             try std.testing.expectEqualStrings("123", accepted.data.?.value.job_id);
-        } else try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, result);
+            const initial = accepted.data.?.value;
+            var progress = initial;
+            progress.attempt_id += 1;
+            try AntflyClient.verifyRestoreProgress(initial, progress);
+            inline for (.{ "manifest_repository_id", "manifest_mldsa_key_sha256", "manifest_slhdsa_key_sha256", "native_manifest_sha256" }) |field| {
+                var changed = progress;
+                @field(changed, field) = &@as([64]u8, @splat('9'));
+                try std.testing.expectError(error.RestoreManifestPolicyMismatch, AntflyClient.verifyRestoreProgress(initial, changed));
+            }
+            progress.manifest_policy_generation = 2;
+            try std.testing.expectError(error.RestoreManifestPolicyMismatch, AntflyClient.verifyRestoreProgress(initial, progress));
+        } else if (i < 3) {
+            try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, result);
+        } else try std.testing.expectError(error.RestoreManifestPolicyMismatch, result);
         try serving.await(io);
         try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
     }

@@ -164,10 +164,16 @@ pub const NativeMemoryDrop = struct {
     prepare: bool = false,
 };
 
+const operation_policy = @import("operation_policy.zig");
+pub const Policy = operation_policy.Policy;
+
 pub const Call = union(enum) {
     sql_population_lineage: SqlPopulationLineageRequest,
     sql_snapshot_cohort: SqlSnapshotCohortRequest,
     resolver_authority_mutate: @import("../metadata/resolver_authority.zig").Write,
+    shuffle_join_lease_read: u64,
+    shuffle_join_lease_upsert: @import("../metadata/table_manager.zig").ShuffleJoinLeaseRecord,
+    shuffle_join_lease_remove: u64,
     lake_index_lifecycle_read: u64,
     lake_index_lifecycle_work: ?u64,
     lake_index_lifecycle_mutate: @import("../metadata/lake_index_lifecycle.zig").Write,
@@ -306,6 +312,7 @@ pub const Call = union(enum) {
     store_root_pq_pins: [2]@import("../metadata/store_root_enrollment.zig").Identity,
     managed_checkpoint_authority: @import("../metadata/managed_checkpoint_policy.zig").Query,
     start_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Start,
+    change_managed_checkpoint: []const u8,
     activate_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Command,
     native_raft_return_cutover: @import("../metadata/native_return_cutover.zig").Command,
     reserve_quepaxa_successor: @import("../metadata/quepaxa_successor_plan.zig").Plan,
@@ -538,140 +545,33 @@ pub const Call = union(enum) {
         return result;
     }
 
-    pub fn requiresAdministrativeGrant(self: @This()) bool {
-        return switch (self) {
-            .managed_table_file => |command| command.requiresAdmin(),
-            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
-            .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .managed_table_range_plan, .advance_managed_table_grants, .publish_managed_table => true,
-            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication, .restore_worker_apply => true,
-            .transaction_session_read, .transaction_session_compare => true,
-            .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => true,
-            .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
-            .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,
-            .store_report_basis, .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => true,
-            .resolve_many => |request| request.sql_principal != null,
-            .sql_population_lineage => true,
-            .sql_snapshot_cohort => |request| request.owner != null,
-            .mutate => |request| request.mutation.action == .comment or request.mutation.sql_owner != null or request.mutation.sql_temporary_owner != null,
-            .query_population_job, .query_population_prepare, .schema_validation_prepare, .schema_validation_status, .scope_retirement_prepare, .scope_retirement_submit, .scope_retirement_observation, .scope_retirement_work, .scope_retirement_manifest, .table_retirement_prepare, .table_retirement_submit, .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => true,
-            .schema_validation_submit => |bytes| @import("../metadata/schema_validation/ledger.zig").requiresAdmissionAuthority(bytes),
-            .sql_extension_snapshot, .sql_extension_mutate, .sql_extension_outcome, .sql_index_annotations, .sql_lock_read, .sql_lock_mutate, .sql_lock_outcome, .sql_prepared_read, .sql_prepared_mutate, .sql_prepared_outcome, .sql_restore_progress, .sql_restore_reserve, .sql_authorization_read, .sql_authorization_mutate, .sql_authorization_outcome, .sql_collation_snapshot, .sql_type_snapshot, .sql_type_bindings, .sql_type_mutate, .sql_type_outcome, .sql_cast_snapshot, .sql_cast_mutate, .sql_cast_outcome, .sql_catalog_prepare, .sql_catalog_mutate, .sql_catalog_outcome, .sql_native_index_prepare, .sql_native_index_mutate, .sql_native_index_outcome, .sql_trigger_snapshot, .sql_routine_snapshot, .sql_routine_mutate, .sql_routine_outcome, .sql_column_sequence_handoffs, .sql_sequence_prepare, .sql_sequence_counter_mutate, .sql_sequence_counter_outcome, .sql_view_mutate, .sql_sequence_snapshot, .sql_sequence_admission_head, .sql_sequence_mutate, .sql_sequence_outcome, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .constraint_name_prepare, .constraint_name_check, .relational_index_status, .relational_index_prepare, .relational_index_begin, .native_memory_create, .native_memory_drop, .policy_definition_read => true,
-            .sql_completion_reference_mutate, .lake_index_lifecycle_mutate, .setting_mutate, .policy_definition_mutate, .policy_publication_mutate, .policy_publication_begin, .fk_generation_publication_begin, .fk_generation_publication_mutate, .fk_initial_create_begin, .fk_initial_create_mutate, .store_root_enroll, .store_root_enrollment_status, .store_root_pq_pins, .managed_checkpoint_authority, .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .native_raft_return_cutover => true,
-            else => false,
-        };
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return @import("tagged_request.zig").parse(@This(), allocator, source, options);
     }
 
-    /// Additional body-bound read grant for principal or owner-sensitive
-    /// catalog reads. The principal-independent policy publication stamp is
-    /// deliberately excluded: its transport still requires an authenticated
-    /// internal service, but ordinary table reads need no setting authority.
-    pub fn requiresSettingAuthorityReadGrant(self: @This()) bool {
-        return switch (self) {
-            .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_outcome => true,
-            .sql_population_lineage => true,
-            .sql_snapshot_cohort => |request| request.owner != null,
-            .store_report_basis, .sql_relation_boot_read, .sql_relation_lifetime_page => true,
-            .lake_index_lifecycle_read,
-            .lake_source_owner_read,
-            .lake_index_lifecycle_work,
-            .setting_snapshot,
-            .policy_snapshot,
-            .policy_install_snapshot,
-            .policy_publication_work,
-            .scope_retirement_prepare,
-            .scope_retirement_work,
-            .scope_retirement_manifest,
-            .scope_retirement_observation,
-            .scope_retirement_submit,
-            .table_retirement_prepare,
-            .table_retirement_submit,
-            .table_retirement_receipt,
-            .table_retirement_queue,
-            .table_retirement_effects,
-            .table_retirement_owner_work,
-            .sql_completion_ready,
-            .sql_completion_reference,
-            .fk_publication_completion,
-            .fk_generation_publication_status,
-            .fk_generation_publication_work,
-            .fk_generation_publication_decision,
-            .fk_generation_publication_source_decision,
-            .relational_index_admission_status,
-            .relational_index_owner_decision,
-            .schema_validation_owner_read,
-            .schema_validation_discover,
-            .schema_validation_work,
-            .schema_validation_receipt_read,
-            .schema_validation_submit,
-            .relational_index_owner_ack,
-            .relational_index_owner_ack_status,
-            .relational_index_publish_decide,
-            .relational_index_publish_status,
-            .relational_index_cancel,
-            .relational_index_cancel_status,
-            .relational_index_source_accept,
-            .relational_index_source_complete,
-            .relational_index_source_accept_status,
-            .fk_initial_create_prepare,
-            .query_population_job,
-            .query_population_prepare,
-            .fk_initial_child_decision,
-            .fk_initial_create_status,
-            .fk_generation_table_locked,
-            .fk_initial_create_work,
-            .fk_initial_parent_decision,
-            => true,
-            else => false,
-        };
+    pub fn policy(self: @This()) Policy {
+        return operation_policy.definition(std.meta.activeTag(self));
     }
 
-    /// Calls whose native owners report the first possible durable effect.
-    pub fn tracksSQLSubmission(self: @This()) bool {
-        return switch (self) {
-            // A boot claim can request a countersignature before proposal.
-            // boot_service marks submission at the actual catalog proposal.
-            .sql_relation_boot_submit => true,
-            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate => true,
-            .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
-            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
-            .managed_table_file => |command| !command.requiresAdmin(),
-            .query_population_job => true,
-            .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
-            .lake_index_lifecycle_mutate, .native_memory_drop, .setting_mutate, .sql_restore_progress, .sql_restore_reserve => true,
-            .mutate, .native_memory_create, .resolver_authority_mutate, .sql_catalog_mutate, .sql_type_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
-            else => false,
-        };
-    }
+    pub const wire = operation_policy.wireFor;
+    pub const shortReadProbe = operation_policy.shortReadProbe;
+    pub const readFailure = operation_policy.readFailure;
+    pub const routedMutationError = operation_policy.routedMutationError;
+    pub const requiresAdministrativeGrant = operation_policy.administrativeGrant;
+    pub const requiresSettingAuthorityReadGrant = operation_policy.settingReadGrant;
+    pub const tracksSQLSubmission = operation_policy.handlerTracksSubmission;
+    pub const isMutation = operation_policy.mutation;
 
     pub fn requiresSqlSnapshotCapability(self: @This()) bool {
-        return self == .sql_cast_snapshot or self == .sql_routine_snapshot;
+        return self.policy().snapshot_capability;
     }
 
-    pub fn isMutation(self: @This()) bool {
-        if (self == .transaction_session_read) return false;
-        if (self == .transaction_session_compare) return true;
-        if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
-        if (self == .resolver_authority_mutate) return true;
-        if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
-        if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
-        if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
-        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply or self == .advance_native_canceled_restore_range or self == .confirm_native_canceled_restore_drained_voter or self == .confirm_native_restore_range or self == .publish_native_restore_table) return true;
-        if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt or self == .native_primary_restore_route or self == .observe_native_restore_publication) return false;
-        if (self == .sql_publication_capture_work or self == .sql_graph_preparation_read or self == .sql_graph_preparation_outcome or self == .sql_extension_snapshot or self == .sql_extension_outcome) return false;
-        if (self == .sql_publication_advance or self == .sql_publication_collection_ack or self == .sql_publication_slot_control or self == .sql_graph_preparation_admit) return true;
-        // The owner narrows visibility and requires a body-bound read grant;
-        // capturing a cohort never mutates the catalog or its topology.
-        if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .native_primary_drop_target or self == .native_primary_reclaim_cut or self == .native_primary_canceled_restore_reclaim_cut or self == .native_primary_canceled_restore_range or self == .native_primary_canceled_restore_mount) return false;
-        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_table_range_plan or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_writer_resume_cut or self == .native_primary_point_route or self == .native_primary_backup_route or self == .native_primary_backup_plan or self == .native_primary_retirement_route or self == .native_primary_drain_scope or self == .verify_native_primary_retirement_support) return false;
-        if (self == .query_population_job) return self.query_population_job.isMutation();
-        if (self == .query_population_prepare) return false;
-        return self == .managed_table_file or self == .reserve_managed_table or self == .admit_managed_replica_cohort or self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or
-            (self != .managed_file_provision_ticket and self != .managed_raft_bootstrap_ticket and self != .managed_file_work_page and self != .sql_catalog_prepare and self != .sql_catalog_outcome and self != .sql_native_index_prepare and self != .sql_native_index_outcome and self != .resolve_many and self != .sql_index_annotations and self != .sql_lock_read and self != .sql_lock_outcome and self != .sql_prepared_read and self != .sql_prepared_outcome and self != .sql_authorization_read and self != .sql_authorization_outcome and self != .sql_collation_snapshot and self != .sql_type_snapshot and self != .sql_type_bindings and self != .sql_type_outcome and self != .sql_cast_snapshot and self != .sql_cast_outcome and self != .sql_trigger_snapshot and self != .sql_routine_snapshot and self != .sql_routine_outcome and self != .sql_column_sequence_handoffs and self != .schema_validation_prepare and self != .scope_retirement_prepare and self != .scope_retirement_observation and self != .scope_retirement_work and self != .scope_retirement_manifest and self != .table_retirement_prepare and self != .table_retirement_receipt and self != .table_retirement_queue and self != .table_retirement_effects and self != .table_retirement_owner_work and self != .schema_validation_status and self != .sql_sequence_counter_outcome and self != .sql_sequence_snapshot and self != .sql_sequence_admission_head and self != .sql_sequence_outcome and self != .policy_definition_read and self != .store_root_enrollment_status and self != .constraint_name_prepare and self != .constraint_name_check and self != .relational_index_status and self != .relational_index_prepare and self.requiresAdministrativeGrant());
-    }
+    pub const serviceToken = operation_policy.serviceToken;
+    pub const authorizeDelegation = operation_policy.authorizeDelegation;
+    pub const bindVerifiedAuthority = operation_policy.bindVerifiedAuthority;
 
     pub fn isRelationalIndexOwnerCall(self: @This()) bool {
-        return self == .relational_index_status or self == .relational_index_prepare or self == .relational_index_begin or self == .relational_index_admission_status or self == .relational_index_owner_decision or self == .relational_index_owner_ack or self == .relational_index_owner_ack_status or self == .relational_index_publish_decide or self == .relational_index_publish_status or self == .relational_index_cancel or self == .relational_index_cancel_status or self == .relational_index_source_accept or self == .relational_index_source_accept_status or self == .relational_index_source_complete;
+        return operation_policy.authorityFor(self) == .relational_index;
     }
 
     pub fn responseContentType(self: @This()) []const u8 {
@@ -688,11 +588,7 @@ pub const Call = union(enum) {
     }
 
     pub fn isSchemaValidationCall(self: @This()) bool {
-        // Database retirement discovery crosses the same authenticated owner
-        // boundary as the retirement journal; ordinary lock reads do not.
-        if (self == .sql_lock_read and (self.sql_lock_read.database_work != null or self.sql_lock_read.abandoned_private != null)) return true;
-        if (self == .scope_retirement_prepare or self == .scope_retirement_submit or self == .scope_retirement_observation or self == .scope_retirement_work or self == .scope_retirement_manifest) return true;
-        return self == .table_retirement_submit or self == .table_retirement_receipt or self == .table_retirement_queue or self == .table_retirement_effects or self == .table_retirement_owner_work or self == .schema_validation_prepare or self == .schema_validation_submit or self == .schema_validation_discover or self == .schema_validation_work or (self == .sql_sequence_snapshot and self.sql_sequence_snapshot.prepare_retirement) or self.schemaValidationLookup() != null;
+        return operation_policy.authorityFor(self) == .schema_validation;
     }
 };
 

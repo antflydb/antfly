@@ -16,6 +16,7 @@
 //! A wave-local ready queue borrows encoded crops until one shared native
 //! reader invocation drains. Queue ownership never retains a model permit.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c = @import("contract.zig");
 const readers = @import("antfly_readers");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
@@ -341,7 +342,7 @@ test "document reader batch results own every JSON field and release failed clon
             try std.testing.expectEqual(@as(?u32, 7), result.page_number);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "document durable native batch attaches one measured receipt to every dependent item" {

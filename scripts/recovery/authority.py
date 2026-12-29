@@ -24,7 +24,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .evidence import VerificationError, file_generation, hash_generation, unique_fields
+from .evidence import (
+    VerificationError,
+    bounded_recovery_chunks,
+    file_generation,
+    hash_generation,
+    unique_fields,
+)
 from .generations import current_generations, recovery_generation
 
 
@@ -66,6 +72,19 @@ def digest_pinned(observations):
     """Hash exactly the admitted generation, even if a writer appends data."""
     with open_pinned(observations) as (stream, size):
         return hash_generation(stream, size).hexdigest()
+
+
+def confirm_recovery_digest(pin, expected, deadline):
+    """Recheck a native or preflight digest even on a coarse timestamp volume."""
+    digest = hashlib.sha256()
+    try:
+        with open_pinned([pin]) as (stream, size):
+            for chunk in bounded_recovery_chunks(stream, size, deadline):
+                digest.update(chunk)
+    except (OSError, ValueError) as exc:
+        raise VerificationError("recovery file changed during verification") from exc
+    if digest.hexdigest() != expected:
+        raise VerificationError("recovery file changed during verification")
 
 
 def read_bytes(observations, *, limit=None):

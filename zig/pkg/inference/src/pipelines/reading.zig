@@ -3394,7 +3394,7 @@ test "public Native Florence reading installs cold Source schedule and reuses ad
     try nativeFlorencePublicScheduleCase(std.testing.allocator, false, false);
 }
 test "public Native Florence complete cold and Source handoff OOM cancellation preserve full admission before encoder" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeFlorencePublicScheduleCase, .{ true, false });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, nativeFlorencePublicScheduleCase, .{ true, false });
 }
 
 test "public Native Florence exact original full floor declines optional cold metadata before encoder and preserves compatibility" {
@@ -3550,7 +3550,7 @@ fn checkPreparedDecoder(a: std.mem.Allocator) !void {
 
 test "reading prepared decoder executes masks and tokens with owned output and complete rollback" {
     try checkPreparedDecoder(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPreparedDecoder, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkPreparedDecoder, .{});
 }
 
 fn checkReadingTextTransfer(allocator: std.mem.Allocator) !void {
@@ -3592,7 +3592,7 @@ fn checkReadingTextTransfer(allocator: std.mem.Allocator) !void {
 
 test "reading owned text transfers without copying and survives source teardown" {
     try checkReadingTextTransfer(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReadingTextTransfer, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkReadingTextTransfer, .{});
 }
 
 test "reading text transfer rejects a different process ledger without changing source" {

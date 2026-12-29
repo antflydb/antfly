@@ -723,7 +723,7 @@ fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *Stre
     }
     print("\n", .{});
     // `ANTFLY_QWEN4_OPS_DUMP_IDS=1`: print the exact greedy token ids this
-    // turn produced, so `qwen4-ops`'s ids can be diffed against the
+    // turn produced, so `qwen4 generate`'s ids can be diffed against the
     // hand-built session's instead of comparing decoded text (which hides a
     // divergence that still decodes to the same bytes, or masks one that
     // doesn't).

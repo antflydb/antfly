@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const c_file = @import("../util/c_file.zig");
 const image = @import("image.zig");
 const ops = @import("../ops/ops.zig");
@@ -563,7 +564,7 @@ test "expanded Gemma image prompt transfers both metadata arrays failure atomica
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "expand prompt text matches hf-style image sequence framing" {

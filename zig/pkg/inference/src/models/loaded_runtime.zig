@@ -1771,47 +1771,12 @@ pub const Runtime = struct {
     }
 
     pub fn glinerPipeline(self: *LoadedModel, allocator: std.mem.Allocator) GlinerPipeline {
-        const tok = self.getTokenizer();
-        const batch_policy = session_factory.getGlinerDecideExecutionBatchPolicy(self.session);
         return .{
             .allocator = allocator,
             .session = self.session,
-            .tok = tok,
+            .tok = self.getTokenizer(),
             .execution_lock = self.targetInferenceExecutionMutex(),
-            .config = .{
-                .decision_batch_size = if (batch_policy) |policy| policy.batch_items else 64,
-                .decision_batch_tokens = if (batch_policy) |policy| policy.padded_batch_tokens else 16384,
-                .decision_reuse_batch_padding = if (batch_policy) |policy| policy.reuse_batch_padding else false,
-                .max_width = self.manifest.gliner_max_width,
-                .max_length = if (self.manifest.gliner_architecture == .span and
-                    self.manifest.gliner_span_encoder_family == .modern_bert and
-                    self.session.backend() == .cuda)
-                    if (session_factory.getGlinerDecisionIdentity(self.session)) |identity|
-                        @min(self.manifest.max_position_embeddings, @import("gliner_decide_qualification.zig").decisionSequenceLimit(identity, .cuda) orelse 512)
-                    else |_|
-                        @min(self.manifest.max_position_embeddings, 512)
-                else
-                    self.manifest.max_position_embeddings,
-                .threshold = self.manifest.gliner_threshold,
-                .flat_ner = self.manifest.gliner_flat_ner,
-                .default_labels = self.manifest.gliner_default_labels,
-                .relation_labels = self.manifest.gliner_relation_labels,
-                .relation_threshold = self.manifest.gliner_relation_threshold,
-                .model_type = self.manifest.gliner_model_type,
-                .capabilities = self.manifest.capabilities,
-                .classification_head = switch (self.manifest.gliner_classification_head) {
-                    .none => .none,
-                    .label_marker_mlp => .label_marker_mlp,
-                },
-                .token_p = self.manifest.gliner_token_p,
-                .token_c = self.manifest.gliner_token_c,
-                .token_l = self.manifest.gliner_token_l,
-                .token_e = self.manifest.gliner_token_e,
-                .token_r = self.manifest.gliner_token_r,
-                .token_sep_struct = self.manifest.gliner_token_sep_struct,
-                .token_sep_text = self.manifest.gliner_token_sep_text,
-                .distributed = runtime.distributed.configFromEnv(),
-            },
+            .config = @import("../pipelines/gliner.zig").configFromManifest(&self.manifest, self.session),
         };
     }
 
@@ -1986,7 +1951,7 @@ test "loaded runtime cleanup head publication unwinds every allocation failure" 
             try std.testing.expectEqual(head, (try model.getCleanupHead()).?);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{directory});
+    try platform.allocator.checkAllAllocationFailures(a, Case.run, .{directory});
 }
 
 pub fn resolutionModelRevision(a: std.mem.Allocator, io: std.Io, manifest: manifest_mod.ModelManifest) ![32]u8 {

@@ -30,6 +30,7 @@
 //! the state machine is testable without a model.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const audio = @import("audio.zig");
 const vad = @import("vad.zig");
 const transcription = @import("transcription.zig");
@@ -861,7 +862,7 @@ fn processAllocationFailureProbe(a: std.mem.Allocator) !void {
 }
 
 test "streaming transcription processing is atomic under allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, processAllocationFailureProbe, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, processAllocationFailureProbe, .{});
 }
 
 test "streaming session honors turns before forced splits on a long append" {

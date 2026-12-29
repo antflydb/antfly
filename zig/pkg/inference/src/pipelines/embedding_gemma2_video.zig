@@ -15,6 +15,7 @@
 
 //! Ordered, bounded video frames using the pinned EmbeddingGemma 2 processor.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const batch_policy = @import("media_batch_policy.zig");
 const batch_clock = @import("antfly_platform").time;
 const media = @import("antfly_media");
@@ -4597,7 +4598,7 @@ fn preflightAllocationRun(backing: std.mem.Allocator) !void {
     }
 }
 test "embeddinggemma2 video preflight allocation failures release metadata decoder and admission owners" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, preflightAllocationRun, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, preflightAllocationRun, .{});
 }
 
 test "embeddinggemma2 video producer prepares before model gate and drains an abandoned full queue" {
@@ -4652,7 +4653,7 @@ test "embeddinggemma2 video producer allocation failure drains metadata and prep
             if (producer.failure) |err| return err;
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Campaign.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Campaign.run, .{});
 }
 
 test "embeddinggemma2 video cancellation before consumer entry joins and drains producer" {
@@ -5148,7 +5149,7 @@ fn selectionAllocationRun(a: std.mem.Allocator) !void {
     defer selection.deinit();
 }
 test "embeddinggemma2 video source bound selection releases admission on allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, selectionAllocationRun, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, selectionAllocationRun, .{});
 }
 
 test "embeddinggemma2 video reader projection prefixes survive append and bind field completion" {
@@ -6312,7 +6313,7 @@ fn inspectionAllocationRun(a: std.mem.Allocator) !void {
     _ = try inspectConfiguredPlan(a, @embedFile("../testdata/video/mjpeg.mov"), null, .{}, .{ .inspection_scope = &scope }, true);
 }
 test "embeddinggemma2 video inspection allocation failures release complete metadata ownership" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, inspectionAllocationRun, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionAllocationRun, .{});
 }
 
 test "embeddinggemma2 video borrowed dynamic registry keeps metadata immutable during replay" {
@@ -6842,7 +6843,7 @@ test "embeddinggemma2 video streaming rows compose independently and transfer ho
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "embeddinggemma2 video cohort readiness accepts another row or terminal error before model admission" {

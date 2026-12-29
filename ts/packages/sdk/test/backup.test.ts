@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { AntflyClient } from "../src/client.js";
 import { AntflyHTTPError, AntflyResponseError } from "../src/errors.js";
+import type { RestoreJob, RestoreRequest } from "../src/types.js";
 
 const archive = {
   backup_id: "nightly",
@@ -8,6 +9,35 @@ const archive = {
   connection: "writer",
   format: "native",
 } as const;
+
+const nativeRequest = {
+  backup_id: archive.backup_id,
+  location: archive.location,
+  connection: "reader",
+  destination_primary_key_policy_id: "a".repeat(32),
+};
+
+const nativeJob = {
+  job_id: "opaque-id",
+  backup_id: nativeRequest.backup_id,
+  table_name: "default.public.recovered",
+  scope: "table",
+  attempt_id: 1,
+  phase: "running",
+  cancel_requested: false,
+  durability_pending_table_count: 0,
+  published_table_count: 0,
+  completed_table_count: 0,
+  created_at_ms: 1,
+  updated_at_ms: 2,
+  idempotency_key: "recover-nightly",
+  destination_primary_key_policy_id: nativeRequest.destination_primary_key_policy_id,
+  manifest_policy_generation: 2,
+  manifest_repository_id: "a".repeat(64),
+  native_manifest_sha256: "b".repeat(64),
+  manifest_mldsa_key_sha256: "c".repeat(64),
+  manifest_slhdsa_key_sha256: "d".repeat(64),
+} satisfies RestoreJob;
 
 function fixture(body: unknown, status: number, headers?: HeadersInit) {
   const send = vi.fn(async (_input: RequestInfo | URL) =>
@@ -204,22 +234,94 @@ describe("backup and restore admission", () => {
   });
 
   it("sends the destination key policy with the restore idempotency key", async () => {
-    const body = {
-      backup_id: archive.backup_id,
-      location: archive.location,
-      connection: "reader",
-      destination_primary_key_policy_id: "a".repeat(32),
-    };
-    const job = {
-      job_id: "123",
-      destination_primary_key_policy_id: body.destination_primary_key_policy_id,
-    };
-    const { client, request } = fixture(job, 202);
-    await expect(
-      client.tables.restore("recovered", body, { idempotencyKey: "recover-nightly" })
-    ).resolves.toEqual(job);
+    const body: RestoreRequest = { ...nativeRequest };
+    const options = { idempotencyKey: "recover-nightly" };
+    const { client, request } = fixture(nativeJob, 202);
+    const pending = client.tables.restore("recovered", body, options);
+    // Reusing the caller's options must not change the submitted admission identity.
+    options.idempotencyKey = "different";
+    body.backup_id = "different";
+    await expect(pending).resolves.toEqual(nativeJob);
     const req = request();
     expect(req.headers.get("Idempotency-Key")).toBe("recover-nightly");
-    expect(await req.json()).toEqual(body);
+    expect(await req.json()).toEqual(nativeRequest);
+  });
+
+  it.each([
+    ["scope", "cluster"],
+    ["backup_id", "different"],
+    ["table_name", ""],
+    ["job_id", ""],
+    ["job_id", 123],
+    ["idempotency_key", undefined],
+    ["idempotency_key", "different"],
+    ["manifest_policy_generation", undefined],
+    ["manifest_policy_generation", 0],
+    ["manifest_policy_generation", true],
+    ["manifest_policy_generation", "2"],
+    ["manifest_policy_generation", 1.5],
+    ["manifest_policy_generation", Number.MAX_SAFE_INTEGER + 1],
+    ["manifest_repository_id", "0".repeat(64)],
+    ["manifest_repository_id", "A".repeat(64)],
+    ["manifest_repository_id", undefined],
+    ["native_manifest_sha256", null],
+    ["manifest_mldsa_key_sha256", undefined],
+    ["manifest_slhdsa_key_sha256", undefined],
+    ["manifest_slhdsa_key_sha256", "0".repeat(64)],
+    ["manifest_mldsa_key_sha256", "a".repeat(63)],
+    ...["native_manifest_sha256", "manifest_mldsa_key_sha256", "manifest_slhdsa_key_sha256"].map(
+      (field) =>
+        [field, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"] as const
+    ),
+  ] as const)("rejects uncertain native restore admission for %s", async (field, value) => {
+    const { client, request } = fixture({ ...nativeJob, [field]: value }, 202);
+    await expect(
+      client.tables.restore("recovered", nativeRequest, { idempotencyKey: "recover-nightly" })
+    ).rejects.toThrow(/uncertain.*original idempotency key/);
+    request();
+  });
+
+  it("requires a native admission response even when all pins match", async () => {
+    const { client, request } = fixture(nativeJob, 200);
+    await expect(
+      client.tables.restore("recovered", nativeRequest, { idempotencyKey: "recover-nightly" })
+    ).rejects.toThrow(/uncertain.*original idempotency key/);
+    request();
+  });
+
+  it("accepts a safe generation without a caller-supplied idempotency key", async () => {
+    const job = {
+      ...nativeJob,
+      idempotency_key: undefined,
+      manifest_policy_generation: Number.MAX_SAFE_INTEGER,
+    };
+    const { client, request } = fixture(job, 202);
+    await expect(client.tables.restore("recovered", nativeRequest)).resolves.toEqual(job);
+    expect(request().headers.has("Idempotency-Key")).toBe(false);
+  });
+
+  it("keeps historical jobs readable and generic restores unchanged", async () => {
+    const job = {
+      job_id: "123",
+      destination_primary_key_policy_id: nativeRequest.destination_primary_key_policy_id,
+      native_manifest_sha256: "a".repeat(64),
+    };
+    await expect(fixture(job, 200).client.restoreJobs.get(job.job_id)).resolves.toEqual(job);
+    await expect(
+      fixture(job, 202).client.tables.restore("recovered", {
+        backup_id: archive.backup_id,
+        location: archive.location,
+        connection: "reader",
+      })
+    ).resolves.toEqual(job);
+  });
+
+  it.each(["", "{"])("reports unusable native admission without a retry", async (body) => {
+    const send = vi.fn(async () => new Response(body, { status: 202 }));
+    const client = new AntflyClient({ baseUrl: "https://example.test", fetch: send });
+    await expect(client.tables.restore("recovered", nativeRequest)).rejects.toThrow(
+      /uncertain.*original idempotency key/
+    );
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });

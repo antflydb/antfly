@@ -1063,8 +1063,6 @@ fn encoderLayer(
         const V = try linearReplicatedToMaybeSharded(cb, hidden, v_w, v_b, total, H, H);
         break :blk ops.LinearTripleResult{ .first = Q, .second = K, .third = V };
     } else blk: {
-        if (try cb.debertaBf16Projections(&.{ .input = hidden, .weights = .{ q_w, k_w, v_w }, .biases = .{ q_b, k_b, v_b }, .count = 3, .rows = total, .hidden = H, .batch = batch, .sequence = seq_len })) |projected|
-            break :blk ops.LinearTripleResult{ .first = projected[0].?, .second = projected[1].?, .third = projected[2].? };
         if (slot_ops) {
             if (try cb.decoderRuntimeApplyLinearQkv(&.{
                 .q_slot = debertaLinearSlot(layer, .q),
@@ -1104,8 +1102,6 @@ fn encoderLayer(
         const K_r = try linearReplicatedToMaybeSharded(cb, rel_emb.embeddings, k_w, k_b, rel_emb.unique_count, H, H);
         break :blk ops.LinearPairResult{ .first = Q_r, .second = K_r };
     } else blk: {
-        if (try cb.debertaBf16Projections(&.{ .input = rel_emb.embeddings, .relative_policy = .{ .layout = .unique_padded_v1, .normalization_eps = eps, .position_buckets = config.position_buckets, .max_position = config.max_position_embeddings }, .weights = .{ q_w, k_w, q_w }, .biases = .{ q_b, k_b, q_b }, .count = 2, .rows = rel_emb.unique_count, .hidden = H, .batch = batch, .sequence = seq_len })) |projected|
-            break :blk ops.LinearPairResult{ .first = projected[0].?, .second = projected[1].? };
         if (slot_ops) {
             // share_att_key: the relative projections reuse the content q/k
             // slots, so the prepared mirrors serve both GEMMs.

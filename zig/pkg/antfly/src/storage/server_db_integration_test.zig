@@ -761,16 +761,66 @@ test "db repair activation restarts unjournaled source races without penalizing 
 }
 
 test "db repair activation automatically schedules bounded historical adoption and preserves pause across restart" {
+    try checkBoundedAdoption(.text, false);
+}
+
+test "db repair activation adopts a historical leann baseline through a shadow generation" {
+    try checkBoundedAdoption(.local, false);
+}
+
+test "db repair activation adopts a replicated leann baseline only after graph commit" {
+    try checkBoundedAdoption(.replicated, false);
+}
+
+test "db repair activation preserves encrypted text and leann baselines through replay and restart" {
+    try checkBoundedAdoption(.text, true);
+    try checkBoundedAdoption(.local, true);
+    try checkBoundedAdoption(.replicated, true);
+}
+
+fn commitAdoptedGraph(db: *DB, sequence: u64) !void {
+    const alloc = std.testing.allocator;
+    const dense = db.core.index_manager.denseIndex("second") orelse return error.TestExpectedDenseActivation;
+    const graph = dense.index.leann orelse return error.TestExpectedInstalledGraph;
+    const target = graph.coverageTarget() orelse return error.TestExpectedReplicatedGraph;
+    if (graph.graphCovers(target)) return error.TestExpectedPendingGraph;
+    const proposals = try db.planLeannRecords(alloc);
+    defer @TypeOf(db.core.index_manager.*).freeLeannProposals(alloc, proposals);
+    try std.testing.expectEqual(@as(usize, 1), proposals.len);
+    const proposal = proposals[0];
+    try std.testing.expectEqual(@as(usize, 1), proposal.records.len);
+    try server_test_adapter.applyOrdered(db, .{ .leann_record = .{ .index_name = proposal.index_name, .record = proposal.records[0] } }, .{ .term = 1, .index = sequence });
+    try db.core.index_manager.drainLeannRecords(db.core.store);
+    if (!graph.graphCovers(target)) return error.TestExpectedGraphCoverage;
+}
+
+fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypted: bool) !void {
+    const replicated = mode == .replicated;
     const alloc = std.testing.allocator;
     const publication = @import("antfly_local_sources").storage_db_artifact_publication;
     var directory = try TestDirectory.init("automatic-artifact-adoption");
     defer directory.cleanup();
-    const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm }, .start_index_workers = false, .start_optional_runtimes = false };
+    var options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm, .leann_replication = replicated }, .start_index_workers = false, .start_optional_runtimes = false };
+    var keys = try TestDirectory.init("repair-keyring.json");
+    defer keys.cleanup();
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = std.testing.io, .path = keys.path() };
+    if (encrypted) {
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = keys.path(), .data =
+            \\{"active":"repair","keys":[{"id":"repair","key":"1122334455667788990011223344556677889900112233445566778899001122"}]}
+        });
+        options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = ring.provider(), .owner = "repair:1:2:3", .index_format = .graph };
+    }
     var db = try DB.open(alloc, std.mem.span(directory.path().ptr), options);
     defer db.close();
     try db.addIndex(.{ .name = "first", .kind = .full_text, .config_json = "{}", .coverage_generation = 7 });
-    try db.addIndex(.{ .name = "second", .kind = .full_text, .config_json = "{}", .coverage_generation = 9 });
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "historic", .value = "{\"title\":\"historical\"}" }}, .sync_level = .full_index }, .{ .term = 1, .index = 1 });
+    try db.addIndex(.{
+        .name = "second",
+        .kind = if (mode == .text) .full_text else .dense_vector,
+        .config_json = if (mode == .text) "{}" else "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"l2_squared\",\"algorithm\":\"leann\",\"leann\":{\"max_degree\":8}}",
+        .coverage_generation = 9,
+    });
+    const historical = if (mode == .text) "{\"title\":\"historical\"}" else "{\"title\":\"historical\",\"embedding\":[1,0,0]}";
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "historic", .value = historical }}, .sync_level = .full_index }, .{ .term = 1, .index = 1 });
     try db.runUntilIdle();
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
@@ -846,8 +896,59 @@ test "db repair activation automatically schedules bounded historical adoption a
         try std.testing.expectEqual(index_repair_state.Automation.paused, paused.intent.automation);
     }
     try std.testing.expect((try db.advanceIndexRepairIntent(alloc, second, .{ .max_activation_pause_ms = 5_000 })).repaired);
+    if (mode != .text) {
+        const graph = db.core.index_manager.denseIndex("second").?.index.leann.?;
+        try std.testing.expectEqual(encrypted, graph.graph_protection != null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(encrypted)), graph.test_staged_publications);
+    }
     try std.testing.expect(try db.resumeAutomaticIndexRepair(alloc, "first", first));
     try std.testing.expect((try db.advanceIndexRepairIntent(alloc, first, .{ .max_activation_pause_ms = 5_000 })).repaired);
+    if (replicated) {
+        // Source bindings are sufficient for installation. They cannot
+        // issue a current certificate until the graph record commits.
+        {
+            var snapshot = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer snapshot.release();
+            try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", snapshot.plan(), .{ .time_budget_ns = null });
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const certs = @import("antfly_local_sources").storage_db_artifact_projection_certificate;
+            try std.testing.expect(try certs.load(&read, &certs.key("second")) == null);
+        }
+        try commitAdoptedGraph(&db, 5);
+    }
+    if (mode != .text) {
+        db.close();
+        db = try DB.open(alloc, std.mem.span(directory.path().ptr), options);
+        const dense = db.core.index_manager.denseIndex("second") orelse return error.TestExpectedReopenedDense;
+        const graph = dense.index.leann orelse return error.TestExpectedReopenedGraph;
+        try std.testing.expectEqual(@as(u64, 1), graph.liveCount());
+        // The projection attests the historical graph, never the provenance
+        // of a pre-activation input vector. That evidence requires an actual
+        // ordered ingress after activation.
+        {
+            const local = @import("antfly_local_sources");
+            var pin = try db.core.index_manager.acquireWritePlanSnapshot();
+            defer pin.release();
+            try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", pin.plan(), .{ .time_budget_ns = null });
+            try std.testing.expectEqual(.pending, try local.storage_db_artifact_native_stream.advance(alloc, db.core.store, db.root_incarnation, "historic", pin.plan()));
+            const node = for (pin.plan().completion_plan.?.nodes) |*value| {
+                if (value.kind == .index_projection and value.index_kind == .dense_vector) break value;
+            } else return error.TestExpectedProjectionNode;
+            var write = try db.core.store.beginWriteTxn();
+            defer write.abort();
+            var proof = try local.storage_db_artifact_projection_certificate.prepareClosure(alloc, &write, db.root_incarnation, "historic", node);
+            defer proof.deinit();
+            try std.testing.expect(proof.baseline != null);
+            try proof.requireCurrent(&write, db.root_incarnation);
+            try local.storage_db_artifact_source_gap.record(&write);
+            try std.testing.expectError(error.EnrichmentSourceChanged, proof.requireCurrent(&write, db.root_incarnation));
+        }
+        const replacement = "{\"title\":\"historical\",\"embedding\":[0,1,0]}";
+        try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "historic", .value = replacement }}, .sync_level = .full_index }, .{ .term = 1, .index = if (replicated) 6 else 5 });
+        try db.runUntilIdle();
+        if (replicated) try commitAdoptedGraph(&db, 7);
+    }
     var plan = try db.core.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     for (0..16) |_| {
@@ -857,11 +958,11 @@ test "db repair activation automatically schedules bounded historical adoption a
     var complete = blk: {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
-        break :blk (try @import("antfly_local_sources").storage_db_artifact_completion_progress.discover(alloc, &read, db.root_incarnation, "historic", plan.plan(), .{ .time_budget_ns = null })).?;
+        break :blk (try @import("antfly_local_sources").storage_db_artifact_completion_progress.discover(alloc, &read, db.root_incarnation, "historic", plan.plan(), .{ .time_budget_ns = null })) orelse return error.TestExpectedHistoricalClosure;
     };
     defer complete.deinit();
     try std.testing.expect(complete.atEnd());
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = try complete.command() }, .{ .term = 1, .index = 5 });
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = try complete.command() }, .{ .term = 1, .index = if (replicated) 8 else if (mode == .local) 6 else 5 });
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqual(@as(u64, 0), (try @import("antfly_local_sources").storage_db_artifact_producer_obligations.load(&read)).?.pending_documents);

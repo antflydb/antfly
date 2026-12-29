@@ -232,7 +232,7 @@ pub fn run(a: Allocator, device: *const ops.ComputeBackend, source: *const ops.C
 pub fn expectValues(a: Allocator, cb: *const ops.ComputeBackend, value: ops.CT, expected: []const f32, absolute: f32, relative: f32, label: []const u8) !void {
     const actual = try a.alloc(f32, expected.len);
     defer a.free(actual);
-    try cb.glinerBoundaryDownload(value, actual);
+    try cb.boundaryDownload(value, actual);
     for (expected, actual, 0..) |want, got, index| {
         if (!std.math.isFinite(got) or @abs(got - want) > absolute + relative * @abs(want)) {
             std.debug.print("resident fixture {s} element{d}: expected={d} actual={d} tolerance={d}\n", .{ label, index, want, got, absolute + relative * @abs(want) });

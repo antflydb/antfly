@@ -17,6 +17,7 @@
 //! Published sessions and owned expert statistics retain their physical owners.
 //! Custom unprotected sessions and stack-initialized caches remain explicit borrows.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const Session = @import("../backends/session.zig").Session;
 const gpt = @import("../models/gpt.zig");
 const runtime = @import("../runtime/root.zig");
@@ -190,7 +191,7 @@ test "session decoder definition migration is failure atomic at every allocation
     const config = gpt.Config{ .weight_prefix = "model." };
     var executor = try createExecutor(a, session, &config, null, null, TestRuntime.create);
     defer executor.deinit();
-    try std.testing.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
+    try platform.allocator.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
     try checkRuntimeMigration(a, &executor);
 }
 
@@ -222,7 +223,7 @@ test "session decoder definition retains independent model and expert-cache owne
     var executor_open = true;
     defer if (executor_open) executor.deinit();
     // Failure during allocator migration must not consume either original pin.
-    try std.testing.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
+    try platform.allocator.checkAllAllocationFailures(a, checkRuntimeMigration, .{&executor});
     try std.testing.expectEqual(@as(usize, 2), lifetime.references.load(.acquire));
     var physical = try executor.createRuntime(a);
     var physical_open = true;

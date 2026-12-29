@@ -45,9 +45,13 @@ pub const Purpose = enum {
     cohort_batch,
     snapshot_publication,
     snapshot_upload,
+    membership_barrier_request,
+    membership_barrier_response,
 
     pub fn family(self: Purpose) Family {
         return switch (self) {
+            .membership_barrier_request => .raft_membership_barrier_request,
+            .membership_barrier_response => .raft_membership_barrier_response,
             .cohort_open => .raft_cohort_open,
             .cohort_accept => .raft_cohort_accept,
             .cohort_batch => .raft_cohort_batch,
@@ -155,9 +159,7 @@ pub const activation_context = Family.raft_checkpoint_policy_activation.context(
 /// Activation voters sign the same cut with both keys. Keep this domain
 /// separate from the route extension that commits to a classical signature.
 pub fn verifyActivation(expected: KeyId, public: *const PublicKey, classical_key: [32]u8, message: *const RouteDigest, classical_signature: ClassicalSignature, pq: *const Signature) !void {
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const classical = try Ed25519.PublicKey.fromBytes(classical_key);
-    try Ed25519.Signature.fromBytes(classical_signature).verify(message, classical);
+    try root_signing.verify(classical_key, message, classical_signature);
     try verifyEnrolled(expected, public, message, .raft_checkpoint_policy_activation, pq);
 }
 
@@ -217,6 +219,8 @@ test "managed checkpoint route digest preserves field boundaries" {
 }
 
 test "managed checkpoint proof registry preserves the deployed route and activation domains" {
+    try std.testing.expectEqualStrings("antfly/raft/membership-barrier-request/v1/ml-dsa-87", Purpose.membership_barrier_request.context());
+    try std.testing.expectEqualStrings("antfly/raft/membership-barrier-response/v1/ml-dsa-87", Purpose.membership_barrier_response.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/open/v2/ml-dsa-87", Purpose.cohort_open.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/accept/v2/ml-dsa-87", Purpose.cohort_accept.context());
     try std.testing.expectEqualStrings("antfly/raft/cohort/batch/v2/ml-dsa-87", Purpose.cohort_batch.context());

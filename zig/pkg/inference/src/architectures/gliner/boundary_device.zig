@@ -33,7 +33,6 @@ pub const Input = struct {
     text_lengths: []const usize,
     query_mask: []const bool,
     precision: enum { f32, f16 } = .f32,
-    experimental_bf16_linears: bool = false,
     execution_policy: device_math.ExecutionPolicy = .reference_v1,
     required_outputs: RequiredHeadOutputs = .{},
     control: ?Control = null,
@@ -295,12 +294,9 @@ pub fn prepare(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, 
     const query_count = try count(&.{ input.batch, input.queries, config.encoder.hidden_size });
     // A planned encoder's outputs are pending plan nodes: their recorded
     // sizes answer this without ending the plan's segment for a shape query.
-    if (input.segment_donor) |donor| if (donor.planned) {
+    if (input.segment_donor) |donor| {
         try donor.expectOwned(input.text_states, text_count);
         try donor.expectOwned(input.query_states, query_count);
-    } else {
-        try validateInputTensor(cb, allocator, input.text_states, text_count);
-        try validateInputTensor(cb, allocator, input.query_states, query_count);
     } else {
         try validateInputTensor(cb, allocator, input.text_states, text_count);
         try validateInputTensor(cb, allocator, input.query_states, query_count);
@@ -315,11 +311,6 @@ fn createOwner(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, 
     errdefer math.destroy();
     math.configure(input.execution_policy);
     if (input.segment_donor) |donor| try math.adoptSegment(donor);
-    if (input.experimental_bf16_linears) {
-        if (cb.kind() != .cuda or input.execution_policy != .reference_v1) return error.UnsupportedGlinerBoundaryPrecision;
-        math.encoder_precision = .bf16;
-        math.experimental_bf16_heads = true;
-    }
     const o = try allocator.create(Owner);
     errdefer allocator.destroy(o);
     const lengths = try allocator.dupe(usize, input.text_lengths);

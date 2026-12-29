@@ -80,7 +80,6 @@ fn ownershipSnapshot(node: *Node) OwnershipSnapshot {
                 }
                 result.weight_cache = result.weight_cache.merge(cache.amounts) catch result.weight_cache;
             }
-            result.workspace = result.workspace.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session)) catch result.workspace;
         }
     }
     result.tokenizer_cache = node.model_manager.tokenizerCacheAdmissionAmounts() catch .{};
@@ -251,7 +250,6 @@ fn expectCached(node: *Node, directory: []const u8, pins: pipeline.PublishedMode
         if (backend == .cuda) {
             const stats = factory.getCudaRuntimeStats(loaded.session) orelse return error.MissingCudaRuntimeStats;
             try std.testing.expect(stats.kernel_launches > 0);
-            try std.testing.expectEqual(@as(usize, 0), stats.to_float32_calls);
         }
     }
     try std.testing.expectEqual(model.Backbone.multi, (try factory.getGlinerBoundaryConfig(loaded.session)).backbone);
@@ -293,7 +291,6 @@ fn expectIdle(node: *Node) !memory.AdmissionAmounts {
                 }
                 retained = try retained.merge(cache.amounts);
             }
-            retained = try retained.merge(factory.glinerBoundaryWorkspaceAdmissionAmounts(loaded.session));
         }
     }
     retained = try retained.merge(try node.model_manager.tokenizerCacheAdmissionAmounts());

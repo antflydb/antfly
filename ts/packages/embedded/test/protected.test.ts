@@ -289,12 +289,15 @@ describeWithLibrary("protected tables", () => {
     await expect(table.stagePlaintext(secret, schema, source, wrong)).rejects.toThrow();
     const staged = await table.stagePlaintext(secret, schema, source, pin);
     expect(staged.file_id).toBeTruthy();
+    const reserved = await db.pendingProtectedMigrations(secret);
+    expect(reserved).toMatchObject([{ stage_id: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
     await db.close();
     rmSync(source);
 
     db = await open("original", Profile.Hosted);
     table = db.protectedTable("reports");
-    expect(await db.pendingProtectedMigrations(secret)).toMatchObject([
+    expect(await db.pendingProtectedMigrations(secret)).toEqual(reserved);
+    expect(reserved).toMatchObject([
       { state: "verified", table: "reports", file_id: staged.file_id, source_sha256: pin },
     ]);
     await expect(table.cancelPlaintextCopy(secret, staged.file_id)).rejects.toThrow();

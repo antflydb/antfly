@@ -16,6 +16,7 @@
 //! Request-local allocation owner with chunked admission and complete rollback.
 //! Small allocations reuse capacity without resource-manager/IPC calls.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const sessions = @import("session.zig");
 const memory = @import("../runtime/tier/memory.zig");
 
@@ -1262,8 +1263,8 @@ test "admitted allocator keeps actual serving resources alive through chunk call
 }
 
 test "admitted allocator serving resource pins unwind every cold allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, admittedResourceLifetimeCase, .{false});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, admittedResourceLifetimeCase, .{true});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, admittedResourceLifetimeCase, .{false});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, admittedResourceLifetimeCase, .{true});
 }
 
 test "admitted allocator admission includes cumulative growth and resident weights" {

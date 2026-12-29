@@ -1545,7 +1545,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     table.regions.decoder.beginPlannedComputeScope = Probe.scope;
     table.regions.decoder.setActiveFrameRegime = Probe.regime;
     table.regions.token_selection.writeGrammar = Probe.grammar;
-    table.regions.token_selection.encodeLogitsStats = Probe.encode;
+    table.encodeLogitsChoice = Probe.encode;
     table.regions.token_selection.readLogitsStats = Probe.read;
     table.embeddingLookupDeviceToken = Probe.deviceEmbedding;
     var backend = base;
@@ -1756,7 +1756,7 @@ fn checkTimestampEvidence(allocator: std.mem.Allocator, tokenizer: tokenizer_mod
 test "Whisper preserves mixed phrase and window evidence through every allocation failure" {
     var hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(std.testing.allocator, utf8_test_tokenizer);
     defer hf.deinitSelf();
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkTimestampEvidence, .{hf.tokenizer()});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkTimestampEvidence, .{hf.tokenizer()});
 }
 
 test "a Whisper window without timestamps falls back to a prompt with them and returns their text without them" {
@@ -1824,8 +1824,8 @@ test "Whisper output cutoffs preserve UTF-8 strings for text and timed segments"
 test "Whisper UTF-8 result materialization releases every failed allocation" {
     var hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(std.testing.allocator, utf8_test_tokenizer);
     defer hf.deinitSelf();
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkUtf8Window, .{ hf.tokenizer(), @as([]const i32, &.{ 0, 1, 2, 3 }), @as([]const u8, "oké"), true, false });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkUtf8Window, .{ hf.tokenizer(), @as([]const i32, &.{1}), @as([]const u8, ""), true, false });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkUtf8Window, .{ hf.tokenizer(), @as([]const i32, &.{ 0, 1, 2, 3 }), @as([]const u8, "oké"), true, false });
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkUtf8Window, .{ hf.tokenizer(), @as([]const i32, &.{1}), @as([]const u8, ""), true, false });
 }
 
 test "transcription decode observation distinguishes missing silence truncation retries and greedy EOS" {

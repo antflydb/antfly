@@ -319,6 +319,9 @@ reopen. Table references retain the root DB and name only.
 Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
 list pending copies with `PendingProtectedMigrationsJSON` and resume publication
 with `MigratePlaintextJSON` using the same schema and trusted source digest.
+Each reservation identifies the private staging directory with `stage_id`.
+Pass its `file_id` to `CancelPlaintextCopy` for a copying or cancelling job.
+
 Use `KeyDependenciesJSON` for the active generation. For each retained
 file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with
 its version suffix (`""` for the original file). This authenticates both

@@ -44,6 +44,9 @@ pub const BackendOptions = struct {
     link_libc: bool = true,
     skip_openapi: bool = false,
     enable_native_quant_dispatch_stats: bool = false,
+    /// Development-only: architecture families compiled into
+    /// antfly-inference-dev (`-Ddev-architectures`). "all" everywhere else.
+    dev_architectures: []const u8 = "all",
 };
 
 pub const Paths = struct {
@@ -862,6 +865,7 @@ fn addCommonOptions(options: *std.Build.Step.Options, backend: BackendOptions) v
     options.addOption(bool, "link_libc", backend.link_libc);
     options.addOption([]const u8, "wasm_memory_model", backend.wasm_memory_model);
     options.addOption(bool, "skip_openapi", backend.skip_openapi);
+    options.addOption([]const u8, "dev_architectures", backend.dev_architectures);
 }
 
 /// Entrypoints resolve the scripts owner and share a host compiler when available.

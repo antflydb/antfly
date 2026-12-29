@@ -22,6 +22,8 @@ import subprocess
 import pytest
 
 import verify_artifact_recovery as recovery
+import verify_key_retirement_evidence as fleet
+import verify_retained_backup_keys as audit
 from recovery import artifact_roots as retention, generations
 
 
@@ -84,10 +86,16 @@ def drill(tmp_path, monkeypatch):
         )
     plan = tmp_path / "mounts.json"
 
-    def run():
+    def run(limit=16):
         plan.write_text(json.dumps(dict(version=1, scopes=scopes)))
         return recovery.main(
-            [str(plan), "--recovery-identity", "reader", "--max-input-bytes", "16"]
+            [
+                str(plan),
+                "--recovery-identity",
+                "reader",
+                "--max-input-bytes",
+                str(limit),
+            ]
         )
 
     calls = []
@@ -98,6 +106,79 @@ def drill(tmp_path, monkeypatch):
 
     monkeypatch.setattr(retention, "native_report", native)
     return scopes, proofs, calls, run
+
+
+def test_workflow_recovery_binds_owner_and_independent_namespace(
+    drill, tmp_path, capsys
+):
+    scopes, proofs, calls, run = drill
+    path = tmp_path / "cdc.json"
+    inventory = json.loads(path.read_bytes())
+    owner = "sessions/17"
+    del scopes["lake"]
+    inventory["copies"] = [
+        dict(inventory["copies"][0], format="workflow_artifacts", owner=owner)
+    ]
+    shutil.copytree(tmp_path / "cdc", tmp_path / "source-cdc")
+    path.write_text(json.dumps(inventory))
+    scopes["cdc"]["inventory_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    proof = proofs["cdc"]
+    proof.update(
+        format="workflow_artifacts",
+        key_dependency=dict(
+            version=1,
+            role="root_envelope",
+            scope="antfly/artifact-store/root/v1",
+            member="255e0e2fab43d56f75a6521116f63461d01512f3266a3bf82396c42780454fa9",
+            revision=1,
+            key_reference="cdc",
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        ),
+    )
+    proofs["source-cdc"] = proof
+    assert (
+        audit.main(
+            [
+                str(path),
+                "--workflow-keyring",
+                str(tmp_path / "cdc.keys"),
+                "--retiring-key",
+                "cdc",
+            ]
+        )
+        == 1
+    )
+    retained = json.loads(capsys.readouterr().out)
+    assert retained["copies"][0]["status"] == "requires_key"
+    assert retained["copies"][0]["owner"] == owner
+    assert run() == 0
+    assert calls[-1][2:5] == ["verify-workflow-artifacts", tmp_path / "cdc", owner]
+    raw = capsys.readouterr().out.encode()
+    row = json.loads(raw)["copies"][0]
+    assert row["verification"] == dict(proof, owner=owner)
+    plan = dict(sha256=hashlib.sha256(raw).hexdigest(), recovery_identity="reader")
+    reports = {
+        "cdc": (
+            dict(scopes["cdc"], audit=fleet.LOCAL),
+            retained,
+            fleet.FleetEvidence({"cdc"}),
+        )
+    }
+    now = fleet.timestamp(row["recovered_at"])
+    assert fleet.match_artifact_recovery(plan, raw, reports, now)["copy_count"] == 1
+    retained["copies"][0]["owner"] = "sessions/99"
+    with pytest.raises(ValueError):
+        fleet.match_artifact_recovery(plan, raw, reports, now)
+    for change in (
+        {"namespace": "dd" * 32},
+        {"key_dependency": None},
+        {"key_dependency": dict(proof["key_dependency"], member="aa" * 32)},
+    ):
+        proofs["cdc"] = dict(proof, **change)
+        assert run() == 2
+        assert "copies" not in json.loads(capsys.readouterr().out)
 
 
 def test_reopen_every_scope_with_its_own_ring(drill, capsys, tmp_path):
@@ -318,6 +399,74 @@ def test_pending_member_write_without_directory_change_stops_dispatch(
 def test_later_oversized_tree_rejected_before_any_scan(drill, tmp_path, capsys):
     _, _, calls, run = drill
     (tmp_path / "cdc/data").write_bytes(b"extra")
+    assert run() == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize(
+    "parent,child", [("source-lake", "cdc"), ("lake", "cdc"), ("cdc", "source-lake")]
+)
+def test_nested_restore_is_not_independent(drill, tmp_path, capsys, parent, child):
+    scopes, _, calls, run = drill
+    if child == "source-lake":
+        (tmp_path / child).symlink_to(tmp_path / parent / "nested")
+        (tmp_path / parent / "nested").mkdir()
+    else:
+        (tmp_path / parent).mkdir(exist_ok=True)
+        (tmp_path / child).rename(tmp_path / parent / child)
+        scopes[child]["roots"]["today"]["path"] = f"{parent}/{child}"
+    assert run(limit=32) == 2
+    assert not calls
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_source_alias_after_scan_withholds_receipts(
+    drill, tmp_path, monkeypatch, capsys, present
+):
+    _, _, calls, run = drill
+    source = tmp_path / "source-cdc"
+    if present:
+        source.mkdir()
+    native = retention.native_report
+
+    def remount(command, timeout):
+        result = native(command, timeout)
+        if len(calls) == 2:
+            if present:
+                source.rmdir()
+            source.symlink_to(tmp_path / "lake")
+        return result
+
+    monkeypatch.setattr(retention, "native_report", remount)
+    assert run() == 2
+    assert len(calls) == 2
+    assert "copies" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("member", ["artifact.key", "objects", "objects/data"])
+def test_restore_rejects_nested_filesystem(
+    drill, tmp_path, monkeypatch, capsys, member
+):
+    _, _, calls, run = drill
+    root = tmp_path / "cdc"
+    (root / "objects").mkdir()
+    (root / "data").rename(root / "objects/data")
+    graft = root / member
+    generation = generations.file_generation
+    identities = {generation(path.stat())[:2] for path in (graft, *graft.rglob("*"))}
+
+    def other_device(info):
+        token = generation(info)
+        if token[:2] in identities:
+            return (token[0] + 1, *token[1:])
+        return token
+
+    monkeypatch.setattr(generations, "file_generation", other_device)
+    # Multi-volume retained copies still contribute all their dependencies.
+    retained = generations.root_generation(root, 16)
+    assert retained.files == 4 and retained.matches(root)
     assert run() == 2
     assert not calls
     assert "copies" not in json.loads(capsys.readouterr().out)

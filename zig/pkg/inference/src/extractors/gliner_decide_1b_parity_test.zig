@@ -922,7 +922,7 @@ fn longContextParity(metal: bool) !void {
     const session = if (metal) try factory.createMetalSession(a, directory) else try factory.createNativeSession(a, directory);
     defer session.close();
     const config = try factory.getGlinerSpanConfig(session);
-    if (config != .modern_bert or config.modern_bert.max_position_embeddings != 7999) return error.InvalidFamilyReference;
+    if (std.meta.activeTag(config) != .modern_bert or config.modern_bert.max_position_embeddings != 7999) return error.InvalidFamilyReference;
     const tokenizer_path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
     defer a.free(tokenizer_path);
     const tokenizer_bytes = try @import("../util/c_file.zig").readFile(a, tokenizer_path);

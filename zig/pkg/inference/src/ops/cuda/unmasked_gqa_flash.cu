@@ -16,6 +16,7 @@
 // Rebuild with CUDA 13.0: nvcc -ptx -arch=compute_80 unmasked_gqa_flash.cu.
 // Preserve the license and refresh the source-sha256 header in the PTX.
 #include <cuda_fp16.h>
+// tile-codegen:begin attention.grouped_flash.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 
 // Grouped-query flash attention for head widths 256 and 512. Unmasked, every
 // query row sees every key (a square segment, or query rows over a longer
@@ -26,7 +27,10 @@
 // Queries are token-major F32 rows of `heads * width` and the output the
 // same; keys and values are F16 rows of `kv_heads * width`, read either in
 // logical order or through a table of 16-row pages (`table`, with
-// `capacity` storage rows).
+// `capacity` storage rows). The first `prefix` logical keys can come from a
+// second pair of dense F16 rows (`k_prefix`, `v_prefix`), so a constant
+// prefix converted once is never copied next to the current rows; the
+// table then names the pages of the keys after it.
 
 // Width 256. A CTA takes 128 query rows of one query head on eight
 // warps (16 rows each): one CTA fills an SM's shared memory, so its warps
@@ -97,14 +101,18 @@ __device__ __forceinline__ float shift(float maximum) {
 template <bool Causal>
 __device__ __forceinline__ void flash_hd256(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, const unsigned* spans) {
+    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
     half* value_tiles = tiles + 2 * kKeyTile * kPitch;
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, g = lane >> 2u, t = lane & 3u;
-    const unsigned head = blockIdx.y, kv_head = head / (heads / kv_heads);
-    const unsigned row0 = blockIdx.x * kQueryTile + warp * 16u;
+    // CTAs of one KV head's query heads at one query tile run adjacently so
+    // they share each key tile in L2; causal tiles run longest first.
+    const unsigned group = heads / kv_heads, linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const unsigned rest = linear / group, query_tile = causal ? gridDim.x - 1u - rest % gridDim.x : rest % gridDim.x;
+    const unsigned kv_head = rest / gridDim.x, head = kv_head * group + linear % group;
+    const unsigned row0 = query_tile * kQueryTile + warp * 16u;
     const float log2_scale = scale * 1.4426950408889634f;
     unsigned query[kDim / 16][4];
 #pragma unroll
@@ -123,7 +131,7 @@ __device__ __forceinline__ void flash_hd256(
     float max_upper = -INFINITY, max_lower = -INFINITY, sum_upper = 0.0f, sum_lower = 0.0f;
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
-    const unsigned cta_first = blockIdx.x * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
+    const unsigned cta_first = query_tile * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     // A span holding an earlier row holds the last row too (spans are
     // disjoint runs), so the last row's visible end bounds the CTA's keys.
@@ -138,11 +146,14 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kKeyTile * kDim / 8; piece += kThreads) {
                 const unsigned r = piece / (kDim / 8), column = piece % (kDim / 8), key = tile * kKeyTile + r;
-                const unsigned row = physical_row(key, keys, table, capacity);
+                const bool in_prefix = key < prefix;
+                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kDim + column * 8;
-                copy_16_zero_fill(key_tiles + (stage * kKeyTile + r) * kPitch + column * 8, k + offset, valid);
-                copy_16_zero_fill(value_tiles + (stage * kKeyTile + r) * kPitch + column * 8, v + offset, valid);
+                const half* key_base = in_prefix ? k_prefix : k;
+                const half* value_base = in_prefix ? v_prefix : v;
+                copy_16_zero_fill(key_tiles + (stage * kKeyTile + r) * kPitch + column * 8, key_base + offset, valid);
+                copy_16_zero_fill(value_tiles + (stage * kKeyTile + r) * kPitch + column * 8, value_base + offset, valid);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -158,19 +169,31 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
             score[j][0] = score[j][1] = score[j][2] = score[j][3] = 0.0f;
-            const half* key = key_tile + (j * 8 + g) * kPitch + 2 * t;
+            // ldmatrix.x4 gives the key operands of two 16-deep steps.
+            const half* key = key_tile + (j * 8 + (lane & 7u)) * kPitch + (lane >> 3u) * 8;
 #pragma unroll
-            for (unsigned s = 0; s < kDim / 16; ++s)
-                mma_f16_f32(score[j], query[s], *reinterpret_cast<const unsigned*>(key + s * 16), *reinterpret_cast<const unsigned*>(key + s * 16 + 8));
+            for (unsigned s = 0; s < kDim / 16; s += 2) {
+                unsigned b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"((unsigned)__cvta_generic_to_shared(key + s * 16)));
+                mma_f16_f32(score[j], query[s], b0, b1);
+                mma_f16_f32(score[j], query[s + 1], b2, b3);
+            }
         }
+        // A tile wholly inside every row's visible keys needs no mask: within
+        // the span, at or before the CTA's first position, past no window.
+        const bool masked = (tile + 1) * kKeyTile > keys || (causal && (window != 0 || (tile + 1) * kKeyTile > query_offset + cta_first + 1));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
             const unsigned key = tile * kKeyTile + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            if (masked) {
+                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            }
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -197,12 +220,16 @@ __device__ __forceinline__ void flash_hd256(
         }
         sum_upper = sum_upper * alpha_upper + tile_upper;
         sum_lower = sum_lower * alpha_lower + tile_lower;
+        // Rescaling by exactly one changes nothing; skip it when no row of
+        // the warp raised its maximum.
+        if (!__all_sync(0xffffffffu, alpha_upper == 1.0f && alpha_lower == 1.0f)) {
 #pragma unroll
-        for (unsigned j = 0; j < kDim / 8; ++j) {
-            acc[j][0] *= alpha_upper;
-            acc[j][1] *= alpha_upper;
-            acc[j][2] *= alpha_lower;
-            acc[j][3] *= alpha_lower;
+            for (unsigned j = 0; j < kDim / 8; ++j) {
+                acc[j][0] *= alpha_upper;
+                acc[j][1] *= alpha_upper;
+                acc[j][2] *= alpha_lower;
+                acc[j][3] *= alpha_lower;
+            }
         }
         // ldmatrix.x4.trans gives the value operands of two 8-wide column
         // blocks: keys 0-7 and 8-15 of columns d..d+7, then of d+8..d+15.
@@ -236,11 +263,14 @@ __device__ __forceinline__ void flash_hd256(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd256_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
-    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
-    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
+    const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
 }
 
+// tile-codegen:end attention.grouped_flash.0 family
+// tile-codegen:begin attention.grouped_flash.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Width 512: the 64-register query fragment and 256-register accumulator of
 // a whole row do not fit a warp, so a CTA of eight warps takes 32 query rows
 // as two groups of 16, and the four warps of a group split the width into
@@ -259,7 +289,7 @@ constexpr unsigned kWideQuarter = kWideDim / 4;
 template <bool Causal>
 __device__ __forceinline__ void flash_hd512(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, const unsigned* spans) {
+    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
@@ -268,7 +298,9 @@ __device__ __forceinline__ void flash_hd512(
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, g = lane >> 2u, t = lane & 3u;
     const unsigned group_rows = warp >> 2u, quarter = warp & 3u, base = quarter * kWideQuarter;
     const unsigned group = heads / kv_heads, kv_head = blockIdx.y, pairs = rows * group;
-    const unsigned pair0 = blockIdx.x * kWideRows + group_rows * 16u;
+    // Causal tiles run longest first.
+    const unsigned row_tile = causal ? gridDim.x - 1u - blockIdx.x : blockIdx.x;
+    const unsigned pair0 = row_tile * kWideRows + group_rows * 16u;
     const unsigned pair_upper = min(pair0 + g, pairs - 1), pair_lower = min(pair0 + g + 8, pairs - 1);
     const size_t q_upper = ((size_t)(pair_upper / group) * heads + kv_head * group + pair_upper % group) * kWideDim;
     const size_t q_lower = ((size_t)(pair_lower / group) * heads + kv_head * group + pair_lower % group) * kWideDim;
@@ -290,7 +322,7 @@ __device__ __forceinline__ void flash_hd512(
     float max_upper = -INFINITY, max_lower = -INFINITY, sum_upper = 0.0f, sum_lower = 0.0f;
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
-    const unsigned cta_first = blockIdx.x * kWideRows / group, cta_last = (min(blockIdx.x * kWideRows + kWideRows, pairs) - 1) / group;
+    const unsigned cta_first = row_tile * kWideRows / group, cta_last = (min(row_tile * kWideRows + kWideRows, pairs) - 1) / group;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     const unsigned key_end = causal ? min(keys, visible_last(spans, query_offset + cta_last) + 1) : keys;
     const unsigned first_tile = key_begin / kWideKeys;
@@ -303,11 +335,14 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kWideKeys * kWideDim / 8; piece += kWideThreads) {
                 const unsigned r = piece / (kWideDim / 8), column = piece % (kWideDim / 8), key = tile * kWideKeys + r;
-                const unsigned row = physical_row(key, keys, table, capacity);
+                const bool in_prefix = key < prefix;
+                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kWideDim + column * 8;
-                copy_16_zero_fill(key_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, k + offset, valid);
-                copy_16_zero_fill(value_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, v + offset, valid);
+                const half* key_base = in_prefix ? k_prefix : k;
+                const half* value_base = in_prefix ? v_prefix : v;
+                copy_16_zero_fill(key_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, key_base + offset, valid);
+                copy_16_zero_fill(value_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, value_base + offset, valid);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -326,10 +361,17 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
             score[j][0] = score[j][1] = score[j][2] = score[j][3] = 0.0f;
-            const half* key = key_tile + (j * 8 + g) * kWidePitch + base + 2 * t;
+            // ldmatrix.x4 gives the key operands of two 16-deep steps.
+            const half* key = key_tile + (j * 8 + (lane & 7u)) * kWidePitch + base + (lane >> 3u) * 8;
 #pragma unroll
-            for (unsigned s = 0; s < kWideQuarter / 16; ++s)
-                mma_f16_f32(score[j], query[s], *reinterpret_cast<const unsigned*>(key + s * 16), *reinterpret_cast<const unsigned*>(key + s * 16 + 8));
+            for (unsigned s = 0; s < kWideQuarter / 16; s += 2) {
+                unsigned b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"((unsigned)__cvta_generic_to_shared(key + s * 16)));
+                mma_f16_f32(score[j], query[s], b0, b1);
+                mma_f16_f32(score[j], query[s + 1], b2, b3);
+            }
             *reinterpret_cast<float2*>(mine + g * 16 + j * 8 + 2 * t) = make_float2(score[j][0], score[j][1]);
             *reinterpret_cast<float2*>(mine + (g + 8) * 16 + j * 8 + 2 * t) = make_float2(score[j][2], score[j][3]);
         }
@@ -351,14 +393,18 @@ __device__ __forceinline__ void flash_hd512(
             score[j][2] = lower.x;
             score[j][3] = lower.y;
         }
+        // A tile wholly inside every row's visible keys needs no mask.
+        const bool masked = (tile + 1) * kWideKeys > keys || (causal && (window != 0 || (tile + 1) * kWideKeys > query_offset + cta_first + 1));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kWideKeys / 8; ++j) {
             const unsigned key = tile * kWideKeys + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            if (masked) {
+                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            }
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -385,12 +431,15 @@ __device__ __forceinline__ void flash_hd512(
         }
         sum_upper = sum_upper * alpha_upper + tile_upper;
         sum_lower = sum_lower * alpha_lower + tile_lower;
+        // Rescaling by exactly one changes nothing.
+        if (!__all_sync(0xffffffffu, alpha_upper == 1.0f && alpha_lower == 1.0f)) {
 #pragma unroll
-        for (unsigned j = 0; j < kWideQuarter / 8; ++j) {
-            acc[j][0] *= alpha_upper;
-            acc[j][1] *= alpha_upper;
-            acc[j][2] *= alpha_lower;
-            acc[j][3] *= alpha_lower;
+            for (unsigned j = 0; j < kWideQuarter / 8; ++j) {
+                acc[j][0] *= alpha_upper;
+                acc[j][1] *= alpha_upper;
+                acc[j][2] *= alpha_lower;
+                acc[j][3] *= alpha_lower;
+            }
         }
         const unsigned matrix_row = lane & 7u, matrix = lane >> 3u;
 #pragma unroll
@@ -419,11 +468,14 @@ __device__ __forceinline__ void flash_hd512(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd512_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
-    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
-    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
+    const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
 }
 
+// tile-codegen:end attention.grouped_flash.1 family
+// tile-codegen:begin attention.grouped_flash.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Head-major F32 rows [kv_heads][rows][width] to token-major F16 rows of
 // `kv_heads * width`, starting at token row `first`: one pass where a
 // concatenation, a transpose and a conversion would take three. A thread
@@ -443,3 +495,4 @@ extern "C" __global__ void __launch_bounds__(256) antfly_head_major_f32_to_token
     packed.w = pack_half2(high.z, high.w);
     *reinterpret_cast<uint4*>(dst + ((first + row) * kv_heads + head) * width + column) = packed;
 }
+// tile-codegen:end attention.grouped_flash.2 family

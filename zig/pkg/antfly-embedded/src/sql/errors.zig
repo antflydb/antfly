@@ -141,6 +141,17 @@ pub fn notApplied(err: anyerror) anyerror {
     };
 }
 
+/// Use only while establishing the native connection or taking its command
+/// lease, before dispatching the SQL statement.
+pub fn commandAdmissionError(err: anyerror) anyerror {
+    return switch (err) {
+        error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch => error.SqlStatementReadUnavailable,
+        error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal => error.SqlCommandAdmissionUnavailable,
+        error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => error.SqlMutationOutcomeUnknown,
+        else => err,
+    };
+}
+
 pub fn describe(err: anyerror) Diagnostic {
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {
@@ -313,7 +324,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.SqlInvalidEscapeSequence => .{ .code = "22025", .message = "A pattern ends with an escape character.", .hint = "Escape the final backslash or supply a complete pattern." },
         error.SqlInvalidEscapeString => .{ .code = "22025", .message = "Escape string must be empty or one character." },
         error.SqlInvalidUnicodeEscape => .{ .code = "22025", .message = "Unicode escape requires four or eight hexadecimal digits." },
-        error.SqlArraySubscriptError => .{ .code = "2202E", .message = "Array dimensions or bounds do not match.", .hint = "Use valid bounds and rectangular subarrays with matching dimensions." },
+        error.SqlArraySubscriptError => .{ .code = "2202E", .message = "An index is out of bounds or array dimensions do not match.", .hint = "Check the index range and use rectangular subarrays with matching dimensions." },
         error.SqlArrayConstructorTypeMismatch => .{ .code = "42804", .message = "Array constructor element types cannot be matched.", .hint = "Use compatible scalar elements or compatible subarrays." },
         error.SqlAssignmentTypeMismatch => .{ .code = "42804", .message = "The expression type cannot be assigned to this column.", .hint = "Use a compatible value or an explicit cast to the column type." },
         error.SqlRecursiveTypeMismatch => .{ .code = "42804", .message = "The recursive term changes a column's builtin type or type modifier.", .hint = "Cast the nonrecursive term to the desired final type and use compatible recursive expressions." },
@@ -519,6 +530,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.PreDecisionDeadlineExceeded => .{ .code = "57014", .message = "The statement's deadline expired before it committed; nothing was applied.", .hint = "Retry with a longer deadline.", .retryable = true },
         error.OutcomeReconciliationRequired, error.SqlReconciliationRequired => .{ .code = "55000", .message = "An earlier commit's outcome is unresolved; this statement was not applied.", .hint = "Reconcile the earlier receipt. Lite connections recover on their next call; other handles must reopen the database.", .retryable = false },
         error.CommitVisibilityNotSatisfied, error.CommitPropagationIncomplete => .{ .code = "AF001", .message = "The mutation committed, but its derived visibility is still pending.", .hint = "Do not replay the statement.", .retryable = false },
+        error.SqlCommandAdmissionUnavailable => .{ .code = "53300", .message = "The metadata group could not admit the SQL command.", .hint = "No SQL statement was executed. Retry after a bounded delay.", .retryable = true },
         error.SqlWriteCapacityUnavailable, error.SqlPlanCacheBusy, error.Backpressured, error.DenseRepairBackpressure => .{ .code = "53300", .message = "SQL execution capacity is temporarily exhausted.", .hint = "Retry after a bounded delay; reduce concurrent requests.", .retryable = true },
         error.StorageOwnerAdmissionPending, error.SqlStatementReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.TopologyChanged, error.DocIdentityNamespaceMismatch, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout, error.EnrichmentRetryInProgress, error.CypherSnapshotNotReady, error.CypherSnapshotRequired, error.PrivacyPending, error.PrivacyStale, error.PrivacyPublicationPending, error.PrivacyInspectionFailed, error.EnrichmentSourceChanged, error.ArtifactPublicationPending, error.ArtifactCatalogDrift, error.IndexRebuilding, error.CatalogRoutingUnavailable => .{ .code = "53300", .message = "A consistent SQL statement read is temporarily unavailable.", .hint = "Retry the complete statement after a bounded delay.", .retryable = true },
         error.RestoreValidationPending => .{ .code = "53300", .message = "The source owner is not ready to admit a schema rewrite.", .hint = "No rewrite job was admitted; wait for the table owner to become ready before retrying the DDL.", .retryable = true },
@@ -628,6 +640,26 @@ test "SQL graph owner admission failures retain retryable read diagnostics" {
     try std.testing.expectEqualStrings("42501", describe(error.Forbidden).code);
     try std.testing.expectEqualStrings("57014", describe(error.DeadlineExceeded).code);
     try std.testing.expectEqual(@as(?bool, false), describe(error.SqlMutationOutcomeUnknown).retryable);
+}
+
+test "SQL command admission preserves the session publication boundary" {
+    for ([_]anyerror{ error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |failure| {
+        const value = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("53300", value.code);
+        try std.testing.expectEqual(@as(?bool, true), value.retryable);
+    }
+    for ([_]anyerror{ error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, commandAdmissionError(failure));
+        const value = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("53300", value.code);
+        try std.testing.expectEqual(@as(?bool, true), value.retryable);
+    }
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown }) |failure| {
+        const uncertain = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualStrings("40003", uncertain.code);
+        try std.testing.expectEqual(@as(?bool, false), uncertain.retryable);
+    }
+    try std.testing.expectEqual(error.Forbidden, commandAdmissionError(error.Forbidden));
 }
 
 test "SQL FK decoder upgrade is definite nonadmission not an ambiguous DDL outcome" {

@@ -45,3 +45,26 @@ speed bar, after the tier 1 models meet theirs.
 
 Kernel and backend rules are in `src/ops/AGENTS.md`; the family map and
 workflow are in `docs/design/inference/kernel-authoring.md`.
+
+## Development CLI
+
+- Dev tools are `antfly-inference-dev <architecture> <subcommand> --model <dir>`
+  (`src/dev/`); add subcommands there, never model-specific commands in the
+  shipped `antfly` CLI.
+- Measure one architecture with `zig build dev-cli -Ddev-architectures=<a,b>`.
+- In a pruned build, guard any `*ArchConfig` payload access with
+  `if (comptime !model_definition.hasPayload(.tag)) return ...;`.
+- Never write `arch_config != .tag`: Zig 0.17 folds it to `false` when a
+  pruned build makes the tag's payload `noreturn`. Write
+  `std.meta.activeTag(arch_config) != .tag`. `zig build check` and `dev-cli`
+  run `tools/arch_config_audit.zig`, which rejects the bare comparison.
+
+## Builds and measurements
+
+- Test binaries are Debug; ReleaseFast is for timing only.
+- No runtime env switches for routes; use a dev CLI flag for an "off" arm.
+- A plan's recording and its replays must make the same choices and
+  allocations; fix mismatches in shared plan code.
+- Several-row ops must match their one-row forms bit for bit.
+- Compare against references in the same session, interleaved, at short,
+  intermediate and maximum context.

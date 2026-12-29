@@ -56,6 +56,10 @@ pub const Options = struct {
     limits: Limits = .{},
     pipeline: pipeline.Options = .{},
     per_sample: []const pipeline.Options = &.{},
+    /// The model's plan cache (`getGlinerBoundaryPlanCache`); null takes
+    /// the process-wide one, whose plans free their weights after each
+    /// request.
+    plan_cache: ?*plan_mod.Cache = null,
 };
 
 pub const Plan = struct {
@@ -204,10 +208,7 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
 }
 
 fn checkBackend(cb: *const ops.ComputeBackend) !void {
-    const planned = Math.plannedBackend(cb);
-    if (!Math.supportedBackend(cb) or (!planned and cb.vtable.regions.relative_boundary.download == null))
-        return error.UnsupportedGlinerBoundaryDevice;
-    if (!planned and cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
+    if (!Math.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
     try cb.checkExecutionControl();
 }
 
@@ -226,17 +227,6 @@ pub fn runWindows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, c
 pub fn runWindowsWithOutputAllocator(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) !WindowResult {
     return execute(true, cb, allocator, output_allocator, config, prepared, schemas, options);
 }
-
-/// Whether boundary requests run through a plan
-/// (`ANTFLY_INFERENCE_GLINER_PLAN`, on unless `0`; `ANTFLY_INFERENCE_PLAN=0`
-/// turns every plan off).
-pub fn planRequested() bool {
-    if (!plan_mod.requested()) return false;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_GLINER_PLAN") orelse return planned_by_default;
-    return !std.mem.eql(u8, value, "0");
-}
-
-pub var planned_by_default = false;
 
 /// The plans kept between boundary requests, shared by every boundary model
 /// of the process: a plan is checked out by its forward key, which names the
@@ -267,8 +257,8 @@ fn planKey(comptime windows: bool, config: *const model.Config, prepared: *const
 }
 
 /// The request through a plan over `cb`: every boundary operation is one
-/// `ComputeBackend` entry (`boundary_device_math.Context.planned`). Null when
-/// the plan cannot represent the forward; the caller then runs it directly.
+/// `ComputeBackend` entry. Null when the plan cannot represent the forward;
+/// the caller then makes the same calls on `cb` itself.
 fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) anyerror!?(if (windows) WindowResult else Result) {
     const R = if (windows) WindowResult else Result;
     const Forward = struct {
@@ -280,7 +270,7 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
         options: Options,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) anyerror!R {
-            return execute(windows, backend, f.allocator, f.output_allocator, f.config, f.prepared, f.schemas, f.options);
+            return executeForward(windows, backend, f.allocator, f.output_allocator, f.config, f.prepared, f.schemas, f.options);
         }
 
         pub fn discard(_: @This(), result: R) void {
@@ -289,13 +279,19 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
         }
     };
     const forward = Forward{ .allocator = allocator, .output_allocator = output_allocator, .config = config, .prepared = prepared, .schemas = schemas, .options = options };
-    return plan_mod.runOnce(allocator, cb.*, planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
+    const started = if (plan_mod.stats_requested()) platform.time.monotonicNs() else 0;
+    defer if (started != 0) std.log.info("gliner boundary request us: planned={d}", .{(platform.time.monotonicNs() -| started) / 1000});
+    return plan_mod.runOnce(allocator, cb.*, options.plan_cache orelse planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
 }
 
-fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {
-    if (!Math.plannedBackend(cb) and cb.hasBoundaryOps() and planRequested()) {
-        if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, requested_options)) |result| return result;
+fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) anyerror!(if (windows) WindowResult else Result) {
+    if (plan_mod.requested()) {
+        if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, options)) |result| return result;
     }
+    return executeForward(windows, cb, allocator, output_allocator, config, prepared, schemas, options);
+}
+
+fn executeForward(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {
     var options = requested_options;
     options.backend = cb.kind();
     try checkBackend(cb);

@@ -17,6 +17,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,7 +138,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "legacy-locator", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "source-pending", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "legacy-locator", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			var baselineReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -270,6 +271,9 @@ func TestMigrationCutover(t *testing.T) {
 						return
 					}
 					ready := problem != "pending" || path != "/indexes/document_text_v2"
+					if problem == "source-pending" && path == "/indexes/full_text_index_v1" {
+						ready = false
+					}
 					fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":"%s"}]},"status":{"doc_count":%d,"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":%t},"queryable":{"reached":true}}}}}`, artifact, count, ready)
 				case path == "/index-aliases/document_search" && r.Method == "GET":
 					target := "document_text_v2"
@@ -327,6 +331,9 @@ func TestMigrationCutover(t *testing.T) {
 				return
 			}
 			err := migrateCmd(args)
+			if errors.Is(err, errMigrationSourcePending) != (problem == "source-pending") {
+				t.Fatalf("unexpected source readiness for %s: %v", problem, err)
+			}
 			reason := map[string]string{
 				"task-partial": "incomplete literal OCR", "task-absent": "incomplete literal OCR", "legacy-footer": "footer_only",
 				"lost": "regressed against", "new-failure": "new OCR failure", "moved": "baseline changed", "bad-baseline": "PDF digest", "missing-candidate": "PDF digest"}[problem]

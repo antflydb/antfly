@@ -309,7 +309,10 @@ Both freshness checks are required. New Tile files must enter the generated
 `source_inputs.zig` manifest and the enabled backend qualification identities.
 
 Run `zig build tile-kernel-codegen quant-kernel-codegen test-tile-kernels` and
-`zig build check-tile-whisper` for host checks. The latter compiles the prototype
+`zig build check-tile-whisper` for host checks. The quant generator and the CUDA
+kernel benchmark are development commands (`antfly-inference-dev
+quant-kernel-codegen`, `antfly-inference-dev bench-cuda`); the production
+`antfly` CLI has neither. The latter compiles the prototype
 CLI without requiring a model. `scripts/check_metal_tile_programs.m` compiles all
 prototype Metal kernels and checks the actual opt-in catalog hook against an
 independent logits reference, canaries and optional AA/AB/BA timing controls.

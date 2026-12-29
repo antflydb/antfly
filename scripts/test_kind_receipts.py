@@ -74,11 +74,13 @@ def add_receipts(report):
                 f"{n:032x}",
             ),
         )
-    from recovery.kind import control_digest
+    from recovery.kind import control_digest, rotation_receipt_digest
 
     for restart in report.get("rotation_restarts", []):
-        restart["wal_controls_sha256"] = control_digest(
-            report["rotations"] + report.get("catalog_rotations", []), restart["voter"]
+        rows = report["rotations"] + report.get("catalog_rotations", [])
+        restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
+        restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+            rows, restart, report["binary_sha256"]
         )
     return report
 

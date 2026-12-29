@@ -23,26 +23,11 @@ const Control = control_mod.InferenceExecutionControl;
 const memory = @import("../runtime/tier/memory.zig");
 const platform = @import("antfly_platform");
 
-/// Completion authority for a generation of physical workspace. The backend
-/// may borrow its views, but only this scope releases the request's generation.
-/// No heap allocation or model-specific workspace type crosses this boundary.
-pub const Completion = struct {
-    ptr: *anyopaque,
-    generation: u64,
-    epoch: u64,
-    finish_fn: *const fn (*anyopaque, u64, u64) anyerror!void,
-
-    pub fn finish(self: Completion) !void {
-        try self.finish_fn(self.ptr, self.generation, self.epoch);
-    }
-};
-
 /// Keeps process protection armed until commands and physical views are drained.
 pub const ManagedComputeBackend = struct {
     backend: ops.ComputeBackend,
     guard: control_mod.UninterruptibleGuard,
     owns_backend: bool = true,
-    completion: ?Completion = null,
 
     pub fn deinit(self: *ManagedComputeBackend) void {
         self.deinitWithCleanup(.{ .outside_execution = true });
@@ -52,11 +37,6 @@ pub const ManagedComputeBackend = struct {
         self.owns_backend = false;
         defer self.guard.deinit();
         self.backend.deinitWithCleanup(current);
-        if (self.completion) |completion| {
-            // An incomplete drain cannot safely permit arena reuse or unload.
-            completion.finish() catch platform.inference_process_supervisor.restartWorker();
-        }
-        self.completion = null;
     }
 };
 
@@ -98,7 +78,7 @@ fn acquireWithOptions(session: Session, allocator: std.mem.Allocator, run_budget
     return .{ .backend = backend, .guard = guard };
 }
 
-test "published compute provider protects construction rollback and generation completion" {
+test "published compute provider protects construction rollback" {
     const Probe = struct {
         armed: bool = false,
         cancelled: bool = false,
@@ -127,14 +107,6 @@ test "published compute provider protects construction rollback and generation c
             const p: *@This() = @ptrCast(@alignCast(raw));
             std.debug.assert(p.armed and p.stage == 0);
             p.stage = 1;
-        }
-        fn finish(raw: *anyopaque, generation: u64, epoch: u64) !void {
-            const p: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expect(p.armed);
-            try std.testing.expectEqual(@as(u8, 1), p.stage);
-            try std.testing.expectEqual(@as(u64, 41), generation);
-            try std.testing.expectEqual(@as(u64, 9), epoch);
-            p.stage = 2;
         }
         fn create(raw: *anyopaque, _: Session, _: std.mem.Allocator, _: Options) !ops.ComputeBackend {
             const p: *@This() = @ptrCast(@alignCast(raw));
@@ -171,9 +143,8 @@ test "published compute provider protects construction rollback and generation c
     probe.cancel_on_create = false;
     probe.stage = 0;
     var managed = try acquire(session, std.testing.allocator, null, control);
-    managed.completion = .{ .ptr = &probe, .generation = 41, .epoch = 9, .finish_fn = Probe.finish };
     managed.deinit();
     managed.deinit();
     try std.testing.expect(!probe.armed);
-    try std.testing.expectEqual(@as(u8, 2), probe.stage);
+    try std.testing.expectEqual(@as(u8, 1), probe.stage);
 }

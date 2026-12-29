@@ -19,9 +19,15 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import metadata_role, require_generation_selector
+from .quepaxa import require_generation_selector
+from .standby_seed import SEEDS
 from .replica_directories import (
+    ISSUER_JOBS,
+    STANDALONE_METADATA_OWNER,
+    WORKFLOW_ROLES,
+    workflow_owner,
     group_projection,
+    managed_wal_path,
     replica_table_path,
     replica_wal_path,
     root_projection,
@@ -44,6 +50,16 @@ BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
 # An offline scan of a repair shadow proves the envelope and frames only.
 # It must never satisfy retained inventory or committed WAL membership.
 DIRECTORY_PHYSICAL_ONLY = frozenset({"directory_index_wal_frames"})
+DIRECTORY_POLICY_FIELDS = ("index_format", "required_wal_cipher")
+PRIMARY_DIRECTORY_OWNER_PREFIXES = (
+    "antfly/metadata-raft/",
+    "antfly/auth-store/",
+    "antfly/data-raft/wal/v1/",
+    "antfly/data-raft/apply/v1/",
+    "antfly/data-sessions/v1/",
+    "quepaxa-wal/",
+    "quepaxa-metadata/",
+)
 DIRECTORY_REPORTS = frozenset(
     {
         "directory_key",
@@ -61,6 +77,7 @@ DIRECTORY_REPORTS = frozenset(
 ROOT_MEMBERS = {
     "artifact_root": "antfly/filesystem-objects/root/v1",
     "pgwire_spool": "antfly/pgwire/replication-spool/v1",
+    "workflow_artifacts": None,  # Derived from the pinned session owner.
 }
 
 
@@ -90,6 +107,7 @@ RAFT_STATE_LOCAL_ROLES = {
     "consensus_wal": "raft-log/state-wal/directory.key",
     "apply_sentinel": "managed-apply/data-apply-store/directory.key",
 }
+RAFT_DIRECTORY_ROLES = (*RAFT_STATE_LOCAL_ROLES, "apply_group")
 PHYSICAL_LOCAL_ROLES = {
     **RAFT_STATE_LOCAL_ROLES,
     "cohort_manifest": "cohort.manifest",
@@ -140,8 +158,7 @@ def raft_wrapper_cipher_fields(role):
         "manifest",
         "selection",
         "cohort_manifest",
-        *RAFT_STATE_LOCAL_ROLES,
-        "apply_group",
+        *RAFT_DIRECTORY_ROLES,
     ):
         return ("cipher",)
     raise ValueError("unknown retained Raft wrapper role")
@@ -161,6 +178,27 @@ def validate_wrapper_layers(row, role):
 def raft_wrapper_suites(row, check_ciphers):
     role = row["role"]
     validate_wrapper_layers(row, role)
+    directory = role in RAFT_DIRECTORY_ROLES
+    if "store_id" in row or (directory and "key_dependency" in row):
+        store = row.get("store_id")
+        if (
+            not directory
+            or not isinstance(store, str)
+            or not re.fullmatch("[0-9a-f]{32}", store)
+        ):
+            raise ValueError("invalid Raft directory store identity")
+    scoped = directory or role in PRIMARY_CIPHERS
+    if "envelope_sha256" in row or (
+        scoped and ("key_dependency" in row or "store_id" in row)
+    ):
+        digest = row.get("envelope_sha256")
+        if (
+            not scoped
+            or "key_dependency" not in row
+            or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+        ):
+            raise ValueError("invalid Raft envelope binding")
     if role in PRIMARY_CIPHERS:
         return managed_suites(row, role, check_ciphers)
     suites = set()
@@ -199,6 +237,21 @@ def valid_source_pin(pin):
         and bool(re.fullmatch("[0-9a-f]{64}", pin))
         and pin != "0" * 64
     )
+
+
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def valid_nonempty_pin(pin):
+    """Reject missing pins and the digest of an empty identity or file."""
+    return valid_source_pin(pin) and pin != _EMPTY_SHA256
+
+
+def require_checkpoint_manifest(row):
+    """A wrapper alone cannot reconcile primary or index cuts after rewrap."""
+    if not valid_nonempty_pin(row.get("manifest_sha256")):
+        raise ValueError("invalid checkpoint manifest digest")
+    checkpoint_run_ids(row.get("run_ids"), row.get("run_cipher_counts"))
 
 
 def source_artifact_cipher(row):
@@ -404,15 +457,23 @@ class EnvelopeDependency:
         directory, table = replica_table_path(path)
         if table and row["index_format"] != "graph":
             raise ValueError("indexed replica requires graph enrollment")
-        # Generic archive names are arbitrary. Use the authenticated owner
-        # for detached catalogs and agents and the native layout for mounted replicas.
+        # Generic archive names are arbitrary. Classify detached consensus
+        # stores by their authenticated role even after a disk is renamed.
         if (
-            metadata_role(owner) is not None
-            or (isinstance(owner, str) and owner.startswith("antfly/metadata-raft/"))
+            (
+                isinstance(owner, str)
+                and (
+                    owner == STANDALONE_METADATA_OWNER
+                    or owner.startswith(PRIMARY_DIRECTORY_OWNER_PREFIXES)
+                )
+            )
+            or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
+            or directory.rsplit("/", 1)[-1] in ISSUER_JOBS
             or directory == "wal"
             or replica_wal_path(directory)
+            or managed_wal_path(directory)
             or re.search(
-                r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
+                r"(?:^|/)(?:data-apply-store|"
                 r"data-apply-groups/group-[1-9][0-9]*|metadata-apply-store|"
                 r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal)\Z",
                 directory,
@@ -426,16 +487,23 @@ class EnvelopeDependency:
         if row.get("format") != "directory_key":
             raise ValueError("invalid directory protection policy")
         cls.check_replica_policy(row, path, owner=owner)
+        return {field: row[field] for field in DIRECTORY_POLICY_FIELDS}
+
+    @classmethod
+    def retained_directory_policy(cls, row, *, path="", owner=None, required=False):
+        """An older key-only audit may omit both settings, never just one."""
+        if not required and not any(field in row for field in DIRECTORY_POLICY_FIELDS):
+            return None
+        return cls.check_directory_policy(row, path=path, owner=owner)
 
     @classmethod
     def directory_receipt(cls, row, *, owner, path):
         cls.check_directory_policy(row, path=path, owner=owner)
-        for field, width in (("store_id", 32), ("sha256", 64)):
-            value = row.get(field)
-            if not isinstance(value, str) or not re.fullmatch(
-                f"[0-9a-f]{{{width}}}", value
-            ):
-                raise ValueError(f"invalid directory receipt {field}")
+        store = row.get("store_id")
+        if not isinstance(store, str) or not re.fullmatch("[0-9a-f]{32}", store):
+            raise ValueError("invalid directory receipt store_id")
+        if not valid_nonempty_pin(row.get("sha256")):
+            raise ValueError("invalid directory receipt sha256")
         return cls.read(row, "directory_key", owner=owner, required=True)
 
     @classmethod
@@ -482,10 +550,15 @@ class EnvelopeDependency:
         primary=None,
         binding=None,
     ):
+        check_nested_dependencies(fmt, row)
         if "key_dependency" not in row:
             # Source files always had owner-bound descriptors. Never downgrade
             # them to legacy key-ID-only evidence, even in key-only audits.
-            if required or fmt == "directory_source_artifact":
+            if required or fmt in (
+                "directory_source_artifact",
+                "workflow_artifacts",
+                *SEEDS,
+            ):
                 raise ValueError("missing required native key dependency")
             return None
         raw = row["key_dependency"]
@@ -565,6 +638,20 @@ class EnvelopeDependency:
         elif fmt in ROOT_MEMBERS:
             scope, role = "antfly/artifact-store/root/v1", "root_envelope"
             member = ROOT_MEMBERS[fmt]
+            if fmt == "workflow_artifacts":
+                # Match workflow_directory.Role.document.owner in Zig. The
+                # session owner must come from the inventory, never the CLI.
+                session = row.get("owner")
+                if not valid_name(session) or (owner is not None and owner != session):
+                    raise ValueError("invalid workflow session owner")
+                member = workflow_owner(session, "document")
+        elif fmt in SEEDS:
+            generation = row.get("generation")
+            if not valid_name(generation):
+                raise ValueError("invalid standby seed generation")
+            scope, role = SEEDS[fmt].scope, "backup_stream"
+            recovery = "restore_and_read"
+            member = hashlib.sha256(generation.encode()).hexdigest()
         elif fmt == "lake_cache_key":
             scope, role = "antfly/lake-range-cache/v1", "cache_envelope"
             recovery = "disposable"
@@ -579,6 +666,49 @@ class EnvelopeDependency:
         ):
             raise ValueError("native key dependency differs from artifact")
         return value
+
+
+@dataclass(frozen=True)
+class ManagedGeneration:
+    """File and field envelopes observed together at one managed table cut."""
+
+    kind: str
+    primary_binding: str
+    policy_id: str
+    file_id: str
+    file_envelope_sha256: str
+    field_envelope_sha256: str
+
+    @classmethod
+    def from_table(cls, table, *, policy_id=None):
+        # Retained predecessors can inherit the catalog policy from the
+        # active generation, after the two primary bindings have matched.
+        policy = table.get("policy_id", policy_id)
+        if (
+            not isinstance(policy, str)
+            or not re.fullmatch("[0-9a-f]{32}", policy)
+            or not int(policy, 16)
+            or (policy_id is not None and policy != policy_id)
+        ):
+            raise ValueError("invalid managed generation policy")
+        pair = table["key_dependencies"]
+        return cls(
+            kind=pair["kind"],
+            primary_binding=pair["primary_binding"],
+            policy_id=policy,
+            file_id=table["file_id"],
+            file_envelope_sha256=pair["file_envelope_sha256"],
+            field_envelope_sha256=pair["field_envelope_sha256"],
+        )
+
+    def owner_binding(self, table):
+        # The primary binds the complete immutable table policy. A rewrap
+        # or rekey can change the file ID and both envelope digests.
+        return ("managed_policy", self.primary_binding), (
+            self.kind,
+            table,
+            self.policy_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -597,6 +727,7 @@ class KeyDependency:
     key_version: str | None = None
     ciphers: frozenset[str] = frozenset()
     envelope: EnvelopeDependency | None = None
+    managed_generation: ManagedGeneration | None = None
 
     def __post_init__(self):
         if self.role is not None and (
@@ -608,7 +739,7 @@ class KeyDependency:
 
     def manifest_record(self):
         """Preserve per-member uses even when several roles share one key."""
-        return {
+        record = {
             "scope": self.scope,
             "role": self.role,
             "member": self.member,
@@ -619,6 +750,9 @@ class KeyDependency:
             "recovery": self.recovery,
             "recovery_checks": sorted(self.recovery_checks),
         }
+        if self.managed_generation is not None:
+            record["managed_generation"] = asdict(self.managed_generation)
+        return record
 
     @property
     def recovery(self):
@@ -812,7 +946,7 @@ def physical_descriptors(copy, *, required=False):
         key = role if standalone else (role, row["path"])
         if role in ("primary_file", "primary_field"):
             dep = EnvelopeDependency.read(row, fmt, primary=desc, required=True)
-        elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+        elif role in RAFT_DIRECTORY_ROLES:
             if "envelope_cipher" in row:
                 raise ValueError("ambiguous directory cipher")
             owner = desc["wal_owner"]
@@ -868,6 +1002,33 @@ RAFT_TRANSFER_FIELDS = (
     "primary_key_id",
     "frozen_key_id",
 )
+
+
+_RAFT_SNAPSHOT_FIELDS = frozenset(
+    (
+        *RAFT_TRANSFER_FIELDS,
+        "transfer_dependencies",
+        "transfer_materialization",
+        "transfer_ciphers",
+    )
+)
+_DIRECTORY_RECOVERY_FIELDS = frozenset(
+    (
+        "restore_spools",
+        "quepaxa_generation",
+        "quepaxa_history",
+        "quepaxa_package_sha256",
+        "quepaxa_transfer",
+    )
+)
+
+
+def check_nested_dependencies(fmt, row):
+    """Reject nested key claims that the selected artifact decoder would skip."""
+    if fmt != "directory_key" and not _DIRECTORY_RECOVERY_FIELDS.isdisjoint(row):
+        raise ValueError("unexpected directory recovery evidence")
+    if fmt != "raft_snapshot" and not _RAFT_SNAPSHOT_FIELDS.isdisjoint(row):
+        raise ValueError("unexpected Raft snapshot transfer evidence")
 
 
 def raft_transfer_roles(receipt):
@@ -1012,7 +1173,7 @@ def quepaxa_generation(copy):
             or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
             for field, width in digests.items()
         )
-        or pin["selector_sha256"] == hashlib.sha256(b"").hexdigest()
+        or not valid_nonempty_pin(pin["selector_sha256"])
         or not valid_transfer_scope(pin["transfer_scope"])
         or any(
             type(pin[field]) is not int or not 0 < pin[field] < 2**64
@@ -1037,11 +1198,7 @@ def quepaxa_package_digest(copy):
             raise ValueError("unexpected QuePaxa package digest")
         return None
     digest = copy.get("quepaxa_package_sha256")
-    if (
-        not isinstance(digest, str)
-        or not re.fullmatch("[0-9a-f]{64}", digest)
-        or digest == hashlib.sha256(b"").hexdigest()
-    ):
+    if not valid_nonempty_pin(digest):
         raise ValueError("invalid or missing QuePaxa package digest")
     return digest
 
@@ -1136,6 +1293,7 @@ SINGLE_ENVELOPES = frozenset(
         "aflite",
         "managed_afe",
         "lake_cache_key",
+        *SEEDS,
         "raft_snapshot",
     }
 )
@@ -1173,6 +1331,15 @@ def native_archive_descriptors(copy, *, owners=None, required=False):
     return outer, members
 
 
+def managed_envelope_bindings(details):
+    """Reconcile each authenticated envelope independently of its container."""
+    # A file-only rewrap can preserve the field envelope. Compare the
+    # validated AFSE descriptor (including role and physical member) across
+    # archives and live, retired or cancelled generations sharing its bytes.
+    for role in ("file", "field"):
+        yield details[role + "_envelope_sha256"], ("managed_envelope", details[role])
+
+
 def managed_descriptors(tables, *, required=False):
     """Bind each restored file and field record to the same physical generation."""
     rows = evidence_rows(tables)
@@ -1203,7 +1370,7 @@ def managed_descriptors(tables, *, required=False):
             raise ValueError("incomplete managed key descriptors")
         for role in ("file", "field"):
             digest = details[role + "_envelope_sha256"]
-            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            if not valid_nonempty_pin(digest):
                 raise ValueError("invalid managed envelope digest")
         name = table["table"]
         if not valid_name(name) or name in result:
@@ -1259,7 +1426,7 @@ def repository_descriptors(copy, *, required=False):
         digest = row["content_sha256"]
         if (
             row["role"] != role
-            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not valid_nonempty_pin(digest)
             or path in descriptors
             or descriptor.member in streams
             or digest in digests
@@ -1271,6 +1438,50 @@ def repository_descriptors(copy, *, required=False):
     if "catalog.afe" not in descriptors:
         raise ValueError("missing native repository catalog")
     return descriptors
+
+
+def restore_decoder_owner(scope, primary_owner):
+    """Match restore_spool.ownerForScope for transfer and physical decoder keys."""
+    return hashlib.sha256(
+        b"antfly/restore-portable-decoder/v1\x00"
+        + bytes.fromhex(scope)
+        + primary_owner.encode()
+    ).hexdigest()
+
+
+# The engine opens separate envelopes under one authenticated 32-byte scope.
+# Keep the plain scope for the original transfer key. Every other slot names
+# one fixed on-disk location, including both links of a retained vector tree.
+_RESTORE_SPOOL_PATHS = {
+    "": (".materializing", ()),
+    "legacy-manifest": (".materializing", ("legacy-manifest",)),
+    "store": (".materializing", ("logical-inputs", "store.bin")),
+    "change-journal": (".materializing", ("logical-inputs", "change-journal.bin")),
+    "vectors-working": (".materializing", ("files", ".restore-vector-spool")),
+    "vectors-staged": (".restore-stage-0-{scope}", (".restore-vector-spool",)),
+    "vectors": ("", (".restore-vector-spool",)),
+}
+
+
+def restore_spool_slot(slot):
+    if isinstance(slot, str):
+        scope, dot, role = slot.partition(".")
+        if (
+            re.fullmatch("[0-9a-f]{64}", scope)
+            and (not dot or role)
+            and role in _RESTORE_SPOOL_PATHS
+        ):
+            return scope, role
+    raise ValueError("invalid restore spool slot")
+
+
+def restore_spool_paths(table, slot):
+    scope, role = restore_spool_slot(slot)
+    suffix, parts = _RESTORE_SPOOL_PATHS[role]
+    root = table.with_name(
+        "table-db.restore-source-" + scope + suffix.format(scope=scope)
+    )
+    return root, root.joinpath(*parts, "source.spool.key")
 
 
 def restore_spool_descriptors(copy, *, owner=None):
@@ -1286,22 +1497,24 @@ def restore_spool_descriptors(copy, *, owner=None):
         raise ValueError("unexpected restore spool evidence")
     primary = EnvelopeDependency.read(copy, "directory_key", owner=owner, required=True)
     descriptors = {}
-    for scope, proof in spools.items():
+    for slot, proof in spools.items():
+        scope, _ = restore_spool_slot(slot)
         if (
-            not isinstance(scope, str)
-            or not re.fullmatch("[0-9a-f]{64}", scope)
-            or not isinstance(proof, dict)
+            not isinstance(proof, dict)
+            or proof.keys()
+            != {
+                "format",
+                "sha256",
+                "wrapping_key_id",
+                "envelope_cipher",
+                "key_dependency",
+            }
             or proof.get("format") != "restore_spool_key"
-            or not isinstance(proof.get("sha256"), str)
-            or not re.fullmatch("[0-9a-f]{64}", proof["sha256"])
+            or not valid_nonempty_pin(proof.get("sha256"))
         ):
             raise ValueError("invalid restore spool identity")
-        member = hashlib.sha256(
-            b"antfly/restore-portable-decoder/v1\x00"
-            + bytes.fromhex(scope)
-            + primary.member.encode()
-        ).hexdigest()
-        descriptors[scope] = EnvelopeDependency.read(
+        member = restore_decoder_owner(scope, primary.member)
+        descriptors[slot] = EnvelopeDependency.read(
             proof,
             "restore_spool_key",
             required=True,
@@ -1313,6 +1526,7 @@ def restore_spool_descriptors(copy, *, owner=None):
 def require_descriptors(copy):
     """Require v1 on each supported authenticated envelope."""
     fmt = copy.get("format", "afe")
+    check_nested_dependencies(fmt, copy)
     restore_spool_descriptors(copy)
     if fmt in RAFT_COHORT_COMPONENTS:
         cohort_descriptors(copy, required=True)
@@ -1332,8 +1546,12 @@ def require_descriptors(copy):
                     raise ValueError("managed table descriptors differ from inventory")
                 tables = rows
             managed_descriptors(tables, required=True)
-        if fmt == "raft_snapshot":
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            require_checkpoint_manifest(copy)
+        elif fmt == "raft_snapshot":
             transfer_descriptors(copy, required=True)
+        elif fmt == "directory_key":
+            quepaxa_transfer(copy)
     else:
         raise ValueError("unregistered key dependency format")
 

@@ -4660,7 +4660,7 @@ test "projected singleton publication transfers its actual feature owner only af
         }
     };
     try Runner.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "GLiDE CUDA Decider pixels match byte-domain normalization before BF16" {

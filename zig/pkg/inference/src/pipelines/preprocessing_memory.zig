@@ -19,6 +19,7 @@
 //! tensors, and allocation bookkeeping beyond that forecast acquire their own
 //! leases before allocating. Do not move the scope after obtaining its allocator.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const sessions = @import("../backends/session.zig");
 const memory = @import("../runtime/tier/memory.zig");
 const AdmittedAllocator = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
@@ -808,5 +809,5 @@ fn checkOfflineTransferConsolidation(a: std.mem.Allocator) !void {
 
 test "prepared offline transfer consolidates reservations and releases after source destruction" {
     try checkOfflineTransferConsolidation(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOfflineTransferConsolidation, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, checkOfflineTransferConsolidation, .{});
 }

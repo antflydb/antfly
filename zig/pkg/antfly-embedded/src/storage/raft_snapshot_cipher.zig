@@ -22,7 +22,8 @@ const keyring = @import("../common/secret_keyring.zig");
 pub const Cipher = @import("lite/file_cipher.zig").FileCipher;
 const Sha = std.crypto.hash.sha2.Sha256;
 pub const block_bytes = 64 * 1024;
-pub const max_wrapped = record.header_bytes + 3 * 1024 + record.max_wrapped_key_bytes + 48 + 16;
+const key_scope = "antfly/raft/snapshot/file-key/v1";
+pub const max_wrapped = Envelope.maxEncodedBytes(.{ .scope = key_scope.len, .key = 64 });
 pub const header_domain = "antfly/raft/snapshot/receipt/v1";
 pub const manifest_domain = "antfly/raft/snapshot/manifest/v1";
 pub const body_domain = "antfly/raft/snapshot/body/v1";
@@ -65,7 +66,7 @@ fn binding(config: Config, index: u64, term: u64) ![64]u8 {
 const Envelope = record.KeyEnvelope(48, error.InvalidSnapshotPayloadHeader);
 
 pub fn fileIdentity(id: *const [64]u8) record.Identity {
-    return .{ .scope = "antfly/raft/snapshot/file-key/v1", .key = id, .revision = 1 };
+    return .{ .scope = key_scope, .key = id, .revision = 1 };
 }
 
 fn keyEnvelope(provider: record.KeyProvider, id: *const [64]u8) Envelope {

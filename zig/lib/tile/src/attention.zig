@@ -248,7 +248,17 @@ pub const QueryTile = struct {
 /// finite score so far subtracts zero (`finite_guard`); each lane keeps a
 /// partial denominator (pairs of probabilities summed first) folded by
 /// butterfly shuffles at the end.
-pub const MatrixAccumulate = enum { shared, registers, fragments, warp_rows };
+/// `simd_rows`: Metal simdgroup-matrix flash rows. Every 8 query rows form a
+/// row tile served by `G = 8 * warps / query_rows` simdgroups (1, 2, 4 or
+/// 8): query fragments in registers (scaled at the F16 operand rounding),
+/// keys and values staged as F16 per key tile and shared by every
+/// simdgroup, simdgroup `c` of a tile computing the score blocks of key
+/// columns `c, c + G, ...` and owning the output columns `c, c + G, ...`
+/// in F32 registers. Each 8 x `key_cols` score block is published to
+/// row-tile scratch for a `4G`-lanes-per-row softmax, and the output
+/// fragments are rescaled by a diagonal-matrix multiply. Threadgroup memory
+/// is static (at most 32 KiB).
+pub const MatrixAccumulate = enum { shared, registers, fragments, warp_rows, simd_rows };
 
 /// One block per `query_rows` queries of one head; keys in `key_cols`
 /// tiles with an online softmax. Rows in shared memory are padded by `skew`
@@ -259,11 +269,19 @@ pub const MatrixTile = struct {
     warps: u32 = 8,
     skew: u32 = 8,
     accumulate: MatrixAccumulate = .shared,
-    /// F32 elements per global access in a `warp_rows` tile: 1, or 4 (K/V
-    /// staged as `float4`, query pairs and output pairs as `float2`). Width 4
-    /// needs F32 Q/K/V, a head width divisible by 4, 16-byte aligned buffers
-    /// and leading dimensions divisible by 4; the values are unchanged.
+    /// Elements per global access in a `warp_rows` tile: 1, or 4 (K/V staged
+    /// four elements at a time, query pairs and F32 output pairs two at a
+    /// time). Width 4 needs a head width divisible by 4, buffers aligned to
+    /// four elements and leading dimensions divisible by 4; the values are
+    /// unchanged. In a
+    /// `simd_rows` tile width 4 stages Q, K and V as packed four-element
+    /// loads of any storage element (leading dimensions and buffer offsets
+    /// divisible by 4); the values are unchanged.
     vector: u32 = 1,
+    /// `warp_rows` with `vector = 4`: values staged row-major and both
+    /// products' B fragments read with `ldmatrix` (x4, transposed for the
+    /// values). The fragments hold the same values; sums are unchanged.
+    ldmatrix: bool = false,
 };
 
 /// One workgroup per `queries` query rows of one head, `queries * keys`
@@ -409,7 +427,12 @@ pub const ValidationError = error{
     /// `Dot.lanes = .strided` serves the row-block warp dot, with the scale
     /// on the score.
     StridedLanes,
-    /// `MatrixTile.vector = 4` is a `warp_rows` tile over F32 Q/K/V with a
+    /// `simd_rows` tiles: F16 operands, row tiles of 8 query rows served by
+    /// 1, 2, 4 or 8 simdgroups, key tiles a multiple of 32 and of 8 per simdgroup
+    /// of a row tile, a fixed head width divisible by 8, the scale on the query, no
+    /// mask or bias but ragged segments, and at most 32 KiB of threadgroup memory.
+    SimdRowsShape,
+    /// `MatrixTile.vector = 4` is a `warp_rows` or `simd_rows` tile with a
     /// head width divisible by 4.
     MatrixVector,
     OptionalBias,
@@ -433,8 +456,8 @@ pub fn validate(att: Attention) ValidationError!void {
     if (att.key_order == .columns and att.layout != .head_major) return error.KeyColumnsLayout;
     if (att.schedule == .matrix_tile and att.schedule.matrix_tile.vector != 1) {
         const m = att.schedule.matrix_tile;
-        const f32_io = att.storage.q == .f32 and att.storage.k == .f32 and att.storage.v == .f32;
-        if (m.vector != 4 or m.accumulate != .warp_rows or !f32_io or att.head_dim % 4 != 0) return error.MatrixVector;
+        if (m.vector != 4 or !(m.accumulate == .warp_rows or m.accumulate == .simd_rows) or att.head_dim % 4 != 0) return error.MatrixVector;
+        if (m.ldmatrix and m.accumulate != .warp_rows) return error.MatrixVector;
     }
     if (att.dot.lanes == .strided) {
         const row_warp = att.schedule == .row_block and att.schedule.row_block.dot == .warp_per_key;
@@ -468,8 +491,8 @@ pub fn validate(att: Attention) ValidationError!void {
             if (att.split != null or att.bias != .none or att.layout != .token_major) return error.KeyTileShape;
         },
         .matrix_tile => |m| {
-            if (m.accumulate != .shared and m.accumulate != .warp_rows and att.head_dim % 16 != 0) return error.MatrixHeadDim;
-            if (m.query_rows % 16 != 0 or m.key_cols % 32 != 0 or m.query_rows == 0) return error.MatrixTileShape;
+            if (m.accumulate != .shared and m.accumulate != .warp_rows and m.accumulate != .simd_rows and att.head_dim % 16 != 0) return error.MatrixHeadDim;
+            if ((m.accumulate != .simd_rows and m.query_rows % 16 != 0) or m.key_cols % 32 != 0 or m.query_rows == 0) return error.MatrixTileShape;
             if (m.warps == 0 or m.warps > 32 or m.query_rows % m.warps != 0) return error.MatrixWarps;
             if (att.storage.operand == .f32) return error.MatrixOperand;
             if (att.storage.probabilities != att.storage.operand) return error.MatrixProbabilities;
@@ -479,6 +502,11 @@ pub fn validate(att: Attention) ValidationError!void {
                 return error.RegistersShape;
             if (m.accumulate == .warp_rows and (att.storage.operand != .f16 or m.query_rows != 16 * m.warps or m.key_cols % 16 != 0))
                 return error.WarpRowsShape;
+            if (m.accumulate == .simd_rows and (att.storage.operand != .f16 or m.query_rows == 0 or m.query_rows % 8 != 0 or (8 * m.warps) % m.query_rows != 0 or
+                !std.math.isPowerOfTwo(8 * m.warps / m.query_rows) or 8 * m.warps / m.query_rows > 8 or m.key_cols % 32 != 0 or m.key_cols % (8 * (8 * m.warps / m.query_rows)) != 0 or
+                att.head_dim == 0 or att.head_dim % 8 != 0 or att.scale.apply != .query or att.mask.key_padding != null or att.mask.causal != .none or
+                att.mask.window or att.mask.segments or att.bias != .none or simdRowsBytes(att) > 32768))
+                return error.SimdRowsShape;
             if (m.accumulate == .fragments and ((m.query_rows / 16) * (att.head_dim / 16) % m.warps != 0 or m.warps % (att.head_dim / 16) != 0))
                 return error.FragmentsShape;
         },
@@ -554,6 +582,16 @@ pub fn matrixHeadDim(att: Attention) u32 {
     return (att.head_dim + 15) / 16 * 16;
 }
 
+/// Static threadgroup bytes of a `simd_rows` tile: F16 key and value tiles
+/// (pitch head + 8), per-row-tile F16 probabilities, F32 score/output
+/// scratch (which also stages the queries) and 8 x 8 F32 diagonals.
+pub fn simdRowsBytes(att: Attention) u32 {
+    const m = att.schedule.matrix_tile;
+    const pitch = att.head_dim + 8;
+    const scratch: u32 = @max(m.key_cols, att.head_dim);
+    return 2 * m.key_cols * pitch * 2 + m.query_rows * m.key_cols * 2 + m.query_rows * scratch * 4 + (m.query_rows / 8) * 64 * 4;
+}
+
 pub fn matrixShared(comptime att: Attention) MatrixShared {
     const m = att.schedule.matrix_tile;
     const pitch = matrixHeadDim(att) + m.skew;
@@ -567,16 +605,21 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
     const k = align32(q + m.query_rows * pitch * 2);
     const v = align32(k + m.key_cols * pitch * 2);
     const probabilities = align32(v + m.key_cols * pitch * 2);
+    if (m.accumulate == .simd_rows) {
+        const total = simdRowsBytes(att);
+        return .{ .pitch = pitch, .q = 0, .k = 0, .v = 0, .probabilities = total, .scores = total, .output = total, .maximum = total, .denominator = total, .alpha = total, .total = total };
+    }
     if (m.accumulate == .warp_rows) {
         // Keys row-major (pitch head + skew), values transposed (pitch keys + 8).
         const v_off = align32(m.key_cols * pitch * 2);
-        const total = align32(v_off + matrixHeadDim(att) * (m.key_cols + 8) * 2);
+        const v_bytes = if (m.ldmatrix) m.key_cols * pitch * 2 else matrixHeadDim(att) * (m.key_cols + 8) * 2;
+        const total = align32(v_off + v_bytes);
         return .{ .pitch = pitch, .q = 0, .k = 0, .v = v_off, .probabilities = total, .scores = total, .output = total, .maximum = total, .denominator = total, .alpha = total, .total = total };
     }
     const prob_pitch: u32 = switch (m.accumulate) {
         .registers, .fragments => m.key_cols + 8,
         .shared => m.key_cols,
-        .warp_rows => unreachable,
+        .warp_rows, .simd_rows => unreachable,
     };
     if (m.accumulate == .fragments) {
         // Scores (pitch key_cols + 4) alias the probabilities and the
@@ -625,7 +668,7 @@ pub fn launch(comptime att: Attention, p: Params) Launch {
             if (att.mask.window and p.window < p.tk) span = @min(span, 2 * p.window + 1);
             break :blk .{ .grid = .{ p.tq, p.heads, p.batch * p.splits }, .threads = 32 * r.warps, .shared_bytes = 4 * @as(u32, @min(span, r.max_keys)) };
         },
-        .matrix_tile => |m| .{ .grid = .{ ceilDiv(p.tq, m.query_rows), p.heads, p.batch }, .threads = 32 * m.warps, .shared_bytes = matrixShared(att).total },
+        .matrix_tile => |m| .{ .grid = .{ ceilDiv(p.tq, m.query_rows), p.heads, p.batch }, .threads = 32 * m.warps, .shared_bytes = if (m.accumulate == .simd_rows) 0 else matrixShared(att).total },
         .key_tile => |t| .{ .grid = .{ ceilDiv(p.tq, t.queries), p.heads, p.batch }, .threads = t.queries * t.keys, .shared_bytes = 4 * t.queries * t.keys },
     };
 }

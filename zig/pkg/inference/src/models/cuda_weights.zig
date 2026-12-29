@@ -17,6 +17,7 @@
 //! upload ordering and rollback before a session publishes a stable compute
 //! owner. Architecture execution and serving remain outside this boundary.
 const std = @import("std");
+const built = @import("../architectures/built.zig");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const backend_factory = @import("../backends/compute_factory.zig");
@@ -504,7 +505,8 @@ fn whisperReducedByDefault(config: anytype) bool {
 /// publication. Generic compute policy never consults model-named variables.
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
-    if (architecture != .whisper) return policy;
+    if (std.meta.activeTag(architecture) != .whisper) return policy;
+    if (comptime !built.has(.whisper)) return policy;
     // Whisper takes the reduced route (F16 weights, the row-pair decoder
     // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
     // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
@@ -563,34 +565,22 @@ fn uploadMemorillaBf16Matrix(compute: anytype, name: []const u8, loaded: *const 
 }
 
 fn uploadGlinerCudaWeight(compute: anytype, name: []const u8, loaded: *const LoadedWeight, precision: GlinerCudaPrecision) !void {
-    // Only the explicit DeBERTa experiment also converts classifier/boundary
-    // linear weights. Embedding and normalization storage stays FP32.
     // Packed-only weights have no dense tensor shape. Check the requested
     // policy before the rank gate so explicit mixed precision cannot silently
     // execute the default Q8 route or change only attention precision.
     if (precision != .auto and precision != .fp32 and (loaded.quantized or loaded.quantized_storage != null))
         return error.UnsupportedGlinerCudaPrecision;
-    // Preserve embeddings, normalization and bias storage. Ordinary reduced
-    // encoder profiles retain FP32 heads; the explicit DeBERTa experiment
-    // additionally lowers dense classifier/boundary projection matrices.
-    // Accumulation and externally visible logits remain FP32.
-    const experimental_enabled = if (@hasField(@TypeOf(compute.*), "gliner")) compute.gliner.deberta_bf16 else false;
-    const experimental_head = (precision == .bf16 or precision == .bf16_full) and experimental_enabled and
-        (std.mem.startsWith(u8, name, "boundary_head.") or std.mem.startsWith(u8, name, "classifier."));
+    // Reduced encoder profiles lower only the encoder layers' matrices;
+    // embeddings, normalization, biases and heads stay FP32, and accumulation
+    // and externally visible logits remain FP32.
     if (precision == .auto or precision == .fp32 or loaded.tensor.shape.len != 2 or
-        (!experimental_head and !std.mem.startsWith(u8, name, "model.layers.") and !std.mem.startsWith(u8, name, "encoder.layer.")) or !std.mem.endsWith(u8, name, ".weight"))
+        (!std.mem.startsWith(u8, name, "model.layers.") and !std.mem.startsWith(u8, name, "encoder.layer.")) or !std.mem.endsWith(u8, name, ".weight"))
     {
-        try compute.insertWeightFromLoaded(try compute.allocator.dupe(u8, name), loaded);
-        // Insertion has committed the owned name to the resident map. Any
-        // later rounding error must leave its cleanup to session teardown.
-        if (precision == .bf16_full) {
-            if (comptime @hasDecl(@TypeOf(compute.*), "roundGlinerBf16Weight")) try compute.roundGlinerBf16Weight(name) else return error.UnsupportedGlinerCudaPrecision;
-        }
-        return;
+        return compute.insertWeightFromLoaded(try compute.allocator.dupe(u8, name), loaded);
     }
     if (loaded.quantized or loaded.quantized_storage != null or loaded.tensor.dtype != .f32)
         return error.UnsupportedGlinerCudaPrecision;
-    if (precision == .bf16 or precision == .bf16_full) {
+    if (precision == .bf16) {
         try compute.insertBf16WeightFromF32Tensor(try compute.allocator.dupe(u8, name), &loaded.tensor);
         return;
     }
@@ -608,12 +598,11 @@ fn uploadGlinerCudaWeight(compute: anytype, name: []const u8, loaded: *const Loa
     return compute.insertF16WeightFromTensor(try compute.allocator.dupe(u8, name), &tensor);
 }
 
-test "GLiNER BF16 encoder upload protects embeddings and gates head experiment" {
+test "GLiNER BF16 encoder upload lowers only encoder layer matrices" {
     const Fake = struct {
         allocator: std.mem.Allocator,
         reduced: usize = 0,
         protected: usize = 0,
-        gliner: struct { deberta_bf16: bool = false } = .{},
         fn insertWeightFromLoaded(self: *@This(), name: []const u8, _: *const LoadedWeight) !void {
             self.allocator.free(name);
             self.protected += 1;
@@ -638,49 +627,10 @@ test "GLiNER BF16 encoder upload protects embeddings and gates head experiment" 
     try std.testing.expectEqual(@as(usize, 2), compute.reduced);
     try std.testing.expectEqual(@as(usize, 4), compute.protected);
     try uploadGlinerCudaWeight(&compute, "classifier.0.weight", &loaded, .bf16);
-    try std.testing.expectEqual(@as(usize, 5), compute.protected);
-    compute.gliner.deberta_bf16 = true;
-    try uploadGlinerCudaWeight(&compute, "classifier.0.weight", &loaded, .bf16);
     try uploadGlinerCudaWeight(&compute, "boundary_head.boundary_encoder.left_projection.weight", &loaded, .bf16);
     try uploadGlinerCudaWeight(&compute, "encoder.rel_embeddings.weight", &loaded, .bf16);
-    try std.testing.expectEqual(@as(usize, 4), compute.reduced);
-    try std.testing.expectEqual(@as(usize, 6), compute.protected);
-}
-
-test "GLiNER BF16 encoder upload rounding failure preserves committed key ownership" {
-    const Fake = struct {
-        allocator: std.mem.Allocator,
-        resident_key: ?[]const u8 = null,
-        releases: usize = 0,
-        fn insertWeightFromLoaded(self: *@This(), name: []const u8, _: *const LoadedWeight) !void {
-            self.resident_key = name;
-        }
-        pub fn roundGlinerBf16Weight(_: *@This(), _: []const u8) !void {
-            return error.InjectedBf16RoundingFailure;
-        }
-        fn insertBf16WeightFromF32Tensor(_: *@This(), _: []const u8, _: *const Tensor) !void {
-            return error.UnexpectedUpload;
-        }
-        fn insertF16WeightFromTensor(_: *@This(), _: []const u8, _: *const Tensor) !void {
-            return error.UnexpectedUpload;
-        }
-        fn deinit(self: *@This()) void {
-            if (self.resident_key) |key| {
-                self.allocator.free(key);
-                self.resident_key = null;
-                self.releases += 1;
-            }
-        }
-    };
-    var compute = Fake{ .allocator = std.testing.allocator };
-    defer compute.deinit();
-    var values = [_]f32{ 1, 2, 3, 4 };
-    const loaded = LoadedWeight{ .tensor = .{ .data = std.mem.sliceAsBytes(&values), .dtype = .f32, .shape = &.{4}, .name = "", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false } };
-    const name = "encoder.LayerNorm.weight";
-    try std.testing.expectError(error.InjectedBf16RoundingFailure, uploadGlinerCudaWeight(&compute, name, &loaded, .bf16_full));
-    try std.testing.expectEqualStrings(name, compute.resident_key.?);
-    compute.deinit();
-    try std.testing.expectEqual(@as(usize, 1), compute.releases);
+    try std.testing.expectEqual(@as(usize, 2), compute.reduced);
+    try std.testing.expectEqual(@as(usize, 7), compute.protected);
 }
 
 test "GLiNER Decide CUDA mixed precision rejects packed-only weights before upload" {
@@ -701,7 +651,7 @@ test "GLiNER Decide CUDA mixed precision rejects packed-only weights before uplo
         .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false },
         .quantized = true,
     };
-    for ([_]GlinerCudaPrecision{ .fp16, .bf16, .bf16_full }) |precision|
+    for ([_]GlinerCudaPrecision{ .fp16, .bf16 }) |precision|
         try std.testing.expectError(error.UnsupportedGlinerCudaPrecision, uploadGlinerCudaWeight(&compute, "model.layers.0.attn.Wqkv.weight", &loaded, precision));
 }
 
@@ -724,7 +674,7 @@ pub const CudaCapabilityProfile = if (build_options.enable_cuda) cuda_compute_mo
     qwen3_vl_generation,
     lightonocr3,
 };
-pub const GlinerCudaPrecision = enum { auto, fp32, fp16, bf16, bf16_full };
+pub const GlinerCudaPrecision = enum { auto, fp32, fp16, bf16 };
 pub const PreparedCudaWeights = struct {
     memorilla_profile: ?memorilla_qualification.Profile = null,
     glide_head: ?*@import("glide.zig").Head = null,
@@ -791,7 +741,7 @@ pub const LoadOptions = struct {
 /// Selection borrows the prepared producer, after its source store has moved.
 /// The original LoadedModel no longer owns an inventory at this boundary.
 pub fn nativeExecutionPlan(prepared: *const host_weights.PreparedWeights, options: LoadOptions) ?@import("../execution/gemma4_native_plan.zig").Plan {
-    if (prepared.architecture != .gpt) return null;
+    if (std.meta.activeTag(prepared.architecture) != .gpt) return null;
     const policy = @import("../execution/gemma4_native_plan.zig");
     const explicit = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null;
     const automatic = options.allow_automatic_plan and policy.automaticArtifact(prepared.architecture.gpt, if (prepared.weights.tensor_store) |store| store.ggufFile() else null);
@@ -986,12 +936,16 @@ pub fn prepareWithOptions(
             cfg.num_attention_heads != 32 or cfg.effectiveKVHeads() != 8 or cfg.headDim() != 128 or
             cfg.intermediate_size != 9728 or cfg.usesMoe()) return error.UnsupportedCudaArchitecture;
     }
-    if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer and
+    if (comptime !built.has(.gpt)) {
+        if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer)
+            return built.notBuilt(.gpt);
+    } else if ((required_profile_override == .causal_transformer or model_manifest.memorilla_profile != null) and architecture_profile == .causal_transformer and
         !cudaQwen3GenerationEligible(host_weights_owner.architecture.gpt, &model_manifest)) return error.UnsupportedCudaArchitecture;
     const cuda_profile = required_profile_override orelse architecture_profile;
-    var gliner_precision = requested_gliner_precision;
-    var experimental_deberta_bf16 = (gliner_precision == .bf16 or gliner_precision == .bf16_full) and (cuda_profile == .gliner25_boundary or (model_manifest.gliner_classification_head == .label_marker_mlp and host_weights_owner.architecture == .gliner));
-    if (gliner_precision != .auto and gliner_precision != .fp32 and cuda_profile != .gliner25_modern_bert and !experimental_deberta_bf16)
+    const gliner_precision = requested_gliner_precision;
+    // Reduced precision is the ModernBERT profile's; every other GLiNER
+    // checkpoint runs its FP32 plan.
+    if (gliner_precision != .auto and gliner_precision != .fp32 and cuda_profile != .gliner25_modern_bert)
         return error.UnsupportedGlinerCudaPrecision;
     const jit_scope = cuda_compute_mod.kernelJitRouteScopeForLoadedWeights(
         cuda_profile,
@@ -1019,13 +973,6 @@ pub fn prepareWithOptions(
     try cuda_compute.requireProfile(cuda_profile);
     if (cuda_profile == .causal_transformer and (model_manifest.memorilla_profile != null or required_profile_override == .causal_transformer) and
         !cuda_compute.kernels.hasQwen3GenerationPrimitives()) return error.UnsupportedCudaArchitecture;
-    const automatic_gliner_bf16 = requested_gliner_precision == .auto and required_profile_override == null and
-        @import("../models/gliner25_bf16_policy.zig").sourceEligible(host_weights_owner.decision_identity) and
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_BF16") and cuda_compute.prepareQualifiedGlinerBf16();
-    if (automatic_gliner_bf16) {
-        gliner_precision = .bf16_full;
-        experimental_deberta_bf16 = true;
-    }
     const dense_gemma4 = cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt and
         host_weights_owner.architecture.gpt.usesGemma4Channels() and
         !host_weights_owner.architecture.gpt.usesMoe() and !host_weights_owner.architecture.gpt.gemma4_mtp_assistant;
@@ -1154,19 +1101,13 @@ pub fn prepareWithOptions(
     const memorilla_bf16_matrices = model_manifest.memorilla_profile != null and memorilla_qualification.researchBf16Matrices();
     if (memorilla_bf16_matrices) std.log.info("memorilla_research_precision: bf16 layer matrices (not a qualified identity) path={s}", .{model_path});
     if (memorilla_bf16_matrices) cuda_compute.memorilla_research_bf16_mirror = true;
-    cuda_compute.qualified_decide_fp32 = decide_fp32 and !experimental_deberta_bf16;
+    cuda_compute.qualified_decide_fp32 = decide_fp32;
     // Source-pinned accurate Tensor Core projections. Explicit FP32 remains
     // a diagnostic control; training and unsupported hardware keep that route.
     cuda_compute.gliner.gliner25_fast_f32_enabled = gliner_precision == .auto and required_profile_override == null and
         @import("../models/gliner25_fast_f32_policy.zig").identityEligible(host_weights_owner.boundary_identity, host_weights_owner.decision_identity) and
         @import("../ops/cuda/families/gliner/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FAST_F32");
-    cuda_compute.gliner.deberta_bf16 = experimental_deberta_bf16;
-    cuda_compute.gliner.bf16_reference = gliner_precision == .bf16_full;
-    if (cuda_compute.gliner.bf16_reference) {
-        cuda_compute.gliner.bf16_full.flags = if (automatic_gliner_bf16) @import("../models/gliner25_bf16_policy.zig").qualified_flags else @intCast(platform.env.getenvUsize("ANTFLY_GLINER25_BF16_SEMANTIC_FLAGS") orelse @import("../ops/cuda/families/gliner/gliner25_bf16_full.zig").python_bf16_flags);
-        try cuda_compute.gliner.bf16_full.init(&cuda_compute.ctx);
-    }
     cuda_compute.qualified_decide_q8 = if (host_weights_owner.decision_identity) |identity|
         gliner_decide_qualification.qualifiedVariant(identity) == .decide_deberta_q8
     else
@@ -1189,7 +1130,7 @@ pub fn prepareWithOptions(
     // `ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION=0` keeps the
     // F32 per-query kernel, `ANTFLY_INFERENCE_CUDA_GLINER_TF32=0` F32 compute.
     // Decision and specialty bundles keep their qualified F32 arithmetic.
-    const reduced_boundary = cuda_compute.gliner.boundary_inference and !experimental_deberta_bf16 and
+    const reduced_boundary = cuda_compute.gliner.boundary_inference and
         host_weights_owner.decision_identity == null and !cuda_compute.qualified_span_fp32 and !cuda_compute.qualified_decide_fp32 and
         cuda_compute.ctx.info.compute_major >= 8;
     cuda_compute.gliner.tensor_core_boundary_attention = reduced_boundary and
@@ -1411,6 +1352,7 @@ pub fn prepareWithOptions(
         runtime.tier.memory.Limits{};
     if (cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1) {
         if (cuda_compute.gemma4.native_plan) |plan| {
+            if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
             generation_budget = runtime.tier.memory.maxCompositeLimits(generation_budget, try plan.generationBudgetFloor(host_weights_owner.architecture.gpt, cuda_compute.ctx.device_allocations.snapshot().live, runtime.tier.memory.defaultLimitsForBackend(.gpu)));
         }
     }

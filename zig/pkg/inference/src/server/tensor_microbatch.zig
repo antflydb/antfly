@@ -2072,7 +2072,7 @@ test "resident tensor microbatch row view and complete quota promotion unwind ev
             try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, values);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }
 
 fn checkResidentBrokerPlacement(cb: @import("../ops/ops.zig").ComputeBackend, _: @import("../ops/ops.zig").ComputeBackend) !void {

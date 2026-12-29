@@ -228,7 +228,6 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
     const planner: ?*plan_mod.PlanCompute = if (planned) try plan_mod.PlanCompute.create(a, direct, plan_mod.optionsFor(&direct)) else null;
     defer if (planner) |value| value.destroy();
     var cb = if (planner) |value| value.backend() else direct;
-    if (planned) try std.testing.expect(@import("boundary_device_math.zig").Context.plannedBackend(&cb));
 
     for (capture.value.requests, 0..) |request, request_index| {
         if (planner) |value| value.begin(request_index);
@@ -284,7 +283,6 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
         if (comptime device == .cuda and build_options.enable_cuda) {
             const after = factory.getCudaRuntimeStats(session.?).?;
             try std.testing.expect(after.kernel_launches > cuda_before.kernel_launches);
-            if (!planned) try std.testing.expectEqual(cuda_before.to_float32_calls, after.to_float32_calls);
             std.debug.print("gliner_family_cuda case={s} launches={d} host_tensor_fallbacks=0\n", .{ request.id, after.kernel_launches - cuda_before.kernel_launches });
         }
     }
@@ -306,7 +304,6 @@ fn optimizedClassificationArm(
     a: std.mem.Allocator,
     session: @import("../../backends/session.zig").Session,
     control: Control,
-    controller: *admission_memory.AdmissionController,
     config: *const model.Config,
     tokenizer: @import("inference_tokenizer").Tokenizer,
     checkpoint: pipeline.FamilyCheckpoint,
@@ -327,17 +324,10 @@ fn optimizedClassificationArm(
     try std.testing.expectEqualSlices(i64, request.encoded.input_ids, prepared.input_ids);
     try std.testing.expectEqualSlices(i64, request.encoded.attention_mask, prepared.attention_mask);
 
-    const workspace_plan = try factory.planGlinerBoundaryWorkspace(session, 1, prepared.sequence_length);
-    var permit: ?admission_memory.AdmissionLease = null;
-    defer if (permit) |*lease| lease.release();
-    if (workspace_plan.replacement_amounts) |amounts| permit = try controller.tryAcquire(.gpu, .{
-        .backend_limit_bytes = 3 * 1024 * 1024 * 1024,
-        .scratch_limit_bytes = 3 * 1024 * 1024 * 1024,
-    }, amounts, false);
-    var managed = try factory.getManagedGlinerBoundaryComputeBackend(session, a, null, control, workspace_plan, if (permit) |*lease| lease else null);
+    var managed = try factory.getManagedComputeBackend(session, a, null, control);
     defer managed.deinit();
-    try std.testing.expect(managed.backend.glinerBoundaryFusedFfnAvailable());
-    const before = try managed.backend.glinerBoundaryScope(&.snapshot);
+    try std.testing.expect(managed.backend.boundaryFusedFfnAvailable());
+    var fused_ffn_calls: u64 = 0;
 
     var logits: ?[]f32 = null;
     errdefer if (logits) |values| a.free(values);
@@ -346,10 +336,11 @@ fn optimizedClassificationArm(
     {
         var encoded = try engine.encodeDevice(&managed.backend, a, config, &prepared, .{
             .execution_policy = .optimized_v2,
-            .max_device_bytes = try workspace_plan.requestEncoderLimit(2 * 1024 * 1024 * 1024),
+            .max_device_bytes = 2 * 1024 * 1024 * 1024,
             .control = control,
         });
         defer encoded.deinit();
+        fused_ffn_calls = encoded.stats().fused_ffn_calls;
         var headed: ?head.Result = if (prepared.query_width > 0) try head.forwardDevice(&managed.backend, a, config, try encoded.asHeadInput(control), .{}) else null;
         defer if (headed) |*value| value.deinit();
         var scorer = try adapter.Context.init(a, config, &encoded, if (headed) |*value| value else null, .{});
@@ -383,14 +374,10 @@ fn optimizedClassificationArm(
         decoded_json = try extractionResponseJson(a, result.samples[0], prepared.samples[0].input_ids.len);
     }
 
-    const after = try managed.backend.glinerBoundaryScope(&.snapshot);
-    try std.testing.expect(!after.active);
-    try std.testing.expectEqual(@as(usize, 0), after.pending_device_bytes);
-    try std.testing.expectEqual(@as(usize, 0), after.workspace_pending_bytes);
     return .{
         .logits = logits.?,
         .decoded_json = decoded_json.?,
-        .fused_ffn_calls = after.fused_ffn_calls -| before.fused_ffn_calls,
+        .fused_ffn_calls = fused_ffn_calls,
     };
 }
 
@@ -450,8 +437,6 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
     defer c_file.MmapRegion.adviseBytesRandom(weights.reader.file_bytes);
     try expectPin(checkpoint.model, weights.reader.file_bytes);
 
-    var controller = admission_memory.AdmissionController{};
-    defer controller.deinit();
     const session = try factory.createMetalSession(a, directory);
     defer session.close();
     const identity = try factory.getGlinerBoundaryIdentity(session);
@@ -467,10 +452,10 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
     try std.testing.expectEqual(parsed_config.encoder.intermediate_size, config.encoder.intermediate_size);
     for (capture.value.requests) |request| {
         errdefer std.debug.print("{s} optimized fused FFN family case: {s}\n", .{ checkpoint.profile, request.id });
-        var disabled = try optimizedClassificationArm(a, session, control, &controller, &config, tokenizer.tokenizer(), checkpoint, request, true);
+        var disabled = try optimizedClassificationArm(a, session, control, &config, tokenizer.tokenizer(), checkpoint, request, true);
         defer disabled.deinit(a);
         try std.testing.expectEqual(@as(u64, 0), disabled.fused_ffn_calls);
-        var enabled = try optimizedClassificationArm(a, session, control, &controller, &config, tokenizer.tokenizer(), checkpoint, request, false);
+        var enabled = try optimizedClassificationArm(a, session, control, &config, tokenizer.tokenizer(), checkpoint, request, false);
         defer enabled.deinit(a);
         try std.testing.expectEqual(@as(u64, @intCast(config.encoder.num_hidden_layers)), enabled.fused_ffn_calls);
         try std.testing.expectEqual(disabled.logits.len, enabled.logits.len);
@@ -483,7 +468,6 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
         try expectJsonApprox(disabled_decoded.value, enabled_decoded.value);
         try expectWatchdogIdle(watchdog);
     }
-    _ = try factory.planGlinerBoundaryWorkspace(session, 1, 1);
     const owners = try factory.glinerBoundaryResidentStats(session);
     try std.testing.expect(owners.ready);
     try std.testing.expect(owners.model_live_bytes > 0);

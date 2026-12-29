@@ -203,6 +203,13 @@ commit (`BatchExecutionOptions.seed_plan`). The response is
 would reject are reported as `rejected` with the error instead of failing the
 request. Embedded callers use `DB.planArtifactSeeds`.
 
+Direct producer input identity is independent of the model invocation
+receipt. Planning and applying a seed compare the input even after a model
+switch. An identical value or a conflicting `keep` retains the original
+value and its complete receipt. Only an accepted new value or replacement
+establishes seed ownership. See [model replay and retained results](artifact-pipeline-migrations.md)
+for the interaction with reprocessing.
+
 ### Field mappings
 
 An enrichment can accept existing record fields as seeds:
@@ -354,6 +361,18 @@ A changed input, altered output or legacy ordered seed without this binding
 takes the normal local producer path.
 
 ### Rich document extraction
+
+On ordered shards, a worker can accept a complete extraction seed by
+referencing the published pages. Each voter checks the page identities,
+order and content against its own committed snapshot. This preserves the
+seed generation and avoids downloading the source or repeating inference.
+A partial replacement keeps the previous generation readable until the
+new page set is selected.
+
+This publication step requires artifact effect protocol 30. Upgrade the
+applying peers and configured standbys before relying on it. An older
+reader can delay publication even after the seed write was accepted.
+The data Raft preparation versions below cover the write itself.
 
 Besides `{ "text": ... }`, a document extraction seed may carry the
 extracted units themselves:

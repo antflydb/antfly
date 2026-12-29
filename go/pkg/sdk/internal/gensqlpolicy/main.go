@@ -33,6 +33,12 @@ func main() {
 		panic(err)
 	}
 	type hook struct{ function, from, to string }
+	// Keep ownership of a built request through the last editor. On
+	// failure the transport never receives (or closes) the edited body.
+	const editAndSend = `if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)`
 	changes := []hook{
 		{`func \(c \*Client\) PollSQLNotificationsWithBody\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
 		{`func \(c \*Client\) PollSQLNotifications\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
@@ -42,6 +48,12 @@ func main() {
 		{`func \(c \*Client\) GetSQLCatalogOperation\(`, "return c.Client.Do(req)", "return executeSQLRequest(c.Client, req)"},
 		{`func NewGetSQLCatalogOperationRequest\(`, "json.Marshal(body)", "marshalSQLRequest(body)"},
 		{`func ParseGetSQLCatalogOperationResponse\(`, "io.ReadAll(rsp.Body)", "readSQLResponseBody(rsp.Body)"},
+		{`func \(c \*Client\) ReplaceArtifactModelWithBody\(`, editAndSend, "return c.executeArtifactModelRequest(req, reqEditors)"},
+		{`func \(c \*Client\) ReplaceArtifactModel\(`, editAndSend, "return c.executeArtifactModelRequest(req, reqEditors)"},
+		{`func ParseReplaceArtifactModelResponse\(`, "io.ReadAll(rsp.Body)", "readArtifactModelResponseBody(rsp.Body)"},
+		{`func ParseReplaceArtifactModelResponse\(`, `strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200`, "rsp.StatusCode == 200"},
+		{`func ParseReplaceArtifactModelResponse\(`, `strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202`, "rsp.StatusCode == 202"},
+		{`func ParseReplaceArtifactModelResponse\(`, "return response, nil", "return checkArtifactModelResponse(response)"},
 		{`func \(c \*Client\) ExecuteGraphQueryWithBody\(`, "return c.Client.Do(req)", "return executeGraphRequest(c.Client, req)"},
 		{`func \(c \*Client\) ExecuteGraphQuery\(`, "return c.Client.Do(req)", "return executeGraphRequest(c.Client, req)"},
 		{`func NewExecuteGraphQueryRequest\(`, "json.Marshal(body)", "marshalGraphRequest(body)"},

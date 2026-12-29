@@ -76,7 +76,7 @@ const ConfirmedVerifier = struct {
 // Mount digests and voter signatures must describe the same enrolled root.
 // Only the key ID survives another read from this transaction.
 fn confirmedVerifier(a: std.mem.Allocator, reader: anytype, group: u64, identity: enrollment.Identity) !ConfirmedVerifier {
-    const confirmed = proofs.lookupEnrollment(a, reader, group, identity, 4096) catch |err| switch (err) {
+    const confirmed = proofs.lookupEnrollment(a, reader, group, identity) catch |err| switch (err) {
         error.NotFound => return error.StoreRootEnrollmentChanged,
         else => return err,
     };

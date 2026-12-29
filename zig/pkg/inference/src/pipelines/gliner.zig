@@ -447,6 +447,47 @@ pub const Relation = struct {
     }
 };
 
+/// The pipeline configuration a loaded GLiNER model uses: manifest settings
+/// plus the session's qualified decision batch policy and sequence limit.
+pub fn configFromManifest(manifest: *const @import("../models/manifest.zig").ModelManifest, session: backends.Session) GlinerConfig {
+    const session_factory = @import("../architectures/session_factory.zig");
+    const batch_policy = session_factory.getGlinerDecideExecutionBatchPolicy(session);
+    return .{
+        .decision_batch_size = if (batch_policy) |policy| policy.batch_items else 64,
+        .decision_batch_tokens = if (batch_policy) |policy| policy.padded_batch_tokens else 16384,
+        .decision_reuse_batch_padding = if (batch_policy) |policy| policy.reuse_batch_padding else false,
+        .max_width = manifest.gliner_max_width,
+        .max_length = if (manifest.gliner_architecture == .span and
+            manifest.gliner_span_encoder_family == .modern_bert and
+            session.backend() == .cuda)
+            if (session_factory.getGlinerDecisionIdentity(session)) |identity|
+                @min(manifest.max_position_embeddings, @import("../models/gliner_decide_qualification.zig").decisionSequenceLimit(identity, .cuda) orelse 512)
+            else |_|
+                @min(manifest.max_position_embeddings, 512)
+        else
+            manifest.max_position_embeddings,
+        .threshold = manifest.gliner_threshold,
+        .flat_ner = manifest.gliner_flat_ner,
+        .default_labels = manifest.gliner_default_labels,
+        .relation_labels = manifest.gliner_relation_labels,
+        .relation_threshold = manifest.gliner_relation_threshold,
+        .model_type = manifest.gliner_model_type,
+        .capabilities = manifest.capabilities,
+        .classification_head = switch (manifest.gliner_classification_head) {
+            .none => .none,
+            .label_marker_mlp => .label_marker_mlp,
+        },
+        .token_p = manifest.gliner_token_p,
+        .token_c = manifest.gliner_token_c,
+        .token_l = manifest.gliner_token_l,
+        .token_e = manifest.gliner_token_e,
+        .token_r = manifest.gliner_token_r,
+        .token_sep_struct = manifest.gliner_token_sep_struct,
+        .token_sep_text = manifest.gliner_token_sep_text,
+        .distributed = runtime.distributed.configFromEnv(),
+    };
+}
+
 pub const GlinerPipeline = struct {
     allocator: std.mem.Allocator,
     session: backends.Session,
