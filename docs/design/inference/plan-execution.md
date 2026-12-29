@@ -906,27 +906,28 @@ to host features with a warning. Parakeet plans are off when section
 profiling is on.
 
 On Metal a guided Parakeet encoder forward is one segment. Three things
-ended it before, each with a switch that restores the old calls:
+ended it before:
 
 - The relative-position scores returned a struct with an optional mass
   tensor, which a plan cannot defer. `relativeScoreProbabilitiesF32` returns
   the probabilities alone (`ANTFLY_RELATIVE_SCORE_PROBABILITIES=0`).
 - `relu` on the subsampling stage's four-dimensional images read them back
-  to the host. The stage applies it to a `[channels, height * width]` view
-  (`ANTFLY_PARAKEET_FLAT_RELU=0`).
+  to the host. The stage applies it to a `[channels, height * width]` view.
 - The two 1x1 convolutions ran in the general convolution kernel, one
   thread per output. Where the backend trait `pointwise_conv_as_linear` is
-  set they are a linear over `[height * width, channels]` rows
-  (`ANTFLY_PARAKEET_POINTWISE_LINEAR=0`).
+  set they are a linear over `[height * width, channels]` rows.
 
 A plan is recorded per window length, and served windows are cut at pauses,
 so most requests record one. `ensureDeviceResident` answers by where a
 tensor lives, which a plan never predicts: a recording forward asked the
 backend at each of some 345 calls and ended a segment every time. The
-encoder now calls `residentInput`, which always answers a tensor (the
+encoder calls `residentInput`, which always answers a tensor (the
 resident copy, or a second handle to the same one) and is recorded like any
 other operator. A recording forward is then a handful of segments, about
-the cost of a guided one (`ANTFLY_PARAKEET_DEFERRED_RESIDENCY=0`).
+the cost of a guided one. The switches that restored the old calls for the
+last three went with the move to the shared conformer block
+(`architectures/conformer_ops.zig`, see "Audio encoders on one conformer
+block").
 
 Decoding runs as planned device iterations on a backend of its own (on
 Metal a second store and command queue over the decoder weights, the
@@ -1367,6 +1368,7 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
+| `antfly-inference diarize --model <dir> ...` (shipped CLI only) | also `parakeet diarize --model <dir> ...` (Nemotron 3 and Sortformer, built with the `parakeet` family) |
 
 ## Verification
 
@@ -17610,3 +17612,154 @@ deletion passes (173 selected, 156 passed, 17 skipped).
   fused attention-output and FFN entries eager BERT calls. The stateful
   regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
   `relative_boundary`) stay fallbacks.
+
+## Audio encoders on one conformer block, 2026-12-28
+
+The audio encoders are moving onto shared, mechanism-named blocks under
+plan execution (#2106):
+
+- one log-mel op family configured per model;
+- one conformer block (`architectures/conformer_ops.zig`);
+- the Whisper, Nemotron 3 and CLAP transformer encoders on the vision
+  block's shared pre-norm layer;
+- CLAP's shifted windows as one windowed-attention mechanism shared with
+  vision.
+
+Order: Parakeet and Sortformer, then the Nemotron 3 diarizer, Gemma 4 and
+EmbeddingGemma 2 audio (both the USM conformer), Whisper's encoder and
+CLAP.
+
+Where the encoders stood, read from the code:
+
+- **Parakeet and Sortformer.** ComputeBackend ops, planned through their
+  models' `plan.Session`.
+- **Nemotron 3.** Its rotary pre-norm transformer encoder, also ops and
+  planned.
+- **Gemma 4 and EmbeddingGemma 2 audio.** No plan anywhere. They run as
+  eager `AudioLayer` and `GroupedAudioBlock` calls, recorded backend tapes
+  (`audioExecution`, `audio_schedule.zig`), the CUDA projector graph, and
+  Metal grouped and pipelined frames.
+- **Whisper's encoder.** Eager inside a Metal frame; only its decoder is
+  planned.
+- **CLAP.** On the host, in hand-built graphs (`clap_graph.zig`) or on the
+  resident path.
+- **Front ends.** Five of them:
+  - NeMo's on the host;
+  - NeMo's on the device (`pipelines/log_mel_graph.zig`, planned);
+  - Whisper's;
+  - CLAP's;
+  - Gemma's host, sparse and device routes.
+
+### Parakeet and Sortformer on the shared block
+
+`conformer_ops.zig` holds the encoder that `architectures/parakeet.zig`
+carried:
+
+- the dense and depthwise-separable subsampling stack;
+- the macaron blocks;
+- Transformer-XL relative attention, with three backend routes: fused,
+  score tiles with an online softmax, and dense with a bias;
+- the GLU and the depthwise conv, with its batch norm folded into the taps;
+- `PositionCache`, `ConvolutionCache` and the section clock.
+
+A model passes its geometry as `Config` and its checkpoint's tensor names
+as a `Names` table. Parakeet's file keeps the `transformers` name table and
+thin wrappers (2,632 to 1,362 lines). The arithmetic and the order of
+backend calls did not change.
+
+Other changes in this step:
+
+- **Sortformer's step caches.** Sortformer's planned steps called the
+  encoder without caches, so every step:
+  - folded the batch norms again, through weight readbacks (`toFloat32`
+    inside the planned step);
+  - rebuilt the sinusoid table;
+  - never engaged Metal's layer frames, which need a ready convolution
+    cache.
+
+  The diarizer model now keeps an eager and a planned cache set. It warms
+  the planned one outside the plan before a step runs, as Parakeet does.
+- **Three route switches removed.** `ANTFLY_PARAKEET_DEFERRED_RESIDENCY`,
+  `ANTFLY_PARAKEET_FLAT_RELU` and `ANTFLY_PARAKEET_POINTWISE_LINEAR` each
+  only kept its default.
+- **A deadlock in long calls, fixed.** A Parakeet call with no decoder lane
+  and more windows than the 64-entry decode queue waited forever in
+  `submitDecode`. Any direct or CLI call over about 32 min in 30 s windows
+  hit it, base included. A full queue now decodes its oldest batch in the
+  caller.
+- **Stacked sequences without the position cache.** When the position
+  cache cannot hold them, shorter stacked sequences now project their own
+  positions instead of failing with `UnsupportedOperation`.
+
+Metal, stinkbug (M4 Max, 36 GB):
+
+- Build: pruned dev CLI (`-Ddev-architectures=parakeet`), ReleaseFast,
+  `-Dstrip=true`.
+- Base: 35ac76e8d1 with the `parakeet diarize` subcommand.
+- Clips: LibriSpeech test-clean joins, transcribed in fixed 30 s windows
+  (`--max-chunk-seconds 30`).
+- Timing: medians of warm repeats over three processes of three, base and
+  new interleaved. Every row is the planned path.
+
+| Parakeet | Encoder, base / new (ms) | Transcription, base / new (ms) | Peak footprint, base / new (MiB) | Text and tokens equal | WER |
+|---|---|---|---|---|---|
+| 5 s | 18.44 / 18.51 | 24.47 / 24.53 | 2,777 / 2,778 | yes | 0 |
+| 30 s | 69.22 / 69.32 | 99.17 / 99.50 | 3,137 / 3,137 | yes | 2.33 |
+| 180 s | 1,179.6 / 1,180.9 | 396.0 / 396.6 | 3,318 / 3,315 | yes | 3.16 |
+| 600 s | 2,797.7 / 2,795.9 | 1,424.0 / 1,422.9 | 3,553 / 3,553 | yes | 14.02 |
+| 1,800 s | 5,461 / 5,459 | 4,318.7 / 4,318.5 | 3,817–3,867 / 3,817–3,911 | yes | 10.48 |
+| 3,600 s | deadlock / 9,717 | – / 9,673 | – / 4,406 | – | 8.36 |
+
+How to read the table:
+
+- The encoder column sums the per-window encoder times, which overlap the
+  decode.
+- The 1,800 s footprints are the ranges of the three processes.
+- The word error past 30 s comes from the fixed cuts, not from the model.
+  - The served path cuts windows at pauses, and measured 1.7% at 595 s and
+    1.8% at 1,798 s ("Parakeet and the Nemotron 3 diarizer at depth on
+    Metal").
+  - PyTorch's reference cut into fixed 30 s chunks measured 14.0% at
+    595 s, the same as this row; in one pass it measured 1.1%.
+  - Only the model CLI's direct call cuts at fixed lengths.
+
+Nemotron 3 diarization on the same host:
+
+- Times are warm `diarize` medians in ms.
+- Segments are identical between base and new on every clip.
+- Peak footprint is 602 to 610 MiB in both arms.
+
+| Recording | Base | New |
+|---|---|---|
+| 2 speakers, 180 s | 162.8 | 163.3 |
+| 4 speakers, 180 s | 164.7 | 164.6 |
+| 600 s | 567.5 | 567.4 |
+| 3,600 s | 3,412 | 3,416 |
+
+Tests: the Debug plan test binary (`install-test-plan`) ran on stinkbug
+with `ANTFLY_PARAKEET_MODEL_DIR` and `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR`
+set. 136 passed, 12 skipped, 0 failed. It covers:
+
+- the `conformer_ops` tests;
+- Parakeet's plan against native eager (hidden max |diff| 4.5e-6);
+- the plan encoder against eager transcription;
+- the batched encoder;
+- concurrent callers;
+- the device TDT decoder;
+- the new long-call test;
+- the diarization plan, raw-audio, accelerated-backend and streamed tests.
+
+The Sortformer step test needs `ANTFLY_SORTFORMER_MODEL_DIR`, and only the
+GB10 has that checkpoint.
+
+Not done:
+
+- CUDA timing and tests on the GB10.
+- With `--max-chunk-seconds 60`, the 60 min clip fails with
+  `UnsupportedOperation` in both arms. Whether the stacked-positions change
+  covers it is not verified.
+- The model CLI's direct call still cuts at fixed lengths. Cutting at
+  pauses as the served path does would bring its word error in line.
+- The remaining encoders, in the order above.
+- Length-bucketed plan bounds, with masked keys and zeroed padding, as their
+  own measured step against NeMo.
