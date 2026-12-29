@@ -1801,8 +1801,11 @@ fn testReleasedDecoderCuts(alloc: std.mem.Allocator, env: Environment, target: *
 
 // The clear transfer writer still emits the v0.3.12 v1 JSON checkpoint
 // with an unkeyed checksum. A protected owner must never trust its prefix.
-fn testInterruptedPlaintextDownload(alloc: std.mem.Allocator, io: std.Io, root: []u8, work: []const u8, artifact: metadata_staging.SourceArtifact, scope: staging.Scope) ![]u8 {
+fn testInterruptedPlaintextDownload(alloc: std.mem.Allocator, env: Environment, target: *db.DB, root: []u8, work: []const u8, request: Request) ![]u8 {
     const materialization = @import("../api/restore_materialization.zig");
+    const io = env.io;
+    const artifact = request.source.?.artifact;
+    const scope = request.scope;
     var location: backups.BackupLocation = .{ .file = root };
     if (try materialization.stepWithBudget(alloc, io, &location, artifact, null, scope, work, null, .none, 1)) |complete| {
         var finished = complete;
@@ -1836,9 +1839,49 @@ fn testInterruptedPlaintextDownload(alloc: std.mem.Allocator, io: std.Io, root: 
         try std.testing.expectEqual(@as(usize, 1), prefix.len);
         prefix[0] ^= 1;
         _ = try native_backup.writeFileDurable(io, path, prefix);
+        try testProtectedPrimaryInterruption(alloc, env, target, request, work, item.install_path);
         return path;
     }
     return error.TestUnexpectedResult;
+}
+
+// Interrupt the first protected part after its own durable receipt but
+// before the enclosing step returns. The retry must consult that receipt,
+// even though the first byte fits entirely in the encrypted progress tail.
+fn testProtectedPrimaryInterruption(alloc: std.mem.Allocator, env: Environment, target: *db.DB, request: Request, work: []const u8, install_path: []const u8) !void {
+    const Deadline = struct {
+        io: std.Io,
+        path: []const u8,
+
+        fn check(ptr: *const anyopaque) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            _ = std.Io.Dir.cwd().statFile(self.io, self.path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.DeadlineExceeded;
+        }
+    };
+    const tree = @import("../api/restore_vector_spool.zig");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(install_path, &digest, .{});
+    const path = try std.fs.path.join(alloc, &.{ work, "files", tree.primary_basename, &std.fmt.bytesToHex(digest, .lower), "progress" });
+    defer alloc.free(path);
+    const deadline: Deadline = .{ .io = env.io, .path = path };
+    var bounded = env;
+    bounded.source_byte_budget = 1;
+    try std.testing.expectError(error.DeadlineExceeded, executeResident(alloc, target, bounded, request, .{ .cancellation = .{ .ptr = &deadline, .check_fn = Deadline.check } }));
+    try std.testing.expect(try restoreFilePresent(alloc, env.io, work, "progress-primary.enc"));
+    try std.testing.expect(!try restoreFilePresent(alloc, env.io, env.cache_path, "restore-source.scope"));
+
+    const saved = try native_backup.readFileAlloc(alloc, env.io, path, 4096);
+    defer alloc.free(saved);
+    try std.testing.expect(saved.len > 0);
+    saved[saved.len - 1] ^= 1;
+    _ = try native_backup.writeFileDurable(env.io, path, saved);
+    try std.testing.expectError(error.InvalidRestoreSourceCheckpoint, executeResident(alloc, target, bounded, request, .{}));
+    saved[saved.len - 1] ^= 1;
+    _ = try native_backup.writeFileDurable(env.io, path, saved);
 }
 
 /// Old logical archives can retain source-vector references in their raw KV records.
@@ -2126,7 +2169,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try std.testing.expectEqual(@as(u64, 1), apply.index);
     }
     const plaintext_prefix: ?[]u8 = if (mode == .plain_primary)
-        try testInterruptedPlaintextDownload(alloc, env.io, root, work_root, artifact, scope)
+        try testInterruptedPlaintextDownload(alloc, env, &target, root, work_root, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 })
     else
         null;
     defer if (plaintext_prefix) |path| alloc.free(path);

@@ -11901,12 +11901,25 @@ pub fn readRangesFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, locat
                 .offset = range.offset,
                 .length = range.length,
             };
+            // Parallel fetches use only the nonblocking transport probe. Keep
+            // the fallible deadline/lease check at the ordered consumer boundary
+            // just as for local reads, before acknowledging each fetched range.
+            const Checked = struct {
+                token: CancellationToken,
+                sink: @TypeOf(context),
+
+                pub fn consume(self: *const @This(), index: usize, bytes: []u8) !void {
+                    if (self.token.check_fn != null) try self.token.check();
+                    try self.sink.consume(index, bytes);
+                }
+            };
+            const checked: Checked = .{ .token = cancellation, .sink = context };
             object_storage.ordered_reads.forEach(
                 &store.client,
                 store.bucket,
                 reads,
                 object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
-                context,
+                &checked,
             ) catch |err| switch (err) {
                 error.FileNotFound => return error.BackupArtifactMissing,
                 error.PreconditionFailed, error.ShortObjectRead => return error.SourceFileChanged,
@@ -11914,6 +11927,9 @@ pub fn readRangesFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, locat
             };
         },
     }
+    // A stop during the final durable range must leave that range resumable,
+    // without advancing the enclosing decoder to its next phase.
+    if (ranges.len != 0) try cancellation.check();
 }
 
 const TestRangeSink = struct {
