@@ -49,6 +49,7 @@ if [[ "$stage" == release ]]; then
         antfly-api-transactions-test antfly-metadata-sql-prepared-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
+        production-cluster-join-split-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
@@ -364,6 +365,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="Raft logical publication rejects" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data raft apply completion notifications fence reuse deadlines and bounded ownership" \
+    -Dtest-filter="data runtime commit requirements prepare seeds only where a packet is safe" \
     -Dtest-filter="data runtime hosted FK retirement shares one metadata deadline and cancellation" \
     -Dtest-filter="data runtime indexed acknowledgement " \
     -Dtest-filter="data runtime repair " \
@@ -617,6 +619,7 @@ for required in \
     "metadata reconciler plans an automatic split from fresh group status" \
     "metadata reconciler keeps primary placement while a requested split awaits statement activation" \
     "QuePaxa split planning reuses only a matching mounted activation and enrollment" \
+    "QuePaxa split planning and a fresh transaction require the same statement decoder" \
     "QuePaxa split planning rejects fresh unmarked documents without blocking recovery or relational owners" \
     "metadata split admission rejects a duplicate after rollback is latched" \
     "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \

@@ -68,7 +68,7 @@ pub const Set = struct {
         const heap = try alloc.alloc(usize, views.len);
         for (owners, views) |*owner, view| owner.* = .{ .view = view };
         self.* = .{ .alloc = alloc, .budget = budget, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
-        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &Disposal(Cleanup).vtable };
+        return .{ .groups_queried = views.len, .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &Disposal(Cleanup).vtable };
     }
 
     fn countRows(ptr: *anyopaque) !?u64 {
@@ -408,6 +408,7 @@ test "relational index system coordinated read set follows empty filtered contin
     var filtered: Fixture = .{ .ids = &.{ "a", "c" }, .empty_pages = 3 };
     var visible: Fixture = .{ .ids = &.{"b"} };
     const merged = try Set.create(alloc, &.{ filtered.view(), visible.view() }, true);
+    try std.testing.expectEqual(@as(usize, 2), merged.groups_queried);
     defer merged.deinit();
     var page = try merged.next(alloc, 3);
     defer page.deinit();

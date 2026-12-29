@@ -1002,7 +1002,7 @@ const PublicReadEndpoint = enum { lookup, query };
 
 // Only the observation loops may wait on these responses. A status by
 // itself cannot distinguish a topology change from a policy conflict.
-fn publicReadPending(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !bool {
+pub fn publicReadPending(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !bool {
     if (endpoint == .lookup) {
         if (status == 404) return std.mem.eql(u8, body, "not found");
         if (status == 409) return std.mem.eql(u8, body, "read topology changed");
@@ -1187,7 +1187,10 @@ fn lookupContainsProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyo
         error.PublicReadPending => return false,
         else => return err,
     };
-    return std.mem.indexOf(u8, lookup.body, ctx.needle) != null;
+    // These keys have one immutable value. A miss can converge, but the
+    // wrong successful row must fail immediately even during replacement.
+    if (std.mem.indexOf(u8, lookup.body, ctx.needle) == null) return error.UnexpectedLookupValue;
+    return true;
 }
 
 fn waitForLookupContains(
@@ -4736,10 +4739,6 @@ const MetadataLeaderProgressContext = struct {
     index: ?usize = null,
 };
 
-const MetadataSpecificLeaderProgressContext = struct {
-    index: usize,
-};
-
 const MetadataGroupStatusProgressContext = struct {
     group_id: u64,
     desired: raft_host.HostedReplicaStatus,
@@ -5877,11 +5876,6 @@ fn metadataLeaderProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyo
     return ctx.index != null;
 }
 
-fn metadataSpecificLeaderProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
-    const ctx: *MetadataSpecificLeaderProgressContext = @ptrCast(@alignCast(ptr));
-    return cluster.currentMetadataLeaderIndex() == ctx.index;
-}
-
 fn metadataGroupStatusProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     const ctx: *MetadataGroupStatusProgressContext = @ptrCast(@alignCast(ptr));
     for (cluster.cluster.nodes) |*sim| {
@@ -6537,15 +6531,6 @@ fn waitForMetadataLeaderExcluding(
     var ctx = MetadataLeaderExcludingProgressContext{ .excluded_index = excluded_index };
     if (try cluster.runUntil(max_rounds, &ctx, metadataLeaderExcludingProgressPredicate)) return ctx.index;
     return null;
-}
-
-fn waitForMetadataLeaderIndex(
-    cluster: *MetadataHttpClusterVopr,
-    index: usize,
-    max_rounds: usize,
-) !bool {
-    var ctx = MetadataSpecificLeaderProgressContext{ .index = index };
-    return try cluster.runUntil(max_rounds, &ctx, metadataSpecificLeaderProgressPredicate);
 }
 
 const MetadataLeaderExcludingProgressContext = struct {
@@ -12579,6 +12564,7 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     const created = try scenario.createPublicRange("split public docs");
     defer fixture.alloc.free(created.physical_name);
     const group_id = created.group_id;
+    const before = try scenario.captureSplitFence(fixture.data_servers[0].read_source.catalog, created.physical_name, created.table_id, group_id);
     for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
     var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, fixture.executor.executor());
     _ = metadata_client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
@@ -12635,6 +12621,7 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     try std.testing.expect(std.mem.indexOf(u8, query.body, "\"_id\":\"doc:z\"") != null);
 
     try expectHelloCountProfile(&client, client_base, "docs", 4, 2, true);
+    try scenario.verifySplitOwners(gateway.server.?.read_source.catalog, created.physical_name, before, route, 48);
 
     var deleted = try client.fetchBatch(client_base, "docs",
         \\{"deletes":["doc:y","doc:z"]}
@@ -16183,6 +16170,37 @@ const PublicDocumentScenario = struct {
         return error.PublicScenarioAutomaticSplitAdmissionTimeout;
     }
 
+    // A public fixture has a live metadata tick driver. Hold its turn while
+    // delivering the leadership handoff, including the new term's Ready work.
+    // Calling runUntil here would race the driver and can tick through the
+    // transfer timeout before the target is scheduled. Use the actual Raft
+    // voter id (which need not equal the HTTP host's node id).
+    fn startMetadataTransferLocked(self: *PublicDocumentScenario, prior: usize, next: usize) !u64 {
+        const quorum = self.cluster();
+        const group = quorum.metadata_group_id;
+        const source = quorum.node(prior).sim().raftStatus(group) orelse return error.MetadataLeaderUnavailable;
+        const target = quorum.node(next).sim().raftStatus(group) orelse return error.MetadataTransferTargetMissing;
+        if (quorum.currentMetadataLeaderIndex() != prior) return error.NotLeader;
+        try quorum.node(prior).sim().transferLeader(group, target.id);
+        return source.hard.current_term;
+    }
+
+    fn stepMetadataTransferLocked(self: *PublicDocumentScenario, next: usize, term: u64) !?u64 {
+        const quorum = self.cluster();
+        const driver = &quorum.linearizable_read_drivers[next];
+        {
+            driver.ensure_mutex.lockUncancelable(driver.io());
+            defer driver.ensure_mutex.unlock(driver.io());
+            quorum.scheduler_gate.lock();
+            defer quorum.scheduler_gate.unlock();
+            try quorum.stepReadIndexLocked();
+        }
+        if (quorum.currentMetadataLeaderIndex() != next) return null;
+        const current = quorum.node(next).sim().raftStatus(quorum.metadata_group_id) orelse return null;
+        if (current.hard.current_term <= term) return error.MetadataTransferTermDidNotAdvance;
+        return current.hard.current_term;
+    }
+
     fn liveMedian(self: *PublicDocumentScenario, table: u64, group: u64, transfer: bool) !void {
         var workflow = metadata_table_workflow.TableWorkflow.init(self.fixture.alloc);
         defer workflow.deinit();
@@ -16191,9 +16209,15 @@ const PublicDocumentScenario = struct {
         var metadata_leader = (try self.leader()).index;
         if (transfer) {
             const target = (metadata_leader + 1) % VoprPublicClusterFixture.node_count;
-            const target_id = quorum.cluster.configs[target].host.http.host.local_node_id;
-            try quorum.node(metadata_leader).sim().transferLeader(quorum.metadata_group_id, target_id);
-            if (!try waitForMetadataLeaderIndex(quorum, target, 96)) return error.MedianLeaderTransferTimeout;
+            {
+                const fixture = self.fixture;
+                try fixture.metadata_driver_turn.lock(fixture.sim.io());
+                defer fixture.metadata_driver_turn.unlock(fixture.sim.io());
+                const term = try self.startMetadataTransferLocked(metadata_leader, target);
+                for (0..96) |_| {
+                    if (try self.stepMetadataTransferLocked(target, term) != null) break;
+                } else return error.MedianLeaderTransferTimeout;
+            }
             metadata_leader = (try waitForMetadataReadAuthority(quorum, 96)).node_index;
             try std.testing.expectEqual(target, metadata_leader);
             if (quorum.node(metadata_leader).status(group) == .active) return error.MedianPlannedByLocalHost;
@@ -16213,6 +16237,80 @@ const PublicDocumentScenario = struct {
         _ = try self.admitAtMedian(group, metadata_leader);
     }
 
+    // Copy the activated capability by value before the split. No catalog
+    // borrow, owner lease or client survives a possible server replacement.
+    fn captureSplitFence(self: *PublicDocumentScenario, catalog: api_table_catalog.CatalogSource, name: []const u8, table: u64, group: u64) !metadata_api.CatalogRouteFence {
+        const alloc = self.fixture.alloc;
+        var original = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, name, null)) orelse return error.TableNotFound;
+        defer original.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), original.ranges.len);
+        try std.testing.expect(original.coversKeyspace());
+        const route = original.resolveRouteForKey("doc:z") orelse return error.MissingSplitRoute;
+        const before = original.fenceForRoute(route);
+        try before.validate();
+        try std.testing.expectEqual(table, before.table_id);
+        try std.testing.expectEqual(group, before.route.group_id);
+        try std.testing.expect(before.requires_statement_timeline and before.statement_timeline != null);
+        try original.validateGroupFence(before, .{});
+        return before;
+    }
+
+    fn verifySplitOwners(
+        self: *PublicDocumentScenario,
+        catalog: api_table_catalog.CatalogSource,
+        name: []const u8,
+        before: metadata_api.CatalogRouteFence,
+        groups: SplitResolvedGroups,
+        rounds: usize,
+    ) !void {
+        const fixture = self.fixture;
+        const alloc = fixture.alloc;
+        var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, name, null)) orelse return error.TableNotFound;
+        defer published.deinit(alloc);
+        const point = published.authoritativePoint(catalog) orelse return error.MissingSplitDescriptor;
+        try std.testing.expectEqual(@as(usize, 2), published.ranges.len);
+        try std.testing.expect(published.coversKeyspace());
+        try std.testing.expectEqual(before.table_id, published.table_id);
+        try std.testing.expectEqual(before.metadata_group_id, point.metadata_group_id);
+        try std.testing.expectEqualDeep(before.metadata_incarnation, point.metadata_incarnation);
+        try std.testing.expect(point.catalog_revision > before.catalog_revision);
+        try std.testing.expect(published.requires_statement_timeline);
+        try std.testing.expectEqualDeep(before.statement_timeline, published.statement_timeline);
+        try std.testing.expectError(error.TopologyChanged, published.validateGroupFence(before, .{}));
+
+        // Use one independent authoritative point for both current leaders.
+        // Observe only: a cold open or descriptor refresh could repair the
+        // very owner left stale by the handoff and mask a bad publication.
+        for ([_][]const u8{ "doc:a", "doc:z" }, [_]u64{ groups.left_group, groups.right_group }) |key, group| {
+            const route = published.resolveRouteForKey(key) orelse return error.MissingSplitRoute;
+            try std.testing.expectEqual(group, route.group_id);
+            const fence = published.fenceForRoute(route);
+            try fence.validate();
+            try published.validateGroupFence(fence, .{});
+            const ns = route.identity_namespace;
+            const lineage = fence.statement_timeline.?.lineage;
+            for (0..rounds) |_| {
+                const index = self.groupLeader(group, 3) orelse return error.PublicScenarioLeaderUnavailable;
+                const owner = fixture.data_servers[index].kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                var descriptor = try owner.loadDescriptorFromRoutingSnapshot(alloc, group, name, point.*);
+                defer descriptor.deinit(alloc);
+                // This probe never queues for an open or a writer. The
+                // scenario's bounded progress rounds govern contention.
+                const observed = owner.observeResidentStatement(group, name, descriptor, lineage, null, .decision, std.math.maxInt(u64)) catch |err| switch (err) {
+                    error.StatementOwnerNotResident, error.RaftApplyWriterUnavailable, error.StorageBusy, error.StorageReadTemporarilyUnavailable => {
+                        try fixture.sim.io().sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                try std.testing.expect(observed.progress.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }));
+                try std.testing.expectEqualDeep(lineage, observed.progress.progress.owner.lineage);
+                try std.testing.expect(observed.progress.progress.seal == null);
+                break;
+            } else return error.SplitOwnerDescriptorUnavailable;
+        }
+    }
+
     fn automaticSplit(self: *PublicDocumentScenario, cfg: AutomaticSplitPublicTrafficScenario) !void {
         const fixture = self.fixture;
         const quorum = self.cluster();
@@ -16222,15 +16320,17 @@ const PublicDocumentScenario = struct {
         const source = try self.createRange(&workflow, cfg.table_id, group, cfg.description, 3);
         try self.maintainAll();
         try std.testing.expect(try waitForNodeProjectedTableFieldContains(quorum, source, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
-        var client = self.publicClient();
+        var seed_client = self.publicClient();
         const previous_delays = quorum.virtual_network.delayed_count;
         if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
-        var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", split_seed_batch_body);
+        var seed = try seed_client.fetchBatch(fixture.data_api_uris[source], "docs", split_seed_batch_body);
         defer seed.deinit(std.heap.page_allocator);
         try std.testing.expectEqual(@as(u16, 201), seed.status);
         if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > previous_delays);
         try std.testing.expect(std.mem.indexOf(u8, seed.body, "\"inserted\":3") != null);
         if (cfg.ensure_source_group_text_index_before_transition) try self.maintainAll();
+        const before = try self.captureSplitFence(fixture.data_servers[source].read_source.catalog, "docs", cfg.table_id, group);
+        var ingress = source;
         const transition = try self.admitAtMedian(group, (try self.leader()).index);
         const owner = (try self.leader()).index;
         const phase = try fixture.metadata.?.externalDataSplitPhase(transition) orelse return error.PublicScenarioSplitMissing;
@@ -16247,6 +16347,7 @@ const PublicDocumentScenario = struct {
             .restart_source_group_leader => {
                 const live_source = self.groupLeader(group, 3) orelse return error.PublicScenarioLeaderUnavailable;
                 try fixture.restartPublicScenarioDataServer(live_source);
+                ingress = live_source;
                 _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
             },
             .partition_metadata_leader => {
@@ -16261,7 +16362,7 @@ const PublicDocumentScenario = struct {
         }
         try self.finishSplitWithin(cfg.table_id, transition, cfg.finalize_rounds);
         if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 1, 2);
-        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count } = .lookup_route;
+        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count, owners } = .lookup_route;
         errdefer std.log.warn("post-split verification stage={s}", .{@tagName(stage)});
 
         // The statement decision publishes both ranges atomically, before
@@ -16272,7 +16373,7 @@ const PublicDocumentScenario = struct {
         defer current.freeProjectedRanges(fixture.alloc, ranges);
         try std.testing.expectEqual(@as(usize, 2), ranges.len);
         const verify = cfg.verify;
-        const groups = try waitForSplitResolvedGroups(quorum, fixture.data_servers[source].read_source.catalog, "docs", verify.route_rounds);
+        const groups = try waitForSplitResolvedGroups(quorum, fixture.data_servers[ingress].read_source.catalog, "docs", verify.route_rounds);
         try std.testing.expectEqual(group, groups.left_group);
         try std.testing.expect(groups.right_group != group);
         errdefer {
@@ -16296,7 +16397,8 @@ const PublicDocumentScenario = struct {
         stage = .lookup;
         // A replacement server owns new endpoint storage. Acquire the URI
         // after the fault, never retain its predecessor across the restart.
-        const base = fixture.data_api_uris[source];
+        var client = self.publicClient();
+        const base = fixture.data_api_uris[ingress];
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:a", "\"alpha\"", verify.lookup_rounds));
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:m", "\"mid\"", verify.lookup_rounds));
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:z", "\"zeta\"", verify.lookup_rounds));
@@ -16311,6 +16413,8 @@ const PublicDocumentScenario = struct {
         try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &split_query_needles, verify.lookup_rounds));
         stage = .count;
         try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 5, 2, true, verify.count_profile_rounds orelse verify.lookup_rounds));
+        stage = .owners;
+        try self.verifySplitOwners(fixture.data_servers[ingress].read_source.catalog, "docs", before, groups, verify.route_rounds);
     }
 
     // Run the ordinary authenticated successor RPC. Discard its first
@@ -16413,22 +16517,11 @@ const PublicDocumentScenario = struct {
             try fixture.metadata_driver_turn.lock(fixture.sim.io());
             defer fixture.metadata_driver_turn.unlock(fixture.sim.io());
             try self.requirePending(table, self.metadata_index, self.term);
-            const group = quorum.metadata_group_id;
-            const target = quorum.node(next).sim().raftStatus(group) orelse return error.MergeMetadataTargetMissing;
-            try quorum.node(self.metadata_index).sim().transferLeader(group, target.id);
-            const driver = &quorum.linearizable_read_drivers[next];
+            const term = try self.scenario.startMetadataTransferLocked(self.metadata_index, next);
+            if (term != self.term) return error.NotLeader;
             for (0..96) |_| {
-                {
-                    driver.ensure_mutex.lockUncancelable(driver.io());
-                    defer driver.ensure_mutex.unlock(driver.io());
-                    quorum.scheduler_gate.lock();
-                    defer quorum.scheduler_gate.unlock();
-                    try quorum.stepReadIndexLocked();
-                }
-                if (quorum.currentMetadataLeaderIndex() != next) continue;
-                const current = quorum.node(next).sim().raftStatus(group) orelse continue;
-                if (current.hard.current_term <= self.term) return error.MergeMetadataTermDidNotAdvance;
-                self.requirePending(table, next, current.hard.current_term) catch |err| switch (err) {
+                const elected = try self.scenario.stepMetadataTransferLocked(next, term) orelse continue;
+                self.requirePending(table, next, elected) catch |err| switch (err) {
                     error.NotLeader, error.CatalogRoutingSnapshotTimeout => continue,
                     else => return err,
                 };
@@ -16439,7 +16532,7 @@ const PublicDocumentScenario = struct {
                 defer state.owners.unlock(state.io);
                 if (state.worker.load(.acquire)) return error.MergeCoordinatorBusy;
                 state.coordinator = .{ .observe_merge = &self.published };
-                self.replacement_term = current.hard.current_term;
+                self.replacement_term = elected;
                 return;
             }
             return error.MergeMetadataTransferTimeout;

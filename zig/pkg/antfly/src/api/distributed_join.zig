@@ -2242,10 +2242,10 @@ fn readJoinedSnapshot(
             // join and drop unmatched rows of a right edge. The entire shell
             // belongs to the same bounded statement arena.
             const merged = try mergeJoinedRightHitsAllocWithContext(ctx, arena, hits.items, nested.*, next.hits, join.right_fields, false);
-            return .{ .hits = merged.hits, .strategy_used = .broadcast, .distributed_execution = true };
+            return .{ .hits = merged.hits, .strategy_used = .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
         }
     }
-    return .{ .hits = hits.items, .strategy_used = .broadcast, .distributed_execution = true };
+    return .{ .hits = hits.items, .strategy_used = .broadcast, .distributed_execution = true, .groups_queried = cursor.groups_queried };
 }
 
 fn statementPartitionRows(

@@ -73,6 +73,8 @@ test "production distributed join oracle accepts broadcast without a shuffle led
         \\{"responses":[{"hits":{"hits":[{"_source":{"title":"production-tenant","docs.title":"production-left"}},{"_source":{"title":"production-tenant","docs.title":"production-right"}}]},"profile":{"join":{"distributed_execution":true,"groups_queried":2,"rows_matched":2}}}]}
     ;
     try std.testing.expect(try fixture.joinResponseComplete(body));
+    try std.testing.expectError(error.JoinIndexNotPublished, fixture.joinResponseComplete("{\"responses\":[{\"hits\":{\"hits\":[]}}]}"));
+    try std.testing.expect(!try fixture.joinResponseComplete("{\"responses\":[{\"hits\":{\"hits\":[{\"_source\":{\"title\":\"production-tenant\",\"docs.title\":\"unexpected\"}}]}}]}"));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const join = parsed.value.object.getPtr("responses").?.array.items[0].object.getPtr("profile").?.object.getPtr("join").?;
@@ -1206,12 +1208,15 @@ pub const Fixture = struct {
                     "doc:d",
                     .{},
                     .stale,
-                ) catch null;
+                ) catch |err| pending: {
+                    try requireRecoveringLocalRead(err);
+                    break :pending null;
+                };
                 if (recovered) |recovered_value| {
                     var lookup = recovered_value;
                     defer lookup.deinit(self.alloc);
-                    self.replication_owner_restart_durable_row_recovered =
-                        std.mem.indexOf(u8, lookup.json, "alpha") != null;
+                    try requireFixedRow(self.alloc, "doc:d", .name, "alpha", lookup.json);
+                    self.replication_owner_restart_durable_row_recovered = true;
                 }
             }
 
@@ -1239,8 +1244,7 @@ pub const Fixture = struct {
                 defer response.deinit(self.alloc);
                 self.replication_owner_restart_direct_read_status = response.status;
                 self.replication_owner_restart_direct_read_error_code = 0;
-                self.replication_owner_restart_direct_read = response.status == 200 and
-                    std.mem.indexOf(u8, response.body, "production-left") != null;
+                self.replication_owner_restart_direct_read = try fixedLookupVisible(self.alloc, "doc:c", .title, "production-left", response.status, response.body);
             }
 
             if (self.replication_owner_restart_durable_row_recovered and
@@ -1282,14 +1286,13 @@ pub const Fixture = struct {
                         "docs",
                         document.key,
                         null,
-                    ) catch {
+                    ) catch |err| {
+                        try requireTransientRead(err);
                         route_sound = false;
                         break;
                     };
                     defer response.deinit(self.alloc);
-                    if (response.status != 200 or
-                        std.mem.indexOf(u8, response.body, document.value) == null)
-                    {
+                    if (!try fixedLookupVisible(self.alloc, document.key, .name, document.value, response.status, response.body)) {
                         route_sound = false;
                         break;
                     }
@@ -1749,7 +1752,7 @@ pub const Fixture = struct {
             try self.waitForInitialDataLeaders();
             self.phase = .leaders_ready;
         }
-        try self.installExternalTransitionRouting(mode == .public_scenario);
+        try self.installExternalTransitionRouting();
         self.client = api_http_client.ApiHttpClient.init(
             alloc,
             if (self.liveAuthorizationEnabled())
@@ -1898,6 +1901,42 @@ pub const Fixture = struct {
             return self.inner.realtimeNs().?;
         }
 
+        // The adapter uses GET for the median and POST for transition RPCs.
+        // Count every unexpected reply even when its diagnostic is sampled out.
+        fn pending(method: common_http.Method, status: u16, body: []const u8) ?[]const u8 {
+            const text: []const u8 = switch (status) {
+                404 => "not found",
+                408 => "request canceled",
+                409 => "topology changed",
+                504 => "request deadline exceeded",
+                503 => {
+                    if (std.mem.eql(u8, body, "group leader unavailable")) return "group_leader_unavailable";
+                    if (method == .POST) {
+                        inline for (.{ error.TransitionOperationBusy, error.TransactionTopologyBusy, error.SplitSourceProjectionNotReady, error.SplitSourceProjectionAdvanced, error.DurableRootIncarnationUnavailable }) |err| {
+                            if (std.mem.eql(u8, body, @errorName(err))) return @errorName(err);
+                        }
+                    } else if (method == .GET) {
+                        for ([_][]const u8{ "storage read temporarily unavailable", "temporarily unavailable", "ReadIndexTimeout", "CapacityUnavailable" }) |cause| {
+                            if (std.mem.eql(u8, body, cause)) return cause;
+                        }
+                    }
+                    return null;
+                },
+                else => return null,
+            };
+            return if (std.mem.eql(u8, body, text)) text else null;
+        }
+
+        fn observe(self: *@This(), method: common_http.Method, status: u16, body: []const u8) ?[]const u8 {
+            if (status == 200) return null;
+            self.failures +|= 1;
+            const cause = pending(method, status, body);
+            if (cause == null) self.internal_errors +|= 1;
+            if ((cause == null and self.internal_errors == 1) or self.failures <= 6 or
+                self.failures & (self.failures - 1) == 0) return cause orelse "unclassified";
+            return null;
+        }
+
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: common_http.HttpRequest) anyerror!common_http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const fixture = self.fixture;
@@ -1907,30 +1946,18 @@ pub const Fixture = struct {
             }
             const request_started = fixture.sim.monotonic_ns;
             const response = try self.inner.execute(alloc, request);
-            if (response.status >= 400) {
-                self.failures +|= 1;
-                if (response.status == 500) self.internal_errors +|= 1;
-                if ((response.status == 500 and self.internal_errors == 1) or self.failures <= 6 or self.failures & (self.failures - 1) == 0) {
-                    const code: []const u8 = for ([_][]const u8{
-                        "group_leader_unavailable", "not_leader",                         "unsupported_operation",    "method_not_allowed",
-                        "invalid_request",          "unauthorized",                       "forbidden",                "group_not_found",
-                        "not_found",                "statement_installation_unavailable", "conflict",                 "timeout",
-                        "TransitionOperationBusy",  "TransactionTopologyBusy",            "group leader unavailable",
-                    }) |label| {
-                        if (std.mem.indexOf(u8, response.body, label) != null) break label;
-                    } else "unclassified";
-                    std.debug.print("vopr private transition t={} elapsed={} round={} attempt={} target={?d} status={} cause={s}\n", .{
-                        request_started, fixture.sim.monotonic_ns -| request_started, fixture.driver_rounds, self.failures, target, response.status, code,
-                    });
-                }
+            if (self.observe(request.method, response.status, response.body)) |code| {
+                std.debug.print("vopr private transition t={} elapsed={} round={} attempt={} target={?d} status={} cause={s}\n", .{
+                    request_started, fixture.sim.monotonic_ns -| request_started, fixture.driver_rounds, self.failures, target, response.status, code,
+                });
             }
             return response;
         }
     };
 
-    fn installExternalTransitionRouting(self: *Fixture, capture_failures: bool) !void {
+    fn installExternalTransitionRouting(self: *Fixture) !void {
         self.transition_probe = .{ .fixture = self, .inner = self.transition_executor.executor() };
-        const executor = if (capture_failures) self.transition_probe.executor() else self.transition_probe.inner;
+        const executor = self.transition_probe.executor();
         for (0..node_count) |index| {
             self.transition_routers[index] = api_table_router.CatalogBackedGroupRouter.init(
                 try self.metadata.?.externalCatalogSource(index),
@@ -3012,6 +3039,75 @@ pub const Fixture = struct {
         self.global_query_restart_recovered.post(self.sim.io());
     }
 
+    // Only a failed transport without a response can be retried in these
+    // bounded observations. Propagate canceled work and decoder failures.
+    fn requireTransientRead(err: anyerror) !void {
+        switch (err) {
+            error.HttpConnectionClosing, error.EndOfStream => return,
+            else => {},
+        }
+        if (@import("../api/read_operational_errors.zig").normalizeDistributedReadTransportError(err) !=
+            error.StorageReadTemporarilyUnavailable) return err;
+    }
+
+    fn requireRecoveringLocalRead(err: anyerror) !void {
+        // Stale point reads can race an election or owner publication.
+        // Corruption, descriptor mismatch and cancellation must reach the run.
+        switch (err) {
+            error.TopologyChanged,
+            error.CatalogGenerationChanged,
+            error.UnknownGroup,
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.ReadIndexTimeout,
+            error.ReadUnavailable,
+            error.StorageBusy,
+            error.ResidentDbRetryRequired,
+            error.GenerationTransitionActive,
+            => return,
+            else => try requireTransientRead(err),
+        }
+    }
+
+    const WitnessField = enum { title, body, name };
+
+    // These fixture keys are immutable within a history. Replication and
+    // ordinary documents have different schemas. A title alone cannot even
+    // distinguish tenant:q from tenant:r.
+    fn requireFixedRow(alloc: std.mem.Allocator, key: []const u8, field: WitnessField, expected: []const u8, json: []const u8) !void {
+        const Row = struct {
+            title: ?[]const u8 = null,
+            body: ?[]const u8 = null,
+            customer_id: ?[]const u8 = null,
+            id: ?[]const u8 = null,
+            name: ?[]const u8 = null,
+        };
+        var parsed = std.json.parseFromSlice(Row, alloc, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.UnexpectedLookupValue,
+        };
+        defer parsed.deinit();
+        const row = parsed.value;
+        const actual = switch (field) {
+            .title => row.title,
+            .body => row.body,
+            .name => row.name,
+        };
+        if (!std.mem.eql(u8, actual orelse return error.UnexpectedLookupValue, expected)) return error.UnexpectedLookupValue;
+        if (field == .name and !std.mem.eql(u8, row.id orelse "", key)) return error.UnexpectedLookupValue;
+        if (std.mem.eql(u8, key, "tenant:q") and !std.mem.eql(u8, row.customer_id orelse "", "doc:c")) return error.UnexpectedLookupValue;
+    }
+
+    fn fixedLookupVisible(alloc: std.mem.Allocator, key: []const u8, field: WitnessField, expected: []const u8, status: u16, body: []const u8) !bool {
+        if (status == 200) {
+            try requireFixedRow(alloc, key, field, expected, body);
+            return true;
+        }
+        if (try metadata_vopr.publicReadPending(alloc, .lookup, status, body)) return false;
+        return error.UnexpectedHttpStatus;
+    }
+
     /// Reconstruction is not ready merely because the stable Raft identity
     /// and routing catalog are live again. Require the rebound public listener
     /// on the exact replacement process to accept and serve a durable read.
@@ -3024,18 +3120,15 @@ pub const Fixture = struct {
                 "tenant:q",
                 null,
             ) catch |err| {
+                try requireTransientRead(err);
                 last_transport_error = err;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
             };
-            const status = response.status;
-            const sound = status == 200 and
-                std.mem.indexOf(u8, response.body, "production-tenant") != null;
-            response.deinit(self.alloc);
-            if (sound) return true;
-            if (status != 200 and status != 404 and status != 409 and
-                status != 503 and status != 504)
-                return error.UnexpectedHttpStatus;
+            {
+                defer response.deinit(self.alloc);
+                if (try fixedLookupVisible(self.alloc, "tenant:q", .title, "production-tenant", response.status, response.body)) return true;
+            }
             try self.sim.io().sleep(.fromMilliseconds(1), .awake);
         }
         if (last_transport_error) |err| return err;
@@ -3349,7 +3442,8 @@ pub const Fixture = struct {
                         probe.key,
                         .{},
                         .stale,
-                    ) catch {
+                    ) catch |err| {
+                        try requireRecoveringLocalRead(err);
                         all_routes_ready = false;
                         break;
                     } orelse {
@@ -3357,10 +3451,7 @@ pub const Fixture = struct {
                         break;
                     };
                     defer lookup.deinit(self.alloc);
-                    if (std.mem.indexOf(u8, lookup.json, probe.expected) == null) {
-                        all_routes_ready = false;
-                        break;
-                    }
+                    try requireFixedRow(self.alloc, probe.key, .title, probe.expected, lookup.json);
                 }
                 if (!all_routes_ready) break;
             }
@@ -3473,9 +3564,6 @@ pub const Fixture = struct {
         self.workload_done = true;
         self.finishDriversAndRuntime();
         if (self.failure) |err| return err;
-        // A later successful retry must not hide a private control error.
-        // Busy or unavailable owners have their own typed admission replies.
-        if (self.transition_probe.internal_errors != 0) return error.InternalTransitionFailure;
     }
 
     fn finishDriversAndRuntime(self: *Fixture) void {
@@ -3517,6 +3605,10 @@ pub const Fixture = struct {
             return;
         }
         self.cleanupRuntime();
+        // Both public and full-cluster runs have now drained the hosted adapter.
+        // A later successful retry cannot erase a failure from the summary.
+        if (self.failure == null and self.transition_probe.internal_errors != 0)
+            self.failure = error.InternalTransitionFailure;
         self.complete = true;
         self.phase = .complete;
     }
@@ -3929,16 +4021,14 @@ pub const Fixture = struct {
                 durable_join_query_body
             else
                 join_query_body;
-            var response = self.client.fetchQueryRaw(uri, "tenant_b_docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "tenant_b_docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503) {
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body)) {
                     std.debug.print("production distributed join status={} body={s}\n", .{
                         response.status,
                         response.body,
@@ -3948,16 +4038,19 @@ pub const Fixture = struct {
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
             }
-            if (try self.joinResponseComplete(response.body)) return true;
-            if (attempt + 1 == node_count * 4) std.debug.print(
-                "production distributed join incomplete response: {s}\n",
-                .{response.body},
-            );
-            // A fixed-ID full-index write may be committed before every
-            // derived reader on a different production owner has published
-            // the indexed generation. Never accept the empty 200 as the join
-            // witness; rotate ingress and wait for the complete result.
-            try self.sim.io().sleep(.fromMilliseconds(10), .awake);
+            const complete = self.joinResponseComplete(response.body) catch |err| switch (err) {
+                error.JoinIndexNotPublished => {
+                    if (attempt + 1 == node_count * 4) std.debug.print(
+                        "production distributed join incomplete response: {s}\n",
+                        .{response.body},
+                    );
+                    try self.sim.io().sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            if (!complete) return error.UnexpectedJoinValue;
+            return true;
         }
         return false;
     }
@@ -4286,7 +4379,7 @@ pub const Fixture = struct {
             null,
         ) catch return false;
         defer response.deinit(self.alloc);
-        return response.status == 200 and std.mem.indexOf(u8, response.body, "production-tenant") != null;
+        return fixedLookupVisible(self.alloc, "tenant:q", .title, "production-tenant", response.status, response.body) catch false;
     }
 
     fn fetchJoinQuery(
@@ -4300,19 +4393,20 @@ pub const Fixture = struct {
     fn joinResponseComplete(self: *Fixture, body: []const u8) !bool {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{});
         defer parsed.deinit();
+        if (parsed.value != .object or parsed.value.object.contains("error")) return false;
         const responses_value = parsed.value.object.get("responses") orelse return false;
         if (responses_value != .array or responses_value.array.items.len != 1) return false;
         const response_value = responses_value.array.items[0];
-        if (response_value != .object) return false;
+        if (response_value != .object or response_value.object.contains("error")) return false;
         const hits_value = response_value.object.get("hits") orelse return false;
         if (hits_value != .object) return false;
         const hit_items_value = hits_value.object.get("hits") orelse return false;
         const durable = self.durableJoinEnabled();
         const expected_rows: usize = if (durable) durable_join_row_count else 2;
-        if (hit_items_value != .array or hit_items_value.array.items.len != expected_rows) return false;
+        if (hit_items_value != .array or hit_items_value.array.items.len > expected_rows) return false;
 
-        var saw_left = false;
-        var saw_right = false;
+        var left_matches: usize = 0;
+        var right_matches: usize = 0;
         for (hit_items_value.array.items) |hit_value| {
             if (hit_value != .object) return false;
             const source_value = hit_value.object.get("_source") orelse return false;
@@ -4321,13 +4415,28 @@ pub const Fixture = struct {
             if (title != .string or !std.mem.eql(u8, title.string, "production-tenant")) return false;
             const joined_title = source_value.object.get("docs.title") orelse return false;
             if (joined_title != .string) return false;
-            saw_left = saw_left or std.mem.eql(u8, joined_title.string, "production-left");
-            saw_right = saw_right or std.mem.eql(u8, joined_title.string, "production-right");
+            if (std.mem.eql(u8, joined_title.string, "production-left"))
+                left_matches += 1
+            else if (std.mem.eql(u8, joined_title.string, "production-right"))
+                right_matches += 1
+            else
+                return false;
         }
 
-        const profile_value = response_value.object.get("profile") orelse return false;
+        // Both fixture batches are evenly divided between doc:c and doc:x.
+        // An incomplete index may omit matches, never add new ones. An empty
+        // left scan exits before distributed_join attaches its join profile.
+        const count = hit_items_value.array.items.len;
+        if (left_matches > expected_rows / 2 or right_matches > expected_rows / 2) return false;
+        const profile_value = response_value.object.get("profile") orelse {
+            if (count == 0) return error.JoinIndexNotPublished;
+            return false;
+        };
         if (profile_value != .object) return false;
-        const join_value = profile_value.object.get("join") orelse return false;
+        const join_value = profile_value.object.get("join") orelse {
+            if (count == 0) return error.JoinIndexNotPublished;
+            return false;
+        };
         if (join_value != .object) return false;
         const distributed = join_value.object.get("distributed_execution") orelse return false;
         const groups = join_value.object.get("groups_queried") orelse return false;
@@ -4341,10 +4450,13 @@ pub const Fixture = struct {
             worker_attempts == .array and worker_attempts.array.items.len > 0
         else
             groups == .integer and groups.integer >= 2;
-        const base_sound = saw_left and saw_right and distributed == .bool and distributed.bool and
-            ownership_sound and
-            rows == .integer and rows.integer == expected_rows;
-        if (!base_sound or !durable) return base_sound;
+        if (rows != .integer or rows.integer != count or distributed != .bool or !distributed.bool) return false;
+        if (count < expected_rows) {
+            if (durable and !ownership_sound) return false;
+            if (!durable and (groups != .integer or groups.integer < 1)) return false;
+            return error.JoinIndexNotPublished;
+        }
+        if (!ownership_sound or !durable) return ownership_sound;
 
         const strategy = join_value.object.get("strategy_used") orelse return false;
         const execution_mode = join_value.object.get("execution_mode") orelse return false;
@@ -4788,16 +4900,14 @@ pub const Fixture = struct {
         // never reinterpret a successful partial response as transient.
         for (0..node_count * 4) |attempt| {
             const uri = self.data_api_uris[attempt % node_count];
-            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503)
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body))
                     return error.UnexpectedHttpStatus;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
@@ -4823,16 +4933,14 @@ pub const Fixture = struct {
 
         for (0..node_count * 4) |attempt| {
             const uri = self.data_api_uris[attempt % node_count];
-            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503)
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body))
                     return error.UnexpectedHttpStatus;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
@@ -5787,9 +5895,15 @@ pub const Fixture = struct {
         for (0..4) |_| {
             var absent: usize = 0;
             for (self.data_api_uris[0..self.data_api_uri_count]) |uri| {
-                var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch break;
+                var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch |err| {
+                    try requireTransientRead(err);
+                    break;
+                };
                 defer response.deinit(self.alloc);
                 if (response.status == 200) return false;
+                // A malformed 404 must never authorize resubmitting the write.
+                if (!try metadata_vopr.publicReadPending(self.alloc, .lookup, response.status, response.body))
+                    return error.UnexpectedHttpStatus;
                 if (response.status == 404) absent += 1;
             }
             if (absent == self.data_api_uri_count) return true;
@@ -5806,23 +5920,17 @@ pub const Fixture = struct {
     ) !bool {
         // Span several production Raft ticks so a committed outcome-unknown
         // write can resume after capacity returns before the fixed-ID retry is
-        // considered. This helper is resource-campaign-only.
+        // considered. The standby promotion probes also use immutable keys.
         for (0..node_count * 32) |attempt| {
             const uri = self.data_api_uris[attempt % self.data_api_uri_count];
-            var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch {
+            var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch |err| {
+                try requireTransientRead(err);
                 try self.sim.io().sleep(.fromMilliseconds(10), .awake);
                 continue;
             };
             defer response.deinit(self.alloc);
-            if (response.status == 200 and std.mem.indexOf(u8, response.body, expected) != null)
-                return true;
-            if (response.status != 200 and response.status != 404 and response.status != 503) {
-                std.debug.print("production resource resolution read status={} body={s}\n", .{
-                    response.status,
-                    response.body,
-                });
-                return error.UnexpectedHttpStatus;
-            }
+            const field: WitnessField = if (std.mem.startsWith(u8, key, "pressure:")) .body else .title;
+            if (try fixedLookupVisible(self.alloc, key, field, expected, response.status, response.body)) return true;
             try self.sim.io().sleep(.fromMilliseconds(10), .awake);
         }
         return false;
@@ -6612,7 +6720,6 @@ pub const Fixture = struct {
             var response = self.publicClientForTable(table_name).fetchLookupResponse(uri, table_name, key, null) catch |err|
                 return .{ .failure = err };
             const status = response.status;
-            const visible = status == 200 and std.mem.indexOf(u8, response.body, expected) != null;
             self.read_statuses[operation_index] = status;
             self.read_body_digests[operation_index] = std.hash.Wyhash.hash(0, response.body);
             if (status != 200 and status != 404) {
@@ -6621,11 +6728,12 @@ pub const Fixture = struct {
                     .{ operation_index, table_name, key, status, response.body },
                 );
             }
+            const visible = fixedLookupVisible(self.alloc, key, .title, expected, status, response.body) catch |err| {
+                response.deinit(self.alloc);
+                return .{ .failure = err };
+            };
             response.deinit(self.alloc);
             if (visible) return .{ .success = true };
-            if (status != 200 and status != 404 and status != 409 and status != 503 and status != 504) {
-                return .{ .failure = error.UnexpectedHttpStatus };
-            }
             self.sim.io().sleep(.fromMilliseconds(self.driverCadenceMs()), .awake) catch |err|
                 return .{ .failure = err };
         }
@@ -7495,3 +7603,32 @@ pub const Fixture = struct {
         return self.final_resource_usage[index];
     }
 };
+
+test "full cluster production data plane baseline exact replay records private failures before sampling" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!try Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 404, "not found"));
+    try std.testing.expectError(error.UnexpectedHttpStatus, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 404, "wrong route"));
+    try std.testing.expectError(error.UnexpectedHttpStatus, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 500, "internal server error"));
+    try std.testing.expect(try Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 200, "{\"id\":\"doc:d\",\"name\":\"alpha\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 200, "{\"id\":\"doc:e\",\"name\":\"alpha\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "tenant:q", .title, "production-tenant", 200, "{\"title\":\"production-tenant\",\"customer_id\":\"doc:x\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "doc:c", .title, "production-left", 200, "{\"title\":\"wrong\",\"body\":\"production-left\"}"));
+    try Fixture.requireRecoveringLocalRead(error.StorageBusy);
+    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, Fixture.requireRecoveringLocalRead(error.StorageKernelOwnerStaleDescriptor));
+    var probe = Fixture.TransitionProbe{ .fixture = undefined, .inner = undefined };
+    try Fixture.requireTransientRead(error.ConnectionResetByPeer);
+    try std.testing.expectError(error.ResponseTooLarge, Fixture.requireTransientRead(error.ResponseTooLarge));
+    try std.testing.expectError(error.OutOfMemory, Fixture.requireTransientRead(error.OutOfMemory));
+    try std.testing.expectError(error.Canceled, Fixture.requireTransientRead(error.Canceled));
+    for (0..6) |_| _ = probe.observe(.POST, 503, "SplitSourceProjectionNotReady");
+    try std.testing.expectEqual(@as(u64, 0), probe.internal_errors);
+    // Attempt seven is outside the regular diagnostic sample.
+    try std.testing.expectEqualStrings("unclassified", probe.observe(.POST, 503, "not TransitionOperationBusy").?);
+    _ = probe.observe(.POST, 503, "SplitSourceProjectionAdvanced");
+    _ = probe.observe(.POST, 500, "internal server error");
+    _ = probe.observe(.POST, 409, "doc identity namespace mismatch");
+    _ = probe.observe(.GET, 503, "storage read temporarily unavailable");
+    _ = probe.observe(.POST, 503, "storage read temporarily unavailable");
+    _ = probe.observe(.POST, 200, "{}");
+    try std.testing.expectEqual(@as(u64, 4), probe.internal_errors);
+}
