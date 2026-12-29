@@ -41,6 +41,7 @@ var backup_pin_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate 
 var restore_owner_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var online_merge_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var txn_prepare_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+var checkpoint_operator_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const http_server_mod = @import("http_server.zig");
 const operation_contract = @import("antfly_local_sources").api_operation;
 const probe_operations = @import("probe_operations.zig");
@@ -12769,6 +12770,8 @@ pub const AntflyApiHandler = struct {
         var dispatched = false;
         const result = control.submitOperator(self.api_server.source, ctx.allocator, context, body, &dispatched) catch |err| {
             const code = system_catalog.httpStatus(err);
+            if (code >= 500 and checkpoint_operator_diagnostic_gate.admit(platform_time.monotonicNs()))
+                std.log.warn("managed checkpoint operator deferred err={s}", .{@errorName(err)});
             if (!dispatched or code == 400 or code == 403 or code == 409)
                 try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, code, @errorName(err));
