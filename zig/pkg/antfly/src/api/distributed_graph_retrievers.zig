@@ -106,10 +106,7 @@ pub const AcrossGroupsFanout = struct {
     }
 };
 
-pub fn usesRetainedQueryCarrier(req: db_mod.types.SearchRequest) bool {
-    const cut = req.native_query_cut orelse return false;
-    return !cut.create and cut.cover.len != 0;
-}
+const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCarrier;
 
 /// Several groups fuse at the coordinator: every request with traversal
 /// retrievers, and every request that fuses more than one ranked list (each

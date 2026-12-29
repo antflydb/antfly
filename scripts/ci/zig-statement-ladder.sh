@@ -320,7 +320,7 @@ for required in \
     "metadata raft apply store query definition validates the physical record and releases failed projections" \
     "metadata raft apply store catalog projection uses storage snapshot independently from apply mutex" \
     "system catalog native memory ownership survives raft replay and reopen" \
-    "system catalog SQL ownership preserves the physical schema's visibility protocol" \
+    "system catalog SQL ownership preserves physical schema visibility" \
     "remote routing point reads reuse a generation published while waiting for refresh" \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \

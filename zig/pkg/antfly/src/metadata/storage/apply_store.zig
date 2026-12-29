@@ -96488,6 +96488,18 @@ test "metadata raft apply store statement frontier classifies document and relat
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
     ;
     try std.testing.expect(!try metadata_table_manager.freshDocumentTimeline(a, table));
+
+    // A trigger state survives removal of the last trigger. A distributed
+    // restore or TRUNCATE must still reserve the replacement document table.
+    const state: @import("antfly_local_sources").sql_catalog.triggers.State = .{ .metadata_incarnation = @splat(4), .table_id = table.table_id, .generation = 2 };
+    const schema = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .storage_mode = "document", .sql_triggers = state }, .{});
+    defer a.free(schema);
+    table.schema_json = schema;
+    try std.testing.expect(try metadata_table_manager.freshDocumentTimeline(a, table));
+    var parsed = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, schema);
+    defer parsed.deinit(a);
+    const target: restore_staging.Target = .{ .source_table_id = 2, .table = table, .ranges = &.{} };
+    try std.testing.expect(try target.documentTimeline(&parsed));
 }
 
 test "metadata raft apply store statement frontier rejects unmarked document schema replacement and upsert" {

@@ -5595,10 +5595,7 @@ pub fn encodeValidatedQueryResponses(
 
     try checkResponseActivity(req);
     if (req.graph_queries.len > 0) try validateGraphTransport(req);
-    const aggregations = if (meta.aggregation_results.len > 0)
-        try buildAggregationResults(arena, req, meta.aggregation_results)
-    else
-        null;
+    const aggregations = try responseAggregations(arena, req, meta, result);
 
     const profile = if (req.profile or result.document_authority_version != 0 or result.retained_capture != null) try buildProfileValue(arena, table_name, req, meta, result) else null;
     const graph_metric_results = if (result.graph_metric_results.len > 0)
@@ -6978,6 +6975,33 @@ fn parseAggregationBackgroundQueryJsonAlloc(
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
     return try parseAggregationBackgroundQueryAlloc(alloc, parsed.value);
+}
+
+// A carrier has already folded every original range. Recomputing over
+// candidates would lose rows outside the page and resolving current groups
+// would cross the retained cut. Accept exactly the requested aggregation
+// names, then add any named relation results produced after reranking.
+fn responseAggregations(
+    arena: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    meta: QueryResponseMeta,
+    result: db_mod.types.SearchResult,
+) !?std.json.ArrayHashMap(metadata_openapi.AggregationResult) {
+    var output = if (meta.aggregation_results.len > 0)
+        try buildAggregationResults(arena, req, meta.aggregation_results)
+    else
+        std.json.ArrayHashMap(metadata_openapi.AggregationResult){};
+    if (req.usesRetainedQueryCarrier() and req.aggregations_json.len != 0) {
+        const bytes = result.owner_aggregations_json orelse return error.InvalidRemoteResponse;
+        const requested = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.aggregations_json, .{});
+        const folded = try std.json.parseFromSliceLeaky(@TypeOf(output), arena, bytes, .{});
+        if (requested != .object or requested.object.count() != folded.map.count()) return error.InvalidRemoteResponse;
+        for (folded.map.keys(), folded.map.values()) |name, value| {
+            if (!requested.object.contains(name) or output.map.contains(name)) return error.InvalidRemoteResponse;
+            try output.map.put(arena, name, value);
+        }
+    }
+    return if (output.map.count() != 0) output else null;
 }
 
 fn buildAggregationResults(

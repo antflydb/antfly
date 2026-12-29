@@ -3080,6 +3080,13 @@ pub const SearchRequest = struct {
         if (domain == null or !std.meta.eql(self.minimum_revision_domain, domain)) return error.InvalidQueryRequest;
     }
 
+    /// The current group routes the call. Its owner runs over every
+    /// original range in the authenticated cover, including aggregates.
+    pub fn usesRetainedQueryCarrier(req: SearchRequest) bool {
+        const cut = req.native_query_cut orelse return false;
+        return !cut.create and cut.cover.len != 0;
+    }
+
     pub fn hasDistributedFloor(self: *const SearchRequest) bool {
         return self.minimum_statement != null or self.minimum_shard_revisions.len != 0;
     }
@@ -4646,6 +4653,9 @@ pub const SearchResult = struct {
     /// Owned complete-domain buckets produced before the statement releases
     /// its readers. Local response encoders take ownership once.
     statement_aggregations: []@import("aggregations_contract.zig").SearchAggregationResult = &.{},
+    /// The complete, already-folded aggregation map returned by a query
+    /// owner. Only a retained cover may forward it through finalization.
+    owner_aggregations_json: ?[]u8 = null,
     value_search_profile_json: ?[]u8 = null,
     /// Only private hydration results may split body ownership from metadata.
     /// Move bodies into the destination before retiring worker scratch.
@@ -4729,6 +4739,7 @@ pub const SearchResult = struct {
     pub fn deinit(self: *SearchResult) void {
         @import("aggregations_contract.zig").deinitResults(self.alloc, self.statement_aggregations);
         if (self.read_projection) |projection| self.alloc.free(projection);
+        if (self.owner_aggregations_json) |json| self.alloc.free(json);
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
         for (self.hits) |*hit| {

@@ -136,7 +136,9 @@ pub fn documentSchemaRequiresTimeline(alloc: std.mem.Allocator, authored: []cons
 }
 
 fn isDocumentSchema(schema: *const TimelineSchema) bool {
-    return schema.storage_mode == .document and schema.sql_triggers == null;
+    // Trigger attachments preserve SQL identity across a generation handoff.
+    // They do not change the visibility of the physical document rows.
+    return schema.storage_mode == .document;
 }
 
 pub fn freshDocumentTimeline(alloc: std.mem.Allocator, table: TableRecord) !bool {

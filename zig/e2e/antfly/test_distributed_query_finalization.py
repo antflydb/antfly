@@ -70,8 +70,8 @@ def _table_with_two_hits(cluster, num_shards: int) -> str:
             session,
             table,
             inserts={
-                "doc-alpha": {"text": "alpha Ada Lovelace"},
-                "doc-beta": {"text": "beta Ada Lovelace"},
+                "doc-alpha": {"text": "alpha Ada Lovelace", "amount": 2},
+                "doc-beta": {"text": "beta Ada Lovelace", "amount": 5},
             },
         )
     assert wait_until(
@@ -295,6 +295,22 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
     # A remote carrier must keep text for coordinator reranking without
     # including the hidden field in the final public projection.
     for endpoint in cluster.data_api_urls:
+        # The original sum spans both documents. The current population
+        # no longer has amounts and the single returned row contributes 5.
+        page = _query(
+            endpoint,
+            table,
+            {
+                **replay,
+                "fields": [],
+                "limit": 1,
+                "aggregations": {"total": {"type": "sum", "field": "amount"}},
+            },
+        )
+        assert page["remote_snapshot"] == token
+        assert len(page["hits"]["hits"]) == 1
+        assert not page["hits"]["hits"][0].get("_source")
+        assert page["aggregations"]["total"]["value"] == 7
         hidden = _hits(endpoint, table, {**replay, "fields": []})
         assert [hit["_id"] for hit in hidden] == ["doc-beta", "doc-alpha"]
         assert [hit["_score"] for hit in hidden] == pytest.approx([0.95, 0.6])

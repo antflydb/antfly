@@ -5525,6 +5525,9 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
         .graph_metric_results = graph_metric_results,
         .graph_metric_rerank_status = graph_metric_rerank_status,
     };
+    if (response.aggregations) |complete|
+        result.owner_aggregations_json = try std.json.Stringify.valueAlloc(alloc, complete, .{});
+    errdefer if (result.owner_aggregations_json) |json| alloc.free(json);
     errdefer if (result.value_search_profile_json) |json| alloc.free(json);
     if (response.profile) |profile| {
         if (profile != .object) return error.InvalidRemoteResponse;

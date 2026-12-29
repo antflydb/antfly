@@ -6094,7 +6094,7 @@ pub const Fixture = struct {
         self.beginStandbyScalingOperation("restart metadata leader during split");
         self.transition_registrations[old_metadata_leader].?.deinit();
         self.transition_registrations[old_metadata_leader] = null;
-        try self.metadata.?.cluster.restartNode(old_metadata_leader);
+        try self.metadata.?.restartWireNode(old_metadata_leader);
         self.transition_registrations[old_metadata_leader] = try self.metadata.?.replaceExternalTransitionOps(
             old_metadata_leader,
             self.transition_adapters[old_metadata_leader].adapter(),

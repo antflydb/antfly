@@ -9746,18 +9746,25 @@ pub const VoprPublicClusterFixture = struct {
         self.graph_fault_recovered.set(self.sim.io());
     }
 
-    fn restartNodeAndWait(self: *VoprPublicClusterFixture, node_index: usize) !bool {
+    // Both bootstrap modes replace the metadata simulation's default
+    // in-process routes with HTTP listeners. A replacement process must
+    // rebind those listeners before the next delivery can run.
+    pub fn restartWireNode(self: *VoprPublicClusterFixture, node_index: usize) !void {
         try self.cluster.restartNode(node_index);
         self.raft_wire_runtimes[node_index].setTarget(
             self.cluster.cluster.node(node_index).serverRequestExecutor(),
         );
-        self.read_sources[node_index].read_safety_barrier =
-            read_gate.alreadyReadSafeBarrier();
         const restarted_node_id = self.cluster.cluster.configs[node_index].host.http.host.local_node_id;
         try self.cluster.virtual_network.registerNode(
             restarted_node_id,
             self.raft_wire_targets[node_index].executor(),
         );
+    }
+
+    fn restartNodeAndWait(self: *VoprPublicClusterFixture, node_index: usize) !bool {
+        try self.restartWireNode(node_index);
+        self.read_sources[node_index].read_safety_barrier =
+            read_gate.alreadyReadSafeBarrier();
         var recovered = false;
         var rounds: usize = 0;
         while (rounds < 192) : (rounds += 1) {
@@ -16367,7 +16374,7 @@ const PublicDocumentScenario = struct {
             .restart_metadata_leader => {
                 fixture.transition_registrations[owner].?.deinit();
                 fixture.transition_registrations[owner] = null;
-                try quorum.restartNode(owner);
+                try fixture.metadata.?.restartWireNode(owner);
                 fixture.transition_registrations[owner] = try fixture.metadata.?.replaceExternalTransitionOps(
                     owner,
                     fixture.transition_adapters[owner].adapter(),

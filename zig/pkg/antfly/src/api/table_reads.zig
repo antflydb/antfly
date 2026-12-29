@@ -11633,7 +11633,7 @@ fn takeSingleCarrierQueryWindow(
     return owned;
 }
 
-const usesRetainedQueryCarrier = distributed_graph_retrievers.usesRetainedQueryCarrier;
+const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCarrier;
 
 /// The carrier executes the immutable original cover, including its logical
 /// range fanout and hierarchy hydration. Its current group is only a routing
@@ -11652,9 +11652,10 @@ fn queryRetainedCarrierResult(
     var worker_req = distributedSearchShardRequest(req, &.{}, true);
     requireFinalizationSource(&worker_req, req);
     worker_req.identity_read_generation = null;
-    // The carrier owns retrieval over the old cover; the outer coordinator
-    // still owns aggregation and runtime transforms for this public request.
-    worker_req.aggregations_json = "";
+    // The carrier alone knows the original ranges and their generations.
+    // It folds the whole match set before paging. Only score transforms,
+    // projection and delivery belong to the outer coordinator.
+    worker_req.relation_aggregations_json = "";
     worker_req.defer_hierarchy_child_hydration = req.defer_hierarchy_child_hydration;
     var result = if (Source == HostedProvisionedTableReadSource) remote: {
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
@@ -19251,7 +19252,7 @@ fn applyProvisionedQueryAggregations(
     lease: ?*QueryReadLease,
     consistency: raft_mod.ReadConsistency,
 ) !void {
-    if (req.aggregations_json.len == 0) return;
+    if (req.aggregations_json.len == 0 or usesRetainedQueryCarrier(req)) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
     if (comptime !control_only_storage_sources) {
         if (group_ids.len == 1 and (captured_db != null or req.native_query_cut == null)) {
@@ -19517,7 +19518,7 @@ fn applyHostedProvisionedQueryAggregations(
     lease: ?*QueryReadLease,
     consistency: raft_mod.ReadConsistency,
 ) !void {
-    if (req.aggregations_json.len == 0) return;
+    if (req.aggregations_json.len == 0 or usesRetainedQueryCarrier(req)) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
     if (comptime !control_only_storage_sources) if (group_ids.len == 1 and (captured_db != null or req.native_query_cut == null)) {
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
@@ -22149,7 +22150,7 @@ fn requestRemoteQuery(
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     } else query: {
-        const body = try local_query_contract.encodeQueryRequestWithOptions(alloc, req, complete_page, complete_page);
+        const body = try local_query_contract.encodeQueryRequestWithOptions(alloc, req, carrier, complete_page);
         defer alloc.free(body);
         break :query try client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     };
@@ -29895,11 +29896,12 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.calls += 1;
                     try std.testing.expect(req.pruner == null);
+                    try std.testing.expect(req.aggregations_json.len != 0);
                     try std.testing.expect(req.native_query_cut != null);
                     const hits = try a.alloc(db_mod.types.SearchHit, 1);
                     hits[0] = try testTableReadIdSortedHitAlloc(a, "tail");
                     hits[0].score = 0.5;
-                    return .{ .alloc = a, .hits = hits, .total_hits = 100 };
+                    return .{ .alloc = a, .hits = hits, .total_hits = 100, .owner_aggregations_json = try a.dupe(u8, "{\"matched\":{\"value\":100}}") };
                 }
                 fn ownedRetainedCarrierAckHeaderForTest(a: std.mem.Allocator) ![]http_common.Header {
                     const headers = try a.alloc(http_common.Header, 1);
@@ -29916,12 +29918,13 @@ fn consumerTests() type {
                     var body = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
                     defer body.deinit();
                     try std.testing.expect(body.value.object.get("pruner") == null);
+                    try std.testing.expect(body.value.object.get("aggregations").?.object.contains("matched"));
                     try std.testing.expect(body.value.object.get("_native_cut") != null);
                     return .{
                         .status = 200,
                         .headers = try ownedRetainedCarrierAckHeaderForTest(a),
                         .body = try a.dupe(u8,
-                            \\{"responses":[{"hits":{"total":{"value":100,"relation":"exact"},"hits":[{"_id":"tail","_score":0.5,"_sort":["tail"]}]},"took":0,"status":200,"table":"docs"}]}
+                            \\{"responses":[{"aggregations":{"matched":{"value":100}},"hits":{"total":{"value":100,"relation":"exact"},"hits":[{"_id":"tail","_score":0.5,"_sort":["tail"]}]},"took":0,"status":200,"table":"docs"}]}
                         ),
                     };
                 }
@@ -29947,6 +29950,7 @@ fn consumerTests() type {
                     .search_after = &cursor,
                     .limit = 2,
                     .profile = true,
+                    .aggregations_json = "{\"matched\":{\"type\":\"count\",\"field\":\"_id\"}}",
                     .include_stored = false,
                     .pruner = .{ .min_absolute_score = 1 },
                     .native_query_cut = .{ .id = &id, .table_id = 7, .expires_ms = std.math.maxInt(u64), .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } },
@@ -29957,6 +29961,8 @@ fn consumerTests() type {
                 defer parsed.deinit();
                 const wire = parsed.value.object.get("responses").?.array.items[0].object;
                 try std.testing.expectEqual(@as(i64, 2), wire.get("profile").?.object.get("shards").?.object.get("total").?.integer);
+                const metric = wire.get("aggregations").?.object.get("matched").?.object.get("value").?;
+                try std.testing.expectEqual(@as(f64, 100), try std.json.parseFromValueLeaky(f64, alloc, metric, .{}));
                 const hits = wire.get("hits").?.object;
                 try std.testing.expectEqual(@as(usize, 0), hits.get("hits").?.array.items.len);
                 try std.testing.expectEqual(@as(i64, 100), hits.get("total").?.object.get("value").?.integer);
