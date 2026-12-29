@@ -7330,7 +7330,7 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
 pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.arch_config != .embedding_gemma2 or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
+    if (std.meta.activeTag(self.arch_config) != .embedding_gemma2 or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
     return try planCache(self);
 }
 
