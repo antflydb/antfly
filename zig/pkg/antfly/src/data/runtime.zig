@@ -30587,6 +30587,22 @@ pub const DataServer = struct {
             try mounted.batcher().batchGroupRoutedWithCancellation(alloc, fence, table, req, request.cancellation);
     }
 
+    /// Peer discovery, forwarding and proposal waits all consume the same
+    /// deadline in the data runtime's clock. The gateway may have bounded
+    /// the request on platform MONOTONIC, which has a different epoch from
+    /// the I/O awake clock on Darwin.
+    fn forwardedBatchDeadline(
+        clock: antfly.public_api.table_catalog.RoutingBudget,
+        request: antfly.public_api.operation.RequestContext,
+        forwarding: antfly.public_api.internal_batch_forwarding.Context,
+    ) !u64 {
+        const hop_deadline = clock.nowNs() +| dataRaftForwardedLeaderWaitNs(forwarding);
+        const caller = clock.deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
+        const deadline = @min(caller orelse hop_deadline, hop_deadline);
+        if (deadline <= clock.nowNs()) return error.DeadlineExceeded;
+        return deadline;
+    }
+
     fn writeForwardedBatch(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -30672,11 +30688,8 @@ pub const DataServer = struct {
                     return error.StorageReadTemporarilyUnavailable;
                 try @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(req);
                 if (request.batch_identity != null or req.sync_level != .write) return error.InvalidBatchRequest;
-                if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
-                const budget = try request.platformDeadline();
-                const hop_deadline = self.dataRaftMonotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
-                const deadline = @min(budget.deadline_ns orelse hop_deadline, hop_deadline);
-                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(budget.cancellation);
+                const deadline = try forwardedBatchDeadline(.initIo(null, self.dataRaftIo()), request, forwarding);
+                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
                 const route: DataRaftBatchRoute = .{
                     .discovery = .catalog,
                     .allow_remote_forward = true,
@@ -30684,7 +30697,7 @@ pub const DataServer = struct {
                     .forwards_remaining = 1,
                     .cancellation = &signal,
                 };
-                if (try self.forwardQuePaxaPlacementRequest(alloc, group_id, table_name, req, budget.cancellation, deadline, route, null))
+                if (try self.forwardQuePaxaPlacementRequest(alloc, group_id, table_name, req, request.cancellation, deadline, route, null))
                     return {};
                 return error.StorageReadTemporarilyUnavailable;
             },
@@ -30712,17 +30725,7 @@ pub const DataServer = struct {
             }
         }
         const cancellation_token = request.cancellation;
-        // Convert the caller clock once, preserving the remaining absolute
-        // budget across all lower-level admission and forwarding phases.
-        const received_at = self.dataRaftMonotonicNs();
-        const remaining = if (request.deadline_ns) |deadline| blk: {
-            const now = if (request.deadline_io) |borrow| clock: {
-                var receiver = try borrow.receive();
-                break :clock @as(u64, @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds)));
-            } else platform_time.monotonicNs();
-            break :blk deadline -| now;
-        } else dataRaftForwardedLeaderWaitNs(forwarding);
-        if (remaining == 0) return error.DeadlineExceeded;
+        const deadline = try forwardedBatchDeadline(.initIo(null, self.dataRaftIo()), request, forwarding);
         const write_route_fence: ?antfly.metadata_api.CatalogRouteFence = switch (authority) {
             .catalog => |fence| fence,
             .transaction, .split_replication, .merge_replication, .relational_topology => null,
@@ -30746,7 +30749,7 @@ pub const DataServer = struct {
             table_name,
             req,
             .{
-                .admission_deadline_ns = received_at +| remaining,
+                .admission_deadline_ns = deadline,
                 .row_dispatch = if (fresh_rows) &dispatch else null,
                 .discovery = if (origin_lock) .catalog else .cached,
                 .received_forwarded_request = !origin_lock,
@@ -79992,6 +79995,31 @@ fn consumerTests() type {
             moved = before;
             moved.protocol += 1;
             try std.testing.expect(!before.matches(moved));
+        }
+
+        test "data raft batch forwarding bounds QuePaxa and Raft hops across clock epochs" {
+            const Clock = antfly.public_api.table_catalog.RoutingBudget;
+            const VoprIo = @import("vopr").vopr_io.VoprIo;
+            const ms = std.time.ns_per_ms;
+            var gateway = try VoprIo.init(.{ .monotonic_ns = 2 * std.time.ns_per_s });
+            defer gateway.deinit();
+            var voter = try VoprIo.init(.{ .monotonic_ns = 32 * std.time.ns_per_s });
+            defer voter.deinit();
+            const source = Clock.initIo(null, gateway.io());
+            const destination = Clock.initIo(null, voter.io());
+            const hop: antfly.public_api.internal_batch_forwarding.Context = .{
+                .remaining_ms = 5000,
+                .forwards_remaining = 1,
+                .campaign_allowed = false,
+            };
+            for ([_]Clock{ source, destination }, [_]Clock{ destination, source }) |from, to| {
+                const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = from.nowNs() + 700 * ms, .deadline_io = from.io };
+                try std.testing.expectEqual(to.nowNs() + 700 * ms, try DataServer.forwardedBatchDeadline(to, context, hop));
+                var shorter = hop;
+                shorter.remaining_ms = 120;
+                try std.testing.expectEqual(to.nowNs() + 120 * ms, try DataServer.forwardedBatchDeadline(to, context, shorter));
+                try std.testing.expectError(error.DeadlineExceeded, DataServer.forwardedBatchDeadline(to, .{ .deadline_ns = from.nowNs(), .deadline_io = from.io }, hop));
+            }
         }
 
         test "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback" {
