@@ -34,7 +34,7 @@ The dispatch-facing API is still the existing graph planning contract:
   artifacts, route registry, benchmark manifests, promotion evidence policy, and
   the `metal_production_schedules` table (the single source for each generated
   Metal route's dispatch schedule: threads/cols/reduction).
-- `src/graph/quant_kernel_metal_renderer.zig`: the descriptor-driven Metal
+- `zig/lib/tile/src/quant_metal_renderer.zig`: the descriptor-driven Metal
   renderer. `renderKernel(kernel_id, decoder, schedule, epilogue)` builds a full
   standalone MSL kernel from one canonical small-batch skeleton parametrized by
   the schedule, with per-format dequant math supplied as `FormatDecoder` leaf

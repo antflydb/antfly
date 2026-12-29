@@ -139,7 +139,7 @@ struct antfly_projection_decode_q6_k {
     static Scale scale(device const uchar* block, uint sub) { return antfly_qk_q6_k_scale(block, int(sub * 16u)); }
     static float value(device const uchar* block, Scale scale, uint sub, uint j0, uint i) { return scale * antfly_qk_q6_k_value(block, int(sub * 16u + j0 + i)); }
 };
-#include "../../../graph/templates/metal_projection_native.metal"
+#include "../../../../../../lib/tile/src/templates/metal_projection_native.metal"
 kernel void antfly_q6_k_small_batch_bias_gelu_msl_v1(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &in_dim [[buffer(5)]], constant int &out_dim [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
     antfly_projection_k_tile<antfly_projection_decode_q6_k, antfly_projection_bias_gelu, 4u, 4u, 2u>(input, weight_q6_k, bias, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);
 }

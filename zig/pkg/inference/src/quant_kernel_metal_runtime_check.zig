@@ -16,7 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
-const quant_kernel_metal_renderer = @import("graph/quant_kernel_metal_renderer.zig");
+const quant_kernel_metal_renderer = @import("antfly_tile").quant_metal_renderer;
 const quant_matmul = @import("graph/quant_matmul.zig");
 const quant_codec = @import("gguf/quant_codec.zig");
 const compat = @import("io/compat.zig");
@@ -1008,7 +1008,7 @@ const compatibility_decode_check_source = blk: {
     @setEvalBranchQuota(50_000_000);
     var buffer: [1 << 17]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    const rendered = @import("graph/quant_kernel_metal_renderer.zig").renderCompatibilityAttention(fixed.allocator(), "antfly_compat_decode_1x_check", .decode_1x) catch @compileError("compatibility decode source");
+    const rendered = @import("antfly_tile").quant_metal_renderer.renderCompatibilityAttention(fixed.allocator(), "antfly_compat_decode_1x_check", .decode_1x) catch @compileError("compatibility decode source");
     const bytes: [rendered.len]u8 = rendered[0..rendered.len].*;
     break :blk "#include <metal_stdlib>\nusing namespace metal;\n" ++ bytes;
 };

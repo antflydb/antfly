@@ -40,7 +40,7 @@ struct antfly_projection_decode_q8_k {
     enum : int { values = 256, bytes = 292, shift = 8 };
     __attribute__((always_inline)) static float decode(device const uchar* block, int lane) { return antfly_q8_k_dequant_lane_v2(block, lane); }
 };
-#include "../../../graph/templates/metal_projection_native.metal"
+#include "../../../../../../lib/tile/src/templates/metal_projection_native.metal"
 kernel void antfly_q8_k_small_batch_msl_v1(device const float *input [[buffer(0)]], device const uchar *weight_q8_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[32];
     antfly_projection_column<antfly_projection_decode_q8_k, antfly_projection_plain, 64u, 2u>(input, weight_q8_k, nullptr, output, rows, in_dim, out_dim, thread_pos, group_pos, lane_id, simdgroup_id, partial);

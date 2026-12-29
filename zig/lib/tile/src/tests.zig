@@ -339,6 +339,7 @@ test {
     _ = @import("kernel_source_owner.zig");
     _ = @import("cuda_execution_contract.zig");
     _ = @import("quant_cuda_renderer.zig");
+    _ = @import("quant_metal_renderer.zig");
     _ = @import("training_attention_replay.zig");
     _ = @import("metal_attention_phases.zig");
     _ = @import("native_math.zig");

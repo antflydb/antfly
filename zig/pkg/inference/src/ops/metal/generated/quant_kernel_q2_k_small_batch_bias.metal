@@ -70,7 +70,7 @@ struct antfly_projection_decode_q2_k {
     enum : int { values = 256, bytes = 84, shift = 8 };
     __attribute__((always_inline)) static float decode(device const uchar* block, int lane) { return antfly_q2_k_dequant_lane_v2(block, lane); }
 };
-#include "../../../graph/templates/metal_projection_native.metal"
+#include "../../../../../../lib/tile/src/templates/metal_projection_native.metal"
 kernel void antfly_q2_k_small_batch_bias_msl_v1(device const float *input [[buffer(0)]], device const uchar *weight_q2_k [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant int &rows [[buffer(4)]], constant int &in_dim [[buffer(5)]], constant int &out_dim [[buffer(6)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {
     antfly_projection_column<antfly_projection_decode_q2_k, antfly_projection_bias, 32u, 0u>(input, weight_q2_k, bias, output, rows, in_dim, out_dim, thread_pos, group_pos, 0, 0, nullptr);
 }

@@ -55,10 +55,9 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
     const qualification: []const []const u8 = switch (backend) {
         .metal => &.{
             "src/backends/metal_runtime.zig",
-            "src/graph/quant_kernel_metal_renderer.zig",
-            "src/graph/templates/metal_paged_prefill_compat.metal",
-            "src/graph/templates/metal_projection_native.metal",
-            "src/graph/templates/metal_paged_decode_native.metal",
+            "../../lib/tile/src/templates/metal_paged_prefill_compat.metal",
+            "../../lib/tile/src/templates/metal_projection_native.metal",
+            "../../lib/tile/src/templates/metal_paged_decode_native.metal",
             "src/backends/metal_compile_options.h",
             "src/backends/metal_pipeline_catalog.h",
             "src/graph/kernel_jit.zig",

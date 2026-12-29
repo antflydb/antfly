@@ -58,7 +58,7 @@ struct antfly_projection_decode_q5_0 {
     enum : int { values = 32, bytes = 22, shift = 5 };
     __attribute__((always_inline)) static float decode(device const uchar* block, int lane) { return antfly_q5_0_dequant_lane_v2(block, lane); }
 };
-#include "../../../graph/templates/metal_projection_native.metal"
+#include "../../../../../../lib/tile/src/templates/metal_projection_native.metal"
 kernel void antfly_q5_0_small_batch_msl_v1(device const float *input [[buffer(0)]], device const uchar *weight_q5_0 [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {
     antfly_projection_column<antfly_projection_decode_q5_0, antfly_projection_plain, 32u, 0u>(input, weight_q5_0, nullptr, output, rows, in_dim, out_dim, thread_pos, group_pos, 0, 0, nullptr);
 }

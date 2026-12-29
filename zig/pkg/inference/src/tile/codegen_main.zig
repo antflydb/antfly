@@ -32,7 +32,7 @@ const whisper_model = @import("whisper_model.zig");
 pub const File = struct { path: []const u8, data: []const u8 };
 
 pub const files = [_]File{
-    .{ .path = "src/graph/templates/metal_projection_native.metal", .data = @import("antfly_tile").quant_metal_small_batch.projection_native },
+    .{ .path = "../../lib/tile/src/templates/metal_projection_native.metal", .data = @import("antfly_tile").quant_metal_small_batch.projection_native },
     .{ .path = "../../lib/tile/src/templates/cuda_q4_q8_projection.cuh", .data = @import("antfly_tile").q4_0_projection_rows.ffn_schedules },
     .{ .path = "src/ops/cuda/prototypes/memorilla_tiled_prefill.cu", .data = gpu.license_header ++ @import("families/dense_gqa_d128.zig").source ++ @import("families/lora_up_add_f32.zig").source },
     .{ .path = "src/ops/cuda/prototypes/relative_score_softmax_f32.cu", .data = gpu.license_header ++ @import("families/native/relative_score_softmax.zig").cuda_source },

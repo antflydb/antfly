@@ -83,6 +83,7 @@ pub const kernel_reduction = @import("kernel_reduction.zig");
 pub const kernel_source_owner = @import("kernel_source_owner.zig");
 pub const cuda_execution_contract = @import("cuda_execution_contract.zig");
 pub const quant_cuda_renderer = @import("quant_cuda_renderer.zig");
+pub const quant_metal_renderer = @import("quant_metal_renderer.zig");
 pub const training_attention_replay = @import("training_attention_replay.zig");
 pub const metal_attention_phases = @import("metal_attention_phases.zig");
 /// GPU source owners rendered at run time: each has `path`, `indent`,

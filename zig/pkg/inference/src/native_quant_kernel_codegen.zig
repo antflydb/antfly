@@ -19,7 +19,7 @@ const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
 const metal_param_abi = @import("antfly_tile").metal_param_abi;
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
-const quant_kernel_compiler_renderer = @import("graph/quant_kernel_metal_renderer.zig");
+const quant_kernel_compiler_renderer = @import("antfly_tile").quant_metal_renderer;
 const quant_kernel_model_catalog = @import("graph/quant_kernel_model_catalog.zig");
 
 const print = std.debug.print;

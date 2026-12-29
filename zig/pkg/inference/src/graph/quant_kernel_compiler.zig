@@ -32,7 +32,7 @@ const kernel_jit = @import("kernel_jit.zig");
 const small_batch = @import("antfly_tile").quant_metal_small_batch;
 const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
-const metal_renderer = @import("quant_kernel_metal_renderer.zig");
+const metal_renderer = @import("antfly_tile").quant_metal_renderer;
 
 pub const metal_promotion_min_speedup: f64 = 1.02;
 pub const metal_promotion_speedup_tolerance: f64 = 0.001;
@@ -12442,7 +12442,7 @@ test "quant kernel compiler embedded Metal source keeps generated q5 reduction a
     const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(contents);
 
-    const native = @embedFile("templates/metal_projection_native.metal");
+    const native = @import("antfly_tile").quant_metal_small_batch.projection_native;
     const maximum_write = std.mem.indexOf(u8, native, "partial[simdgroup_id] = acc;").?;
     const zero_other_lanes = std.mem.indexOf(u8, native, "lane_id >= Threads / 32u").?;
     const barrier = std.mem.indexOfPos(u8, native, zero_other_lanes, "threadgroup_barrier(mem_flags::mem_threadgroup)").?;
@@ -13391,4 +13391,46 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         validated += 1;
     }
     try std.testing.expectEqual(@as(usize, 5), validated);
+}
+
+test "metal renderer emits the shape-general two-row packed Q4_0 register-tile grid including NR2" {
+    const allocator = std.testing.allocator;
+    var schedules: [metal_schedule_candidate_capacity]KernelSchedule = undefined;
+    const covered_shapes = [_]struct { in_dim: u64, out_dim: u64 }{
+        .{ .in_dim = 10240, .out_dim = 2560 },
+        .{ .in_dim = 2048, .out_dim = 2560 },
+        .{ .in_dim = 2560, .out_dim = 2048 },
+        .{ .in_dim = 2560, .out_dim = 512 },
+        .{ .in_dim = 544, .out_dim = 255 },
+    };
+    for (covered_shapes) |shape| {
+        const count = metalScheduleCandidatesForExactShape(.q4_0, .none, 2, shape.in_dim, shape.out_dim, &schedules);
+        try std.testing.expectEqual(@as(usize, 8), count);
+        if (shape.out_dim <= 512) {
+            try std.testing.expectEqual(@as(u16, 32), schedules[1].threads_per_threadgroup);
+            try std.testing.expectEqual(@as(u8, 2), schedules[1].cols_per_threadgroup);
+        }
+        for (schedules[0..count]) |schedule| {
+            const source = try metal_renderer.renderKernel(allocator, "antfly_q4_0_rows2_exact", metal_renderer.decoder_q4_0, schedule, .none);
+            defer allocator.free(source);
+            const simdgroups = schedule.threads_per_threadgroup / 32;
+            const cols_per_simdgroup = schedule.cols_per_threadgroup / @as(u8, @intCast(simdgroups));
+            const grid_marker = try std.fmt.allocPrint(allocator, "antfly_projection_q4_packed_tile<{d}u, {d}u>", .{ simdgroups, cols_per_simdgroup });
+            defer allocator.free(grid_marker);
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, grid_marker));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint NQ16 = 16u"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "reinterpret_cast<const device ushort*>"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float(packed & 0xF000u)"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "rows != 2 || in_dim <= 0 || (uint(in_dim) & 31u) != 0u || out_dim <= 0"));
+            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "10240"));
+            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "2560"));
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "antfly_q4_0_dequant_lane_v2("));
+            var brace_depth: i32 = 0;
+            for (source) |c| {
+                if (c == '{') brace_depth += 1 else if (c == '}') brace_depth -= 1;
+                try std.testing.expect(brace_depth >= 0);
+            }
+            try std.testing.expectEqual(@as(i32, 0), brace_depth);
+        }
+    }
 }

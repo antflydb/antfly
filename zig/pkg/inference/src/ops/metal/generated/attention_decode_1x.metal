@@ -42,7 +42,7 @@ __attribute__((always_inline)) inline void antfly_attention_online_row32(float s
     probability[probability_index] = half(e);
     row_sum = simd_sum(e);
 }
-#include "../../../graph/templates/metal_paged_decode_native.metal"
+#include "../../../../../../lib/tile/src/templates/metal_paged_decode_native.metal"
 
 kernel void antfly_paged_attention_1x_generated_msl_v1(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
     antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);

@@ -28,24 +28,23 @@
 //! by construction.
 
 const std = @import("std");
-const compiler = @import("quant_kernel_compiler.zig");
-const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
-const quant_matmul = @import("quant_matmul.zig");
-const attention_phases = @import("antfly_tile").metal_attention_phases;
-const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
-const param_abi = @import("antfly_tile").metal_param_abi;
+const quant_kernel_op = @import("quant_kernel_op.zig");
+const quant_matmul = @import("quant_dispatch.zig");
+const attention_phases = @import("metal_attention_phases.zig");
+const CausalWindow = @import("native_attention.zig").CausalWindow;
+const param_abi = @import("metal_param_abi.zig");
 
-const Epilogue = compiler.Epilogue;
-const KernelSchedule = compiler.KernelSchedule;
-const ReductionKind = compiler.ReductionKind;
+const Epilogue = @import("quant_kernel_op.zig").Epilogue;
+const KernelSchedule = @import("quant_kernel_schedule.zig").KernelSchedule;
+const ReductionKind = @import("quant_kernel_schedule.zig").ReductionKind;
 const OpKind = quant_kernel_op.OpKind;
-const kernel_math = @import("antfly_tile").native_math;
+const kernel_math = @import("native_math.zig");
 const quant_recipe = @import("quant_recipe.zig");
 
 pub const MicrokernelKind = quant_kernel_op.MicrokernelKind;
 pub const AttentionKind = quant_kernel_op.AttentionKind;
 
-const small_batch = @import("antfly_tile").quant_metal_small_batch;
+const small_batch = @import("quant_metal_small_batch.zig");
 
 /// A shared MSL vocabulary helper (dedup of the per-format v1 copies).
 pub const HelperFragment = small_batch.Helper;
@@ -85,7 +84,7 @@ pub const helper_paged_attention_1x_params = HelperFragment{
 
 pub const helper_paged_attention_1x_page_token = HelperFragment{
     .name = "antfly_paged_attention_1x_page_token",
-    .msl = "template<typename Params> inline uint antfly_paged_attention_1x_page_token(device const uint *block_table, constant Params &p, uint logical_token) {\n" ++ @import("../tile/families/native/attention_programs.zig").page_body ++ "}\n",
+    .msl = "template<typename Params> inline uint antfly_paged_attention_1x_page_token(device const uint *block_table, constant Params &p, uint logical_token) {\n" ++ (@import("layout.zig").PageTable{ .unit = .token_bases }).native(.{ .wide = false, .page_size = "p.page_size", .block_count = "p.block_count" }) ++ "}\n",
 };
 
 const helper_paged_decode_native = HelperFragment{
@@ -341,7 +340,7 @@ pub fn renderPrefillFlashKernel(
 /// buffer(6) as decode_1x, so it emits the same two self-contained fragments.
 pub const helper_attention_online_row32 = HelperFragment{
     .name = "antfly_attention_online_row32",
-    .msl = @import("antfly_tile").source_template.render(
+    .msl = @import("source_template.zig").render(
         \\// Exact online row phase. Score admission, masks, diagonal publication and
         \\// matrix schedules remain with each caller.
         \\__attribute__((always_inline)) inline void antfly_attention_online_row32(float sc, threadgroup const float *maxima, uint state_row, threadgroup half *probability, uint probability_index, thread float &m_old, thread float &m_new, thread float &corr, thread float &row_sum) {
@@ -352,8 +351,8 @@ pub const helper_attention_online_row32 = HelperFragment{
         \\    row_sum = simd_sum(e);
         \\}
     , .{
-        .correction = @import("antfly_tile").native_attention.Online.correction.renderNative(.{}, .{ .old_max = "m_old", .new_max = "m_new" }, null),
-        .probability = @import("antfly_tile").native_attention.Online.probability.renderNative(.{}, .{ .score = "sc", .new_max = "m_new" }, null),
+        .correction = @import("native_attention.zig").Online.correction.renderNative(.{}, .{ .old_max = "m_old", .new_max = "m_new" }, null),
+        .probability = @import("native_attention.zig").Online.probability.renderNative(.{}, .{ .score = "sc", .new_max = "m_new" }, null),
     }),
 };
 
@@ -998,7 +997,7 @@ fn emitProjectionPolicy(allocator: std.mem.Allocator, out: *std.ArrayListUnmanag
 
 test "metal renderer renders every production route and passes structure checks" {
     const allocator = std.testing.allocator;
-    for (compiler.metal_production_schedules) |entry| {
+    for (@import("quant_kernel_schedule.zig").metal_production_schedules) |entry| {
         const decoder = decoderFor(entry.format) orelse return error.MissingDecoder;
         const kernel_id = try std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v2", .{
             @tagName(entry.format),
@@ -1051,48 +1050,6 @@ test "metal renderer renders every production route and passes structure checks"
         }
         // No leftover per-format gelu/half duplication: v2 uses shared vocabulary.
         try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_q8_0_block_scale"));
-    }
-}
-
-test "metal renderer emits the shape-general two-row packed Q4_0 register-tile grid including NR2" {
-    const allocator = std.testing.allocator;
-    var schedules: [compiler.metal_schedule_candidate_capacity]KernelSchedule = undefined;
-    const covered_shapes = [_]struct { in_dim: u64, out_dim: u64 }{
-        .{ .in_dim = 10240, .out_dim = 2560 },
-        .{ .in_dim = 2048, .out_dim = 2560 },
-        .{ .in_dim = 2560, .out_dim = 2048 },
-        .{ .in_dim = 2560, .out_dim = 512 },
-        .{ .in_dim = 544, .out_dim = 255 },
-    };
-    for (covered_shapes) |shape| {
-        const count = compiler.metalScheduleCandidatesForExactShape(.q4_0, .none, 2, shape.in_dim, shape.out_dim, &schedules);
-        try std.testing.expectEqual(@as(usize, 8), count);
-        if (shape.out_dim <= 512) {
-            try std.testing.expectEqual(@as(u16, 32), schedules[1].threads_per_threadgroup);
-            try std.testing.expectEqual(@as(u8, 2), schedules[1].cols_per_threadgroup);
-        }
-        for (schedules[0..count]) |schedule| {
-            const source = try renderKernel(allocator, "antfly_q4_0_rows2_exact", decoder_q4_0, schedule, .none);
-            defer allocator.free(source);
-            const simdgroups = schedule.threads_per_threadgroup / 32;
-            const cols_per_simdgroup = schedule.cols_per_threadgroup / @as(u8, @intCast(simdgroups));
-            const grid_marker = try std.fmt.allocPrint(allocator, "antfly_projection_q4_packed_tile<{d}u, {d}u>", .{ simdgroups, cols_per_simdgroup });
-            defer allocator.free(grid_marker);
-            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, grid_marker));
-            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint NQ16 = 16u"));
-            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "reinterpret_cast<const device ushort*>"));
-            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float(packed & 0xF000u)"));
-            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "rows != 2 || in_dim <= 0 || (uint(in_dim) & 31u) != 0u || out_dim <= 0"));
-            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "10240"));
-            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "2560"));
-            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "antfly_q4_0_dequant_lane_v2("));
-            var brace_depth: i32 = 0;
-            for (source) |c| {
-                if (c == '{') brace_depth += 1 else if (c == '}') brace_depth -= 1;
-                try std.testing.expect(brace_depth >= 0);
-            }
-            try std.testing.expectEqual(@as(i32, 0), brace_depth);
-        }
     }
 }
 
@@ -1481,14 +1438,14 @@ test "metal renderer compatibility attention retains standalone ABI and legacy p
 
 /// Compact stored AOT text; JIT and fingerprints keep the complete native body.
 pub fn compactNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("antfly_tile").kernel_source_owner.compact(allocator, source, &native_source_owners);
+    return @import("kernel_source_owner.zig").compact(allocator, source, &native_source_owners);
 }
 
-const native_source_owners = [_]@import("antfly_tile").kernel_source_owner.NativeOwner{
-    .{ .source = projection_native_source, .include_path = "../../../graph/templates/metal_projection_native.metal" },
-    .{ .source = helper_paged_decode_native.msl, .include_path = "../../../graph/templates/metal_paged_decode_native.metal" },
+const native_source_owners = [_]@import("kernel_source_owner.zig").NativeOwner{
+    .{ .source = projection_native_source, .include_path = "../../../../../../lib/tile/src/templates/metal_projection_native.metal" },
+    .{ .source = helper_paged_decode_native.msl, .include_path = "../../../../../../lib/tile/src/templates/metal_paged_decode_native.metal" },
 };
 
 pub fn expandNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    return @import("antfly_tile").kernel_source_owner.expand(allocator, source, &native_source_owners);
+    return @import("kernel_source_owner.zig").expand(allocator, source, &native_source_owners);
 }
