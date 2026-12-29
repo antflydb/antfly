@@ -66735,7 +66735,7 @@ test "metal_compute: grouped attention over token-major key segments agrees with
     }
 }
 
-test "metal_compute: the post-norm, residual add and next pre-norm in one kernel match norm-add then the row norm bit for bit" {
+test "metal_compute: the post-norm, residual add and next pre-norm in one kernel match an F64 reference and the row norm of their own sum" {
     if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var store = testMetalWeightStoreInit(allocator);
@@ -66777,18 +66777,27 @@ test "metal_compute: the post-norm, residual add and next pre-norm in one kernel
         const fused = (try cb.rmsNormAddRmsNormTensor(x, post, r, pre, hidden, eps)) orelse return error.TestUnexpectedResult;
         defer cb.free(fused.first);
         defer cb.free(fused.second);
-        const sum = (try cb.rmsNormAddTensor(x, post, r, hidden, eps)) orelse return error.TestUnexpectedResult;
-        defer cb.free(sum);
-        const normalized = try cb.rmsNorm(sum, pre, hidden, eps);
+        // The second norm reads the fused kernel's own sum: the row norm of
+        // that sum is the same, bit for bit.
+        const normalized = try cb.rmsNorm(fused.first, pre, hidden, eps);
         defer cb.free(normalized);
         cb.decoderRuntimeSetParallelRowKernels(false);
         try cb.decoderRuntimeSubmitAndWaitFrame();
-        for ([_][2]CT{ .{ fused.first, sum }, .{ fused.second, normalized } }) |pair| {
-            const got = try cb.toFloat32(pair[0], allocator);
-            defer allocator.free(got);
-            const want = try cb.toFloat32(pair[1], allocator);
-            defer allocator.free(want);
-            try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+        const got_sum = try cb.toFloat32(fused.first, allocator);
+        defer allocator.free(got_sum);
+        const got_norm = try cb.toFloat32(fused.second, allocator);
+        defer allocator.free(got_norm);
+        const want_norm = try cb.toFloat32(normalized, allocator);
+        defer allocator.free(want_norm);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_norm)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_norm)));
+        // The sum against F64 (its summation order is the norm-add kernel's
+        // up to a few ulp; Gemma 4 E4B's whole-model route uses this kernel).
+        var sumsq: f64 = 0;
+        for (x_data) |v| sumsq += @as(f64, v) * v;
+        const inv = 1.0 / @sqrt(sumsq / @as(f64, @floatFromInt(hidden)) + eps);
+        for (x_data, r_data, post_data, got_sum) |v, res, w, y| {
+            const want = @as(f64, v) * inv * w + res;
+            try std.testing.expectApproxEqAbs(want, @as(f64, y), 1e-5 * @max(1.0, @abs(want)));
         }
     }
 }

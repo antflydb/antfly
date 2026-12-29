@@ -27607,6 +27607,8 @@ static NSString *antfly_metal_shader_source(void) {
 
 // Reuse an already populated Metal staging allocation rather than copying its
 // contents into a second shared upload buffer on discrete-memory devices.
+#define ANTFLY_METAL_ASYNC_PRIVATE_UPLOAD_BYTES ((size_t)1 << 20)
+#define ANTFLY_METAL_SHARED_SMALL_WEIGHT_BYTES ((size_t)64 << 10)
 static id<MTLBuffer> antfly_metal_make_private_buffer_from_staging(
     id<MTLDevice> device, id<MTLCommandQueue> queue,
     id<MTLBuffer> staging, size_t length
@@ -27623,14 +27625,19 @@ static id<MTLBuffer> antfly_metal_make_private_buffer_from_staging(
         if ([blit respondsToSelector:@selector(setLabel:)]) blit.label = @"private-buffer-upload";
         [blit copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:0 size:length];
         [blit endEncoding];
-        // No wait: the host cannot read a private buffer, and every GPU
-        // reader is encoded later on this queue, whose hazard tracking orders
-        // it behind the copy (the command buffer retains the staging
-        // buffer). Waiting here cost a planned decode's first steps about
-        // 0.2 ms per lazily uploaded weight (157 of them for Gemma 4 E2B,
-        // 32 ms), with the device idle.
-        antfly_metal_commit(command_buffer);
-        return dst;
+        // A small upload does not wait: the host cannot read a private
+        // buffer, and every GPU reader is encoded later on this queue, whose
+        // hazard tracking orders it behind the copy (the command buffer
+        // retains the staging buffer). Waiting cost a planned decode's first
+        // steps about 0.2 ms per lazily uploaded norm or scale weight (157 of
+        // them for Gemma 4 E2B, 32 ms), with the device idle. A large one
+        // still waits, so its staging copy is gone before the next one is
+        // made and peak memory stays one staging buffer above the weights.
+        if (length < ANTFLY_METAL_ASYNC_PRIVATE_UPLOAD_BYTES) {
+            antfly_metal_commit(command_buffer);
+            return dst;
+        }
+        return antfly_metal_commit_and_wait(command_buffer, __func__, -1) == 0 ? dst : nil;
     }
 }
 
@@ -27640,6 +27647,14 @@ static id<MTLBuffer> antfly_metal_make_private_buffer_with_bytes(
 ) {
     if (device == nil || queue == nil || bytes == NULL || length == 0) return nil;
     @autoreleasepool {
+        // A small weight (a norm or scale row) stays in the shared buffer
+        // made from its bytes: on unified memory the device reads it as fast,
+        // and it needs no copy, command buffer or staging pair. A planned
+        // decode's first step prepares a few hundred of them (Gemma 4 E4B:
+        // 236, ~12 ms of host time as private copies).
+        if (length <= ANTFLY_METAL_SHARED_SMALL_WEIGHT_BYTES) {
+            return antfly_observe_metal_buffer_purpose([device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_MODEL_CACHE);
+        }
         id<MTLBuffer> staging = antfly_observe_metal_buffer_purpose([device newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_COMMAND_WORKSPACE);
         return antfly_metal_make_private_buffer_from_staging(device, queue, staging, length);
     }
