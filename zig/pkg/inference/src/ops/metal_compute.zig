@@ -25743,6 +25743,39 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         dim: usize,
         eps: f32,
     ) anyerror!?CT {
+        return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, 1.0);
+    }
+
+    /// `(residual + rmsNorm(input)) * scalar` in the norm-add kernel, for a
+    /// one-element scale weight whose value the host holds (a layer's output
+    /// scale). Declines a scale that lives only on the device.
+    fn rmsNormAddOutputScaleTensorOp(
+        ctx: *anyopaque,
+        input: CT,
+        weight: CT,
+        residual: CT,
+        scalar: CT,
+        dim: usize,
+        eps: f32,
+    ) anyerror!?CT {
+        const buf = toBuf(scalar);
+        if (buf.metal_tensor != null or buf.mutable_state or buf.lazy_entry != null or buf.lazy_multiply != null or
+            buf.integer_storage or hasHostView(buf) or bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or
+            buf.data.len != 1) return null;
+        const value = buf.data[0];
+        if (!std.math.isFinite(value)) return null;
+        return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, value);
+    }
+
+    fn rmsNormAddScaledTensor(
+        ctx: *anyopaque,
+        input: CT,
+        weight: CT,
+        residual: CT,
+        dim: usize,
+        eps: f32,
+        output_scale: f32,
+    ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         // A plan frame (parallel row kernels) takes the fused norm-add for
         // any decoder; elsewhere only the A4B resident schedule does.
@@ -25785,6 +25818,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .rows = rows,
             .hidden_size = dim,
             .eps = eps,
+            .output_scale = output_scale,
         }, &self.timing_stats)) orelse return null;
         return self.takeTensor(tensor);
     }
@@ -43723,6 +43757,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.localRelativeAttention = audioTapeGemma4AudioLocalAttention;
         vt.regions.audio_attention.packedLocalRelative = audioTapeGemma4AudioLocalAttention;
         vt.rmsNormAddTensor = rmsNormAddTensorOp;
+        vt.rmsNormAddOutputScaleTensor = rmsNormAddOutputScaleTensorOp;
         vt.rmsNormResidual = audioTapeRmsNormResidual;
         vt.modelScalarBounds = modelScalarBoundsOp;
         vt.clampSilu = audioTapeClampSilu;
@@ -66603,4 +66638,130 @@ test "metal_compute: grouped attention over token-major key segments agrees with
             return err;
         };
     }
+}
+
+test "metal_compute: fused Q/K/V head norms match the split head norms and the norm-add output scale matches norm-add then scale" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const heads = 8;
+    const kv_heads = 1;
+    const head_dim = 256;
+    const rope_dim = 256;
+    const eps: f32 = 1e-6;
+    const theta: f32 = 10000.0;
+    const position = 37;
+    const q_scale: f32 = 16.0;
+
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    var cb = compute.computeBackend();
+
+    var q_data: [heads * head_dim]f32 = undefined;
+    var k_data: [kv_heads * head_dim]f32 = undefined;
+    var v_data: [kv_heads * head_dim]f32 = undefined;
+    var qw_data: [head_dim]f32 = undefined;
+    var kw_data: [head_dim]f32 = undefined;
+    for (&q_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 31)) - 15)) * 0.07;
+    for (&k_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 29)) - 14)) * 0.05;
+    for (&v_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 23)) - 11)) * 0.03;
+    for (&qw_data, 0..) |*x, i| x.* = 0.7 + @as(f32, @floatFromInt(i % 11)) * 0.03;
+    for (&kw_data, 0..) |*x, i| x.* = 1.1 - @as(f32, @floatFromInt(i % 7)) * 0.02;
+    const q = try cb.fromFloat32Shape(&q_data, &.{ 1, heads * head_dim });
+    defer cb.free(q);
+    const k = try cb.fromFloat32Shape(&k_data, &.{ 1, kv_heads * head_dim });
+    defer cb.free(k);
+    const v = try cb.fromFloat32Shape(&v_data, &.{ 1, kv_heads * head_dim });
+    defer cb.free(v);
+    const qw = try cb.fromFloat32Shape(&qw_data, &.{head_dim});
+    defer cb.free(qw);
+    const kw = try cb.fromFloat32Shape(&kw_data, &.{head_dim});
+    defer cb.free(kw);
+
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    defer cb.decoderRuntimeCancelFrame() catch {};
+    compute.frame_parallel_row_kernels = true;
+    defer compute.frame_parallel_row_kernels = false;
+    const fused = (try cb.rmsNormQkvHeadsRope(&.{
+        .q = q,
+        .k = k,
+        .v = v,
+        .q_weight = qw,
+        .k_weight = kw,
+        .heads = heads,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
+        .rope_dim = rope_dim,
+        .eps = eps,
+        .theta = theta,
+        .freq_scale = 1.0,
+        .position_offset = position,
+        .q_scale = q_scale,
+    })) orelse return error.SkipZigTest;
+    defer cb.free(fused.first);
+    defer cb.free(fused.second);
+    defer cb.free(fused.third);
+    const split_q = (try cb.rmsNormHeadsRope(q, qw, 1, heads * head_dim, head_dim, rope_dim, eps, theta, 1.0, position, 1, false, q_scale)) orelse return error.TestUnexpectedResult;
+    defer cb.free(split_q);
+    const split_k = (try cb.rmsNormHeadsRope(k, kw, 1, kv_heads * head_dim, head_dim, rope_dim, eps, theta, 1.0, position, 1, false, 1.0)) orelse return error.TestUnexpectedResult;
+    defer cb.free(split_k);
+    try cb.decoderRuntimeSubmitAndWaitFrame();
+    compute.frame_parallel_row_kernels = false;
+
+    for ([_][2]CT{ .{ fused.first, split_q }, .{ fused.second, split_k } }) |pair| {
+        const got = try cb.toFloat32(pair[0], allocator);
+        defer allocator.free(got);
+        const want = try cb.toFloat32(pair[1], allocator);
+        defer allocator.free(want);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+    }
+    // V: a bare per-head RMS norm, against an F64 reference.
+    const got_v = try cb.toFloat32(fused.third, allocator);
+    defer allocator.free(got_v);
+    for (0..kv_heads) |h| {
+        const row = v_data[h * head_dim ..][0..head_dim];
+        var sumsq: f64 = 0;
+        for (row) |x| sumsq += @as(f64, x) * x;
+        const inv = 1.0 / @sqrt(sumsq / head_dim + eps);
+        for (row, got_v[h * head_dim ..][0..head_dim]) |x, y| try std.testing.expectApproxEqAbs(@as(f64, x) * inv, @as(f64, y), 1e-5);
+    }
+
+    // (r + rmsNorm(x)) * s in one kernel against norm-add, then the scale.
+    const hidden = 1536;
+    var x_data: [hidden]f32 = undefined;
+    var r_data: [hidden]f32 = undefined;
+    var w_data: [hidden]f32 = undefined;
+    for (&x_data, &r_data, &w_data, 0..) |*x, *r, *w, i| {
+        x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 37)) - 18)) * 0.11;
+        r.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 17)) - 8)) * 0.4;
+        w.* = 0.9 + @as(f32, @floatFromInt(i % 5)) * 0.05;
+    }
+    const x = try cb.fromFloat32Shape(&x_data, &.{ 1, hidden });
+    defer cb.free(x);
+    const r = try cb.fromFloat32Shape(&r_data, &.{ 1, hidden });
+    defer cb.free(r);
+    const w = try cb.fromFloat32Shape(&w_data, &.{hidden});
+    defer cb.free(w);
+    compute.upload_f32_inputs = false;
+    const scale_value = [_]f32{0.375};
+    const scale_host = try cb.fromFloat32Shape(&scale_value, &.{1});
+    defer cb.free(scale_host);
+    compute.upload_f32_inputs = true;
+    const scale_device = try cb.fromFloat32Shape(&scale_value, &.{1});
+    defer cb.free(scale_device);
+    compute.frame_parallel_row_kernels = true;
+    defer compute.frame_parallel_row_kernels = false;
+    const scaled = (try cb.rmsNormAddOutputScaleTensor(x, w, r, scale_host, hidden, eps)) orelse return error.SkipZigTest;
+    defer cb.free(scaled);
+    const plain = (try cb.rmsNormAddTensor(x, w, r, hidden, eps)) orelse return error.TestUnexpectedResult;
+    defer cb.free(plain);
+    const then_scaled = try cb.multiply(plain, scale_device);
+    defer cb.free(then_scaled);
+    const got = try cb.toFloat32(scaled, allocator);
+    defer allocator.free(got);
+    const want = try cb.toFloat32(then_scaled, allocator);
+    defer allocator.free(want);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
 }

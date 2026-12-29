@@ -10572,7 +10572,8 @@ pub fn decoderRuntimeApplyRmsNormAdd(self: anytype, request: anytype, stats: any
         errdefer output_device.deinit();
         stats.decoder_runtime_apply_layer_norm_calls += 1;
         stats.decoder_runtime_apply_add_calls += 1;
-        const device_rc = antfly_metal_decode_runtime_apply_rms_norm_add_device(
+        const output_scale: f32 = if (comptime @hasField(@TypeOf(request), "output_scale")) request.output_scale else 1.0;
+        const device_rc = antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
             runtime,
             request.input.deviceHandle(),
             request.input.deviceByteOffset(),
@@ -10582,12 +10583,15 @@ pub fn decoderRuntimeApplyRmsNormAdd(self: anytype, request: anytype, stats: any
             request.rows,
             request.hidden_size,
             request.eps,
+            output_scale,
             output_device.deviceHandle(),
             output_device.deviceByteOffset(),
         );
         if (try residualDispatchCompleted(.rms_norm_add, device_rc)) return output_device;
         output_device.deinit();
     }
+    // The unfused fallback has no output scale.
+    if (comptime @hasField(@TypeOf(request), "output_scale")) if (request.output_scale != 1.0) return null;
 
     var normed = (try decoderRuntimeApplyRmsNorm(self, .{
         .slot = request.norm_slot,
@@ -24845,6 +24849,20 @@ pub extern fn antfly_metal_decode_runtime_layer_norm_backward_f32(
 ) c_int;
 pub extern fn antfly_metal_rms_residual_available(runtime: ?*RawMetalDecodeRuntime, rows: usize) bool;
 pub extern fn antfly_metal_rms_residual_buffers(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    norm_slot: usize,
+    residual_handle: ?*anyopaque,
+    residual_offset: usize,
+    rows: usize,
+    hidden_size: usize,
+    eps: f32,
+    output_scale: f32,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,

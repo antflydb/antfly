@@ -75496,6 +75496,21 @@ int antfly_metal_decode_runtime_apply_add_device_rhs_repeat(
     }
 }
 
+int antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    size_t norm_slot,
+    void *residual_handle,
+    size_t residual_offset,
+    size_t rows,
+    size_t hidden_size,
+    float eps,
+    float output_scale,
+    void *output_handle,
+    size_t output_offset
+);
+
 int antfly_metal_decode_runtime_apply_rms_norm_add_device(
     antfly_metal_decode_runtime *runtime,
     void *input_handle,
@@ -75506,6 +75521,26 @@ int antfly_metal_decode_runtime_apply_rms_norm_add_device(
     size_t rows,
     size_t hidden_size,
     float eps,
+    void *output_handle,
+    size_t output_offset
+) {
+    return antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(runtime, input_handle, input_offset, norm_slot,
+        residual_handle, residual_offset, rows, hidden_size, eps, 1.0f, output_handle, output_offset);
+}
+
+// (residual + rms_norm(input) * w) * output_scale per row, the scale in the
+// same kernel (1 is the plain norm-add).
+int antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    size_t norm_slot,
+    void *residual_handle,
+    size_t residual_offset,
+    size_t rows,
+    size_t hidden_size,
+    float eps,
+    float output_scale,
     void *output_handle,
     size_t output_offset
 ) {
@@ -75539,7 +75574,7 @@ int antfly_metal_decode_runtime_apply_rms_norm_add_device(
                 output_offset,
                 hidden_size,
                 eps,
-                1.0f,
+                output_scale,
                 ANTFLY_METAL_COMPUTE_SOURCE_RMS_NORM,
                 -11)
             : antfly_metal_encode_rms_norm_add_scale_rows_for(
@@ -75555,7 +75590,7 @@ int antfly_metal_decode_runtime_apply_rms_norm_add_device(
                 rows,
                 hidden_size,
                 eps,
-                1.0f,
+                output_scale,
                 ANTFLY_METAL_COMPUTE_SOURCE_RMS_NORM,
                 -12);
         if (rc != 0) return rc;
