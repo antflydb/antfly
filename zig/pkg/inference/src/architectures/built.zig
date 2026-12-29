@@ -61,6 +61,7 @@ const selected = blk: {
     if (!all) {
         @setEvalBranchQuota(20_000);
         var names = std.mem.tokenizeScalar(u8, selection, ',');
+        if (names.peek() == null) @compileError("-Ddev-architectures is empty; name at least one architecture family or omit it");
         while (names.next()) |name| {
             const family = std.meta.stringToEnum(Family, name) orelse
                 @compileError("-Ddev-architectures: unknown architecture family '" ++ name ++ "'");
