@@ -82,59 +82,55 @@ test {
     _ = @import("lib/platform/strip.zig");
 }
 
-test "stripped native Apple Silicon remote Debug permits two large server compilers" {
-    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
-    const policy = @import("build_support/compile_memory.zig").StrippedRemoteDebug;
-    const mac = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
-    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .linux });
-    const measured = policy.matches(mac, mac, .debug, true, false, false);
-    try std.testing.expect(measured);
-    try std.testing.expect(!policy.matches(mac, mac, .debug, false, false, false));
-    try std.testing.expect(!policy.matches(mac, mac, .debug, true, true, false));
-    try std.testing.expect(!policy.matches(mac, mac, .debug, true, false, true));
-    try std.testing.expect(!policy.matches(mac, mac, .fast, true, false, false));
-    try std.testing.expect(!policy.matches(mac, linux, .debug, true, false, false));
-    try std.testing.expect(!policy.matches(linux, mac, .debug, true, false, false));
-    var profile: runtime.CompileMemoryProfile = .{ .host = mac, .target = mac, .optimize = .debug, .strip = true, .cpu_inference = true, .stripped_remote_debug = measured };
-    const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
-    try std.testing.expectEqual(14 * gib, api);
-    try std.testing.expectEqual(api, runtime.runtimeCompileMaxRss(.storage_kernel, profile));
-    try std.testing.expect(api + policy.storage <= 36 * gib * 8 / 10);
-    try std.testing.expectEqual(11 * gib, runtime.runtimeCompileMaxRss(.distributed, profile));
-    try std.testing.expectEqual(7 * gib, runtime.runtimeCompileMaxRss(.serverless, profile));
-    profile.stripped_remote_debug = false;
-    try std.testing.expectEqual(28 * gib, runtime.runtimeCompileMaxRss(.api_kernel, profile));
-}
+const Remote = @import("build_support/compile_memory.zig").StrippedRemote;
 
-test "stripped GNU Linux remote Debug covers CI peaks and admits both storage compilers in 28 GiB" {
+test "stripped remote reservations require matching native profiles" {
     if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
-    const policy = @import("build_support/compile_memory.zig").StrippedRemoteDebug;
-    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{
-        .cpu_arch = .x86_64,
-        .cpu_model = .baseline,
-        .os_tag = .linux,
-        .abi = .gnu,
-    });
+    const mac = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .linux, .abi = .gnu });
     var target = linux;
     target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    const measured = policy.matches(linux, target, .debug, true, false, false);
-    try std.testing.expect(measured);
-    try std.testing.expect(!policy.matches(linux, target, .fast, true, false, false));
-    try std.testing.expect(!policy.matches(linux, target, .debug, false, false, false));
-    try std.testing.expect(!policy.matches(linux, target, .debug, true, true, false));
-    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, true));
-    const profile: runtime.CompileMemoryProfile = .{ .host = linux, .target = target, .optimize = .debug, .strip = true, .cpu_inference = true, .stripped_remote_debug = measured };
-    // MaxRSS is truncated to decimal GB. Use the next GB as an upper bound.
-    const adapter = runtime.runtimeCompileMaxRss(.storage_kernel, profile);
-    try std.testing.expect(adapter >= 13_000_000_000 * 11 / 10);
-    try std.testing.expect(policy.storage >= 13_000_000_000 * 11 / 10);
-    try std.testing.expect(adapter + policy.storage <= 28 * gib);
-    try std.testing.expect(runtime.runtimeCompileMaxRss(.api_kernel, profile) >= 15_000_000_000 * 11 / 10);
-    try std.testing.expect(runtime.runtimeCompileMaxRss(.distributed, profile) >= 10_000_000_000 * 11 / 10);
-    try std.testing.expect(runtime.runtimeCompileMaxRss(.serverless, profile) >= 6_000_000_000 * 11 / 10);
+    try std.testing.expect(Remote.select(mac, mac, .debug, true, false, false) == .darwin_debug);
+    try std.testing.expect(Remote.select(mac, mac, .fast, true, false, false) == .darwin_fast);
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == .linux_debug);
+    try std.testing.expect(Remote.select(linux, target, .fast, true, false, false) == .linux_fast);
+    inline for (.{ .debug, .fast }) |mode| {
+        try std.testing.expect(Remote.select(linux, target, mode, false, false, false) == null);
+        try std.testing.expect(Remote.select(mac, mac, mode, true, true, false) == null);
+        try std.testing.expect(Remote.select(linux, target, mode, true, false, true) == null);
+        try std.testing.expect(Remote.select(mac, target, mode, true, false, false) == null);
+    }
+    try std.testing.expect(Remote.select(mac, mac, .safe, true, false, false) == null);
     target.abi = .musl;
-    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, false));
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == null);
     target.abi = .gnu;
     target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
-    try std.testing.expect(!policy.matches(linux, target, .debug, true, false, false));
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == null);
+}
+
+fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize, peak: u64) !void {
+    const claim = profile.reservation(name, mode) orelse return error.MissingReservation;
+    try std.testing.expectEqual(0, claim % 256);
+    try std.testing.expect(claim * 5 >= peak * 6);
+    try std.testing.expect((claim - 256) * 5 < peak * 6);
+}
+
+test "stripped server compilers reserve twenty percent rounded to scheduler units" {
+    try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
+    try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
+    try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
+    try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 169_000_000);
+    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 20_360_331_264);
+    try expectReservation(.darwin_fast, "antfly-runtime-local_query", .fast, 145_000_000);
+    try expectReservation(.linux_debug, "antfly-runtime-local_query", .debug, 187_000_000);
+    try expectReservation(.linux_debug, "antfly-runtime-cli", .debug, 3_000_000_000);
+    try expectReservation(.linux_debug, "antfly-storage-kernel", .debug, 13_000_000_000);
+    try expectReservation(.linux_fast, "antfly-storage-engine", .fast, 8_000_000_000);
+    try expectReservation(.linux_fast, "antfly-pdf-font-assets", .fast, 157_000_000);
+    try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 137_000_000);
+    try expectReservation(.linux_fast, "antfly-build-info", .fast, 123_000_000);
+    try expectReservation(.linux_fast, "antfly-runtime-enrichment_compute", .fast, 707_000_000);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-api_kernel", .fast) == null);
+    try std.testing.expect(Remote.darwin_debug.reservation("antfly-runtime-cli", .fast) == null);
+    try std.testing.expect(Remote.darwin_debug.reservation("antfly-inference-core", .debug) == null);
 }

@@ -426,7 +426,7 @@ ambiguous, configuration lists the matching steps, groups identical descriptions
 with a count, and exits.
 `--maxrss` sets the aggregate compiler budget.
 
-### Stripped remote-only Debug builds
+### Stripped remote-only builds
 
 From `zig/`, use Zig 0.17.0 with the default storage settings and libc.
 On x86-64 GNU/Linux add `-Dcpu=baseline` to the Apple Silicon command below.
@@ -437,41 +437,64 @@ python3 tools/run_bounded_zig_build.py -- build antfly -Doptimize=debug \
   -Dstrip=true -Dlocal-inference=false -j6 --summary all
 ```
 
-A 36 GiB Mac provided a 28.8 GiB compiler budget. One cold run per row
-on `d62a26821d` used separate empty local caches, a shared toolchain,
-`-Dmetal=false -Dcuda=false`, and a temporary linker map. The smaller
-reservations were applied via `-Dmemory-overrides` for the experiment.
-Other work was running on the machine. Timing varies with scheduling.
+Use `-Doptimize=fast` for stripped ReleaseFast. The policy covers the
+compilers reachable from the server link. Focused `runtime-unit-*` steps
+reuse these same compiler nodes. Explicit `-Dmemory-overrides` apply last.
+Local inference, unstripped builds, cross-compilation, ThreadSanitizer,
+TLA instrumentation and other storage configurations retain their prior
+reservations.
 
-| Jobs | Reservations | Wall time | Server size |
-| ---: | --- | ---: | ---: |
-| 2 | Previous | 352 s | 819.4 MiB |
-| 2 | Smaller | 400 s | 819.4 MiB |
-| 6 | Previous | 353 s | 819.4 MiB |
-| 6 | Smaller | 222 s | 819.4 MiB |
+Each measured compiler reserves 120% of its peak rounded up to 256 bytes.
+This is scheduler accounting. It does not change generated code or impose
+a memory limit. The bounded wrapper still controls the total budget.
+See `build_support/compile_memory.zig` for the byte inputs. A missing
+measurement leaves the existing reservation in place.
 
-The four binaries had identical SHA-256 digests. At six jobs, the
-storage engine and adapter compiled together. The sampled sum of process
-RSS peaked at 14.3 GiB versus 10.6 GiB with the previous reservations.
-One-second samples can miss short peaks and count shared memory twice.
-Largest individual sampled compiler peaks across regular runs were 10.93 GiB
-for API, 9.66 for storage adapter, 7.96 for storage engine, 7.67 for distributed
-and 4.00 for serverless. These compilers now reserve 14, 14, 14, 11 and 7 GiB
-respectively. The wrapper still controls the overall budget.
+| Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
+| --- | ---: | ---: | ---: | ---: |
+| API kernel | 13.29 | 16.76 | 22.75 | — |
+| Storage adapter | 11.59 | 14.53 | 18.21 | — |
+| Storage engine | 12.29 | 14.53 | 20.12 | 8.94 |
+| Distributed | 9.21 | 11.18 | 16.19 | — |
+| Serverless | 4.86 | 6.71 | 8.62 | — |
+| CLI | 2.73 | 3.35 | 4.00 | — |
+| Local query | 0.19 | 0.21 | 0.16 | — |
+| Enrichment | 1.19 | 2.24 | 1.63 | 0.79 |
+| Storage ordinals | 0.16 | 0.18 | 0.13 | 0.15 |
+| PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
+| Build info | 0.11 | 0.11 | 0.12 | 0.14 |
+| Debug entry | 0.49 | — | — | — |
+| Native compiler runtime | 0.19 | — | — | — |
+| Zig executable link | — | 4.47 | 1.14 | — |
 
-The [stripped Linux CPU CI job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
-used the baseline x86-64 GNU target and included local inference. Zig reported
-14G for the API, 12G for each storage compiler, 9G for distributed and 5G
-for serverless. Zig truncates these values to whole decimal GB. Allowing
-at least 10% above the next GB gives reservations of 16, 14, 14, 11 and
-7 GiB for these same server units in the remote-only build. The previous
-API reservation was 15 GiB. Two storage compilers can now fit together in
-28 GiB, down from 38 GiB. The 20 GiB CI budget still runs them separately.
-The Apple Silicon timings do not establish Linux wall time.
+The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
+used the baseline GNU target and included local inference. We use its
+server compiler peaks for the corresponding remote-only units. Zig 0.17
+truncates MaxRSS to decimal MB or GB, so a reported 12G becomes a 13 GB
+upper bound before adding headroom. The two storage reservations total
+29.06 GiB, down from 38 GiB. The 20 GiB CI job still serializes them.
+The [Linux release job](https://github.com/antflydb/antfly/actions/runs/52242750825/job/161559065997)
+compiled the server with symbols. Only the stripped shared provider and
+asset measurements from the embedded build are used for Linux Fast.
 
-Both profiles leave the generated code, unwinding and safety checks unchanged.
-Other targets, unstripped builds, ThreadSanitizer, TLA instrumentation,
-local inference and release profiles retain their previous reservations.
+The Apple Silicon measurements used a 36 GiB Mac on `d62a26821d` with
+`-Dmetal=false -Dcuda=false`. We recorded per-process RSS at one-second
+intervals and checked the maxima against Zig summaries and whole-run
+maximum RSS. A summary above a sampled value takes precedence. Short
+compilers can fall entirely between samples. The Fast run was paused,
+so it provides memory evidence only.
+
+The initial cold Debug comparison used separate empty local caches, a
+shared toolchain, six jobs, and a temporary linker map. The original
+reservations took 353 s. A trial with manual overrides for five large
+archives took 222 s with a byte-identical 819.4 MiB executable. This
+trial preceded the per-unit 20% policy. Two jobs showed no improvement.
+With the per-unit policy, a six-job build took 208 s with 18.55 GiB
+sampled process-tree RSS and the same executable hash. The serverless
+reservation subsequently picked up the slightly higher observed peak.
+The host ran other work and each timing is a single observation. The
+reference runs included map instrumentation and this final trial did not.
+Linux wall-time improvements are unverified.
 
 ### Release reservations and symbols
 

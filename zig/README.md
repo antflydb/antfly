@@ -244,7 +244,7 @@ bundle and standalone inference package.
 With Zig 0.17.0, use `-Dstrip=true -j6` for the remote-only Debug server
 on Apple Silicon or x86-64 GNU/Linux. On Linux, also pass `-Dcpu=baseline`.
 The bounded wrapper permits overlapping storage compiles when the memory
-budget allows. See [compiler reservations](COMPILATION.md#stripped-remote-only-debug-builds).
+budget allows. See [compiler reservations](COMPILATION.md#stripped-remote-only-builds).
 
 The inference runtime also has a package-local build file. From the repository root, use the
 delegated root steps when possible:

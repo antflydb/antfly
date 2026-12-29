@@ -1513,6 +1513,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("antfly_platform").strip_policy.apply(b, strip);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
+    if (production_antfly_imports.stripped_remote) |profile| profile.apply(b, install_antfly);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }

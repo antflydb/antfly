@@ -43,7 +43,6 @@ pub const CompileMemoryProfile = struct {
     sanitize_thread: bool = false,
     // The builder verifies target, backend settings and any required SDK.
     linux_cpu_debug_archives: bool = false,
-    stripped_remote_debug: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
@@ -65,19 +64,6 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
-    if (profile.stripped_remote_debug and profile.optimize == .debug and profile.strip and !profile.sanitize_thread) {
-        const gib = 1024 * 1024 * 1024;
-        switch (unit) {
-            // Linux job 161941604148 rounded down to 14G/9G/5G for API,
-            // distributed and serverless. Allow >=10% over the next decimal GB.
-            // Native Apple Silicon peaked at 10.93/7.67/4.00 GiB respectively.
-            .api_kernel => return if (profile.target.os.tag == .linux) 16 * gib else 14 * gib,
-            .storage_kernel => return @import("../../../build_support/compile_memory.zig").StrippedRemoteDebug.storage,
-            .distributed => return 11 * gib,
-            .serverless => return 7 * gib,
-            else => {},
-        }
-    }
     // The release server retains symbols for diagnostics. Size its fast
     // compilers separately from stripped products and native Darwin builds.
     if (profile.host.os.tag == .linux and profile.optimize == .fast and !profile.strip) {
