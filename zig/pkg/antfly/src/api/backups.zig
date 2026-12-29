@@ -11295,6 +11295,7 @@ pub fn backupListErrorClass(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "not_found",
         error.AccessDenied, error.Unauthorized => "access_denied",
+        error.InsufficientStorage => "storage_full",
         error.Timeout,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
@@ -13155,6 +13156,8 @@ test "remote backup key joins canonicalize only the prefix boundary" {
     );
 
     try std.testing.expectEqualStrings("not_found", backupListErrorClass(error.FileNotFound));
+    try std.testing.expectEqualStrings("storage_full", backupListErrorClass(error.InsufficientStorage));
+    try std.testing.expect(!isSkippableBackupListManifestError(error.InsufficientStorage));
     try std.testing.expectEqualStrings("access_denied", backupListErrorClass(error.AccessDenied));
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.Timeout));
     try std.testing.expectEqualStrings("timeout", backupListErrorClass(error.ConnectionTimeout));

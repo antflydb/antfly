@@ -1347,6 +1347,7 @@ fn statusError(response: *const TransportResponse) anyerror {
         416 => error.InvalidRange,
         429 => error.RateLimited,
         500, 502, 503, 504 => error.RemoteUnavailable,
+        507 => error.InsufficientStorage,
         else => error.UnexpectedHttpStatus,
     };
 }
@@ -2112,6 +2113,7 @@ test "azure long error pages keep their status" {
         .{ 403, error.AccessDenied },
         .{ 404, error.FileNotFound },
         .{ 503, error.RemoteUnavailable },
+        .{ 507, error.InsufficientStorage },
         .{ 200, error.ResponseTooLarge },
     }) |case| {
         var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = "/bucket/small", .respond = .{ .status = case[0], .body = &page } }});

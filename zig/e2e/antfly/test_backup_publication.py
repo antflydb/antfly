@@ -226,6 +226,30 @@ def lost_publication_reply(monkeypatch, request, publication_endpoint, tmp_path)
                     assert replacement != tag
                     cleanup_tags.append(replacement)
             if (
+                target == "marker_full"
+                and self.command == "PUT"
+                and "/.antfly-incomplete/" in self.path
+                and self.path.endswith(".json")
+                and not recovered.is_set()
+            ):
+                assert self.headers.get("If-None-Match") == "*"
+                assert json.loads(body)["cluster_backup_id"] == "interrupted"
+                lost.set()
+                failure = (
+                    b"<Error><Code>XMinioStorageFull</Code>"
+                    b"<Message>private-capacity-detail</Message></Error>"
+                )
+                _send_publication_reply(
+                    self,
+                    507,
+                    [
+                        ("Content-Type", "application/xml"),
+                        ("Content-Length", str(len(failure))),
+                    ],
+                    failure,
+                )
+                return
+            if (
                 target == "decision_unavailable"
                 and self.command == "PUT"
                 and self.path.endswith("/.antfly-cluster-reservation")
@@ -382,6 +406,7 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
         "unavailable",
         "decision_unavailable",
         "cleanup_conflict",
+        "marker_full",
     ],
     indirect=True,
 )
@@ -418,12 +443,29 @@ def test_distributed_s3_publication_after_cold_catalog(
 
         result = submit(cluster.backup_url(timeout_s=30), "interrupted")
         assert lost.is_set(), (result.text, cluster.debug_logs())
-        authorized = target not in ("decision_unavailable", "cleanup_conflict")
+        authorized = target not in (
+            "decision_unavailable",
+            "cleanup_conflict",
+            "marker_full",
+        )
         if authorized:
             assert decision and decision[0][0]
         else:
             assert decision == []
-        if target == "cleanup_conflict":
+        if target == "marker_full":
+            assert result.status_code >= 500, result.text
+            assert not observed
+            # A failed conditional PUT is not a lease conflict. Keep the
+            # operator diagnostic specific without exposing the store's body.
+            diagnostic = "phase=attempt_marker class=InsufficientStorage"
+            logs = [
+                path.read_text(errors="replace")
+                for path in (*cluster.metadata_log_paths, *cluster.data_log_paths)
+            ]
+            assert any(diagnostic in log for log in logs), cluster.debug_logs()
+            assert "private-capacity-detail" not in result.text
+            assert all("private-capacity-detail" not in log for log in logs)
+        elif target == "cleanup_conflict":
             assert result.status_code == 409, result.text
             assert result.text == "backup repository is busy; retry later"
             assert observed == []

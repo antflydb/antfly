@@ -594,7 +594,7 @@ and verifies that neither the insert nor the delete took effect.
 The store-report tests in [catalog resilience](test_catalog_resilience.py)
 run separately because they use internal endpoints.
 
-Add `--include-loopback-s3` to the matrix command to require 20 more
+Add `--include-loopback-s3` to the matrix command to require 24 more
 [backup publication cases](test_backup_publication.py). Install `minio` and
 `aws` on `PATH`. Each case starts an empty bucket on a new loopback server
 with a temporary identity. The proxy loses a successful conditional decision
@@ -602,6 +602,9 @@ or aggregate write reply, or returns 503 while the write is unavailable.
 The cleanup cases replace an orphaned lease between the gateway's read and
 conditional release. MinIO must reject the stale PUT with 412. A second
 gateway can then reclaim the replacement using its own ETag.
+The storage capacity cases reject the conditional attempt marker PUT with
+HTTP 507. The server must log `InsufficientStorage`. After the catalog
+restarts, only the successor's backup may appear in the repository.
 Both Raft and QuePaxa must reconcile native and portable backups after a
 cold catalog restart. The report records whether this group was required.
 For a targeted pytest run, set `ANTFLY_E2E_LOOPBACK_S3=1` and

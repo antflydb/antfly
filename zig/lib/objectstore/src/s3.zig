@@ -2437,6 +2437,7 @@ fn unexpectedStatusError(status: u16) anyerror {
         404 => error.FileNotFound,
         409 => error.Conflict,
         412 => error.PreconditionFailed,
+        507 => error.InsufficientStorage,
         else => error.UnexpectedHttpStatus,
     };
 }
@@ -3916,6 +3917,7 @@ test "s3 long error pages keep their status" {
         .{ 403, error.AccessDenied },
         .{ 404, error.FileNotFound },
         .{ 503, error.UnexpectedHttpStatus },
+        .{ 507, error.InsufficientStorage },
         .{ 200, error.ResponseTooLarge },
     }) |case| {
         var server = try httpx.testing_mod.TestServer.start(alloc, io, &.{.{ .path = "/bucket/small", .respond = .{ .status = case[0], .body = &page } }});
