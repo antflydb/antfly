@@ -195,6 +195,8 @@ pub const AttentionFixture = struct {
     k: []u16,
     v: []u16,
     expected: []f64,
+    /// sum_j p_j |v_j| / sum_j p_j per output: what F16 probabilities can move it by.
+    weighted: []f64,
 
     fn bf16(x: f32) u16 {
         const bits: u32 = @bitCast(x);
@@ -207,7 +209,7 @@ pub const AttentionFixture = struct {
 
     pub fn init(a: std.mem.Allocator, rows: u32, seed: u64) !AttentionFixture {
         const count = @as(usize, rows) * width;
-        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined };
+        var result: AttentionFixture = .{ .rows = rows, .q = try a.alloc(u16, count), .k = undefined, .v = undefined, .expected = undefined, .weighted = undefined };
         errdefer a.free(result.q);
         result.k = try a.alloc(u16, count);
         errdefer a.free(result.k);
@@ -215,6 +217,8 @@ pub const AttentionFixture = struct {
         errdefer a.free(result.v);
         result.expected = try a.alloc(f64, count);
         errdefer a.free(result.expected);
+        result.weighted = try a.alloc(f64, count);
+        errdefer a.free(result.weighted);
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
         // Scores spread over several units so the softmax is neither flat nor one-hot.
@@ -240,8 +244,14 @@ pub const AttentionFixture = struct {
             }
             for (0..64) |d| {
                 var sum: f64 = 0;
-                for (0..rows) |j| sum += scores[j] * value(result.v[j * width + head * 64 + d]);
+                var magnitude: f64 = 0;
+                for (0..rows) |j| {
+                    const x = value(result.v[j * width + head * 64 + d]);
+                    sum += scores[j] * x;
+                    magnitude += scores[j] * @abs(x);
+                }
                 result.expected[i * width + head * 64 + d] = sum / total;
+                result.weighted[i * width + head * 64 + d] = magnitude / total;
             }
         };
         return result;
@@ -252,6 +262,22 @@ pub const AttentionFixture = struct {
         a.free(self.k);
         a.free(self.v);
         a.free(self.expected);
+        a.free(self.weighted);
+    }
+
+    /// The largest error over the BF16 output as a fraction of the rounding
+    /// a tile with F16 probabilities declares (at most 1 passes): half a BF16
+    /// step at the reference value plus 2^-11 (half an F16 step, relative) of
+    /// sum p|v| / sum p. A single key (p = 1) leaves only the half step.
+    pub fn maxTileError(self: AttentionFixture, actual: []const u16) f64 {
+        var worst: f64 = 0;
+        for (actual, self.expected, self.weighted) |bits, expected, weighted| {
+            const step = if (expected == 0) 0 else std.math.pow(f64, 2, @floor(std.math.log2(@abs(expected))) - 7);
+            const probability_term = if (self.rows == 1) 0 else weighted / 2048.0;
+            const bound = 0.5 * step + probability_term + 1e-30;
+            worst = @max(worst, @abs(value(bits) - expected) / bound);
+        }
+        return worst;
     }
 
     /// The largest error over the BF16 output in units of its own rounding
