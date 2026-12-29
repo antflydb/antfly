@@ -76,7 +76,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers]: ops path against the hand-built session", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
         },
         .gpt => &.{
-            .{ .name = "generate", .summary = "<prompt> [--backend native|metal|cuda] [--max-tokens N] [--raw]: decode through the architecture session", .run = @import("gpt.zig").generate },
+            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through the architecture session", .run = @import("gpt.zig").generate },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
         },

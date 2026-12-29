@@ -7995,7 +7995,7 @@ pub const NativeGenerationPipeline = struct {
     /// submitted before the one ahead of it is read, as planned greedy
     /// steps are (`PlainKvDecode.pipelines`).
     fn pipelinedRounds(cb: *const ComputeBackend, config: GenerationConfig) bool {
-        return PlainKvDecode.pipelines(cb) and !config.speculation_unpipelined;
+        return PlainKvDecode.pipelines(cb, false) and !config.speculation_unpipelined;
     }
 
     const PendingRound = struct {
