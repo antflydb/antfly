@@ -799,6 +799,11 @@ test "staged restore native handoff parent dispatch preserves exact owner author
             try std.testing.expectEqualStrings("parent", table);
             try std.testing.expectEqual(@as(u64, 7), group);
             try std.testing.expectEqual(@as([16]u8, @splat(1)), input.plan_id);
+            if (input.fence.role == .backup_snapshot) {
+                try std.testing.expectEqual(@as(u64, 19), input.native_owner.?.owner_store_id);
+                try std.testing.expect(!input.acknowledge and input.owner == null);
+                try std.testing.expect(if (self.calls == 2) input.preparation == .stage else input.preparation == .cancel);
+            }
             self.calls += 1;
             if (!self.authorized) return error.RestoreActivationDecisionMissing;
             return .{ .receipt = @splat(4) };
@@ -818,6 +823,47 @@ test "staged restore native handoff parent dispatch preserves exact owner author
     mock.authorized = true;
     try std.testing.expectEqual(@as([32]u8, @splat(4)), (try server.executeRestoreParentActivation(std.testing.allocator, "parent", 7, input, .{})).receipt);
     try std.testing.expectEqual(@as(usize, 2), mock.calls);
+
+    // A schema-only overwrite relays only the admitted old owner's begin
+    // and cancel. Never forward a generic batch or a parent activation.
+    var previous = input;
+    previous.native_owner = .{ .kind = .unlogged, .owner_node_id = 4, .owner_store_id = 19, .generation_instance = @splat(8), .data_generation = 2 };
+    previous.fence.role = .backup_snapshot;
+    previous.fence.peer_group_id = 7;
+    previous.fence.attempt = std.mem.readInt(u64, previous.plan_id[8..16], .little);
+    try std.testing.expectError(error.InvalidRestoreStaging, previous.validate(7));
+    previous.preparation = .stage;
+    try previous.validate(7);
+    previous.acknowledge = true;
+    try std.testing.expectError(error.InvalidRestoreStaging, previous.validate(7));
+    var topology: ApiHttpServer.RewriteTopologyWrites = .{
+        .server = &server,
+        .context = .{},
+        .generation = true,
+        .scope = null,
+        .replacement_fence = previous.fence,
+        .native_snapshot = .{ .owner = previous.native_owner.?, .plan = previous.plan_id, .digest = @splat(4) },
+    };
+    const writes = try topology.source();
+    const a = std.testing.allocator;
+    const begin: db_mod.types.BatchRequest = .{ .relational_topology = .{ .action = .begin, .fence = previous.fence } };
+    try std.testing.expect(try writes.batch(a, "parent", begin) != null);
+    var mixed = begin;
+    mixed.activate_range_tracking = true;
+    try std.testing.expectError(error.InvalidBatchRequest, writes.batch(a, "parent", mixed));
+    var changed = begin;
+    changed.relational_topology.?.fence.admission_epoch += 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, writes.batch(a, "parent", changed));
+    var release = begin;
+    release.relational_topology.?.action = .release;
+    try std.testing.expectError(error.InvalidBatchRequest, writes.batch(a, "parent", release));
+    try std.testing.expectEqual(@as(usize, 3), mock.calls);
+    var cancel = begin;
+    cancel.relational_topology.?.action = .cancel;
+    try std.testing.expect(try writes.batch(a, "parent", cancel) != null);
+    topology.native_snapshot.?.digest[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, writes.batch(a, "parent", cancel));
+    try std.testing.expectEqual(@as(usize, 5), mock.calls);
 }
 
 pub fn readGenerationHandoffPreflight(
@@ -26323,17 +26369,39 @@ pub const ApiHttpServer = struct {
         server: *ApiHttpServer,
         scope: ?RewriteScope,
         replacement_fence: ?RestoreDonorFence = null,
+        native_snapshot: ?struct { owner: NativeFkOwner, plan: restore_staging.Id, digest: restore_staging.Digest } = null,
         generation: bool = false,
         context: api_operation.RequestContext,
 
         fn source(self: *RewriteTopologyWrites) !table_writes.TableWriteSource {
+            if (self.native_snapshot != null and (self.scope != null or self.replacement_fence == null or !self.generation)) return error.RestoreStagingScopeChanged;
             if (self.scope == null and self.replacement_fence == null) return self.server.table_writes orelse error.UnsupportedOperation;
             return .{ .ptr = self, .vtable = &.{ .batch = batch } };
         }
 
-        fn batch(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
+        fn batch(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *RewriteTopologyWrites = @ptrCast(@alignCast(ptr));
             const fence = if (self.scope) |scope| scope.fence else self.replacement_fence.?;
+            if (self.native_snapshot) |snapshot| {
+                // A native old range has no Raft leader. Route the admitted
+                // intent only. The receiver reconstructs the command from its
+                // own metadata read and the normal status read proves drain.
+                try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
+                const command = req.relational_topology.?;
+                if (req.sync_level != .write or req.timestamp_ns != 0 or !command.fence.eql(fence)) return error.RestoreStagingScopeChanged;
+                const result = try self.server.executeRestoreParentActivation(alloc, table, fence.owner_group_id, .{
+                    .plan_id = snapshot.plan,
+                    .native_owner = snapshot.owner,
+                    .fence = fence,
+                    .preparation = switch (command.action) {
+                        .begin => .stage,
+                        .cancel => .cancel,
+                        else => return error.InvalidBatchRequest,
+                    },
+                }, self.context);
+                if (!std.meta.eql(result.receipt, snapshot.digest)) return error.RestoreStagingScopeChanged;
+                return {};
+            }
             try self.server.submitRestoreDonor(table, fence, self.scope, self.generation, req, self.context);
             return {};
         }
@@ -27177,7 +27245,7 @@ pub const ApiHttpServer = struct {
                     }
                     var old_index = range_index - validation_owners.parents.items.len;
                     if (phase == .activating) old_index = std.math.maxInt(usize);
-                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, generation: bool, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
+                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, generation: bool, snapshot_owner: ?NativeFkOwner, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
                         if (target.native_reset != null) continue;
                         if (target.replace) |old| {
                             if (old.fences.len != old.ranges.len) return zig017_failure: {
@@ -27195,7 +27263,7 @@ pub const ApiHttpServer = struct {
                                 const rewrite_source = for (target.rewrite_sources) |source_scope| {
                                     if (source_scope.fence.owner_group_id == range.group_id) break source_scope;
                                 } else null;
-                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
+                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .snapshot_owner = if (target.schema_only_snapshot != null and self.cfg.deployment_mode != .standalone) old.table.sql_persistence else null, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
                                     zig017_return_error = zig017_err;
                                     return zig017_err;
                                 }) else null, .handoff = (stages.generationHandoffForOldRange(target, range) catch |zig017_err| {
@@ -27215,7 +27283,14 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
-                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .replacement_fence = old.replacement_fence, .generation = old.generation, .context = context };
+                        var topology = RewriteTopologyWrites{
+                            .server = self,
+                            .scope = old.rewrite_source,
+                            .replacement_fence = old.replacement_fence,
+                            .native_snapshot = if (old.snapshot_owner) |owner| .{ .owner = owner, .plan = job.value.plan.id, .digest = job.value.plan_digest } else null,
+                            .generation = old.generation,
+                            .context = context,
+                        };
                         const topology_writes = topology.source() catch |err| {
                             zig017_return_error = err;
                             return err;
@@ -27324,39 +27399,24 @@ pub const ApiHttpServer = struct {
                         zig017_return_error = error.RestoreValidationPending;
                         break :zig017_failure error.RestoreValidationPending;
                     },
-                    .activating => (self.stagingCommand(&job, .publish, null, context) catch |zig017_err| {
-                        zig017_return_error = zig017_err;
-                        return zig017_err;
-                    }),
-                    .validating => {
-                        const has_old = job.value.plan.external_fk_parents.len != 0 or for (job.value.plan.targets) |target| {
-                            if (target.replace != null and target.native_reset == null) break true;
-                        } else false;
-                        const has_admissions = outer: for (job.value.plan.targets) |target| {
-                            if (try stages.nativeEmptyOriginForTarget(job.value.plan, job.value.plan_digest, target) != null) break :outer true;
-                            for (target.source_generation_admissions) |range_proof| if (range_proof.entries.len != 0) break :outer true;
-                        } else false;
-                        (self.stagingCommand(&job, if (has_old) .begin_cutover else if (has_admissions) .begin_activation else .publish, null, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
-                        if (is_population and !has_old and !has_admissions and job.value.state == .validating) {
+                    .validating, .cutover, .activating => {
+                        // Use the same final phase as metadata admission,
+                        // including the empty owner of a schema-only restore.
+                        const counts = job.value.plan.ownerCounts(.require_activation);
+                        const action = try counts.nextPublicationAction(phase);
+                        const revision = job.value.revision;
+                        self.stagingCommand(&job, action, null, context) catch |err| {
+                            zig017_return_error = err;
+                            return err;
+                        };
+                        if (is_population and phase == .validating and action == .publish and job.value.state == .validating) {
                             zig017_return_error = error.CatalogGenerationChanged;
                             return error.CatalogGenerationChanged;
                         }
-                    },
-                    .cutover => {
-                        const has_admissions = outer: for (job.value.plan.targets) |target| {
-                            if (try stages.nativeEmptyOriginForTarget(job.value.plan, job.value.plan_digest, target) != null) break :outer true;
-                            for (target.source_generation_admissions) |range_proof| if (range_proof.entries.len != 0) break :outer true;
-                        } else false;
-                        const has_handoffs = for (job.value.plan.targets) |target| {
-                            if (target.generation_handoffs.len != 0) break true;
-                        } else false;
-                        (self.stagingCommand(&job, if (job.value.plan.external_fk_parents.len != 0 or has_admissions or has_handoffs) .begin_activation else .publish, null, context) catch |zig017_err| {
-                            zig017_return_error = zig017_err;
-                            return zig017_err;
-                        });
+                        // An unchanged response has admitted no transition.
+                        // Return to the scheduler instead of reproposing the
+                        // same catalog command for the rest of the slice.
+                        if (job.value.state == phase and job.value.revision == revision) return error.RestoreStagingWait;
                     },
                     .canceling => {
                         // Old-generation tombstones are required even when a
@@ -28192,6 +28252,10 @@ pub const ApiHttpServer = struct {
             try driver.pinLegacyNativeCheckpoints(a, self.alloc, self.backupLocationIo(location), location, table, proof == null, context.cancellation);
             source.* = if (proof) |captured| try driver.cohortSource(a, captured.value, table) else try driver.repositorySource(a, table);
             source.destination_name = req.single_table_destination;
+            // Only the cluster API accepts an explicit overwrite mode. The
+            // single-table cohort adapter also uses "overwrite" internally.
+            source.schema_only_overwrite = state.value.scope == .cluster and state.value.cluster_binding != null and
+                proof != null and std.mem.eql(u8, state.value.restore_mode, "overwrite");
 
             if (table.persistence_kind != null) {
                 const captured_native = try @import("sql/catalog/relation_creation.zig").prepare(self, a, context, try system_catalog.Target.literal(req.single_table_destination orelse name), .unlogged, .preserve_rows, true);

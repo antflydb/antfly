@@ -1201,8 +1201,18 @@ and cold restart for protected document and relational replicas.
 The [released native restore drill](../docs/plans/encryption-follow-up.md#released-native-staging-source-grants-and-transport)
 interrupted and resumed imports from v0.3.12 plaintext document and
 relational checkpoints on both Raft and QuePaxa. The candidate created
-the protected staging files. Resuming an in-progress plaintext staging
-directory created by an older release remains unqualified.
+the protected staging files.
+
+For an interrupted plaintext download, the protected restore owner
+restarts from the pinned archive. It discards the untrusted prefix and
+uses encrypted staging before it records new progress. A retained
+completion marker alone cannot authorize reuse. A marked plaintext
+decoder in the download, named stage or final cache stops recovery
+before adoption. Preserve it for investigation and start a new restore
+from the authenticated source on a fresh protected destination. The
+[owner-level checks](../docs/plans/encryption-follow-up.md#plaintext-downloads-and-protected-staging)
+reproduce the v0.3.12 layout. Resuming an in-progress job started by
+a released cluster still needs a live drill.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
 ## Hosted deployment responsibilities
@@ -11987,7 +11997,9 @@ and catalog seal agree with each other and the ordered declaration
 still matches active authority. This wait grants no read or write access.
 With this change the populated graph case passed. The populated vector
 case exceeded its 60-second lexical readiness deadline once and passed
-on an isolated rerun. Backfill reliability remains unqualified.
+on an isolated rerun. The [follow-up cases](../docs/plans/encryption-follow-up.md#populated-quepaxa-projections)
+passed after also requiring completion of dense and sparse backfill.
+Reliability under sustained load remains unqualified.
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
 on each metadata and data server before provisioning fresh QuePaxa replica
@@ -19872,7 +19884,19 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-sql-owners --binary zig/zig-out/bin/antfly
 ```
 
-All 16 cases passed on stripped ReleaseFast package `01650b121fd0` with
+Three additional [Raft cases](e2e/antfly/test_sql_restore_successor.py)
+passed in 93 seconds on encrypted APFS with stripped Debug CLI
+`0e2d939fba0f`. The restored UNLOGGED table starts empty. A grant on the
+source does not grant access to the new table. Only an explicit cluster
+overwrite may replace an existing UNLOGGED destination. The new generation
+retains the destination's grants at cutover, including a grant made after
+backup. Both successful restores kept the original signed publication
+bound to the retired image after a clean restart, root replacement and
+cold metadata restart. The new owner also enforced revocation. The third
+case rejected a restore into the same namespace before owner admission
+because the source still owned the primary index name.
+
+The original 16 cases passed on stripped ReleaseFast package `01650b121fd0` with
 encrypted APFS. They cover boot pins through metadata failover, distinct foreign-key
 owners, voter replacement and five combinations of private owner loss per
 backend. The fixture checks that the cluster root, voter directories and

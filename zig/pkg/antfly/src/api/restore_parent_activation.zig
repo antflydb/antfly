@@ -42,8 +42,20 @@ pub const Request = struct {
     }
 
     pub fn validate(self: Request, group_id: u64) !void {
-        if (std.mem.allEqual(u8, &self.plan_id, 0) or self.fence.role != .truncate_parent or
-            self.fence.owner_group_id != group_id) return error.InvalidRestoreStaging;
+        if (std.mem.allEqual(u8, &self.plan_id, 0) or self.fence.owner_group_id != group_id) return error.InvalidRestoreStaging;
+        // A native schema-only overwrite uses the same private transport,
+        // with no caller-supplied command, receipt, or activation capability.
+        // An older receiver rejects this role before touching the owner.
+        switch (self.fence.role) {
+            .truncate_parent => {},
+            .backup_snapshot => {
+                const previous = self.native_owner orelse return error.InvalidRestoreStaging;
+                if (previous.kind != .unlogged or self.preparation == null or self.owner != null or
+                    self.fence.peer_group_id != group_id or self.fence.attempt != std.mem.readInt(u64, self.plan_id[8..16], .little))
+                    return error.InvalidRestoreStaging;
+            },
+            else => return error.InvalidRestoreStaging,
+        }
         if (self.preparation != null and (self.acknowledge or self.native_owner == null)) return error.InvalidRestoreStaging;
         if (self.native_owner) |descriptor| try descriptor.validate();
         _ = try self.fence.encode();

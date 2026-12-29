@@ -1940,7 +1940,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
-        ("encrypted-sql-owners", 16, {"antfly"}),
+        ("encrypted-sql-owners", 19, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),

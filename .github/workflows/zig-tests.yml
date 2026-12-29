@@ -952,6 +952,17 @@ jobs:
           # of the HTTP managed-relation suite.
           zig build sql-test antfly-sql-pgcrypto-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='SQL relation access' -Dtest-filter='pgcrypto SQL bytea'
+          zig build antfly-api-restore-owner-test antfly-api-restore-jobs-test \
+            antfly-table-retirement-manifest-test "${flags[@]}" -Dlocal-inference=false
+          # The worker, private projection and metadata publication must use
+          # the same activation count for a schema-only destination.
+          zig build antfly-managed-raft-recovery-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='private provisioning validates' \
+            -Dtest-filter='staged restore native handoff' \
+            -Dtest-filter='SQL native image published restore proof' \
+            -Dtest-filter='SQL native restore terminal delivery rejoins' \
+            -Dtest-filter='staged restore native target progress bypasses' \
+            -Dtest-filter='staged restore published metadata wins cancellation'
           zig build quepaxa-hidden-fk-placement-test "${flags[@]}" -Dlocal-inference=false
           # Released metadata voters can advertise a higher version number
           # than the wire revision of an SQL command they do not understand.
@@ -974,6 +985,11 @@ jobs:
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_restore_owner_requires_selected_boot_and_current_source \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_scope_callback_keeps_only_the_schema_admission_digest \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_terminal_observation_matches_only_the_retired_image \
+            zig/e2e/antfly/test_context_sources_auth.py::test_populated_projection_waits_for_all_skips_before_next_index \
+            zig/e2e/antfly/test_context_sources_auth.py::test_projection_error_counts_exclude_unrecognized_log_data \
             zig/e2e/antfly/test_publication_rollout.py \
             zig/e2e/antfly/test_index_source_proof.py::test_index_claim_fault_only_holds_delivery \
             zig/e2e/antfly/test_index_source_proof.py::test_held_validation_uses_the_exact_publication_and_budget \

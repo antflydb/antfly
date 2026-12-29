@@ -55243,9 +55243,10 @@ pub const ApplyStore = struct {
     /// The immutable restore group reservation and existing placement-version
     /// tombstone jointly bind plan, group, and node; no whole-plan decode or
     /// retained-history scan is needed for each owner progress poll.
-    /// Replacement old owners deliberately receive no grant: the metadata
-    /// driver reads their receipts locally and fences them through the normal
-    /// topology batch route. An unchanged external FK parent may request its
+    /// Replicated predecessors use the ordinary topology batch route. A live
+    /// native UNLOGGED predecessor can request only its exact schema-only
+    /// overwrite control while the old table is reserved for cutover or
+    /// cancellation. An unchanged external FK parent may request its
     /// exact owner group while it still has a live placement. That scope is
     /// intentionally not kept after placement removal, unlike a new target's
     /// historical placement grant needed for terminal status reads.
@@ -55253,21 +55254,63 @@ pub const ApplyStore = struct {
         if (node_id == 0) return false;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        // Both owner kinds require the exact retained group reservation. Check
-        // this common exclusion before dispatch: failure of the Raft witness
-        // alone cannot exclude a native target in a mixed-owner job, but a
-        // different plan's reservation excludes both without decoding any job.
+        // Check the group reservation before dispatch. A native predecessor
+        // may retain another job's group tombstone. Only the exact live old
+        // table can grant its new, scoped reservation in that case.
         if (owner_group) |requested_group| {
             var key: [256]u8 = undefined;
             const reservation = (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .group, requested_group))) orelse
-                (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_group, requested_group))) orelse return false;
-            if (!std.mem.eql(u8, reservation, &id)) return false;
+                (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_group, requested_group)));
+            if (reservation == null or !std.mem.eql(u8, reservation.?, &id))
+                return self.nativeSnapshotPredecessorAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, requested_group);
         }
         if (try self.restoreStagingRaftAuthorityAllowedTxn(&txn, metadata_group_id, id, node_id, owner_group)) return true;
         if (owner_group) |group| {
             if (try self.restoreSuccessorAuthorityTxn(&txn, metadata_group_id, id, node_id, group)) return true;
         }
         return self.restoreStagingNativeAuthorityAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, owner_group);
+    }
+
+    fn nativeSnapshotPredecessorAllowedTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: restore_staging.Id, node: u64, requested: u64) !bool {
+        var key: [320]u8 = undefined;
+        const bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, requested))) orelse return false;
+        const range = try decodeRangeRecord(alloc, bytes);
+        defer metadata_table_manager.freeRange(alloc, range);
+        if (range.group_id != requested) return false;
+        const reservation = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .old_table, range.table_id))) orelse return false;
+        if (!std.mem.eql(u8, reservation, &id)) return false;
+
+        // Reject stale and terminal reservations before decoding a plan.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const raw_progress = (try stagingGet(txn, try restore_staging.progressKey(&key, group, id))) orelse return false;
+        const progress = try std.json.parseFromSliceLeaky(restore_staging.Progress, a, raw_progress, .{});
+        if (progress.revision == 0 or (progress.state != .cutover and progress.state != .canceling)) return false;
+        const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, id))) orelse return false;
+        if (raw.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
+        const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
+        if (!std.meta.eql(job.plan.id, id)) return false;
+        try job.validateRetained(a);
+        const old = (try job.plan.nativeSnapshotPredecessor(requested)) orelse return false;
+        const descriptor = old.table.sql_persistence.?;
+        if (descriptor.owner_node_id != node or !metadata_table_manager.rangeRecordsEqual(old.range, range) or
+            !try metadataIncarnationMatchesTxn(txn, group, job.plan.expected_incarnation.?)) return false;
+        const next = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, old.target.table.table_id))) orelse return false;
+        if (!std.mem.eql(u8, next, &id)) return false;
+        const target_group = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, old.target.ranges[0].group_id))) orelse return false;
+        if (!std.mem.eql(u8, target_group, &id)) return false;
+        const current = (try self.getTableTxn(a, txn, group, old.table.table_id)) orelse return false;
+        if (!metadata_table_manager.tableDefinitionsEqual(current, old.table)) return false;
+        const entry = (try sql_relation_lifetimes.read(a, txn, group, old.table.table_id)) orelse return false;
+        const image = entry.initialized orelse return false;
+        const boot = (try sql_relation_boots.read(a, txn, group, node)) orelse return false;
+        if (boot.phase != .ready or !try self.sqlRelationRegistrationCurrentTxn(txn, group, boot) or
+            boot.generation != image.boot_generation or boot.reporter_incarnation != image.reporter_incarnation or
+            !std.meta.eql(boot.identity, image.identity) or !std.meta.eql(boot.instance, image.binding.native_instance) or
+            !entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor)) return false;
+        return image.binding.table_id == range.table_id and image.binding.shard_id == metadata_table_manager.rangeDocIdentityShardId(range) and
+            image.binding.range_id == metadata_table_manager.rangeDocIdentityRangeId(range);
     }
 
     // The spare has no placement witness until activation. Grant a scoped
@@ -55889,7 +55932,12 @@ pub const ApplyStore = struct {
         var result: std.ArrayList(@import("../../system_catalog/authorization.zig").Record) = .empty;
         for (plan.targets) |target| {
             if ((!target.empty_generation and target.rewrite == null) or target.materialized_view != null) continue;
-            const replacement = target.replace orelse return error.InvalidRestoreStaging;
+            const replacement = target.replace orelse {
+                // A new UNLOGGED restore has no destination ACL to carry
+                // forward. Its source table ID never grants ownership.
+                _ = try restore_staging.schemaOnlyOriginForTarget(target);
+                continue;
+            };
             const old = (try system_catalog_storage.getById(a, txn, group, .table, replacement.table.table_id)) orelse continue;
             defer old.deinit();
             if (target.catalog_binding) |binding| if (!std.meta.eql(binding.sql_owner, old.value.sql_owner)) return error.InvalidRestoreStaging;
@@ -56592,18 +56640,10 @@ pub const ApplyStore = struct {
 
     fn installRestoreOwnerDescriptors(alloc: std.mem.Allocator, txn: anytype, group: u64, job: restore_staging.Job) !void {
         if (job.plan.preparing_sources or job.plan.type_retirement != null) return;
-        var total: u32 = 0;
-        var parent_total: u32 = 0;
-        var admission_total: u32 = 0;
-        for (job.plan.external_fk_parents) |parent| parent_total += @intCast(parent.ranges.len);
-        for (job.plan.targets) |target| {
-            total += @intCast(target.ranges.len);
-            if (target.native_reset != null or target.schema_only_snapshot != null) admission_total += @intCast(target.ranges.len);
-            for (target.source_generation_admissions) |proof| if (proof.entries.len != 0) {
-                admission_total += 1;
-            };
-            admission_total += @intCast(target.generation_handoffs.len);
-        }
+        const counts = job.plan.ownerCounts(.require_activation);
+        const total: u32 = @intCast(counts.targets);
+        const parent_total: u32 = @intCast(counts.parents);
+        const admission_total: u32 = @intCast(counts.admissions);
         try installRestoreFenceDescriptors(alloc, txn, group, job, total);
         for (job.plan.targets) |target| {
             const needs_activation = target.native_reset != null or target.schema_only_snapshot != null or
@@ -57091,10 +57131,6 @@ pub const ApplyStore = struct {
                 return;
             }
             if (next.revision != command.expected_revision or next.state == .published or next.state == .canceled) return;
-            var total: u32 = 0;
-            var old_total: u32 = 0;
-            var parent_total: u32 = 0;
-            var admission_total: u32 = 0;
             const schema_only_activation = if (self.active_outcome) |outcome| outcome.standalone_command else false;
             const supports_schema_only_activation = schema_only_activation or supported: {
                 _ = self.standbyRelationActivationTxn(txn, group_id, topology_protocol.restore_reservation_outcome_version) catch |err| switch (err) {
@@ -57103,19 +57139,13 @@ pub const ApplyStore = struct {
                 };
                 break :supported true;
             };
-            for (job.value.plan.targets) |target| {
-                total += @intCast(target.ranges.len);
-                if (target.native_reset == null) {
-                    if (target.replace) |old| old_total += @intCast(old.ranges.len);
-                }
-                if (target.native_reset != null or (supports_schema_only_activation and target.schema_only_snapshot != null))
-                    admission_total += @intCast(target.ranges.len);
-                for (target.source_generation_admissions) |range_proof| if (range_proof.entries.len != 0) {
-                    admission_total += 1;
-                };
-                admission_total += @intCast(target.generation_handoffs.len);
-            }
-            for (job.value.plan.external_fk_parents) |parent| parent_total += @intCast(parent.ranges.len);
+            // Apply the same protocol cut to both activation and publication.
+            // Ordered commands from before this decoder must still replay.
+            const counts = job.value.plan.ownerCounts(if (supports_schema_only_activation) .require_activation else .before_activation);
+            const total: u32 = @intCast(counts.targets);
+            const old_total: u32 = @intCast(counts.predecessors);
+            const parent_total: u32 = @intCast(counts.parents);
+            const admission_total: u32 = @intCast(counts.admissions);
             if (!catalog_progress and command.record_receipt_identity and (command.action == .imported or command.action == .validated)) {
                 // Compound reservations and plans frozen after a rewrite can
                 // establish the bounded descriptor projection on first use.
@@ -57448,7 +57478,7 @@ pub const ApplyStore = struct {
                     // receipts must precede target publication. A receipt is
                     // admitted only for its planned fence and publication.
                     const cancel_required = job.value.plan.cancellationOwnerCount();
-                    if ((command.action == .publish and !job.value.plan.catalogPublicationReady(next)) or
+                    if ((command.action == .publish and !counts.publicationReady(next)) or
                         (command.action == .finish_cancel and (next.state != .canceling or next.completed_owners != cancel_required))) return;
                     if (command.action == .publish) for (job.value.plan.targets) |target| if (target.replace) |old| {
                         for (old.ranges) |range| {
@@ -101025,6 +101055,92 @@ test "incoming FK directory active discovery remains bounded after retained layo
     try verifySqlSequenceCheckpointTxn(a, &txn);
 }
 
+test "generation replacement authorization preflight admits a fresh schema-only UNLOGGED restore" {
+    const backing = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/schema-only-reserve", .{tmp.sub_path});
+    var store = try ApplyStore.init(backing, .{ .root_dir = path });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "07070707070707070707070707070707".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.current_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
+    const table: metadata.TableRecord = .{
+        .table_id = 99,
+        .name = "recovered_cache",
+        .schema_json = "{\"version\":1}",
+        .desired_replica_count = 1,
+        .sql_persistence = .{ .kind = .unlogged, .owner_node_id = 4, .owner_store_id = 4, .generation_instance = @splat(8), .data_generation = 1 },
+    };
+    const range: metadata.RangeRecord = .{ .table_id = table.table_id, .group_id = 43, .range_id = 43, .doc_identity_shard_id = 43, .doc_identity_range_id = 43, .start_key = "" };
+    const schema_digest = try restore_staging.runtimeSchemaDigestForTable(a, table.schema_json);
+    var targets = [_]restore_staging.Target{.{
+        .source_table_id = 7,
+        .table = table,
+        .catalog_binding = .{ .kind = .table, .id = table.table_id, .sql_relation_id = 3, .parent_id = system_catalog.default_namespace_id, .name = table.name, .storage_name = table.name },
+        .ranges = &.{range},
+        .target_schema_digest = schema_digest,
+        .empty_generation = true,
+        .schema_only_snapshot = .{ .manifest_digest = @splat(3), .schema_digest = schema_digest, .source_table_id = 7 },
+    }};
+    const target = &targets[0];
+    const plan: restore_staging.Plan = .{ .id = try restore_staging.idForAttempt(11, 1), .expected_incarnation = incarnation, .cohort_digest = @splat(3), .targets = &targets };
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        const snapshot = target.schema_only_snapshot.?;
+        target.schema_only_snapshot = null;
+        try std.testing.expectError(error.InvalidRestoreStaging, ApplyStore.prepareRestoreCatalogPublicationTxn(a, &txn, group, plan));
+        target.schema_only_snapshot = snapshot;
+        target.source_table_id += 1;
+        try std.testing.expectError(error.InvalidRestoreStaging, plan.validate(a));
+        target.source_table_id = snapshot.source_table_id;
+        target.catalog_binding.?.parent_id = 999;
+        try std.testing.expectError(error.InvalidRestoreStaging, ApplyStore.prepareRestoreCatalogPublicationTxn(a, &txn, group, plan));
+        target.catalog_binding.?.parent_id = system_catalog.default_namespace_id;
+        try plan.validate(a);
+        // The one signed empty-image receipt is a distinct activation.
+        // Validation alone cannot publish it, and replay of an older
+        // ordered decision still uses the original validation count.
+        const validated: restore_staging.Progress = .{ .state = .validating, .completed_owners = 1 };
+        try std.testing.expect(!plan.catalogPublicationReady(validated));
+        try std.testing.expect(plan.ownerCounts(.before_activation).publicationReady(validated));
+        try std.testing.expectEqual(.publish, try plan.ownerCounts(.before_activation).nextPublicationAction(.validating));
+        const counts = plan.ownerCounts(.require_activation);
+        try std.testing.expectEqual(.begin_activation, try counts.nextPublicationAction(.validating));
+        try std.testing.expectEqual(.publish, try counts.nextPublicationAction(.activating));
+        try std.testing.expectError(error.InvalidRestoreStaging, counts.nextPublicationAction(.canceling));
+        try std.testing.expect(!plan.catalogPublicationReady(.{ .state = .activating }));
+        try std.testing.expect(plan.catalogPublicationReady(.{ .state = .activating, .completed_owners = 1 }));
+        try std.testing.expect(!plan.catalogPublicationReady(.{ .state = .activating, .completed_owners = 2 }));
+        const publication = try ApplyStore.prepareRestoreCatalogPublicationTxn(a, &txn, group, plan);
+        try std.testing.expectEqual(@as(usize, 0), publication.authorization.len);
+        try std.testing.expectEqual(@as(usize, 1), publication.delta.upserts.len);
+        try std.testing.expectEqualDeep(target.catalog_binding.?, publication.delta.upserts[0]);
+
+        // Exercise the reserve transition itself. Without a capable owner
+        // even a well-formed destination must remain unreserved.
+        const reserve: restore_staging.Command = .{ .id = plan.id, .action = .reserve, .record_reservation_outcome = true, .plan = plan };
+        try applyRestoreStagingForTest(&store, &txn, group, reserve);
+        var key: [256]u8 = undefined;
+        try std.testing.expectError(error.NotFound, txn.get(try restore_staging.jobKey(&key, group, plan.id)));
+        const reporter: metadata.StoreRecord = .{ .store_id = 4, .node_id = 4, .reporter_incarnation = 1, .replica_root_incarnation = 11, .replica_root_public_key = @splat(7), .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version, .native_generation_restore_version = metadata_table_manager.native_generation_restore_protocol_version };
+        _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
+        try applyRestoreStagingForTest(&store, &txn, group, reserve);
+        try txn.commit();
+    }
+    var reserved = (try store.loadRestoreStaging(a, group, plan.id)) orelse return error.TestUnexpectedResult;
+    defer reserved.deinit();
+    try std.testing.expectEqual(restore_staging.State.importing, reserved.value.state);
+    try std.testing.expectEqualDeep(try plan.digest(a), reserved.value.plan_digest);
+    try std.testing.expect(try store.restoreStagingAuthorityAllowed(a, group, plan.id, 4, range.group_id));
+    try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, 5, range.group_id));
+}
+
 test "generation replacement authorization preflight preserves grants and rejects ownership substitution without writes" {
     const a = std.testing.allocator;
     const auth = @import("../../system_catalog/authorization_storage.zig");
@@ -101093,6 +101209,33 @@ test "generation replacement authorization preflight preserves grants and reject
     try std.testing.expectEqual(@as(u64, 902), prepared.authorization[0].scope.table);
     try std.testing.expectEqual(old.generation + 1, prepared.authorization[0].generation);
     try std.testing.expectEqualDeep(old.grants, prepared.authorization[0].grants);
+    // A schema-only overwrite may restore a different source ID. Ownership
+    // and privileges still come exclusively from the live destination.
+    {
+        var overwrite = [_]restore_staging.Target{target};
+        const next = &overwrite[0];
+        next.source_table_id = 77;
+        next.ranges = &.{.{ .table_id = next.table.table_id, .group_id = 903, .range_id = 903, .doc_identity_shard_id = 903, .doc_identity_range_id = 903, .start_key = "" }};
+        next.replace.?.ranges = &.{.{ .table_id = source.table_id, .group_id = 904, .range_id = 904, .doc_identity_shard_id = 904, .doc_identity_range_id = 904, .start_key = "" }};
+        next.schema_only_snapshot = .{ .manifest_digest = @splat(3), .schema_digest = @splat(4), .source_table_id = 77 };
+        next.replace.?.table.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(7), .data_generation = 6 };
+        next.table.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(8), .data_generation = 7 };
+        next.catalog_binding = renamed;
+        next.catalog_binding.?.id = next.table.table_id;
+        var snapshot_plan = plan;
+        snapshot_plan.targets = &overwrite;
+        const counts = snapshot_plan.ownerCounts(.require_activation);
+        try std.testing.expectEqual(@as(usize, 1), counts.predecessors);
+        try std.testing.expectEqual(.begin_cutover, try counts.nextPublicationAction(.validating));
+        try std.testing.expectEqual(.begin_activation, try counts.nextPublicationAction(.cutover));
+        try std.testing.expectEqual(.publish, try counts.nextPublicationAction(.activating));
+        try std.testing.expect(!snapshot_plan.catalogPublicationReady(.{ .state = .cutover, .completed_owners = 1 }));
+        try std.testing.expect(snapshot_plan.catalogPublicationReady(.{ .state = .activating, .completed_owners = 1 }));
+        const carried = try ApplyStore.prepareRestoreCatalogPublicationTxn(scratch, &txn, group, snapshot_plan);
+        try std.testing.expectEqualDeep(prepared.authorization, carried.authorization);
+        next.catalog_binding.?.sql_owner = .{ .kind = .user, .instance = @splat(7) };
+        try std.testing.expectError(error.InvalidRestoreStaging, ApplyStore.prepareRestoreCatalogPublicationTxn(scratch, &txn, group, snapshot_plan));
+    }
     try std.testing.expect((try auth.read(scratch, &txn, group, .{ .table = 902 })) == null);
     try std.testing.expectEqualDeep(old, (try auth.read(scratch, &txn, group, old.scope)).?);
     var changed = target;
@@ -107504,6 +107647,109 @@ test "SQL native image published restore proof binds full current metadata acros
         const again = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, replay, .{});
         try again.published_restore.?.requireFor(selected);
         try std.testing.expectEqual(@as(u64, 9), again.published_restore.?.revision);
+        if (pass == 1) try exerciseNativeSnapshotPredecessor(a, &store, group, incarnation, plan.id, table, range, schema_digest);
+    }
+}
+
+// Reuse the cold catalog's actual published image, enrollment and live Boot.
+// Model the next reservation only. A lookup does not attest physical drainage.
+fn exerciseNativeSnapshotPredecessor(a: std.mem.Allocator, store: *ApplyStore, group: u64, incarnation: [32]u8, previous: restore_staging.Id, table: metadata.TableRecord, range: metadata.RangeRecord, schema_digest: [32]u8) !void {
+    const owner = table.sql_persistence.?;
+    const fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = .{
+        .role = .backup_snapshot,
+        .transition_id = 5,
+        .attempt = 3,
+        .admission_epoch = 1,
+        .owner_group_id = range.group_id,
+        .peer_group_id = range.group_id,
+        .namespace = .{ .table_id = table.table_id, .shard_id = range.group_id, .range_id = range.group_id },
+        .catalog_digest = @splat(4),
+    };
+    var next = table;
+    next.table_id = 9;
+    // The target's separate grant must never authorize its old owner.
+    next.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 2, .owner_store_id = 19, .generation_instance = @splat(3), .data_generation = 2 };
+    const target: restore_staging.Target = .{
+        .source_table_id = table.table_id,
+        .table = next,
+        .catalog_binding = .{ .id = next.table_id, .kind = .table, .name = "rows", .storage_name = next.name, .parent_id = system_catalog.default_namespace_id, .sql_relation_id = 22 },
+        .ranges = &.{.{ .table_id = next.table_id, .group_id = 44, .range_id = 44, .doc_identity_shard_id = 44, .doc_identity_range_id = 44, .start_key = "" }},
+        .empty_generation = true,
+        .schema_only_snapshot = .{ .source_table_id = table.table_id, .schema_digest = schema_digest, .manifest_digest = @splat(6) },
+        .replace = .{ .table = table, .ranges = &.{range}, .fences = &.{fence} },
+    };
+    const plan: restore_staging.Plan = .{ .id = try restore_staging.idForAttempt(9, 3), .expected_incarnation = incarnation, .cohort_digest = @splat(6), .source_location = "file:///cohort", .source_connection = "fixture", .targets = &.{target} };
+    const job: restore_staging.Job = .{ .plan = plan, .plan_digest = try plan.digest(a) };
+    try job.validateRetained(a);
+    var key: [320]u8 = undefined;
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(try restore_staging.identityKey(&key, group, .group, range.group_id), &previous);
+        try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &plan.id);
+        try txn.put(try restore_staging.identityKey(&key, group, .table, next.table_id), &plan.id);
+        try txn.put(try restore_staging.identityKey(&key, group, .group, 44), &plan.id);
+        try txn.put(try restore_staging.jobKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, job, .{}));
+        try txn.commit();
+    }
+    const request: restore_staging.AuthorityRequest = .{ .node_id = owner.owner_node_id, .plan_id = plan.id, .owner_group = range.group_id, .include_plan = true };
+    for ([_]restore_staging.State{ .importing, .validating, .cutover, .activating, .published, .canceling, .canceled }) |state| {
+        const progress: restore_staging.Progress = .{ .state = state, .revision = 8 };
+        {
+            var txn = try store.store.beginWriteTxn();
+            errdefer txn.abort();
+            try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, progress, .{}));
+            try txn.commit();
+        }
+        const allowed = state == .cutover or state == .canceling;
+        try std.testing.expectEqual(allowed, try store.restoreStagingAuthorityAllowed(a, group, plan.id, request.node_id, request.owner_group));
+        if (!allowed) continue;
+        {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            try txn.put(try restore_staging.identityKey(&key, group, .group, 44), &previous);
+            try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        }
+        try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, 2, request.owner_group));
+        try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, request.node_id, null));
+        try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, request.node_id, 44));
+        var loaded = (try store.loadRestoreStaging(a, group, plan.id)).?;
+        defer loaded.deinit();
+        var authority: restore_staging.AuthorityResponse = .{
+            .metadata_group_id = group,
+            .metadata_incarnation = incarnation,
+            .metadata_epoch = 3,
+            .node_id = request.node_id,
+            .plan_id = plan.id,
+            .progress = progress,
+            .job_json = try std.json.Stringify.valueAlloc(a, loaded.value, .{}),
+        };
+        defer authority.deinit(a);
+        try std.testing.expectEqual(job.plan_digest, try authority.nativeSnapshotControl(a, request, table.name, owner, fence, state));
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeSnapshotControl(a, request, table.name, owner, fence, if (state == .cutover) .canceling else .cutover));
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeSnapshotControl(a, request, "other", owner, fence, state));
+        var changed = fence;
+        changed.catalog_digest[0] ^= 1;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeSnapshotControl(a, request, table.name, owner, changed, state));
+        var other = owner;
+        other.owner_store_id += 1;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeSnapshotControl(a, request, table.name, other, fence, state));
+        authority.progress.?.revision += 1;
+        try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeSnapshotControl(a, request, table.name, owner, fence, state));
+    }
+    // No job decode on a missing live range, another reservation, or terminal
+    // progress. A malformed dormant job makes accidental fallthrough visible.
+    {
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        try txn.put(try restore_staging.jobKey(&key, group, plan.id), "malformed");
+        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .cutover }, .{}));
+        try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &previous);
+        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &plan.id);
+        try txn.delete(try rangeKeyForGroup(&key, group, range.group_id));
+        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
     }
 }
 

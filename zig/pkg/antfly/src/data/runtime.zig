@@ -25436,6 +25436,12 @@ pub const DataServer = struct {
             const request: staging.AuthorityRequest = .{ .node_id = owner_node, .plan_id = input.plan_id, .include_plan = true, .owner_group = group_id };
             var authority = try self.status_source.getRestoreStagingAuthority(alloc, request, context);
             defer authority.deinit(alloc);
+            if (input.fence.role == .backup_snapshot) {
+                const digest = try authority.nativeSnapshotControl(scratch, request, table_name, input.native_owner.?, input.fence, if (action == .stage) .cutover else .canceling);
+                try context.ensureActive();
+                try native.?.applyNativeSnapshotFence(alloc, group_id, table_name, input.native_owner.?, input.fence, action == .cancel, context);
+                return .{ .receipt = digest };
+            }
             var control = try authority.parentControl(scratch, request, input.fence, if (action == .stage) .cutover else .canceling);
             defer control.job.deinit();
             const job = control.job.value;

@@ -359,6 +359,29 @@ independent copy invalidated both the existing observations and a new
 replay. Removing the active name still left the listed retained transfer
 dependent on its key.
 
+### Restoring a schema-only UNLOGGED table
+
+The [three Raft cases](../../zig/e2e/antfly/test_sql_restore_successor.py)
+passed in 93 seconds with CLI `0e2d939fba0f` on encrypted APFS. The
+stripped macOS arm64 Debug build passed 120 steps, including eight
+focused restore tests. The private provisioning test also passed with
+CLI `b190432a4548`.
+
+A new destination needs one signed empty-image receipt. Overwriting
+an existing destination first requires its exact predecessor fence.
+The [shared phase calculation](../../zig/pkg/antfly/src/metadata/restore_staging.zig)
+is used by the driver, data owner and publication writer. Previously,
+the driver waited on activation even after the correct receipt arrived.
+
+Both successful restores started with a readable source and verified
+that the same reader could not select from the new table. In the
+overwrite case the operator granted access after backup. The role
+still worked after publication, clean adoption, replacement of the
+physical root and a cold metadata restart. The test compared the
+terminal proof with the original image and verified revocation on
+the replacement. A conflicting primary key index caused the third
+job to stop before any owner was admitted.
+
 ### Plaintext downloads and protected staging
 
 The stripped macOS arm64 Debug build of `antfly-api-restore-owner-test`

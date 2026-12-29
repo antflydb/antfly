@@ -11337,6 +11337,18 @@ pub const ProvisionedKernelOwnerSource = struct {
             .begin, .cancel, .stage_parent_retirement, .activate_parent_retirement, .acknowledge_parent_retirement => {},
             else => return error.InvalidBatchRequest,
         }
+        return self.applyNativeRestoreControl(alloc, group, table, expected, command, context);
+    }
+
+    /// The receiver has rejoined this exact fence to a live schema-only
+    /// overwrite. Construct its isolated command here, never from batch JSON.
+    pub fn applyNativeSnapshotFence(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence, cancel: bool, context: request_operation.RequestContext) !void {
+        if (expected.kind != .unlogged or fence.role != .backup_snapshot or fence.owner_group_id != group or fence.peer_group_id != group)
+            return error.RestoreStagingScopeChanged;
+        return self.applyNativeRestoreControl(alloc, group, table, expected, .{ .fence = fence, .action = if (cancel) .cancel else .begin }, context);
+    }
+
+    fn applyNativeRestoreControl(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, context: request_operation.RequestContext) !void {
         const normalized = try platformDeadlineContext(context);
         if (self.replication_write_gate) |gate| try gate.check();
         var lease = try self.acquireControlWithControls(group, table, .{ .allow_deferred_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });

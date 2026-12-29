@@ -725,7 +725,20 @@ FOCUSED = {
     CONTINUITY_FOCUS: {
         "test_backup_restore": {name: (None,) for name in CONTINUITY_CASES}
     },
-    OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
+    OWNER_FOCUS: {
+        "test_sql_boot_enrollment": OWNER_CASES,
+        "test_sql_restore_successor": {
+            f"{test}[protected-raft{suffix}]": (None,)
+            for test, suffix in (
+                ("test_unlogged_restore_terminal_survives_root_succession", "-new"),
+                (
+                    "test_unlogged_restore_terminal_survives_root_succession",
+                    "-overwrite",
+                ),
+                ("test_unlogged_restore_rejects_existing_primary_key_index", ""),
+            )
+        },
+    },
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
     CLUSTER_RELAY_FOCUS: {"test_post_quantum_ingress": {CLUSTER_RELAY_TEST: (None,)}},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
