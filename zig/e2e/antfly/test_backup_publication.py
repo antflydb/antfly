@@ -18,8 +18,11 @@
 import http.client
 import json
 import os
+import sys
 import threading
 import time
+from builtins import ExceptionGroup
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -27,6 +30,7 @@ import pytest
 import requests
 import test_backup_restore as backups
 from helpers import wait_until
+from local_s3 import loopback_bucket
 from test_backup_restore import (
     BACKUP_CONNECTION,
     _remote_backup_location,
@@ -37,10 +41,62 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 @pytest.fixture
-def lost_publication_reply(monkeypatch, request):
+def publication_endpoint(tmp_path, monkeypatch):
+    if os.environ.get("ANTFLY_E2E_LOOPBACK_S3") == "1":
+        with loopback_bucket(tmp_path, monkeypatch) as endpoint:
+            yield endpoint
+        return
+    yield os.environ.get("AWS_ENDPOINT_URL", "")
+
+
+@contextmanager
+def publication_proxy(handler):
+    failures = []
+
+    class Server(ThreadingHTTPServer):
+        # Drain in-flight handlers before inspecting their assertions or
+        # tearing down the upstream bucket.
+        daemon_threads = False
+
+        def handle_error(self, request, client_address):
+            failures.append(sys.exception())
+
+    with Server(("127.0.0.1", 0), handler) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}"
+        finally:
+            proxy.shutdown()
+            worker.join()
+    if failures:
+        raise ExceptionGroup("S3 publication proxy failed", failures)
+
+
+def test_publication_proxy_propagates_handler_assertions():
+    class Handler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            self.send_response_only(204)
+            self.end_headers()
+            assert self.headers.get("If-Match"), "missing decision precondition"
+
+    # A successful client response must not hide an assertion on the worker.
+    with pytest.raises(ExceptionGroup) as caught:
+        with publication_proxy(Handler) as endpoint:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.put(endpoint, timeout=5)
+    assert response.status_code == 204
+    (failure,) = caught.value.exceptions
+    assert isinstance(failure, AssertionError)
+    assert "missing decision precondition" in str(failure)
+
+
+@pytest.fixture
+def lost_publication_reply(monkeypatch, request, publication_endpoint):
     target = request.param
     location = _remote_backup_location("s3")
-    endpoint = urlsplit(os.environ.get("AWS_ENDPOINT_URL", ""))
+    endpoint = urlsplit(publication_endpoint)
     if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost"):
         pytest.skip("requires a loopback HTTP S3 test endpoint")
     lost = threading.Event()
@@ -49,6 +105,8 @@ def lost_publication_reply(monkeypatch, request):
     observed = []
 
     class Proxy(BaseHTTPRequestHandler):
+        timeout = 30
+
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if (
@@ -111,15 +169,9 @@ def lost_publication_reply(monkeypatch, request):
 
         do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = forward
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
-        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
-        worker.start()
-        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://127.0.0.1:{proxy.server_port}")
-        try:
-            yield location, lost, decision, observed, target, recovered
-        finally:
-            proxy.shutdown()
-            worker.join()
+    with publication_proxy(Proxy) as endpoint_url:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint_url)
+        yield location, lost, decision, observed, target, recovered
 
 
 @pytest.mark.objectstore_integration

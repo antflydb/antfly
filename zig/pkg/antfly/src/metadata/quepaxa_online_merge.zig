@@ -96,10 +96,7 @@ pub fn Adapter(comptime Group: type) type {
         }
 
         fn capture(self: *Self, value: *Capture) !catalog.ReadCut {
-            const cut = try self.group.captureReadCut(value);
-            const owned = try self.group.readWorkCut(self.work);
-            if (owned.index != cut.index) return error.PrefixChanged;
-            return owned;
+            return self.group.captureWorkCut(self.work, value);
         }
 
         fn readCurrent(self: *Self, expected: online.State) !online.Driver.Current {
@@ -144,12 +141,9 @@ pub fn Adapter(comptime Group: type) type {
             switch (self.routing) {
                 .custom => |resolver| return resolver.resolve(resolver.ptr, alloc, table_id, donor, receiver, request),
                 .http => |executor| {
-                    var cut: ?catalog.ReadCut = null;
                     const source = catalog_http.catalogSource(self.group);
-                    var snapshot = try catalog_http.captureAdminSnapshot(self.group, request, &cut);
+                    var snapshot = try catalog_http.captureWorkSnapshot(self.group, self.work, request, null);
                     defer source.freeAdminSnapshot(&snapshot);
-                    const owned = try catalog_http.runCatalogRequest(catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.work });
-                    if (cut == null or !std.meta.eql(cut.?, owned)) return error.PrefixChanged;
                     var client = ApiHttpClient.init(alloc, executor);
                     _ = client.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
                     return resolveRoutes(alloc, &snapshot, table_id, donor, receiver, &client, request);
@@ -159,12 +153,9 @@ pub fn Adapter(comptime Group: type) type {
 
         fn dagProducers(ptr: *anyopaque, alloc: Allocator, state: online.State, request: operation.RequestContext) ![]online.DagProducer {
             const self = owner(ptr);
-            var cut: ?catalog.ReadCut = null;
             const source = catalog_http.catalogSource(self.group);
-            var snapshot = try catalog_http.captureAdminSnapshot(self.group, request, &cut);
+            var snapshot = try catalog_http.captureWorkSnapshot(self.group, self.work, request, null);
             defer source.freeAdminSnapshot(&snapshot);
-            const owned = try catalog_http.runCatalogRequest(catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, self.work });
-            if (cut == null or !std.meta.eql(cut.?, owned)) return error.PrefixChanged;
             return dagProducerRoster(alloc, &snapshot, state);
         }
 
@@ -252,9 +243,19 @@ pub const Reconciler = struct {
         const Group = @TypeOf(group.*);
         const a = group.peer.alloc;
         const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
-        const cut = try catalog_http.runCatalogRequest(catalog.ReadCut, group, request, Group.readWorkCut, .{ group, work });
-        const records = try group.store.listMergeTransitions(a, cut.group);
-        defer group.store.freeMergeTransitions(a, records);
+        const Pending = struct {
+            group: *Group,
+            records: ?[]transitions.MergeTransitionRecord = null,
+
+            pub fn open(pending: *@This(), _: u64) !void {
+                const voter = pending.group;
+                pending.records = try voter.store.listMergeTransitions(voter.peer.alloc, voter.peer.log.config.group);
+            }
+        };
+        var pending = Pending{ .group = group };
+        defer if (pending.records) |records| group.store.freeMergeTransitions(a, records);
+        const cut = try catalog_http.runCatalogRequest(catalog.ReadCut, group, request, Group.captureWorkCut, .{ group, work, &pending });
+        const records = pending.records.?;
         self.artifact_peers.retainSnapshots(records);
         var next: ?transitions.MergeTransitionRecord = null;
         var first: ?transitions.MergeTransitionRecord = null;

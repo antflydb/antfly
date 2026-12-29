@@ -1479,6 +1479,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "query merge rejects exact sorting for hierarchy unit groups",
             "query merge bounds hierarchy unit selection by page instead of shard fanout",
             "encode query request preserves hierarchy unit navigation contract",
+            "hierarchy navigation validates revisions without building a tree for every coordinate",
             "hierarchy navigation hydration validates the planned unit fingerprint",
             "hosted hierarchy navigation routes projection-safe hydration and advances cursors",
             "routed internal reads require an explicit peer fence acknowledgement",
@@ -1491,6 +1492,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "remote scan fails closed without streaming and honors cancellation before transport",
             "remote scan prefers one snapshot-stable streaming request",
             "simple vector shard request lowers to vector worker envelope",
+            "simple vector shard keeps snapshot, index and scoring constraints on the full route",
+            "vector worker preflight annotation tracks eligibility and symbolic filters",
             "api http client forwards internal query controls and maps remote timeout",
             "api http client encodes lookup route and query components",
             "remote credential-filtered lookup requires owner acknowledgement",
@@ -1763,6 +1766,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator abort retries only",
+            "distributed txn scoped follower redelivery",
+            "distributed txn placement handoff",
             "distributed txn abort fanout preserves",
             "distributed txn acknowledgement windows",
             "hosted participant bulk acknowledgements",
@@ -1771,9 +1776,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn retries an ambiguous coordinator decision",
             "distributed txn bounds unresolved coordinator decision",
             "distributed txn propagates one absolute deadline",
-            "distributed txn retries an ambiguous coordinator decision under the same id",
-            "distributed txn bounds unresolved coordinator decision retries",
-            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -2928,7 +2930,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const implicit_abort_tests = b.addTest(.{
         .root_module = options.api_http_runtime_test_mod,
-        .filters = &.{ "SQL implicit abort rejoins exact owned terminal abort", "SQL native lock cleanup rejoins only the exact canonically retired enrollment", "SQL persisted assignment validation contextualizes unknown range and UUID defaults", "SQL implicit lock cleanup preserves uncertain receipts", "SQL implicit lock cleanup population read completion excludes demanded and retained transaction effects", "SQL command producer native population read cancellation retains the parent command through cold and lost replies", "SQL native lock observation retains captured group", "SQL native lock lookup transports captured route", "SQL relation lifetime private lock read dispatch rejects mixed row selectors and route substitution" },
+        .filters = &.{ "SQL implicit abort rejoins exact owned terminal abort", "SQL native lock enrollment rejoins", "SQL native lock cleanup rejoins only the exact canonically retired enrollment", "SQL persisted assignment validation contextualizes unknown range and UUID defaults", "SQL implicit lock cleanup preserves uncertain receipts", "SQL implicit lock cleanup population read completion excludes demanded and retained transaction effects", "SQL command producer native population read cancellation retains the parent command through cold and lost replies", "SQL native lock observation retains captured group", "SQL native lock lookup transports captured route", "SQL relation lifetime private lock read dispatch rejects mixed row selectors and route substitution" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const implicit_abort_run = addFilteredTestRunArtifact(b, implicit_abort_tests);

@@ -89,27 +89,15 @@ class PartitionCluster(TenantCluster):
         self.tenant_data_gateway = data_gateway
         self.stack = stack
         self.metadata_fault = metadata
-        super().__init__(binary, backend=backend)
+        super().__init__(
+            binary, backend=backend, metadata_peer_stack=stack if metadata else None
+        )
 
     def _start(self):
-        ports = (
-            self.metadata_raft_ports if self.metadata_fault else self.data_raft_ports
-        )
-        self.links = self.stack.enter_context(
-            peer_links(ports, directed=self.metadata_fault)
+        self.links = self.metadata_peer_links or self.stack.enter_context(
+            peer_links(self.data_raft_ports, directed=False)
         )
         super()._start()
-
-    def _metadata_command(self, node_id, *, recover=False):
-        cmd = super()._metadata_command(node_id, recover=recover)
-        if not self.metadata_fault:
-            return cmd
-        config = json.loads(self.config_path.read_text())
-        config["metadata"]["raft_urls"].update(self.links.urls[node_id])
-        path = self.root / f"voter-{node_id}.json"
-        path.write_text(json.dumps(config))
-        cmd[cmd.index("--config") + 1] = str(path)
-        return cmd
 
     def _data_command(self, index):
         cmd = super()._data_command(index)
@@ -7755,6 +7743,14 @@ def _check_document_grant_withdrawal(c):
             ):
                 break
             time.sleep(0.15)
+        if route == "/sql" and response.status_code == 500:
+            # The encrypted workspace is unmounted before pytest reports the
+            # failure. Retain error classes only, never tenant rows or keys.
+            errors = re.findall(
+                r"(?:SQL execution internal failure err|runtime boundary unclassified error)=([A-Za-z0-9_]+)",
+                c.debug_logs(),
+            )
+            pytest.fail(f"tenant SQL returned HTTP 500 after {errors[-5:]}")
         assert response.status_code == expected, (
             route,
             response.status_code,

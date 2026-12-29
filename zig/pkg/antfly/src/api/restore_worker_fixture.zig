@@ -294,13 +294,13 @@ const Fixture = struct {
     fn local(_: *anyopaque) u64 {
         return 1;
     }
-    fn leader(_: *anyopaque, _: u64) ?u64 {
+    fn leader(_: *anyopaque, _: u64, _: @import("table_router.zig").RouteBudget) ?u64 {
         return 1;
     }
     fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
         return .active;
     }
-    fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+    fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
         return null;
     }
     fn tableIndex(self: *Fixture, name: []const u8) !usize {

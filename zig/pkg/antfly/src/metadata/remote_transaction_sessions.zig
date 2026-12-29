@@ -116,6 +116,15 @@ pub const Runtime = struct {
         return .{ .txn = .{ .allocator = a, .ptr = read, .vtable = &Read.vtable }, .cut = cut };
     }
 
+    // The forwarding cap can expire while the parent SQL operation still
+    // has time. Only a known refusal before submission allows the guarded
+    // writer to reopen its view. Never renew a caller deadline here.
+    fn compareFailure(caller: Context, limit: u64, submitted: bool, err: anyerror) anyerror {
+        if (submitted or err != error.DeadlineExceeded or (caller.deadline_ns orelse 0) <= limit) return err;
+        caller.ensureActive() catch |reason| return reason;
+        return error.SessionWriteUnavailableBeforeProposal;
+    }
+
     fn compare(ptr: *anyopaque, bytes: []const u8, identity: wire.Identity, submitted: *bool, context: Context) !bool {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         const a = self.store.allocator;
@@ -124,7 +133,8 @@ pub const Runtime = struct {
         // Keep the exact compare (including the original incarnation and
         // expected values) across one fresh discovery pass. Only an explicit
         // pre-proposal refusal permits replay. A lost reply is terminal.
-        var request = try context.platformDeadline();
+        const caller = try context.platformDeadline();
+        var request = caller;
         const budget_ns = @as(u64, @import("../api/raft_mutation_forwarding.zig").max_remaining_ms) * std.time.ns_per_ms;
         const limit = @import("antfly_platform").time.monotonicNs() +| budget_ns;
         request.deadline_ns = @min(request.deadline_ns orelse limit, limit);
@@ -133,10 +143,11 @@ pub const Runtime = struct {
         const input: catalog.Call = .{ .transaction_session_compare = .{ .identity = identity, .frame = frame } };
         var retried = false;
         const response = while (true) {
-            try request.ensureActive();
+            request.ensureActive() catch |err| return compareFailure(caller, limit, submitted.*, err);
             break self.call(a, request, input) catch |err| {
                 if (err == error.MetadataMutationOutcomeUnknown) submitted.* = true;
-                if (err != error.NotLeader or submitted.* or retried) return err;
+                if (err != error.NotLeader or submitted.* or retried)
+                    return compareFailure(caller, limit, submitted.*, err);
                 retried = true;
                 continue;
             };
@@ -452,14 +463,33 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         interrupt_gets: usize = 0,
         reject_compare_once: bool = false,
         lose_compare_reply_once: bool = false,
+        expected_deadline: ?u64 = null,
         malformed: ?wire.ReadResult = null,
         reads: usize = 0,
         quorum_gets: usize = 0,
+        edit_opens: usize = 0,
+        last_edit_open: ?usize = null,
+        edit_continuations: usize = 0,
+        rejected_edits: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
+
+        fn raceLease(self: *@This(), a: A, key: []const u8) !void {
+            const other = self.competitor orelse return;
+            self.competitor = null;
+            var edit = try other.beginWrite();
+            errdefer edit.abort();
+            // Change the canonical bytes but retain the same tenure, as a
+            // renewal would. A stale edit must fail its compare.
+            const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
+            defer a.free(updated);
+            try edit.put(key, updated);
+            try edit.commit();
+        }
 
         fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(request.setting_admin);
+            if (self.expected_deadline) |deadline| try std.testing.expectEqual(deadline, request.deadline_ns);
             switch (input) {
                 .transaction_session_read => |query| {
                     self.reads += 1;
@@ -494,28 +524,39 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                             return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = lagging }, .{});
                         }
                     }
-                    if (self.competitor) |other| {
-                        if (query.selection == .get) {
-                            const key = try wire.decodeBytes(a, query.selection.get, 512);
+                    if (self.competitor != null and query.selection == .get) {
+                        const key = try wire.decodeBytes(a, query.selection.get, 512);
+                        defer a.free(key);
+                        if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:"))
+                            try self.raceLease(a, key);
+                    }
+                    const response = read: {
+                        var txn = try self.store.beginRead();
+                        defer txn.abort();
+                        break :read try wire.read(a, &txn, identity, query);
+                    };
+                    errdefer a.free(response);
+                    if (query.selection == .open_keys) {
+                        for (query.selection.open_keys) |encoded| {
+                            const key = try wire.decodeBytes(a, encoded, 512);
                             defer a.free(key);
                             if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:")) {
-                                self.competitor = null;
-                                var edit = try other.beginWrite();
-                                errdefer edit.abort();
-                                // Change the canonical bytes but retain the
-                                // same lease tenure, as a renewal would.
-                                const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
-                                defer a.free(updated);
-                                try edit.put(key, updated);
-                                try edit.commit();
+                                self.edit_opens += 1;
+                                try self.raceLease(a, key);
+                                // The second gateway uses this same fixture.
+                                // Count continuations only once its nested
+                                // compare has finished and this read returns.
+                                self.last_edit_open = self.reads;
+                                break;
                             }
                         }
                     }
-                    var txn = try self.store.beginRead();
-                    defer txn.abort();
-                    return wire.read(a, &txn, identity, query);
+                    return response;
                 },
                 .transaction_session_compare => |compare_value| {
+                    const edit_open = self.last_edit_open;
+                    if (edit_open) |start| self.edit_continuations += self.reads - start;
+                    self.last_edit_open = null;
                     self.proposals += 1;
                     if (self.reject_compare_once) {
                         self.reject_compare_once = false;
@@ -531,6 +572,7 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                         try txn.commit();
                         break :committed applied;
                     };
+                    if (edit_open != null and !matched) self.rejected_edits += 1;
                     if (self.lose_compare_reply_once) {
                         self.lose_compare_reply_once = false;
                         return error.MetadataMutationOutcomeUnknown;
@@ -626,9 +668,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expect(!try presence.contains("another"));
     try std.testing.expectError(error.SessionLeaseLost, presence.contains("another-session"));
 
-    // A second gateway touches the lease after the first has read
-    // the session and before it reads the lease. Only the rebuilt edit may
-    // reach the compare endpoint. The SQL statement itself runs once.
+    // A second gateway can touch the lease between observing a session and
+    // publishing a change. Only the rebuilt edit may commit.
     var registry = sessions.SessionRegistry.initWithOptions(&first.durable, sessions.SessionLeaseStore.initFromDurable(&first.durable), 30 * std.time.ns_per_s, null, 8, null);
     defer registry.deinit(a);
     const id = sessions.newSessionTxnId(7);
@@ -753,10 +794,20 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectEqual(.repeatable_read, updated.state.metadata.isolation);
 
     const proposals = fixture.proposals;
+    const edit_opens = fixture.edit_opens;
+    const continuations = fixture.edit_continuations;
+    const rejected = fixture.rejected_edits;
     fixture.competitor = &second.store;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
     try std.testing.expect(fixture.competitor == null);
-    try std.testing.expectEqual(proposals + 2, fixture.proposals);
+    // The competing renewal, rejected stale compare and rebuilt compare
+    // each reach the journal. Only the last compare may stage the edit.
+    try std.testing.expectEqual(proposals + 3, fixture.proposals);
+    try std.testing.expectEqual(rejected + 1, fixture.rejected_edits);
+    // Both attempts must fetch session, expiry, lease and generation at
+    // their own quorum cut without another RPC for each observed key.
+    try std.testing.expectEqual(edit_opens + 2, fixture.edit_opens);
+    try std.testing.expectEqual(continuations, fixture.edit_continuations);
 
     // The unscoped rollback must also tolerate a concurrent lease refresh
     // between its version read and its guarded deletion. Never adopt a new
@@ -792,12 +843,63 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
     try std.testing.expectEqual(before_lag + 1, fixture.quorum_gets);
 
+    const connections = @import("../api/sql/session/connections.zig");
+    // The enrollment compare commits but the owner misses its reply.
+    // Recover all four inputs in one read. A renewal between separate
+    // reads would invalidate the cut, so fail any such continuation.
+    {
+        const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+        const enrolled: @import("../api/sql/session/connection_record.zig").Record = .{
+            .id = @import("../api/sql/execution/resource_routing.zig").encode(7, @splat(1)),
+            .principal = "reader",
+            .principal_instance = @as([16]u8, @splat(1)),
+            .wire_epoch = @as([16]u8, @splat(2)),
+            .owner_node_id = 7,
+            .expires_at_ms = now_ms + 60_000,
+            .database = "main",
+            .namespace = "public",
+        };
+        const reads = fixture.reads;
+        const enrollment_attempts = fixture.proposals;
+        fixture.expected_deadline = @import("antfly_platform").time.monotonicNs() +| 4 * std.time.ns_per_s;
+        fixture.interrupt_gets = 1;
+        fixture.lose_compare_reply_once = true;
+        try connections.createWire(&first.durable, enrolled, now_ms, .{ .deadline_ns = fixture.expected_deadline });
+        try std.testing.expectEqual(enrollment_attempts + 1, fixture.proposals);
+        try std.testing.expectEqual(reads + 2, fixture.reads);
+        try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+        fixture.interrupt_gets = 0;
+        fixture.expected_deadline = null;
+    }
+
+    const connection: [32]u8 = @splat('c');
+    const before_create = fixture.reads;
+    _ = try connections.mutate(&first.durable, .{ .create = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    try std.testing.expectEqual(before_create + 1, fixture.reads);
+    // No producer was enrolled. A fabricated ticket cannot lend authority
+    // past the idle TTL. Both the read and the attempted edit use one cut
+    // each and neither can submit a mutation.
+    const fence: @import("../system_catalog/command_fence.zig").Fence = .{
+        .group = 7,
+        .backend = .{ .incarnation = @splat('a'), .id = @splat(4), .fence = 1 },
+        .command = .{ .sequence = 1, .executor = @splat(2), .nonce = @splat(3) },
+        .database = 1,
+        .principal = @splat(5),
+        .standalone = false,
+    };
+    const before_ticket = fixture.reads;
+    const before_begin = fixture.proposals;
+    try std.testing.expectError(error.InvalidSqlConnection, connections.loadWithCommand(&first.durable, a, connection, "alice", 7, 1001, &fence));
+    try std.testing.expectError(error.InvalidSqlConnection, connections.mutateWithCommand(&first.durable, .{ .notification_identity = .{
+        .id = connection,
+        .generation = 1,
+        .sender_pid = 42,
+    } }, "alice", 7, 2, &fence));
+    try std.testing.expectEqual(before_ticket + 2, fixture.reads);
+    try std.testing.expectEqual(before_begin, fixture.proposals);
+
     // Lose the cut during the guarded BEGIN read, before a compare is sent.
     // The original revision remains mandatory and only one proposal escapes.
-    const connections = @import("../api/sql/session/connections.zig");
-    const connection: [32]u8 = @splat('c');
-    _ = try connections.mutate(&first.durable, .{ .create = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
-    const before_begin = fixture.proposals;
     const begin: connections.Action = .{ .begin = .{ .id = connection, .expected_revision = 1, .txn_id = @splat(9) } };
     fixture.interrupt_gets = 5;
     try std.testing.expectError(error.SessionLeaseLost, connections.mutate(&first.durable, begin, "alice", 7, 2));
@@ -806,8 +908,14 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     _ = try connections.mutate(&first.durable, begin, "alice", 7, 2);
     try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
     try std.testing.expectEqual(before_begin + 1, fixture.proposals);
+    // Fetch the connection on the opening quorum read, without following
+    // its cut across the network. An owner or principal mismatch still fails.
+    const before_open = fixture.reads;
+    try std.testing.expectError(error.SqlConnectionWrongOwner, connections.load(&first.durable, a, connection, "alice", 8, 2));
+    try std.testing.expectError(error.SqlConnectionNotFound, connections.load(&first.durable, a, connection, "bob", 7, 2));
     var opened = try connections.load(&first.durable, a, connection, "alice", 7, 2);
     defer opened.deinit();
+    try std.testing.expectEqual(before_open + 3, fixture.reads);
     try std.testing.expectEqual(.beginning, opened.value.state);
     try std.testing.expectEqual(begin.begin.txn_id, opened.value.active_txn.?);
 
@@ -958,6 +1066,26 @@ test "remote transaction compare retries only a proven refusal within the origin
     fixture = .{};
     try std.testing.expectError(error.DeadlineExceeded, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{ .deadline_ns = 0 }));
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    // Only the forwarding cap expired, before any proposal. The outer
+    // guarded writer can recapture, using the original caller's deadline.
+    const caller: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 20 * std.time.ns_per_s };
+    fixture = .{ .failure = error.DeadlineExceeded };
+    try std.testing.expectError(error.SessionWriteUnavailableBeforeProposal, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, caller));
+    try std.testing.expect(!submitted);
+    try std.testing.expect(fixture.deadline.? < caller.deadline_ns.?);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    // A capped attempt with a delivery witness is still ambiguous.
+    fixture = .{ .failure = error.DeadlineExceeded, .submitted = true };
+    try std.testing.expectError(error.DeadlineExceeded, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, caller));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    submitted = false;
+    const shorter: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s };
+    fixture = .{ .failure = error.DeadlineExceeded };
+    try std.testing.expectError(error.DeadlineExceeded, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, shorter));
+    try std.testing.expectEqual(shorter.deadline_ns, fixture.deadline);
+    try std.testing.expect(!submitted);
+
     fixture = .{ .submitted = true };
     try std.testing.expectError(error.NotLeader, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
     try std.testing.expect(submitted);

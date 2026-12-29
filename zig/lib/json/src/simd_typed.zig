@@ -68,6 +68,7 @@ pub fn supportsType(comptime T: type) bool {
 }
 
 pub fn containsCustomJsonParseType(comptime T: type) bool {
+    if (T == json.Value) return false;
     @setEvalBranchQuota(100_000);
     if (std.meta.hasFn(T, "jsonParseFromSliceLeaky") or
         (std.meta.hasFn(T, "jsonParse") and !hasOpenApiFieldMetadata(T))) return true;
@@ -175,6 +176,9 @@ const Parser = struct {
     }
 
     fn parseType(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
+        if (T == json.Value) {
+            return @import("simd_value.zig").parseField(self.allocator, self.input, self.options, self.structural_index, &self.pos, &self.quote_cursor);
+        }
         if (comptime std.meta.hasFn(T, "jsonParseFromSliceLeaky")) {
             const raw = try self.captureValueSliceForStdlib();
             return T.jsonParseFromSliceLeaky(self.allocator, raw, self.options);
@@ -243,28 +247,31 @@ const Parser = struct {
         if (!self.atEnd() and self.input[self.pos] == '"') {
             const owned = try self.parseStringAlloc();
             defer self.allocator.free(owned);
-            return try std.fmt.parseInt(T, owned, 10);
+            return json.parseFromValueLeaky(T, self.allocator, .{ .string = owned }, self.options);
         }
 
         const slice = try self.parseNumberLikeSlice();
-        return try std.fmt.parseInt(T, slice, 10);
+        if (json.isNumberFormattedLikeAnInteger(slice)) return std.fmt.parseInt(T, slice, 10);
+        // Preserve the standard coercion of integral decimals and exponents.
+        return json.parseFromValueLeaky(T, self.allocator, .{ .number_string = slice }, self.options);
     }
 
     fn parseEnum(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
         if (!self.atEnd() and self.input[self.pos] == '"') {
             const owned = try self.parseStringAlloc();
             defer self.allocator.free(owned);
-            return std.meta.stringToEnum(T, owned) orelse return error.InvalidEnumTag;
+            return enumFromSlice(T, owned);
         }
+        return enumFromSlice(T, try self.parseNumberLikeSlice());
+    }
 
-        const slice = try self.parseNumberLikeSlice();
-
-        if (slice.len > 0 and (slice[0] == '-' or std.ascii.isDigit(slice[0]))) {
-            const tag_int = try std.fmt.parseInt(std.meta.Tag(T), slice, 10);
-            return std.enums.fromInt(T, tag_int) orelse return error.InvalidEnumTag;
-        }
-
-        return std.meta.stringToEnum(T, slice) orelse return error.InvalidEnumTag;
+    // Match std.json slice parsing. Converting through Value would invoke
+    // jsonParseFromValue even on enums without a custom slice parser.
+    fn enumFromSlice(comptime T: type, text: []const u8) !T {
+        if (std.meta.stringToEnum(T, text)) |value| return value;
+        if (!json.isNumberFormattedLikeAnInteger(text)) return error.InvalidEnumTag;
+        const tag = std.fmt.parseInt(@typeInfo(T).@"enum".tag_type, text, 10) catch return error.InvalidEnumTag;
+        return std.enums.fromInt(T, tag) orelse error.InvalidEnumTag;
     }
 
     fn parseStruct(self: *Parser, comptime T: type, comptime info: std.builtin.Type.Struct) json.ParseError(json.Scanner)!T {
@@ -573,37 +580,35 @@ const Parser = struct {
     }
 
     fn parseSlice(self: *Parser, comptime T: type, comptime Child: type) json.ParseError(json.Scanner)!T {
-        if (Child == u8) return try self.parseStringSlice(T);
-
         if (self.atEnd()) return error.UnexpectedEndOfInput;
+        if (Child == u8 and self.input[self.pos] == '"') return self.parseStringSlice(T);
         if (self.input[self.pos] != '[') return error.UnexpectedToken;
         self.pos += 1;
         self.skipWhitespace();
 
         var list = std.ArrayListUnmanaged(Child).empty;
         errdefer list.deinit(self.allocator);
-
-        if (!self.atEnd() and self.input[self.pos] == ']') {
-            self.pos += 1;
-            return try list.toOwnedSlice(self.allocator);
-        }
-
-        while (true) {
-            try list.append(self.allocator, try self.parseType(Child));
-            self.skipWhitespace();
-            if (self.atEnd()) return error.UnexpectedEndOfInput;
-            switch (self.input[self.pos]) {
-                ',' => {
-                    self.pos += 1;
-                    self.skipWhitespace();
-                },
-                ']' => {
-                    self.pos += 1;
-                    return try list.toOwnedSlice(self.allocator);
-                },
-                else => return error.UnexpectedToken,
+        if (self.atEnd()) return error.UnexpectedEndOfInput;
+        if (self.input[self.pos] != ']') {
+            while (true) {
+                try list.append(self.allocator, try self.parseType(Child));
+                self.skipWhitespace();
+                if (self.atEnd()) return error.UnexpectedEndOfInput;
+                switch (self.input[self.pos]) {
+                    ',' => {
+                        self.pos += 1;
+                        self.skipWhitespace();
+                    },
+                    ']' => break,
+                    else => return error.UnexpectedToken,
+                }
             }
         }
+        self.pos += 1;
+        if (comptime @typeInfo(T).pointer.sentinel()) |sentinel| {
+            return list.toOwnedSliceSentinel(self.allocator, sentinel);
+        }
+        return list.toOwnedSlice(self.allocator);
     }
 
     fn parseOnePointer(self: *Parser, comptime T: type, comptime Child: type) json.ParseError(json.Scanner)!T {
@@ -1059,20 +1064,8 @@ fn validateNumberLikeSlice(slice: []const u8) json.ParseError(json.Scanner)!void
 fn fillDefaults(comptime T: type, result: *T, seen: []bool) json.ParseFromValueError!void {
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs, 0..) |reflected_name, Field, attrs, i| {
-        if (!seen[i]) {
-            if (attrs.default_value_ptr) |ptr| {
-                const typed_ptr: *align(@alignOf(Field)) const Field = @ptrCast(@alignCast(ptr));
-                @field(result.*, reflected_name) = typed_ptr.*;
-            } else if (!hasOpenApiFieldMetadata(T) and @typeInfo(Field) == .optional) {
-                // Preserve std.json's ordinary Zig-struct behavior. Generated
-                // OpenAPI structs encode property presence in the field
-                // default: an optional-typed field without a default is a
-                // required nullable property and must remain missing here.
-                @field(result.*, reflected_name) = null;
-            } else {
-                return error.MissingField;
-            }
-        }
+        // A nullable field still requires a key unless a default was declared.
+        if (!seen[i]) @field(result.*, reflected_name) = attrs.defaultValue(Field) orelse return error.MissingField;
     }
 }
 

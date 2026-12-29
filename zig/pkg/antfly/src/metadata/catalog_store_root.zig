@@ -204,6 +204,7 @@ fn submit(
     defer if (held) svc.unlockCatalogMutation();
     if (!checkpoint)
         try svc.validateTableTopologyProtocolReadinessWithContext(context, ready);
+    var comparison: ?Session.ApplyCompare = null;
     const verified = store.storeRootControlJson(alloc, svc.metadata_group_id, @unionInit(wire.Control, @tagName(check), input)) catch |err| {
         // Missing or inconsistent voter reports may converge again. Preserve
         // the retryable status through the metadata proxy and operator HTTP
@@ -221,9 +222,19 @@ fn submit(
         // An inspection carries the live roster and is observation-only.
         // Never propose an incomplete inspection as a replacement command.
         if (progress.value.live != null) return error.MetadataMutationOutcomeUnknown;
+        if (progress.value.published != null) {
+            // Only the fully preflighted publication has a signed ballot,
+            // a predecessor floor and a terminal archive to compare. Never
+            // move a reservation, installation or approval to another cut.
+            try change.requirePublication(alloc, bytes, &progress.value);
+            comparison = .{ .checkpoint_publication = bytes };
+        }
     }
     alloc.free(verified);
-    const proposal = Session.commitConditional(svc, context, command);
+    const proposal = if (comparison) |guard|
+        Session.commitComparedAtApply(svc, context, guard)
+    else
+        Session.commitConditional(svc, context, command);
     svc.unlockCatalogMutation();
     held = false;
     try Session.awaitEffect(svc, context, proposal, if (checkpoint) .current_authority else .applied_receipt);

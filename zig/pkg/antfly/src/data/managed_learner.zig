@@ -1143,10 +1143,18 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             ref: catalog.Reference,
             observed: catalog.Observation,
             restart_after_read: bool = false,
-            fn read(ptr: *anyopaque, _: A, expected: catalog.Reference) !catalog.Observation {
+            cancel_after_read: ?*std.atomic.Value(bool) = null,
+            deadline: ?u64 = null,
+            bounded_reads: usize = 0,
+            fn read(ptr: *anyopaque, _: A, expected: catalog.Reference, request: ?rounds.Observer.Context) !catalog.Observation {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (request) |caller| {
+                    self.deadline = caller.deadline_ns;
+                    self.bounded_reads += 1;
+                }
                 if (!std.meta.eql(self.ref, expected)) return error.CheckpointActivationChanged;
                 const current = self.observed;
+                if (self.cancel_after_read) |canceled| canceled.store(true, .release);
                 if (self.restart_after_read) {
                     self.restart_after_read = false;
                     self.observed.reporters[2] += 1;
@@ -1229,7 +1237,17 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             }).offer(a, secret, roots[3], &pq[3]);
             try t.expectError(error.StoreRootEnrollmentChanged, bridge.captureFor(resumed, &wrong_recipient));
 
-            const position = bridge.captureFor(resumed, destination) catch |err| return successor_fixture.failed("capture learner prefix", err);
+            const call: rounds.Observer.Context = .{ .setting_admin = true, .deadline_ns = std.math.maxInt(u64) };
+            try t.expectError(error.DeadlineExceeded, bridge.captureControlled(resumed, destination, .{ .deadline_ns = 0 }));
+            try t.expectEqual(0, reports.bounded_reads);
+            var canceled = std.atomic.Value(bool).init(false);
+            reports.cancel_after_read = &canceled;
+            try t.expectError(error.Canceled, bridge.captureControlled(resumed, destination, .{ .cancellation = .fromAtomic(&canceled) }));
+            reports.cancel_after_read = null;
+            try t.expectEqual(1, reports.bounded_reads);
+            const position = bridge.captureControlled(resumed, destination, call) catch |err| return successor_fixture.failed("capture learner prefix", err);
+            try t.expectEqual(call.deadline_ns, reports.deadline);
+            try t.expectEqual(2, reports.bounded_reads);
             try t.expectEqual(position, try bridge.capture(resumed, target));
             try t.expectEqual(round.applied_floor.?.index, position.leader.applied_index);
             try t.expectEqual(round.applied_floor.?.term, position.leader.term);
@@ -1276,7 +1294,9 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
             try t.expectError(error.StoreRootEnrollmentChanged, bridge.sendTo(resumed, destination, &position));
             reports.observed.reporters[2] -= 1;
             try t.expectError(error.MembershipEntryUnavailable, receiver.publish(target, bundle));
-            bridge.sendTo(resumed, destination, &position) catch |err| return successor_fixture.failed("send learner prefix", err);
+            try t.expectError(error.DeadlineExceeded, bridge.sendControlled(resumed, destination, &position, .{ .deadline_ns = 0 }));
+            bridge.sendControlled(resumed, destination, &position, call) catch |err| return successor_fixture.failed("send learner prefix", err);
+            try t.expectEqual(4, reports.bounded_reads);
             receiver.publish(target, bundle) catch |err| return successor_fixture.failed("publish learner prefix", err);
             try t.expectError(error.InvalidReplicaState, receiver.publish(target, bundle));
         }
@@ -1950,13 +1970,16 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             try t.expectEqual(first.file, renewed.file);
             try t.expect(first.root.reporter_incarnation != renewed.root.reporter_incarnation);
             try renewed.verifyEnrollment(server.public);
-            try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
             const capture_request: files.LocalRotationRequest = .{
                 .store_id = node.store_id,
                 .sequence = 1,
                 .file_key_id = "k2",
                 .field_key_id = "field2",
             };
+            // The restarted voter must re-attest the installation before its
+            // new reporter can authorize the first local checkpoint capture.
+            try t.expectError(error.ReadUnavailable, server.ticket.entry.localCaptureIntent(a, capture_request, server.ticket.reporter));
+            try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
             try t.expectError(error.ReadUnavailable, server.ticket.entry.localCaptureIntent(a, capture_request, first.root.reporter_incarnation));
             const intent = try server.ticket.entry.localCaptureIntent(a, capture_request, renewed.root.reporter_incarnation);
             try t.expectEqual(renewed.rotationPredecessorDigest(), intent.predecessor_sha256);

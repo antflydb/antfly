@@ -229,8 +229,18 @@ const change = @import("../metadata/managed_checkpoint_change.zig");
 
 /// The mount drains the private route before releasing this borrowed source.
 pub const Observer = struct {
+    pub const Context = @import("antfly_local_sources").api_operation.RequestContext;
     ptr: *anyopaque,
-    read: *const fn (*anyopaque, A, change.Reference) anyerror!change.Observation,
+    // A mounted observer outlives each operator request. Borrow cancellation
+    // and the deadline for this read only, never store them on the mount.
+    read: *const fn (*anyopaque, A, change.Reference, ?Context) anyerror!change.Observation,
+
+    pub fn observe(self: Observer, a: A, ref: change.Reference, request: ?Context) !change.Observation {
+        if (request) |context| try context.ensureActive();
+        const result = try self.read(self.ptr, a, ref, request);
+        if (request) |context| try context.ensureActive();
+        return result;
+    }
 };
 
 pub const Progress = union(enum) {
@@ -326,7 +336,7 @@ pub const Driver = struct {
             defer self.lock.unlock(mount.link.io);
             break :blk self.observer orelse return error.ReadUnavailable;
         };
-        return source.read(source.ptr, self.alloc, self.ref);
+        return source.observe(self.alloc, self.ref, null);
     }
 
     /// Called with the owner lock. The operation and signing pins are

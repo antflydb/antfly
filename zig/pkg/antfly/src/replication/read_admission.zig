@@ -77,6 +77,13 @@ test "managed point route admission preserves one lookup budget and distinguishe
     const next = try budget.bind(.{ .setting_admin = true });
     try std.testing.expectEqual(first.deadline_ns, next.deadline_ns);
     try std.testing.expect(next.setting_admin);
+    const io = std.testing.io;
+    const borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
+    const clock_only: LookupBudget.Context = .{ .deadline_io = borrow, .fanout_io = borrow };
+    const capped = try budget.bind(clock_only);
+    try std.testing.expectEqual(first.deadline_ns, capped.deadline_ns);
+    try std.testing.expect(capped.deadline_io == null);
+    try std.testing.expect(capped.fanout_io != null);
     const cutoff = first.deadline_ns.? - std.time.ns_per_ms;
     try std.testing.expectEqual(cutoff, (try budget.bind(.{ .deadline_ns = cutoff })).deadline_ns.?);
     try std.testing.expectEqual(@as(anyerror, error.ReadUnavailable), budget.failure(.{}, error.DeadlineExceeded));

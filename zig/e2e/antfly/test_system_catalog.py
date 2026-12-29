@@ -48,6 +48,8 @@ from helpers import (
     wait_until,
 )
 from test_backup_restore import (
+    _lifecycle_catalog_reads,
+    _native_relation_boot,
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
     _quepaxa_backend,
@@ -2732,7 +2734,7 @@ def test_distributed_guarded_document_view_survives_cold_majority(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(catalog_compact_after_entries=1)],
+    [_quepaxa_backend(catalog_compact_after_entries=1, metadata_peer_faults=True)],
     indirect=True,
 )
 @pytest.mark.parametrize("recovery", ["restart", "live"])
@@ -2810,6 +2812,9 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
         paused = recovery == "live"
         if paused:
+            # SIGSTOP alone leaves TCP accepting the decision. On resume
+            # that queued entry can close the gap without a snapshot.
+            cluster.metadata_peer_links.partition(3)
             recipient.send_signal(signal.SIGSTOP)
         else:
             recipient.kill()
@@ -2821,17 +2826,44 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                 int(row["table_id"]) == recent for row in recent_snapshot["tables"]
             )
             recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+            # A compacted voter keeps the command at the checkpoint boundary.
+            # If the only missed commit were that command, the live recipient
+            # could learn it and its suffix without installing any snapshot.
+            # Force a distinct, later cut before reopening the donor.
+            boundary = create_table(f"checkpoint_boundary_{uuid.uuid4().hex[:8]}")
+            boundary_snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            assert any(
+                int(row["table_id"]) == boundary for row in boundary_snapshot["tables"]
+            )
+            boundary_index = int(boundary_snapshot["status"]["metadata_epoch"])
+            assert boundary_index > recent_index
             assert checkpoint_index(source_selector.read_bytes()) < recent_index
             cluster.metadata_procs[0].kill()
             cluster.metadata_procs[0].wait(timeout=10)
             cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
             cold_selection = source_selector.read_bytes()
-            assert checkpoint_index(cold_selection) >= recent_index
+            assert checkpoint_index(cold_selection) >= boundary_index
 
             # The recipient has only the compacted donor to fill its gap.
             cluster.metadata_procs[1].kill()
             cluster.metadata_procs[1].wait(timeout=10)
+            # Simulate a previous transfer interrupted before a valid marker
+            # reached disk. Neither the extra tail nor a torn offset can be
+            # trusted when the same voter resumes or reopens its replica.
+            partial = receiver_selector.with_name("quepaxa-voter-snapshot.partial")
+            progress = partial.with_name(partial.name + ".progress")
+            partial.touch(mode=0o600, exist_ok=False)
+            with partial.open("r+b") as spool:
+                spool.write(b"unverified catalog bytes")
+                spool.truncate(64 * 1024 * 1024)
+            if not paused:
+                progress.touch(mode=0o600, exist_ok=False)
+                progress.write_bytes(b"QPSPOOL1" + bytes(73))
             if paused:
+                # Allow the recipient to fetch the donor's checkpoint before
+                # accepting proposals above that checkpoint. A live voter
+                # must preserve any such promises made during the transfer.
+                cluster.metadata_peer_links.partition(3, inbound_only=True)
                 recipient.send_signal(signal.SIGCONT)
                 paused = False
 
@@ -2843,23 +2875,43 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                         return False
                     return (
                         selection[:4] == b"QWG2"
-                        and int.from_bytes(selection[60:68], "little") >= recent_index
+                        and int.from_bytes(selection[60:68], "little") >= boundary_index
                     )
 
                 assert wait_until(donor_checkpoint_installed, timeout_s=45), (
                     cluster.debug_logs()
                 )
+                cluster.metadata_peer_links.partition()
                 assert cluster.metadata_procs[2] is recipient
             else:
                 cluster.restart_crashed_node(
                     metadata=True, index=2, startup_timeout_s=45
                 )
-                assert receiver_selector.read_bytes()[:4] == b"QWG2"
+                selection = receiver_selector.read_bytes()
+                assert selection[:4] == b"QWG2"
+                assert int.from_bytes(selection[60:68], "little") >= boundary_index
+            assert not partial.exists()
+            assert not progress.exists()
         finally:
             if paused and recipient.poll() is None:
                 recipient.send_signal(signal.SIGCONT)
-        snapshot = cluster.metadata_snapshot(2, request_timeout_s=10)
-        assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
+
+        def recovered_snapshot():
+            # Publication selects the installation for crash recovery. The
+            # voter must still install the projection and learn any tail
+            # committed after the checkpoint before serving a strong read.
+            response = cluster.metadata_snapshot_response(2, request_timeout_s=10)
+            if response.status_code == 503 and response.text.strip() == (
+                "metadata authority unavailable"
+            ):
+                return None
+            assert response.status_code == 200, response.text
+            tables = {int(row["table_id"]) for row in response.json()["tables"]}
+            # A successful linearizable read may never omit any of the commits.
+            assert {first, recent, boundary} <= tables
+            return True
+
+        assert wait_until(recovered_snapshot, timeout_s=30), cluster.debug_logs()
 
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
         assert any(
@@ -3942,6 +3994,60 @@ def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_
 
 
 @both_replication_backends
+def test_sql_connection_directory_across_gateways(three_by_three_backup_cluster):
+    """Unrelated SQL connections can share one replicated directory."""
+    cluster = three_by_three_backup_cluster
+    gateways = cluster.data_api_urls
+    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def together(pool, action):
+        ready = threading.Barrier(len(gateways), timeout=10)
+
+        def run(index):
+            ready.wait()
+            return action(index)
+
+        return list(pool.map(run, range(len(gateways))))
+
+    def connect(index):
+        response = requests.post(
+            gateways[index] + "/sql/connections", auth=auth, json={}, timeout=20
+        )
+        assert response.ok, (response.status_code, response.text, cluster.debug_logs())
+        result = response.json()
+        assert int(result["owner_node_id"]) == cluster.data_node_ids[index]
+        return result["connection_id"]
+
+    def query(index):
+        return requests.post(
+            gateways[(index + 1) % len(gateways)] + "/sql",
+            auth=auth,
+            json={"connection_id": connections[index], "statement": "SELECT 1"},
+            timeout=20,
+        )
+
+    def close(index):
+        response = requests.delete(
+            gateways[index] + "/sql/connections/" + connections[index],
+            auth=auth,
+            timeout=35,
+        )
+        assert response.status_code in (200, 204), (response.text, cluster.debug_logs())
+
+    # No client retries. Each gateway must preserve other gateways' entries
+    # while claiming and releasing its own connection.
+    with ThreadPoolExecutor(max_workers=len(gateways)) as pool:
+        connections = together(pool, connect)
+        assert len(set(connections)) == len(gateways)
+        for response in together(pool, query):
+            assert response.ok, (response.text, cluster.debug_logs())
+            assert response.json()["rows"] == [["1"]]
+        together(pool, close)
+        for response in together(pool, query):
+            assert not response.ok and response.json()["code"] == "08003", response.text
+
+
+@both_replication_backends
 def test_distributed_catalog_receipts_and_pagination(
     three_by_three_backup_cluster, replicated_api
 ):
@@ -4465,46 +4571,6 @@ def _assert_concurrent_catalog_reads(api, *, cluster=None):
             cleanup = api._request("DELETE", path)
             assert cleanup.status_code in (204, 404), cleanup.text
             api.delete(f"/databases/{database}")
-
-
-def _native_lifecycle_reads(cluster, session, query):
-    yield from _lifecycle_catalog_reads(
-        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
-    )
-
-
-def _lifecycle_catalog_reads(origins, session, query):
-    body = json.dumps(query).encode()
-    for origin in origins:
-        response = session.post(
-            origin + "/internal/v1/system-catalog",
-            data=body,
-            headers={
-                **internal_service_headers(),
-                **setting_authority_header(body, "admin"),
-                "Content-Type": "application/json",
-                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
-                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
-                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-            },
-            timeout=5,
-        )
-        if response.status_code in (409, 503, 504):
-            continue
-        assert response.ok, (response.status_code, response.text)
-        yield response.json()
-
-
-def _native_relation_boot(cluster, session, node, *, previous_generation=0):
-    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
-        boot = observed.get("record") or {}
-        if (
-            observed["registration_current"]
-            and boot.get("phase") == "ready"
-            and boot["generation"] > previous_generation
-        ):
-            return boot
-    return None
 
 
 @_replication_backends(auth_enabled=True)

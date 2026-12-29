@@ -36,6 +36,19 @@ pub const Ticket = struct {
     instance: Id,
     command: authority.scopes.Command,
     body: [32]u8,
+    /// Bind the existing body digest to this dispatcher's private FINISH
+    /// nonce. The execution ticket is written atomically with TAKE. Two
+    /// dispatchers holding the same READY record cannot claim one another's
+    /// cleanup, even if one of them loses its compare reply.
+    pub fn forExecution(self: Ticket, nonce: Id) Ticket {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/sql-command-take/v1\x00");
+        hash.update(&self.body);
+        hash.update(&nonce);
+        var taken = self;
+        hash.final(&taken.body);
+        return taken;
+    }
     fn validate(self: Ticket) !void {
         try self.command.validate();
         if (zero(self.instance) or zero(self.body)) return error.InvalidSqlConnection;
@@ -214,6 +227,12 @@ fn key(comptime start: []const u8, id: [32]u8) [start.len + 32]u8 {
     @memcpy(result[start.len..], &id);
     return result;
 }
+pub fn sourceKey(id: [32]u8) [prefix.len + 32]u8 {
+    return key(prefix, id);
+}
+pub fn workKey(id: [32]u8) [work_prefix.len + 32]u8 {
+    return key(work_prefix, id);
+}
 /// Read-only native observation captured by the executing SQL owner.
 /// The existing source writer publishes it atomically with SQL metadata.
 pub const ControlPlan = struct {
@@ -337,7 +356,8 @@ pub const FailedRootProof = struct {
         if (std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidLockEffect;
     }
 
-    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A) !bool {
+    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A, context: RequestContext) !bool {
+        try context.ensureActive();
         return switch (store.backend) {
             .docstore => |backend| blk: {
                 var txn = try backend.beginReadTxn();
@@ -347,7 +367,9 @@ pub const FailedRootProof = struct {
             .runtime => |backend| blk: {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    var txn = try store.beginRoutingRead(backend, .{});
+                    // The shell can occupy a whole response. Read it through
+                    // the same cut as the prefetched control intent.
+                    var txn = try store.beginRoutingReadForKeys(backend, context, &.{&sourceKey(self.registration.connection)});
                     defer txn.abort();
                     break :blk self.verifyTxn(a, &txn) catch |err| {
                         if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -478,7 +500,6 @@ pub fn load(store: *transactions.DurableSessionStore, a: A, id: [32]u8) !?std.js
 }
 
 pub fn loadControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
-    try context.ensureActive();
     return loadModeControlled(store, a, id, false, context);
 }
 fn readIndexedTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
@@ -511,6 +532,7 @@ fn uncertainConnectionTxn(store: *transactions.DurableSessionStore, a: A, txn: a
     return store.connectionExecutionPendingTxn(txn, transaction, id, found.value.principal, found.value.owner_node_id);
 }
 fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: RequestContext) !bool {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -522,7 +544,8 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
             while (true) : (attempt += 1) {
                 // The issuing connection can survive a catalog handoff.
                 // Keep its state and execution fact on one journal cut.
-                var txn = try store.beginRoutingRead(backend, context);
+                const logical = try connections.key(&id);
+                var txn = try store.beginRoutingReadForKeys(backend, context, &.{&logical});
                 defer txn.abort();
                 break :blk uncertainConnectionTxn(store, a, &txn, id) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -539,9 +562,18 @@ test "SQL command producer native scoped rollback checks the routed connection b
         current: *Erased.Store,
         reads: usize = 0,
 
-        fn read(raw: *anyopaque, _: A, ctx: RequestContext) !Erased.ReadTxn {
+        fn read(raw: *anyopaque, _: A, ctx: RequestContext, keys: []const []const u8) !Erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
+            const connection: [32]u8 = @splat('a');
+            if (self.reads == 0) {
+                try std.testing.expectEqual(@as(usize, 1), keys.len);
+                try std.testing.expectEqualSlices(u8, &try connections.key(&connection), keys[0]);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), keys.len);
+                try std.testing.expectEqualSlices(u8, &sourceKey(connection), keys[0]);
+                try std.testing.expectEqualSlices(u8, &workKey(connection), keys[1]);
+            }
             self.reads += 1;
             return self.current.beginRead();
         }
@@ -583,13 +615,20 @@ test "SQL command producer native scoped rollback checks the routed connection b
     try std.testing.expect(try uncertainConnection(&store, a, id, ctx));
     try std.testing.expectError(error.DeadlineExceeded, uncertainConnection(&store, a, id, .{ .deadline_ns = 1 }));
     try std.testing.expectEqual(1, routed.reads);
-}
-
-fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool) !?std.json.Parsed(Record) {
-    return loadModeControlled(store, a, id, indexed, .{});
+    try std.testing.expect(try loadModeControlled(&store, a, id, true, ctx) == null);
+    {
+        var txn = try current.beginWrite();
+        errdefer txn.abort();
+        try txn.put(&workKey(id), "");
+        try txn.commit();
+    }
+    // A stale or orphaned marker must never pass the indexed read.
+    try std.testing.expectError(error.InvalidSqlConnection, loadModeControlled(&store, a, id, true, ctx));
+    try std.testing.expectEqual(3, routed.reads);
 }
 
 fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -611,7 +650,9 @@ fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8
                     defer a.free(raw);
                     return try parseRecord(a, raw, id);
                 };
-                var txn = try store.beginRoutingRead(backend, context);
+                // Capture the source and the empty index marker together.
+                // A separate probe for each can lose the cut to a renewal.
+                var txn = try store.beginRoutingReadForKeys(backend, context, &.{ &sourceKey(id), &workKey(id) });
                 defer txn.abort();
                 const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
                 break :blk loaded catch |err| {
@@ -627,14 +668,10 @@ const Change = union(enum) {
     replace: struct { revision: u64, prior_digest: [32]u8, next: Record },
     begin_observed: struct { revision: u64, prior_digest: [32]u8, next: Record, now_ms: u64, native_transaction: ?Id },
     handoff_renewal: struct { revision: u64, active_txn: ?Id, instance: Id, now_ms: u64, head: u64, nonce: Id },
-    take: struct { revision: u64, prior_digest: [32]u8, ticket: Ticket },
+    take: struct { revision: u64, prior_digest: [32]u8, ticket: Ticket, finish_nonce: ?Id },
     temporary_owner: struct { owner: TemporaryOwner, fence: authority.scopes.CommandFence, database: []const u8, now_ms: u64 },
     temporary_progress: struct { revision: u64, prior_digest: [32]u8, retirement: ?TemporaryRetirement },
 };
-fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change) !void {
-    return changeControlled(store, id, principal, node, action, .{});
-}
-
 fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
     const mutex = store.mutationMutex();
@@ -664,7 +701,7 @@ fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, princi
                 // per control step while the failed statement owns locks.
                 const logical = try @import("connection_record.zig").key(&id);
                 var txn = try store.beginRoutingWriteForKeys(backend, context, &.{
-                    &logical, &key(prefix, id), &key(work_prefix, id),
+                    &logical, &sourceKey(id), &workKey(id),
                 });
                 errdefer txn.abort();
                 changeTxn(store, &txn, id, principal, node, action) catch |err| {
@@ -789,6 +826,7 @@ fn changeTxn(store: *transactions.DurableSessionStore, txn: anytype, id: [32]u8,
             if (connection == null) return error.SqlConnectionNotFound;
             var old = if (previous) |value| value.value else return error.SqlConnectionNotFound;
             if (old.revision != claim.revision or !std.mem.eql(u8, &try digest(a, old), &claim.prior_digest) or old.pending != null or old.phase != .ready or old.recovery or old.body_skipped or !std.meta.eql(old.ticket, @as(?Ticket, claim.ticket))) return error.SqlConnectionBusy;
+            if (claim.finish_nonce) |nonce| old.ticket = claim.ticket.forExecution(nonce);
             old.phase = .executing;
             old.revision = std.math.add(u64, old.revision, 1) catch return error.SqlProgramLimitExceeded;
             break :blk old;
@@ -805,19 +843,32 @@ fn digest(a: A, record: Record) ![32]u8 {
     return result;
 }
 
+const Publication = enum { confirmed, unchanged, unknown };
+
 /// After the failed writer unwinds, read the command and its work marker
 /// together on a fresh journal cut. Only the exact expected record proves
 /// this control step is durable, including its revision, owner, ticket,
 /// request nonce and pending operation. This never grants a TAKE permit.
-fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
-    if ((expected.phase != .beginning and expected.phase != .finishing) or expected.recovery or expected.body_skipped) return false;
-    context.ensureActive() catch return false;
+fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, prior_digest: ?[32]u8, context: RequestContext) Publication {
+    if (expected.recovery or expected.body_skipped) return .unknown;
+    switch (expected.phase) {
+        .registering, .beginning, .finishing => {},
+        .idle, .ready => if (expected.pending != null) return .unknown,
+        else => return .unknown,
+    }
+    context.ensureActive() catch return .unknown;
     const a = store.alloc;
-    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return false) orelse return false;
+    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
     defer observed.deinit();
-    const wanted = digest(a, expected) catch return false;
-    const actual = digest(a, observed.value) catch return false;
-    return std.mem.eql(u8, &wanted, &actual);
+    const wanted = digest(a, expected) catch return .unknown;
+    const actual = digest(a, observed.value) catch return .unknown;
+    if (std.mem.eql(u8, &wanted, &actual)) return .confirmed;
+    if (prior_digest) |prior| if (std.mem.eql(u8, &prior, &actual)) return .unchanged;
+    return .unknown;
+}
+
+fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
+    return checkPublication(store, expected, null, context) == .confirmed;
 }
 
 /// Only a staged or acknowledged renewal may race idle admission. Expiry in
@@ -863,26 +914,58 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } }, context) catch |err| {
-        if (err != error.SessionWriteOutcomeUnknown or prior.phase != .executing or next.phase != .finishing or
-            !observedPublication(store, next, context)) return err;
+    const edit: Change = .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } };
+    const id = prior.registration.connection;
+    const node = prior.registration.lease.node;
+    changeControlled(store, id, principal, node, edit, context) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown) return err;
+        // These transitions only acknowledge control already visible in
+        // the native scope. READY still requires a separate, single-use
+        // TAKE. Never grant a permit by observing EXECUTING.
+        if ((prior.phase == .registering or prior.phase == .finishing) and next.phase == .idle or
+            prior.phase == .beginning and next.phase == .ready)
+        {
+            if (observedPublication(store, next, context)) return;
+            return err;
+        }
+        if (prior.phase != .executing or next.phase != .finishing) return err;
+        switch (checkPublication(store, next, edit.replace.prior_digest, context)) {
+            .confirmed => return,
+            .unknown => return err,
+            .unchanged => {
+                // FINISH only. If the first proposal is still in flight, the
+                // same revision and digest let only one copy replace EXECUTING.
+                changeControlled(store, id, principal, node, edit, context) catch {
+                    if (!observedPublication(store, next, context)) return err;
+                };
+            },
+        }
     };
 }
 /// Persist the exact session owner before publishing even an empty namespace.
 /// The native source writer checks the logical connection and taken command
 /// together, so generation change or a failed source write has no metadata effect.
-pub fn markTemporaryOwner(store: *transactions.DurableSessionStore, owner: TemporaryOwner, fence: authority.scopes.CommandFence, database: []const u8, now_ms: u64) !void {
+pub fn markTemporaryOwner(store: *transactions.DurableSessionStore, owner: TemporaryOwner, fence: authority.scopes.CommandFence, database: []const u8, now_ms: u64, request: RequestContext) !void {
     try owner.validate();
     try fence.validate();
-    var prior = (try load(store, store.alloc, owner.connection_id)) orelse return error.SqlConnectionNotFound;
+    const context = controlJournalContext(request);
+    var prior = (try loadControlled(store, store.alloc, owner.connection_id, context)) orelse return error.SqlConnectionNotFound;
     defer prior.deinit();
-    try change(store, owner.connection_id, prior.value.principal, owner.issuer_node_id, .{ .temporary_owner = .{ .owner = owner, .fence = fence, .database = database, .now_ms = now_ms } });
+    try changeControlled(store, owner.connection_id, prior.value.principal, owner.issuer_node_id, .{ .temporary_owner = .{ .owner = owner, .fence = fence, .database = database, .now_ms = now_ms } }, context);
 }
 
 pub fn create(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64) !void {
+    return createControlled(store, principal, registration, actor, instance, head, nonce, now_ms, previous_revision, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64, context: RequestContext) !void {
     var value: Record = .{ .revision = std.math.add(u64, previous_revision, 1) catch return error.SqlProgramLimitExceeded, .registration = registration, .actor = actor, .principal = principal, .instance = instance };
     value.pending = value.controlRequest(head, nonce, .{ .register = registration });
-    try change(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } });
+    changeControlled(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } }, context) catch |err| {
+        // Registration binds both the new backend fence and the native
+        // request nonce. An older occupant of this connection is not proof.
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, value, context)) return err;
+    };
 }
 pub fn begin(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, command: authority.scopes.Command, body: [32]u8, head: u64, nonce: Id, now_ms: u64) !Ticket {
     try prior.validate(store.alloc);
@@ -921,31 +1004,37 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     next.phase = .beginning;
     next.pending = next.controlRequest(observed.value.head, nonce, .{ .begin = command });
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
+    const context = port.journalContext();
+    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
         .revision = prior.revision,
         .prior_digest = try digest(a, prior),
         .next = next,
         .now_ms = now_ms,
         .native_transaction = if (scope.transaction) |transaction| transaction.id else null,
-    } }) catch |err| {
+    } }, context) catch |err| {
         // A recovered reservation still has to reach READY and win its
         // one-shot TAKE. Never infer permission from an executing record.
-        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, port.journalContext())) return err;
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, context)) return err;
     };
     return ticket;
 }
 /// Persist execution-start before returning authority. Neither retrying this
 /// call nor reopening the source store can issue a second permit.
 pub fn take(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, now_ms: u64) !authority.scopes.CommandFence {
+    return takeForDelivery(store, principal, prior, instance, ticket, null, now_ms, .{});
+}
+
+pub fn takeForDelivery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, finish_nonce: ?Id, now_ms: u64, context: RequestContext) !authority.scopes.CommandFence {
     try prior.validate(store.alloc);
     try ticket.validate();
+    if (finish_nonce) |nonce| if (zero(nonce)) return error.InvalidSqlConnection;
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionBusy;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket } });
+    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket, .finish_nonce = finish_nonce } }, context);
     return prior.fence();
 }
 /// Cancellation before take cannot justify dropping an existing session's
 /// locks. Persist a body-free begin/finish handoff instead of retiring it.
-pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, nonce: Id) !void {
+pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, nonce: Id, context: RequestContext) !void {
     try prior.validate(store.alloc);
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.recovery or !std.meta.eql(prior.ticket, @as(?Ticket, ticket)) or
         (prior.phase != .beginning and prior.phase != .ready)) return error.SqlConnectionBusy;
@@ -955,10 +1044,14 @@ pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []con
         next.phase = .finishing;
         next.pending = if (prior.pending != null and prior.pending.?.operation == .renew) prior.pending else next.controlRequest(0, nonce, .{ .finish = ticket.command });
     }
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 
 pub fn finish(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, head: u64, nonce: Id) !void {
+    return finishControlled(store, principal, prior, instance, ticket, head, nonce, .{});
+}
+
+pub fn finishControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, head: u64, nonce: Id, context: RequestContext) !void {
     if (store.fail_command_finish_for_test.load(.acquire)) return error.InjectedSessionStoreFailure;
     try prior.validate(store.alloc);
     if (!std.mem.eql(u8, &instance, &ticket.instance) or (prior.pending != null and prior.control_effect == null and prior.pending.?.operation != .renew) or prior.phase != .executing or prior.recovery or !std.meta.eql(prior.ticket, @as(?Ticket, ticket))) return error.SqlConnectionBusy;
@@ -967,7 +1060,7 @@ pub fn finish(store: *transactions.DurableSessionStore, principal: []const u8, p
     // A renewal may already have escaped. Preserve its exact expiry proof
     // across cancellation; the worker drains it before the saved control.
     next.pending = if (prior.pending != null and prior.pending.?.operation == .renew) prior.pending else next.controlRequest(head, nonce, .{ .finish = ticket.command });
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 pub fn renew(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, expires_at_ms: u64, head: u64, nonce: Id, now_ms: u64) !void {
     return renewControlled(store, principal, prior, instance, expires_at_ms, head, nonce, now_ms, .{});
@@ -1024,7 +1117,7 @@ pub fn maintain(store: *transactions.DurableSessionStore, a: A, prior: Record, i
             // Native fencing is authoritative even while the local expiry is
             // still in the future. Stop local SQL immediately; the next
             // quantum drains native retirement instead of retrying renewal.
-            try requestRecovery(store, prior.principal, prior);
+            try requestRecovery(store, prior.principal, prior, port.journalContext());
             return;
         }
         const expires_at_ms = now_ms +| execution_lease_ms;
@@ -1062,14 +1155,22 @@ fn sameRegistration(left: authority.scopes.Registration, right: authority.scopes
     return std.meta.eql(normalized, right);
 }
 
-pub fn requestRecovery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record) !void {
+pub fn requestRecovery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, context: RequestContext) !void {
     if (store.fail_command_recovery_once_for_test.swap(false, .acq_rel)) return error.InjectedSessionStoreFailure;
     try prior.validate(store.alloc);
     if (prior.recovery or prior.phase == .retired) return;
     var next = prior;
     next.recovery = true;
     try next.retireTemporaryOwner();
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
+}
+
+// Control owns its own compare. It cannot submit the caller's SQL.
+fn controlJournalContext(request: RequestContext) RequestContext {
+    var context = request;
+    context.sql_completion = null;
+    context.sql_completion_submission = null;
+    return context;
 }
 
 pub const Port = struct {
@@ -1077,12 +1178,8 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     journal_context: ?*const RequestContext = null,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
-    fn journalContext(self: Port) RequestContext {
-        var context = if (self.journal_context) |source| source.* else RequestContext{};
-        // Control owns its own compare. It cannot submit the caller's SQL.
-        context.sql_completion = null;
-        context.sql_completion_submission = null;
-        return context;
+    pub fn journalContext(self: Port) RequestContext {
+        return controlJournalContext(if (self.journal_context) |source| source.* else .{});
     }
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
         return self.snapshotMode(a, value, .strict);
@@ -1188,7 +1285,7 @@ fn advanceTemporary(store: *transactions.DurableSessionStore, a: A, principal: [
         },
         .complete => next.temporary_retirement = null,
     }
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .temporary_progress = .{ .revision = prior.revision, .prior_digest = try digest(a, prior), .retirement = next.temporary_retirement } });
+    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .temporary_progress = .{ .revision = prior.revision, .prior_digest = try digest(a, prior), .retirement = next.temporary_retirement } }, port.journalContext());
 }
 
 /// Both a retained outcome and the immediate mutation result carry the
@@ -1491,16 +1588,17 @@ fn expired(request: authority.Request, head: u64) bool {
 
 pub const WorkPage = struct { ids: [][32]u8, next_after: ?[32]u8 };
 pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
-    return scanPage(store, a, after, limit, false);
+    return scanPage(store, a, after, limit, null);
 }
 
-// The upkeep queue carries hints only. advanceConnection reloads the source
-// and validates ownership before acting. Keep strict scans for drain callers.
-pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
-    return scanPage(store, a, after, limit, true);
+// The socket's issuer can outlive its local catalog assignment. Follow the
+// current journal for hints only. advanceConnection reloads each record and
+// checks the issuing node and execution instance before renewing anything.
+pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize, context: RequestContext) !WorkPage {
+    return scanPage(store, a, after, limit, context);
 }
 
-fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_partial: bool) !WorkPage {
+fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, issuer: ?RequestContext) !WorkPage {
     if (limit > 128) return error.SqlProgramLimitExceeded;
     var ids: std.ArrayListUnmanaged([32]u8) = .empty;
     errdefer ids.deinit(a);
@@ -1520,8 +1618,20 @@ fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_p
     var visitor: Visitor = .{ .a = a, .ids = &ids, .limit = limit };
     const start = if (after) |id| key(work_prefix, id) else null;
     var interrupted = false;
-    store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run) catch |err| {
-        if (!allow_partial or err != error.SessionLeaseLost or ids.items.len == 0) return err;
+    const bound: ?[]const u8 = if (start) |*address| address else null;
+    const scan = if (issuer) |context|
+        store.scanIssuerPrefix(context, work_prefix, bound, &visitor, Visitor.run)
+    else
+        store.scanPrefixFromWithContext(work_prefix, bound, &visitor, Visitor.run);
+    scan catch |err| {
+        // A remote cursor may cost one round trip per hint. Discarding a
+        // partial page on its time limit can starve the same tail forever.
+        // Only upkeep reloads every candidate under a fresh authority check.
+        if (issuer == null or ids.items.len == 0) return err;
+        switch (err) {
+            error.SessionLeaseLost, error.DeadlineExceeded, error.Timeout => try issuer.?.cancellation.check(),
+            else => return err,
+        }
         interrupted = true;
     };
     const next_after = if (interrupted or ids.items.len == limit) ids.items[ids.items.len - 1] else null;
@@ -1623,6 +1733,10 @@ test "SQL command producer native upkeep resumes after a changed session cut" {
     const Mock = struct {
         failure: anyerror = error.SessionLeaseLost,
         empty: bool = false,
+        fn scanIssuerPrefix(self: *@This(), context: RequestContext, prefix_bytes: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) !void {
+            try context.ensureActive();
+            return self.scanPrefixFromWithContext(prefix_bytes, after, ctx, visit);
+        }
         fn scanPrefixFromWithContext(self: *@This(), work_keys: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) anyerror!void {
             try std.testing.expectEqualStrings(work_prefix, work_keys);
             const first = key(work_prefix, @splat(1));
@@ -1637,22 +1751,26 @@ test "SQL command producer native upkeep resumes after a changed session cut" {
     };
     var mock = Mock{};
     const a = std.testing.allocator;
-    const page = try scanPage(&mock, a, null, 128, true);
-    defer a.free(page.ids);
-    try std.testing.expectEqual(@as(usize, 1), page.ids.len);
-    try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
-    try std.testing.expectEqual(page.ids[0], page.next_after.?);
-    const rest = try scanPage(&mock, a, page.next_after, 128, true);
-    defer a.free(rest.ids);
-    try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
-    try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
-    try std.testing.expect(rest.next_after == null);
-    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, false));
-    mock.empty = true;
-    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, true));
-    mock.empty = false;
-    mock.failure = error.InvalidSqlConnection;
-    try std.testing.expectError(error.InvalidSqlConnection, scanPage(&mock, a, null, 128, true));
+    for ([_]anyerror{ error.SessionLeaseLost, error.DeadlineExceeded, error.Timeout }) |err| {
+        mock = .{ .failure = err };
+        const page = try scanPage(&mock, a, null, 128, .{});
+        defer a.free(page.ids);
+        try std.testing.expectEqual(@as(usize, 1), page.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
+        try std.testing.expectEqual(page.ids[0], page.next_after.?);
+        const rest = try scanPage(&mock, a, page.next_after, 128, .{});
+        defer a.free(rest.ids);
+        try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
+        try std.testing.expect(rest.next_after == null);
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, null));
+        mock.empty = true;
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, .{}));
+    }
+    for ([_]anyerror{ error.InvalidSqlConnection, error.Canceled, error.Forbidden }) |err| {
+        mock = .{ .failure = err };
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, .{}));
+    }
 }
 
 /// Both standalone and routed metadata use the existing authenticated catalog
@@ -1725,6 +1843,13 @@ pub fn advanceWork(server: *@import("../../http_server.zig").ApiHttpServer, afte
 /// state machine; retained prepared decisions and unknown outcomes keep their
 /// custody. No request body or connection owner is reconstructed here.
 pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
+    drainIssuer(server, deadline) catch |err| {
+        if ((err == error.Canceled or err == error.DeadlineExceeded) and deadline.expired()) return error.SqlRelationRecoveryIncomplete;
+        return err;
+    };
+}
+
+fn drainIssuer(server: *@import("../../http_server.zig").ApiHttpServer, deadline: @import("../../../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
     const store = server.txn_sessions.durable orelse return;
     const io = server.embedding_provider_runtime.io;
     const instance = try server.sql_connection_admission.executionInstance(io);
@@ -1735,7 +1860,13 @@ pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServ
             return bound.expired();
         }
     };
-    const cancellation: @import("antfly_local_sources").api_operation.CancellationToken = .{ .ptr = &deadline, .is_cancelled_fn = Cancel.expired };
+    // Share the shutdown deadline with the journal reads and compares.
+    // A busy writer can hold the mutex long after the local scan finished.
+    const context: RequestContext = .{
+        .deadline_ns = deadline.deadline_ns,
+        .deadline_io = if (deadline.io) |*clock| @import("antfly_runtime_abi").io_abi.Borrow.init(clock) else null,
+        .cancellation = .{ .ptr = &deadline, .is_cancelled_fn = Cancel.expired },
+    };
     var reported_failure = false;
     while (!deadline.expired()) {
         var pending = false;
@@ -1750,24 +1881,19 @@ pub fn drainCurrentProcess(server: *@import("../../http_server.zig").ApiHttpServ
             const page = try scanWork(store, a, after, 128);
             for (page.ids) |id| {
                 if (deadline.expired()) return error.SqlRelationRecoveryIncomplete;
-                var retained = (try loadMode(store, a, id, true)) orelse continue;
+                var retained = (try loadModeControlled(store, a, id, true, context)) orelse continue;
                 defer retained.deinit();
                 const prior = retained.value;
                 if (prior.registration.lease.node != node or !std.mem.eql(u8, &prior.instance, &instance)) continue;
                 if (prior.phase == .retired and prior.temporaryRetirementComplete()) continue;
-                if (try canRetainHttpSession(server, store, a, prior, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms)) continue;
+                if (try canRetainHttpSession(server, store, a, prior, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context)) continue;
                 pending = true;
-                requestRecovery(store, prior.principal, prior) catch |err| switch (err) {
+                requestRecovery(store, prior.principal, prior, context) catch |err| switch (err) {
                     error.SqlConnectionChanged => continue,
                     else => return err,
                 };
                 // A failed or ambiguous quantum never proves retirement. The
                 // next pass reads its durable result before making progress.
-                const context: @import("antfly_local_sources").api_operation.RequestContext = .{
-                    .deadline_ns = deadline.deadline_ns,
-                    .deadline_io = if (deadline.io) |*clock| @import("antfly_runtime_abi").io_abi.Borrow.init(clock) else null,
-                    .cancellation = cancellation,
-                };
                 advanceConnectionWithContext(server, a, id, context) catch |err| {
                     if (comptime @import("builtin").mode == .debug) if (!reported_failure) {
                         reported_failure = true;
@@ -1843,17 +1969,17 @@ fn handOffRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record,
         !scopeTransactionResumable(scope.transaction, active_txn) or
         owner.state != .active or owner.waiting != null or owner.job != null)
     {
-        try requestRecovery(store, prior.principal, prior);
+        try requestRecovery(store, prior.principal, prior, port.journalContext());
         return;
     }
-    try change(store, prior.registration.connection, prior.principal, prior.registration.lease.node, .{ .handoff_renewal = .{
+    try changeControlled(store, prior.registration.connection, prior.principal, prior.registration.lease.node, .{ .handoff_renewal = .{
         .revision = prior.revision,
         .active_txn = active_txn,
         .instance = instance,
         .now_ms = now_ms,
         .head = observed.value.head,
         .nonce = nonce,
-    } });
+    } }, port.journalContext());
     const pending = prior.controlRequest(observed.value.head, nonce, .{ .renew = .{
         .expected_expiry = prior.registration.lease.expires_at_ms,
         .expires_at_ms = now_ms +| execution_lease_ms,
@@ -1862,9 +1988,9 @@ fn handOffRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record,
     if (try port.deliver(a, pending) == null) try acknowledgeRenewal(store, a, prior.principal, prior.registration.connection, pending, port.journalContext());
 }
 
-fn canRetainHttpSession(server: *@import("../../http_server.zig").ApiHttpServer, store: *transactions.DurableSessionStore, a: A, prior: Record, now_ms: u64) !bool {
+fn canRetainHttpSession(server: *@import("../../http_server.zig").ApiHttpServer, store: *transactions.DurableSessionStore, a: A, prior: Record, now_ms: u64, context: RequestContext) !bool {
     if (!canResumeHttpControl(prior, now_ms)) return false;
-    var connection = @import("connections.zig").load(store, a, prior.registration.connection, prior.principal, prior.registration.lease.node, now_ms) catch |err| switch (err) {
+    var connection = @import("connections.zig").loadControlled(store, a, prior.registration.connection, prior.principal, prior.registration.lease.node, now_ms, null, context) catch |err| switch (err) {
         error.SqlConnectionNotFound => return false,
         else => return err,
     };
@@ -1875,13 +2001,13 @@ fn canRetainHttpSession(server: *@import("../../http_server.zig").ApiHttpServer,
 /// Only a still-live local connection can lend its existing TEMP capsule to
 /// pending command control. Restart/retirement recovery deliberately stays on
 /// its independent sealed/retirement authority and never recreates that Owner.
-fn backgroundControlOwner(store: *transactions.DurableSessionStore, a: A, prior: Record, instance: Id, node: u64, now_ms: u64) !?TemporaryOwner {
+fn backgroundControlOwner(store: *transactions.DurableSessionStore, a: A, prior: Record, instance: Id, node: u64, now_ms: u64, context: RequestContext) !?TemporaryOwner {
     const retained = prior.temporary_owner orelse return null;
     if (prior.recovery or prior.registration.lease.expires_at_ms <= now_ms or
         prior.registration.lease.node != node or !std.mem.eql(u8, &prior.instance, &instance) or
         prior.pending == null or (prior.phase != .executing and prior.phase != .finishing) or
         (prior.phase == .executing and prior.control_effect == null)) return null;
-    var current = @import("connections.zig").load(store, a, prior.registration.connection, prior.principal, node, now_ms) catch |err| switch (err) {
+    var current = @import("connections.zig").loadControlled(store, a, prior.registration.connection, prior.principal, node, now_ms, null, context) catch |err| switch (err) {
         error.SqlConnectionNotFound, error.SqlConnectionWrongOwner => return null,
         else => return err,
     };
@@ -1902,7 +2028,7 @@ pub fn advanceConnection(server: *@import("../../http_server.zig").ApiHttpServer
     });
 }
 
-fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHttpServer, a: A, connection_id: [32]u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+pub fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHttpServer, a: A, connection_id: [32]u8, context: RequestContext) !void {
     const store = server.txn_sessions.durable orelse return;
     // The index scan and record read can straddle legitimate retirement. Read
     // the record and its index membership together before calling it corrupt.
@@ -1914,7 +2040,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
     var signal_invalid = false;
     defer if (signal_command) |command| {
         if (signal_invalid) server.sql_connection_admission.publish(io_for_signal, .init(connection_id, prior.principal), command, null);
-        if (load(store, a, connection_id)) |maybe| {
+        if (loadControlled(store, a, connection_id, context)) |maybe| {
             if (maybe) |value| {
                 var current = value;
                 defer current.deinit();
@@ -1930,7 +2056,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
         // This durable owner cannot admit another body. Discard unsealed local
         // staging independently of the request; sealed decisions remain owned
         // by the existing coordinator. Failed I/O retries on a later quantum.
-        var connection = @import("connections.zig").load(store, a, connection_id, prior.principal, prior.registration.lease.node, 0) catch |err| switch (err) {
+        var connection = @import("connections.zig").loadControlled(store, a, connection_id, prior.principal, prior.registration.lease.node, 0, null, context) catch |err| switch (err) {
             error.SqlConnectionNotFound => null,
             else => return err,
         };
@@ -1950,10 +2076,10 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
     try io.randomSecure(&nonce);
     var native: NativePort = .{ .server = server, .context = context };
     const now_ms = time.realtimeNs() / std.time.ns_per_ms;
-    native.context.sql_relation_owner = try backgroundControlOwner(store, a, prior, instance, server.localSessionNodeId(), now_ms);
+    native.context.sql_relation_owner = try backgroundControlOwner(store, a, prior, instance, server.localSessionNodeId(), now_ms, context);
     const due = prior.registration.lease.expires_at_ms > now_ms and prior.registration.lease.expires_at_ms - now_ms <= renew_before_ms;
     if (!prior.recovery and (due or !std.mem.eql(u8, &prior.instance, &instance))) {
-        var connection = @import("connections.zig").load(store, a, connection_id, prior.principal, prior.registration.lease.node, 0) catch |err| switch (err) {
+        var connection = @import("connections.zig").loadControlled(store, a, connection_id, prior.principal, prior.registration.lease.node, 0, null, context) catch |err| switch (err) {
             error.SqlConnectionNotFound => null,
             else => return err,
         };
@@ -1975,17 +2101,17 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
                         return;
                     }
                 }
-                try requestRecovery(store, prior.principal, prior);
+                try requestRecovery(store, prior.principal, prior, native.port().journalContext());
                 return;
             }
-            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAlive(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms, server.cfg.session_ttl_ns);
+            if (!value.value.durable_http and prior.phase == .idle) try @import("connections.zig").keepWireAliveControlled(store, a, connection_id, prior.principal, prior.registration.lease.node, instance, now_ms, server.cfg.session_ttl_ns, native.port().journalContext());
         };
     }
     const live: ?Liveness = if (!due or !std.mem.eql(u8, &prior.instance, &instance) or prior.recovery or (prior.pending != null and prior.pending.?.operation == .renew)) null else switch (prior.phase) {
         .executing => if (try server.sql_connection_admission.executing(io, .init(prior.registration.connection, prior.principal), prior.ticket.?.command)) .{ .command = prior.ticket.?.command } else null,
         .finishing => .control,
         .idle => blk: {
-            var connection = @import("connections.zig").load(store, a, prior.registration.connection, prior.principal, prior.registration.lease.node, now_ms) catch |err| switch (err) {
+            var connection = @import("connections.zig").loadControlled(store, a, prior.registration.connection, prior.principal, prior.registration.lease.node, now_ms, null, context) catch |err| switch (err) {
                 error.SqlConnectionNotFound => break :blk null,
                 else => return err,
             };
@@ -2295,21 +2421,22 @@ test "SQL relation lifetime background pending controls rejoin only the current 
         try writer.commit();
     }
     try std.testing.expect(prior.requiresWork());
-    var stored = (try loadMode(&store, a, connection.id, true)).?;
+    try std.testing.expectError(error.DeadlineExceeded, loadModeControlled(&store, a, connection.id, true, .{ .deadline_ns = 1 }));
+    var stored = (try loadModeControlled(&store, a, connection.id, true, .{})).?;
     defer stored.deinit();
-    try std.testing.expect((try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2)).?.eql(owner));
-    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(2), 0, 2) == null);
-    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 9, 2) == null);
-    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 1000) == null);
+    try std.testing.expect((try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2, .{})).?.eql(owner));
+    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(2), 0, 2, .{}) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 9, 2, .{}) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 1000, .{}) == null);
     var refused = stored.value;
     refused.principal = "mallory";
-    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2, .{}) == null);
     refused = stored.value;
     refused.recovery = true;
-    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2, .{}) == null);
     refused = stored.value;
     refused.control_effect = null;
-    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, refused, @splat(1), 0, 2, .{}) == null);
     // A valid logical successor cannot donate its new generation to old work.
     var next = connection;
     next.generation += 1;
@@ -2319,7 +2446,7 @@ test "SQL relation lifetime background pending controls rejoin only the current 
         try connections.putTxn(&writer, a, next);
         try writer.commit();
     }
-    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2, .{}) == null);
     next = connection;
     next.wire_epoch = @splat(2);
     {
@@ -2328,5 +2455,5 @@ test "SQL relation lifetime background pending controls rejoin only the current 
         try connections.putTxn(&writer, a, next);
         try writer.commit();
     }
-    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2) == null);
+    try std.testing.expect(try backgroundControlOwner(&store, a, stored.value, @splat(1), 0, 2, .{}) == null);
 }

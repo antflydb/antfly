@@ -45,5 +45,15 @@ pub const Request = struct {
 
 pub const Port = struct {
     ptr: *anyopaque,
-    apply: *const fn (*anyopaque, std.mem.Allocator, u64, Request, Context) anyerror!void,
+    apply_fn: @FieldType(VTable, "apply"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct {
+        apply: *const fn (*anyopaque, std.mem.Allocator, u64, Request, Context) anyerror!void,
+    };
+    const Boundary = local.runtime_callback_abi.Boundary(VTable);
+
+    pub fn apply(self: Port, alloc: std.mem.Allocator, group: u64, request: Request, context: Context) !void {
+        return Boundary.call("apply", self.boundary_dispatch, self.apply_fn, .{ self.ptr, alloc, group, request, context });
+    }
 };

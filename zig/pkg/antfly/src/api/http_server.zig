@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const warnError = @import("../common/log.zig").warnError;
 const convergence = @import("../metadata/catalog_convergence.zig");
 const catalog_observation = @import("catalog_observation.zig");
 const catalog_create = @import("catalog_create.zig");
@@ -277,7 +278,7 @@ fn mcpSampleDocumentsJsonAlloc(alloc: std.mem.Allocator, ndjson: []const u8) ![]
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, line, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidScanResponse;
         if (count != 0) try out.append(alloc, ',');
@@ -1790,10 +1791,16 @@ pub fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]
 
 pub const WindowedBatchKeyIssuer = struct {
     ptr: *anyopaque,
-    issue_fn: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+    issue_fn: @FieldType(VTable, "issue"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct {
+        issue: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+    };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
     pub fn issue(self: WindowedBatchKeyIssuer, group: u64, table: []const u8, request: api_operation.RequestContext) !api_operation.ShardWriteIdentity {
-        return self.issue_fn(self.ptr, group, table, request);
+        return Boundary.call("issue", self.boundary_dispatch, self.issue_fn, .{ self.ptr, group, table, request });
     }
 };
 
@@ -2414,7 +2421,7 @@ pub const SemanticStatusResolver = struct {
         const compact = try server.index_alias_cache.project(server.alloc, owner, indexes_json);
         const owned_compact = self.catalog_resolver == null;
         errdefer if (owned_compact) alloc.free(compact);
-        const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, compact, .{});
+        const catalog = try ant_json.parseFromSliceLeaky(ant_json.Value, a, compact, .{});
         if (!catalog.object.contains(aliases.key)) {
             const inferred = if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
             if (owned_compact) alloc.free(compact);
@@ -4449,7 +4456,7 @@ pub const ApiHttpServer = struct {
         try self.restore_job_store.prepareReplicatedAssignment(self.alloc, leadership_term, owner);
         const document_ready = ready: {
             self.document_job_store.prepareReplicatedLeadership(leadership_term) catch |err| {
-                std.log.warn("document job authority preparation deferred err={s}", .{@errorName(err)});
+                warnError("document job authority preparation deferred", err);
                 break :ready false;
             };
             break :ready true;
@@ -5251,7 +5258,7 @@ pub const ApiHttpServer = struct {
             const more = @import("sql/session/command_producer.zig").advanceWork(self, &self.sql_command_work_cursor) catch |err| switch (err) {
                 error.UnsupportedSqlExecution, error.TableTopologyProtocolUpgradeRequired, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown, error.CatalogPublicationProofPending, error.Timeout, error.Canceled, error.DeadlineExceeded, error.SqlConnectionChanged => false,
                 else => blk: {
-                    std.log.warn("SQL command source recovery deferred err={s}", .{@errorName(err)});
+                    warnError("SQL command source recovery deferred", err);
                     break :blk false;
                 },
             };
@@ -5275,7 +5282,7 @@ pub const ApiHttpServer = struct {
     fn runTenantJobMaintenance(self: *ApiHttpServer) void {
         if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
             error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
-            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
+            else => warnError("tenant job recovery deferred", err),
         };
     }
 
@@ -5299,26 +5306,26 @@ pub const ApiHttpServer = struct {
         self.runSqlCommandProducerMaintenanceOnce();
         if (!self.sessionMaintenanceCurrent(generation)) return;
         @import("sql/session/completion.zig").recoverUnpublished(self, self.alloc, 32) catch |err| {
-            std.log.warn("unpublished SQL completion cleanup deferred err={s}", .{@errorName(err)});
+            warnError("unpublished SQL completion cleanup deferred", err);
         };
         if (!self.sessionMaintenanceCurrent(generation)) return;
         @import("sql/session/completion.zig").retireSettledObservations(self, self.alloc, 64) catch |err| {
-            std.log.warn("SQL completion observation retirement deferred err={s}", .{@errorName(err)});
+            warnError("SQL completion observation retirement deferred", err);
         };
         if (!self.sessionMaintenanceCurrent(generation)) return;
         self.retryPendingTransactionRecovery(32) catch |err| {
-            std.log.warn("failed to advance stable transaction recovery err={s}", .{@errorName(err)});
+            warnError("failed to advance stable transaction recovery", err);
         };
         if (!self.sessionMaintenanceCurrent(generation)) return;
         if (self.txn_sessions.durable) |store| {
             const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             @import("sql/session/connections.zig").reconcileExpired(store, &self.txn_sessions, self.alloc, now_ms) catch |err| {
-                std.log.warn("expired SQL connection cleanup deferred err={s}", .{@errorName(err)});
+                warnError("expired SQL connection cleanup deferred", err);
             };
         }
         if (!self.sessionMaintenanceCurrent(generation)) return;
         self.maybeCleanupExpiredSqlAbortReceipts() catch |err| {
-            std.log.warn("SQL abort receipt cleanup deferred err={s}", .{@errorName(err)});
+            warnError("SQL abort receipt cleanup deferred", err);
         };
         if (!self.sessionMaintenanceCurrent(generation)) return;
         try self.maybeCleanupExpiredSessions();
@@ -5510,7 +5517,7 @@ pub const ApiHttpServer = struct {
                 if (self.cfg.deployment_mode != .standalone) try self.runSubscriptionOnce(request);
                 self.runPublicationCaptureOnce(request) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
-                    else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
+                    else => warnError("publication capture maintenance deferred", err),
                 };
             }
         } else if (self.subscription_mutex.tryLock()) {
@@ -5524,7 +5531,7 @@ pub const ApiHttpServer = struct {
         if (self.cfg.deployment_mode == .standalone and self.mutationBackgroundExecutionPermitted()) {
             self.recoverBackupCohortSlice(try self.backupCohortContext()) catch |err| switch (err) {
                 error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
-                else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
+                else => warnError("backup cohort recovery deferred", err),
             };
         }
         if (self.cfg.session_maintenance_local_only) return self.finishIssuerMaintenance(null);
@@ -5539,7 +5546,7 @@ pub const ApiHttpServer = struct {
             error.Canceled,
             error.DeadlineExceeded,
             => {},
-            else => std.log.warn("row policy publication deferred err={s}", .{@errorName(err)}),
+            else => warnError("row policy publication deferred", err),
         };
         // Durable transaction, repair, and reprocess job checkpoints are
         // primary-local. Their mutating routes are rejected in continuous HA,
@@ -5550,7 +5557,7 @@ pub const ApiHttpServer = struct {
         }
         self.scheduleMemoryOnce() catch |err| switch (err) {
             error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.NotLeader, error.ShardWorkChanged, error.TableNotFound => {},
-            else => std.log.warn("native memory maintenance deferred err={s}", .{@errorName(err)}),
+            else => warnError("native memory maintenance deferred", err),
         };
         self.advanceRelationalActivationOnce() catch |err| switch (err) {
             error.ConstraintActivationChanged,
@@ -5578,13 +5585,13 @@ pub const ApiHttpServer = struct {
             => {},
             else => {
                 diagnoseConstraintActivation(err, @errorReturnTrace());
-                std.log.warn("relational constraint activation deferred err={s}", .{@errorName(err)});
+                warnError("relational constraint activation deferred", err);
             },
         };
         self.runScopeRetirementMaintenanceOnce();
         self.advanceTableRetirementOnce() catch |err| {
             if (!@import("../metadata/schema_validation/coordinator.zig").isDeferred(err) and err != error.UnsupportedOperation and err != error.TableNotFound)
-                std.log.warn("table retirement deferred err={s}", .{@errorName(err)});
+                warnError("table retirement deferred", err);
         };
         self.advanceFkGenerationPublicationBackgroundOnce() catch |err| switch (err) {
             error.UnsupportedOperation,
@@ -5597,7 +5604,7 @@ pub const ApiHttpServer = struct {
             error.Canceled,
             error.DeadlineExceeded,
             => {},
-            else => std.log.warn("FK generation publication deferred err={s}", .{@errorName(err)}),
+            else => warnError("FK generation publication deferred", err),
         };
         self.advanceFkInitialCreateBackgroundOnce() catch |err| switch (err) {
             error.UnsupportedOperation,
@@ -5613,7 +5620,7 @@ pub const ApiHttpServer = struct {
             error.Canceled,
             error.DeadlineExceeded,
             => {},
-            else => std.log.warn("initial FK table publication deferred err={s}", .{@errorName(err)}),
+            else => warnError("initial FK table publication deferred", err),
         };
         // Queue insertion is durable in server memory even when the bounded
         // executor temporarily rejects the worker submission. The periodic
@@ -5621,13 +5628,13 @@ pub const ApiHttpServer = struct {
         // obligation self-healing without retaining a sleeping worker solely
         // to retry admission.
         self.resumeNativeLakeIndexPublication() catch |err| {
-            std.log.warn("failed to resume native lake index publication err={s}", .{@errorName(err)});
+            warnError("failed to resume native lake index publication", err);
         };
         self.schedulePrivacyScans() catch |err| {
-            std.log.warn("privacy scan admission deferred err={s}", .{@errorName(err)});
+            warnError("privacy scan admission deferred", err);
         };
         self.ensurePendingIndexInstallationWorker() catch |err| {
-            std.log.warn("failed to resume pending index installation reconciliation err={s}", .{@errorName(err)});
+            warnError("failed to resume pending index installation reconciliation", err);
         };
         self.runPreparedRecoveryOnce();
         self.scheduleSqlNotificationMaintenance() catch {};
@@ -5638,7 +5645,7 @@ pub const ApiHttpServer = struct {
         // tick; the repair-job FIFO and BackendRuntime maintenance queue keep
         // this O(1), bounded, and fair with other maintenance.
         self.resumePendingDurableRepairMaintenanceOnce() catch |err| {
-            std.log.warn("failed to resume durable table repair maintenance err={s}", .{@errorName(err)});
+            warnError("failed to resume durable table repair maintenance", err);
         };
         self.join_job_store.cleanupExpiredJoinJobs();
         self.artifact_reprocess_job_store.cleanupExpiredJobs();
@@ -5647,13 +5654,13 @@ pub const ApiHttpServer = struct {
         self.scheduleAgentJobsOnce() catch |err| switch (err) {
             // A follower or a node between terms simply does not drive.
             error.NotLeader => {},
-            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+            else => warnError("agent job scheduling failed", err),
         };
         try self.scheduleDocumentsOnce();
         self.repair_job_store.cleanupExpiredJobs();
         if (self.cfg.backend_runtime) |runtime| {
             _ = runtime.durable_jobs.poll(32) catch |err| {
-                std.log.warn("failed to reap table repair background jobs err={s}", .{@errorName(err)});
+                warnError("failed to reap table repair background jobs", err);
             };
         }
     }
@@ -6266,7 +6273,7 @@ pub const ApiHttpServer = struct {
         if (!self.mutationBackgroundExecutionPermitted()) return;
         self.advanceScopeRetirementOnce() catch |err| {
             if (!@import("../metadata/schema_validation/coordinator.zig").isDeferred(err) and err != error.UnsupportedOperation and err != error.TableNotFound)
-                std.log.warn("scope retirement deferred err={s}", .{@errorName(err)});
+                warnError("scope retirement deferred", err);
         };
     }
 
@@ -6786,7 +6793,7 @@ pub const ApiHttpServer = struct {
                 .external_preparation => |item| {
                     @import("sql/session/prepared_coordinator.zig").recoverSession(self, item.txn_id, item.seal, item.prepared, item.aborted, item.committed) catch |err| switch (err) {
                         error.MetadataMutationOutcomeUnknown, error.CatalogGenerationChanged, error.Canceled, error.DeadlineExceeded => {},
-                        else => std.log.warn("prepared transaction session receipt deferred err={s}", .{@errorName(err)}),
+                        else => warnError("prepared transaction session receipt deferred", err),
                     };
                 },
                 .acknowledge => |acknowledgement| {
@@ -6949,7 +6956,7 @@ pub const ApiHttpServer = struct {
                 error.CatalogGenerationChanged,
                 error.LakeIndexReaderLeaseContended,
                 => {},
-                else => std.log.warn("lake artifact collection deferred err={s}", .{@errorName(err)}),
+                else => warnError("lake artifact collection deferred", err),
             };
         }
         fn deinit(raw: *anyopaque) void {
@@ -7250,7 +7257,7 @@ pub const ApiHttpServer = struct {
             => {},
             else => {
                 diagnosePreparedRecoveryRestoreBound(err);
-                std.log.warn("prepared transaction participant recovery deferred err={s}", .{@errorName(err)});
+                warnError("prepared transaction participant recovery deferred", err);
             },
         };
     }
@@ -7273,7 +7280,7 @@ pub const ApiHttpServer = struct {
             pending = @import("sql/session/prepared_coordinator.zig").advanceLockWork(self, &self.sql_lock_work_cursor) catch |err| switch (err) {
                 error.UnsupportedSqlExecution, error.TableTopologyProtocolUpgradeRequired, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown, error.Timeout, error.Canceled, error.DeadlineExceeded => false,
                 else => blk: {
-                    std.log.warn("SQL lock scope recovery deferred err={s}", .{@errorName(err)});
+                    warnError("SQL lock scope recovery deferred", err);
                     break :blk false;
                 },
             };
@@ -12004,7 +12011,7 @@ pub const ApiHttpServer = struct {
             fn emitJson(ptr_inner: *anyopaque, event_alloc: std.mem.Allocator, event_name: []const u8, json: []const u8) !void {
                 const sink: *@This() = @ptrCast(@alignCast(ptr_inner));
                 if (sink.admission) |admission| try admission.checkAgent();
-                const parsed: std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, event_alloc, json, .{}) catch .{ .string = try event_alloc.dupe(u8, json) };
+                const parsed: std.json.Value = ant_json.parseFromSliceLeaky(ant_json.Value, event_alloc, json, .{}) catch .{ .string = try event_alloc.dupe(u8, json) };
 
                 if (std.mem.eql(u8, event_name, "error")) {
                     try sink.queue.status(event_alloc, sink.task_id, sink.context_id, "failed", json);
@@ -12287,14 +12294,14 @@ pub const ApiHttpServer = struct {
         if (periodic and self.last_sql_abort_cleanup_ns.cmpxchgStrong(previous_ns, now_ns, .acq_rel, .acquire) != null) return;
         if (periodic or self.sql_observation_ack_backlog.load(.acquire)) {
             const backlog = @import("sql/session/completion.zig").reclaimLegacyObservationAcks(self) catch |err| retry: {
-                std.log.warn("legacy SQL observation acknowledgement cleanup deferred err={s}", .{@errorName(err)});
+                warnError("legacy SQL observation acknowledgement cleanup deferred", err);
                 break :retry true;
             };
             self.sql_observation_ack_backlog.store(backlog, .release);
         }
         const retention_ns = self.cfg.session_ttl_ns orelse std.time.ns_per_hour;
         if (periodic or self.txn_sessions.durable_scope == .cluster_shared) self.txn_sessions.migrateLegacySqlAbortReceipts(self.alloc) catch |err| {
-            std.log.warn("legacy SQL abort receipt migration deferred err={s}", .{@errorName(err)});
+            warnError("legacy SQL abort receipt migration deferred", err);
         };
         if (!periodic and !self.txn_sessions.hasSqlReceiptCleanupBacklog()) return;
         _ = try self.txn_sessions.cleanupExpiredSqlAbortReceipts(self.alloc, now_ns -| retention_ns);
@@ -12389,7 +12396,7 @@ pub const ApiHttpServer = struct {
             var artifacts = store.artifactStore();
             const cut = @import("native_retained_cut.zig").load(alloc, &artifacts, try @import("native_retained_cut.zig").storeIdentity(alloc, store.locator), token, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, query_req.cancellation orelse .none) catch |err| {
                 if (err == error.CatalogGenerationChanged and !captured_here) return error.RetainedQuerySnapshotUnavailable;
-                std.log.warn("retained native query capability validation failed err={s}", .{@errorName(err)});
+                warnError("retained native query capability validation failed", err);
                 return err;
             };
             const Selection = @import("native_retained_cut.zig").Selection;
@@ -12666,7 +12673,7 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var value = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{ .parse_numbers = false });
+        var value = try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{ .parse_numbers = false });
         var slots: std.ArrayList(*std.json.Value) = .empty;
         const Collect = struct {
             fn run(ar: std.mem.Allocator, item: *std.json.Value, out: *std.ArrayList(*std.json.Value), depth: usize) std.mem.Allocator.Error!void {
@@ -13223,7 +13230,7 @@ pub const ApiHttpServer = struct {
         var source_grant: ?ArtifactRead = null;
         if (try self.queryTableDefinition(scratch, &resolver, table_name, request)) |table| {
             const compact = try self.index_alias_cache.project(self.alloc, scratch, table.indexes_json);
-            const alias_catalog = try std.json.parseFromSliceLeaky(std.json.Value, scratch, compact, .{});
+            const alias_catalog = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, compact, .{});
             concrete_index = try @import("antfly_local_sources").api_index_metadata.aliases.resolve(alias_catalog, index_name);
             // Bind direct names as well as aliases to the catalog used for
             // admission. A generated replacement needs a fresh producer check.
@@ -13489,7 +13496,7 @@ pub const ApiHttpServer = struct {
 
     fn loadQueryBuilderIndexContextFromJson(self: *ApiHttpServer, indexes_json: []const u8) !QueryBuilderIndexContext {
         const source = if (indexes_json.len == 0) "{}" else indexes_json;
-        var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, source, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, self.alloc, source, .{});
         defer parsed.deinit();
         const object = switch (parsed.value) {
             .object => |object| object,
@@ -15002,8 +15009,12 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         const head = (try backups_api.readClusterBackupAttemptHead(self.alloc, io, location)) orelse return;
         defer head.deinit();
-        if (head.value.state != .active) return;
-        try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, repository);
+        // Object cleanup can mark the head failed (or a publisher can mark
+        // it committed) before the catalog releases the table locks. Keep
+        // this pointer until the predecessor has crossed that boundary.
+        var predecessor = repository;
+        predecessor.head = head.value;
+        try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, predecessor);
     }
 
     fn reconcileBackupCohortInContext(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8, context: api_operation.RequestContext, previous: ?PriorBackupRepository) !void {
@@ -15014,14 +15025,23 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, session.parsed.value.attempt_id, attempt_id)) return error.BackupCohortChanged;
         // An object supplied by a different repository cannot authorize
         // progress on this cohort, even if it names an existing attempt.
-        if (previous) |repository| try repository.requireCurrent(session.parsed.value, session.plan_digest);
+        if (previous) |repository| {
+            try repository.requireCurrent(session.parsed.value, session.plan_digest);
+            // After lock release, background recovery owns any remaining
+            // pin cleanup and no longer needs the repository head.
+            if (repository.head != null and !@import("antfly_local_sources").metadata_backup_cohort.locksTables(session.parsed.value.state.phase)) return;
+        }
         var manifest = backups_api.readClusterManifestFromLocation(self.alloc, location, session.parsed.value.backup_id) catch |err| switch (err) {
             error.FileNotFound => {
                 try context.ensureActive();
                 var checked = context;
                 if (context.metadata_work != null and !try self.bindPublicationWork(&checked)) return error.NotLeader;
                 const now: u64 = @intCast(std.Io.Timestamp.now(io, .real).toNanoseconds());
-                if (try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) try session.canceledAfterPublicationFence();
+                const head = if (previous) |repository| repository.head else null;
+                if (head) |predecessor| {
+                    try predecessor.fenceBeforeReplacement(self.alloc, io, location, session.parsed.value.backup_id, now);
+                } else if (!try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) return;
+                try session.canceledAfterPublicationFence();
                 return;
             },
             else => return err,
@@ -16596,9 +16616,16 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn resolveSqlPeerEndpoint(self: *ApiHttpServer, owner: u64, context: api_operation.RequestContext) !?[]u8 {
-        try context.ensureActive();
-        const router = self.cfg.session_router orelse return null;
-        const result = try router.nodeBaseUri(self.alloc, owner);
+        const caller = try context.platformDeadline();
+        const router = (self.cfg.session_router orelse return null).withBudget(.{
+            .clock = .{ .deadline_ns = caller.deadline_ns },
+            .cancellation = caller.cancellation,
+        });
+        const result = router.nodeBaseUri(self.alloc, owner) catch |err| {
+            try context.ensureActive();
+            if (metadata_authority.isRetryableError(err) or err == error.Timeout) return null;
+            return err;
+        };
         errdefer if (result) |uri| self.alloc.free(uri);
         try context.ensureActive();
         return result;
@@ -17560,7 +17587,7 @@ pub const ApiHttpServer = struct {
             defer if (owned_target) |bytes| alloc.free(bytes);
             const target = request.relational_retirement_target orelse target: {
                 if (!request.relational_retirement_drop) return error.InvalidBatchRequest;
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, table.schema_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, table.schema_json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 defer parsed.deinit();
                 if (parsed.value != .object) return error.InvalidBatchRequest;
                 _ = parsed.value.object.swapRemove("unique_constraints");
@@ -17698,7 +17725,7 @@ pub const ApiHttpServer = struct {
             else => {
                 if (@import("antfly_local_sources").schema_relational_expression_errors.isInvalidInput(err)) return error.InvalidBatchRequest;
                 std.log.err("public table batch schema validation failed table={s} err={}", .{ table_name, err });
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
         };
@@ -17756,7 +17783,7 @@ pub const ApiHttpServer = struct {
             error.RequestFromFuture => return error.RequestFromFuture,
             error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return error.Forbidden,
@@ -17910,7 +17937,7 @@ pub const ApiHttpServer = struct {
                     },
                 };
                 std.log.err("public table batch failed table={s} err={}", .{ table_name, err });
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
         }) orelse return error.NotFound;
@@ -18800,7 +18827,7 @@ pub const ApiHttpServer = struct {
             return true;
         }
 
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return false;
+        var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return false;
         defer parsed.deinit();
         const object = switch (parsed.value) {
             .object => |object| object,
@@ -19416,24 +19443,6 @@ pub const ApiHttpServer = struct {
         return if (read.physical.len == 0) null else read;
     }
 
-    /// A point evidence read and an audience shard both use a private
-    /// empty-key control. Keep the original route through admission instead
-    /// of resolving the selected group again under a different catalog cut.
-    fn artifactEvidenceSource(
-        reads: table_reads.TableReadSource,
-        captured: metadata_api.CatalogRouteFence,
-        opts: db_mod.types.LookupOptions,
-    ) table_reads.TableReadSource {
-        if (reads.route_fence != null or reads.vtable.lookup_group_local_routed == null) return reads;
-        var scoped = reads;
-        var fence = captured;
-        fence.admission_deadline_ns = opts.execution_deadline_ns;
-        fence.admission_deadline_io = opts.execution_io;
-        fence.admission_cancellation = opts.cancellation orelse .none;
-        scoped.route_fence = fence;
-        return scoped;
-    }
-
     // Independent read-index lookups share a deadline. Keep request-owned
     // allocators and lineage maps on the coordinator, even on failure.
     const AudienceWave = struct {
@@ -19442,8 +19451,8 @@ pub const ApiHttpServer = struct {
             json: ?[]const u8 = null,
             failure: ?anyerror = null,
 
-            fn run(slot: *@This(), reads: table_reads.TableReadSource, group: u64, name: []const u8, opts: db_mod.types.LookupOptions) void {
-                const result = reads.lookupGroupLocal(slot.arena.allocator(), group, name, "", opts, .read_index) catch |err| {
+            fn run(slot: *@This(), reads: table_reads.TableReadSource, fence: metadata_api.CatalogRouteFence, name: []const u8, opts: db_mod.types.LookupOptions) void {
+                const result = reads.lookupCapturedGroup(slot.arena.allocator(), fence, name, "", opts, .read_index) catch |err| {
                     slot.failure = switch (err) {
                         error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => error.StorageReadTemporarilyUnavailable,
                         else => err,
@@ -19464,11 +19473,11 @@ pub const ApiHttpServer = struct {
             const groups = span.group_ids[offset..];
             const slots = self.slots[0..@min(groups.len, if (io != null) self.slots.len else 1)];
             var tasks: std.Io.Group = .init;
-            for (slots, groups[0..slots.len], offset..) |*slot, group, index| {
-                const scoped = artifactEvidenceSource(reads, span.fenceAt(index), opts);
+            for (slots, offset..) |*slot, index| {
+                const fence = span.fenceAt(index);
                 if (io) |executor| {
-                    tasks.async(executor, Slot.run, .{ slot, scoped, group, name, opts });
-                } else Slot.run(slot, scoped, group, name, opts);
+                    tasks.async(executor, Slot.run, .{ slot, reads, fence, name, opts });
+                } else Slot.run(slot, reads, fence, name, opts);
             }
             if (io) |executor| tasks.await(executor) catch return error.Cancelled;
             for (slots) |slot| {
@@ -20175,7 +20184,7 @@ pub const ApiHttpServer = struct {
             else => return err,
         }) orelse return .unattributed;
 
-        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), @import("antfly_local_sources").api_local_indexes.indexesJsonSource(table.indexes_json), .{});
+        const parsed = try ant_json.parseFromSliceLeaky(ant_json.Value, arena.allocator(), @import("antfly_local_sources").api_local_indexes.indexesJsonSource(table.indexes_json), .{});
         if (parsed != .object) return error.InvalidTableIndexMetadata;
         const indexes = parsed.object;
 
@@ -21090,7 +21099,7 @@ pub const ApiHttpServer = struct {
         const query = DagStatusContract.IndexStatusRequest{ .table_id = table.table_id, .name = index_name, .generation = target.identity.?.incarnation, .config = config };
         const observations = self.readDagStatuses(a, table.name, &.{query}, request) catch |err| return mapDagStatusError(err);
         if (observations[0] == .active) return body;
-        var resource = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InternalFailure;
+        var resource = ant_json.parseFromSliceLeaky(ant_json.Value, a, body, .{}) catch return error.InternalFailure;
         applyDagIndexStatus(a, &resource, observations[0]) catch return error.InternalFailure;
         const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
         alloc.free(body);
@@ -21164,7 +21173,7 @@ pub const ApiHttpServer = struct {
         } else return body;
         var positions: std.StringHashMapUnmanaged(usize) = .empty;
         for (queries.items.items, 0..) |query, index| try positions.put(a, query.name, index);
-        const resources = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        const resources = try ant_json.parseFromSliceLeaky(ant_json.Value, a, body, .{});
         if (resources != .array) return error.InvalidTableIndexMetadata;
         for (resources.array.items) |*resource| {
             const name = resource.object.get("config").?.object.get("name").?.string;
@@ -21186,7 +21195,7 @@ pub const ApiHttpServer = struct {
         try reasons.append(.{ .string = if (cyclic) "load_failure" else "publication" });
         try fields.put(a, "pending_reasons", .{ .array = reasons });
         const milestone = .{ .reached = false, .blockers = [_][]const u8{if (cyclic) "graph_cycle" else "dag_activation"} };
-        try fields.put(a, "milestones", try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
+        try fields.put(a, "milestones", try ant_json.parseFromSliceLeaky(ant_json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .queryable = milestone, .complete = milestone }, .{}), .{}));
         if (cyclic) try fields.put(a, "error", .{ .string = "graph_cycle: existing relationships violate the declared DAG constraint" });
     }
 
@@ -21196,7 +21205,7 @@ pub const ApiHttpServer = struct {
             defer column_types.deinit();
             const json = @import("relational_index/mutation.zig").configForDefinition(alloc, definition, &column_types) catch return error.InternalFailure;
             defer alloc.free(json);
-            var config = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch return error.InternalFailure;
+            var config = ant_json.parseFromSlice(ant_json.Value, alloc, json, .{}) catch return error.InternalFailure;
             defer config.deinit();
             const names = @import("lake_index_readiness.zig").names(alloc, self, table.*, request) catch &.{};
             defer {
@@ -22044,7 +22053,7 @@ pub const ApiHttpServer = struct {
         // Lost native images cannot yet provide the old-source graph barrier.
         // Refuse this declaration before any build, reservation or projection.
         if (table_before.sql_persistence != null) {
-            var candidate = std.json.parseFromSlice(std.json.Value, alloc, index_json, .{}) catch return error.InvalidIndexRequest;
+            var candidate = ant_json.parseFromSlice(ant_json.Value, alloc, index_json, .{}) catch return error.InvalidIndexRequest;
             defer candidate.deinit();
             if ((table_index_config.parseIndexKind(candidate.value) catch return error.InvalidIndexRequest) == .graph) return error.InvalidIndexRequest;
         }
@@ -22409,14 +22418,14 @@ pub const ApiHttpServer = struct {
         const a = arena.allocator();
         // Binding changes identities only. Preserve all schema number tokens,
         // including defaults and bounds that are not typed CHECK literals.
-        var document = try std.json.parseFromSliceLeaky(std.json.Value, a, proposed, .{ .allocate = .alloc_always, .parse_numbers = false });
+        var document = try ant_json.parseFromSliceLeaky(ant_json.Value, a, proposed, .{ .allocate = .alloc_always, .parse_numbers = false });
         if (document != .object) return error.InvalidSchemaUpdateRequest;
         const foreign = document.object.getPtr("foreign_keys") orelse return alloc.dupe(u8, proposed);
         if (foreign.* == .null) return alloc.dupe(u8, proposed);
         if (foreign.* != .array or foreign.array.items.len > 256) return error.InvalidSchemaUpdateRequest;
         var inherited: std.StringHashMap([]const u8) = .init(a);
         if (before.len != 0) {
-            const prior = try std.json.parseFromSliceLeaky(std.json.Value, a, before, .{ .parse_numbers = false });
+            const prior = try ant_json.parseFromSliceLeaky(ant_json.Value, a, before, .{ .parse_numbers = false });
             if (prior.object.get("foreign_keys")) |fks| if (fks == .array) for (fks.array.items) |fk| {
                 try inherited.put(fk.object.get("name").?.string, fk.object.get("parent_table").?.string);
                 // Rename intent comes from the successfully applied SQL AST.
@@ -22885,7 +22894,7 @@ pub const ApiHttpServer = struct {
                 const runs_as_declarer = std.mem.eql(u8, kind, "query") and (target.object.get("cypher") != null or target.object.get("sql") != null);
                 const declarer_row_filter = if (runs_as_declarer) null else try resolveEffectiveRowFilterJson(a, declarer, public_name);
                 if (declarer_row_filter) |row_filter_json| {
-                    const row_filter = try std.json.parseFromSliceLeaky(std.json.Value, a, row_filter_json, .{});
+                    const row_filter = try ant_json.parseFromSliceLeaky(ant_json.Value, a, row_filter_json, .{});
                     if (comptime std.mem.eql(u8, kind, "query")) {
                         // Live filters and ranked requests both narrow through
                         // `filter_query`; the text/vector shorthands carry none.
@@ -22967,7 +22976,7 @@ pub const ApiHttpServer = struct {
             if (parts.projection) |projection| try projection.attach(a, &grant);
             if (authority) |id| {
                 const encoded = try std.json.Stringify.valueAlloc(a, id, .{});
-                try grant.put(a, "issuer", try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+                try grant.put(a, "issuer", try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{}));
             }
             try spec.object.put(a, context_statement_grant_field, .{ .object = grant });
         }
@@ -23269,7 +23278,7 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, request_json, .{});
+        const root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, request_json, .{});
         if (root != .object) return error.InvalidContextSourcesConfig;
         const kind: ContextStatementKind = if (root.object.get("cypher") != null) .cypher else if (root.object.get("sql") != null) .sql else return error.InvalidContextSourcesConfig;
         const spec = root.object.get(@tagName(kind)).?;
@@ -23283,7 +23292,7 @@ pub const ApiHttpServer = struct {
         const signature = grant.object.get("signature") orelse return error.StoredDestinationAuthorizationInvalid;
         if (principal != .string or template != .string or signature != .string) return error.StoredDestinationAuthorizationInvalid;
         // Only `$source` bindings may differ from what was signed.
-        if (!instantiatesTemplate(try std.json.parseFromSliceLeaky(std.json.Value, a, template.string, .{}), parts.parameters)) return error.StoredDestinationAuthorizationInvalid;
+        if (!instantiatesTemplate(try ant_json.parseFromSliceLeaky(ant_json.Value, a, template.string, .{}), parts.parameters)) return error.StoredDestinationAuthorizationInvalid;
         const authority = try @import("context_statement_transport.zig").issuer(a, grant.object);
         if (authority) |id| {
             const here = self.cfg.managed_coordinator orelse return error.StoredDestinationAuthorizationRevoked;
@@ -23426,7 +23435,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn admitContextSources(self: *ApiHttpServer, alloc: std.mem.Allocator, request: api_operation.RequestContext, table_name: []const u8, artifact_name: []const u8, enrichment_json: []u8) ![]u8 {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, enrichment_json, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, enrichment_json, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return enrichment_json;
         const source_artifact: []const u8 = if (parsed.value.object.get("source_artifact_name")) |v| (if (v == .string) v.string else "") else "";
@@ -23492,8 +23501,8 @@ pub const ApiHttpServer = struct {
 
     fn artifactReadOptions(request: api_operation.RequestContext, control: []const u8) db_mod.types.LookupOptions {
         return .{
-            .route_captured_group = true,
             .relational_topology_json = control,
+            .retry_remote_read_index = true,
             .execution_deadline_ns = request.deadline_ns,
             .execution_io = request.deadline_io,
             .cancellation = request.cancellation,
@@ -23515,8 +23524,7 @@ pub const ApiHttpServer = struct {
         const query = try std.json.Stringify.valueAlloc(alloc, .{ .mode = "context_read", .context = context }, .{});
         defer alloc.free(query);
         const control = artifactReadOptions(request, query);
-        const scoped = artifactEvidenceSource(reads, fence, control);
-        var result = try scoped.lookupGroupLocal(alloc, fence.route.group_id, table, "", control, .read_index);
+        var result = try reads.lookupCapturedGroup(alloc, fence, table, "", control, .read_index);
         errdefer if (result) |*row| row.deinit(alloc);
         try request.ensureActive();
         return result;
@@ -23695,7 +23703,7 @@ pub const ApiHttpServer = struct {
             const value = object.get(name) orelse return;
             if (value != .string) return error.InvalidDependencyState;
             if (value.string.len == 0) return;
-            const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, value.string, .{});
+            const frontier = try ant_json.parseFromSliceLeaky(ant_json.Value, a, value.string, .{});
             if (frontier != .object) return error.InvalidDependencyState;
             for (frontier.object.keys()) |table| try self.add(a, table, null, null);
         }
@@ -23747,7 +23755,7 @@ pub const ApiHttpServer = struct {
             if (!std.mem.eql(u8, &recorded, &declaration.digest())) return false;
             const raw_frontier = manifest.get("frontier") orelse return error.InvalidDependencyState;
             if (raw_frontier != .string) return error.InvalidDependencyState;
-            const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, raw_frontier.string, .{});
+            const frontier = try ant_json.parseFromSliceLeaky(ant_json.Value, a, raw_frontier.string, .{});
             if (frontier != .object) return error.InvalidDependencyState;
             const rows = (try lineage_store.exactProducerRowsAlloc(a, manifest, frontier.object, declaration, owner_id)) orelse return false;
             a.free(rows);
@@ -24022,7 +24030,7 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var doc = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false });
+        var doc = try ant_json.parseFromSliceLeaky(ant_json.Value, a, json, .{ .parse_numbers = false });
         if (doc != .object) return null;
         var empty: std.json.Value = .{ .object = .empty };
         const artifacts = if (selected.all_artifacts) doc.object.getPtr("_artifacts") orelse &empty else &empty;
@@ -25289,7 +25297,7 @@ pub const ApiHttpServer = struct {
                 zig017_return_error = error.NotLeader;
                 break :zig017_failure error.NotLeader;
             };
-            std.log.warn("cluster backup metadata read barrier failed err={s}", .{@errorName(err)});
+            warnError("cluster backup metadata read barrier failed", err);
             return trace.internal(err) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
@@ -25692,9 +25700,17 @@ pub const ApiHttpServer = struct {
         if (remote_repository) self.reconcilePreviousRemoteBackup(backup_io, location, operation_request, .{
             .location = req.location,
             .connection = connection,
-        }) catch |err| return trace.internal(err) catch |failure| {
-            zig017_return_error = failure;
-            return failure;
+        }) catch |err| {
+            // No new head, admission, or artifact was submitted. A bounded
+            // cleanup pass can safely leave the previous attempt discoverable.
+            if (err == error.BackupRepositoryBusy) {
+                zig017_return_error = error.BackupRepositoryBusy;
+                return error.BackupRepositoryBusy;
+            }
+            return trace.internal(err) catch |failure| {
+                zig017_return_error = failure;
+                return failure;
+            };
         };
         backups_api.writeClusterBackupAttemptHeadWithCancellation(
             op_alloc,
@@ -26128,7 +26144,7 @@ pub const ApiHttpServer = struct {
                 session.committed(digest) catch |err| {
                     // The immutable aggregate already committed. Existing
                     // periodic maintenance resumes exact pin reclamation.
-                    std.log.warn("committed backup pin reclamation deferred err={s}", .{@errorName(err)});
+                    warnError("committed backup pin reclamation deferred", err);
                 };
             }
         } else if (table_outcome_ambiguous) {
@@ -29498,7 +29514,7 @@ pub const ApiHttpServer = struct {
         }
         const graph_binding = @import("graph_primary_table_binding.zig");
         var graph_document: ?std.json.Value = if (parsed_request.value.graph_queries != null)
-            try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false })
+            try ant_json.parseFromSliceLeaky(ant_json.Value, a, body, .{ .parse_numbers = false })
         else
             null;
         const graph_qualifiers = if (graph_document) |*root| try graph_binding.qualifiersValueAlloc(a, root) else &.{};
@@ -30239,7 +30255,7 @@ pub const ApiHttpServer = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const sources = try std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{});
+        const sources = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, json, .{});
         if (sources != .array) return error.InvalidReplicationSourceConfig;
         var bindings: grants.RouteBindings = .empty;
         for (sources.array.items) |source| {
@@ -30825,7 +30841,7 @@ pub const ApiHttpServer = struct {
             var owned = response;
             errdefer owned.deinit(self.alloc);
             if (owned.status == 200) {
-                var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, owned.body, .{ .parse_numbers = false });
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, self.alloc, owned.body, .{ .parse_numbers = false });
                 defer parsed.deinit();
                 const label = response_label orelse table_name;
                 relabelObjectQueryResult(&parsed.value, label);
@@ -30884,7 +30900,7 @@ pub const ApiHttpServer = struct {
             const composed_started = @import("antfly_platform").time.monotonicNs();
             var composed_profile: @import("lake_query_metrics.zig").ComposedProfile = .{};
             defer composed_profile.finish(&self.lake_query_metrics, composed_started);
-            var source_root = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{ .allocate = .alloc_always });
+            var source_root = try ant_json.parseFromSlice(ant_json.Value, self.alloc, body, .{ .allocate = .alloc_always });
             defer source_root.deinit();
             var composed_body = body;
             var expanded_body: ?[]u8 = null;
@@ -30905,7 +30921,7 @@ pub const ApiHttpServer = struct {
                 const resource = state.value.find(.query_source, 0, saved.string) orelse return self.publicQueryOperationErrorResponse("", body, error.CatalogNotFound);
                 // Arena ownership keeps the expanded immutable catalog definition
                 // alive through every leaf and binds continuation to its incarnation.
-                source_value = try std.json.parseFromSliceLeaky(std.json.Value, source_root.arena.allocator(), resource.source_json, .{ .allocate = .alloc_always });
+                source_value = try ant_json.parseFromSliceLeaky(ant_json.Value, source_root.arena.allocator(), resource.source_json, .{ .allocate = .alloc_always });
                 try source_root.value.object.put(source_root.arena.allocator(), "source", source_value);
                 try source_root.value.object.put(source_root.arena.allocator(), "_source_identity", .{ .string = try std.fmt.allocPrint(source_root.arena.allocator(), "{d}", .{resource.id}) });
                 expanded_body = try std.json.Stringify.valueAlloc(self.alloc, source_root.value, .{});
@@ -31023,7 +31039,7 @@ pub const ApiHttpServer = struct {
                     const leaf_query = if (runner.deadline) |leaf_deadline| blk: {
                         try checkpoint(runner);
                         const remaining_ms = (leaf_deadline -| @import("antfly_platform").time.monotonicNs()) / std.time.ns_per_ms;
-                        var request = try std.json.parseFromSliceLeaky(std.json.Value, scratch, query, .{});
+                        var request = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, query, .{});
                         try request.object.put(scratch, "timeout_ms", .{ .integer = @intCast(remaining_ms) });
                         break :blk try std.json.Stringify.valueAlloc(scratch, request, .{});
                     } else query;
@@ -31049,7 +31065,7 @@ pub const ApiHttpServer = struct {
                     const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(scratch, bound.schema_json);
                     if (leaf_profile) |leaf| leaf.kind = if (bound.storage.engine == .object) .object else if (external) |source| if (source.binding.write_policy == .read_only) .read_only_lake else .writable_lake else .native;
                     if (bound.storage.engine != .object and external == null) {
-                        var request = try std.json.parseFromSliceLeaky(std.json.Value, scratch, native_query, .{ .parse_numbers = false });
+                        var request = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, native_query, .{ .parse_numbers = false });
                         if (!request.object.contains("remote_snapshot")) {
                             var store = try @import("lake_index_store.zig").Store.openNative(scratch, runner.server.cfg.node_config, runner.server.cfg.secret_store, false, runner.server.cfg.deployment_mode, runner.server.cfg.native_lake_artifact_base_dir);
                             defer store.deinit();
@@ -31077,10 +31093,10 @@ pub const ApiHttpServer = struct {
                     defer runner.server.source.freeAdminSnapshot(&after);
                     const current = tables_api.findTableByName(&after, binding.physical) orelse return error.CatalogGenerationChanged;
                     if (bound.table_id != current.table_id or bound.object_storage_generation != current.object_storage_generation or bound.storage.engine != current.storage.engine) return error.CatalogGenerationChanged;
-                    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, response.body, .{});
+                    var parsed = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, response.body, .{});
                     const identity_json = try std.json.Stringify.valueAlloc(scratch, .{ .id = bound.table_id, .physical = binding.physical, .generation = bound.object_storage_generation, .schema = &localDigest(bound.schema_json), .indexes = &localDigest(bound.indexes_json), .policy = &localDigest(policy orelse "null") }, .{});
-                    const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, identity_json, .{});
-                    const leaf_input = try std.json.parseFromSliceLeaky(std.json.Value, scratch, native_query, .{});
+                    const value = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, identity_json, .{});
+                    const leaf_input = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, native_query, .{});
                     for (parsed.object.getPtr("responses").?.array.items) |*result| {
                         try result.object.put(scratch, "_composed_identity", value);
                         if (leaf_input.object.get("remote_snapshot")) |token| try result.object.put(scratch, "remote_snapshot", token);
@@ -31520,7 +31536,7 @@ pub const ApiHttpServer = struct {
                 query_response.json.len,
             );
 
-            var parsed = std.json.parseFromSlice(std.json.Value, arena, query_response.json, .{
+            var parsed = ant_json.parseFromSlice(ant_json.Value, arena, query_response.json, .{
                 .allocate = .alloc_always,
             }) catch return try contextual_operations.textAlloc(self.alloc, 500, "query failed");
             defer parsed.deinit();
@@ -31612,7 +31628,7 @@ pub const ApiHttpServer = struct {
         };
         if (table.desired_replica_count != 1 or table.read_schema_json.len != 0 or table.restore_backup_id.len != 0)
             return error.VectorStoreRequiresLocalSingleShardTable;
-        var replication = try std.json.parseFromSlice(std.json.Value, self.alloc, table.replication_sources_json, .{});
+        var replication = try ant_json.parseFromSlice(ant_json.Value, self.alloc, table.replication_sources_json, .{});
         defer replication.deinit();
         if (replication.value != .array or replication.value.array.items.len != 0) return error.VectorStoreRequiresLocalSingleShardTable;
         var group: ?u64 = null;
@@ -33044,7 +33060,7 @@ pub const ApiHttpServer = struct {
         // Data coordinators have privacy_scan_coordinator disabled.
         self.scheduleAgentJobsOnce() catch |err| switch (err) {
             error.NotLeader => {},
-            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+            else => warnError("agent job scheduling failed", err),
         };
         try self.schedulePrivacyScans();
         if (self.cfg.restore_owner_progress_generation) |generation| {
@@ -34082,7 +34098,7 @@ pub const ApiHttpServer = struct {
 
     fn restoreJobViewFromStateAlloc(arena: std.mem.Allocator, state: restore_jobs.JobState, names: *RestoreCatalogNames) !RestoreJobView {
         const result: ?std.json.Value = if (state.result_json) |raw| blk: {
-            break :blk try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{ .allocate = .alloc_always });
+            break :blk try ant_json.parseFromSliceLeaky(ant_json.Value, arena, raw, .{ .allocate = .alloc_always });
         } else null;
         // Staging records publication atomically after the target owners
         // confirm recovery. It has no per-table checkpoint ranges.
@@ -34449,7 +34465,7 @@ fn wakeRestoreRetry(host: anytype) void {
             std.log.debug("restore retry wakeup awaiting asynchronous executor", .{});
             return;
         }
-        std.log.warn("restore retry wakeup admission deferred err={s}", .{@errorName(err)});
+        warnError("restore retry wakeup admission deferred", err);
     };
 }
 
@@ -34710,10 +34726,10 @@ test "staged restore published metadata wins cancellation only after every owner
         fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .active;
         }
-        fn leader(_: *anyopaque, _: u64) ?u64 {
+        fn leader(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
             return 1;
         }
-        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
         fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, request: owner_api.Request, context: api_operation.RequestContext) !owner_api.Response {
@@ -34961,7 +34977,7 @@ test "restore admission unknown response preserves recovery without claiming acc
         }
     }
     try std.testing.expect(location_seen and key_seen);
-    var body = try std.json.parseFromSlice(std.json.Value, alloc, response.body, .{});
+    var body = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body, .{});
     defer body.deinit();
     try std.testing.expectEqualStrings("unknown", body.value.object.get("admission_outcome").?.string);
     try std.testing.expect(body.value.object.get("phase") == null);
@@ -35707,20 +35723,23 @@ fn waitForTerminalRestoreJobAlloc(alloc: std.mem.Allocator, server: *ApiHttpServ
     defer response.deinit();
     const job_id = try std.fmt.parseUnsigned(u64, response.value.job_id, 10);
 
+    var last_phase: restore_jobs.Phase = .queued;
     var attempts: usize = 0;
     while (attempts < 5000) : (attempts += 1) {
-        const encoded = (try server.restore_job_store.load(alloc, job_id)) orelse return error.TestUnexpectedResult;
+        const encoded = (try server.restore_job_store.load(alloc, job_id)) orelse return error.RestoreJobNotFound;
         var state = std.json.parseFromSlice(restore_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
             alloc.free(encoded);
             return err;
         };
+        last_phase = state.value.phase;
         const terminal = restore_jobs.isTerminal(state.value.phase);
         state.deinit();
         if (terminal) return encoded;
         alloc.free(encoded);
         sleepNs(std.time.ns_per_ms);
     }
-    return error.TestUnexpectedResult;
+    std.log.err("restore job did not finish job_id={d} phase={s}", .{ job_id, @tagName(last_phase) });
+    return error.RestoreJobWaitTimedOut;
 }
 
 fn sleepNs(duration_ns: u64) void {
@@ -36600,7 +36619,7 @@ fn contextualWitnessDDLError(alloc: std.mem.Allocator, err: anyerror) !contextua
         error.ForeignKeyPartialSupportIndexRequired, error.RelationalIndexNotReady => contextualJsonErrorResponse(alloc, 409, "foreign-key support changed or is still building; refresh the schema and retry"),
         error.ForeignKeyTargetNotUnique, error.ForeignKeyTypeMismatch, error.ForeignKeyParentTableNotFound => contextualJsonErrorResponse(alloc, 400, "foreign key requires an existing parent with a matching ordered unique key and compatible scalar column types"),
         error.TableGenerationChanged, error.SchemaVersionChanged, error.TableTransitionActive, error.ConstraintRetirementInProgress => contextualJsonErrorResponse(alloc, 409, "parent schema changed or has active maintenance; refresh and retry"),
-        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => contextualRetryableTextResponse(alloc, 503, "foreign-key support metadata is unavailable; retry"),
+        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => contextualRetryableTextResponse(alloc, 503, public_table_http.schema_authority_unavailable_message),
         error.InvalidSchemaUpdateRequest, error.InvalidCreateTableRequest => contextualJsonErrorResponse(alloc, 400, "invalid relational schema definition"),
         error.MetadataMutationOutcomeUnknown => contextualMutationOutcomeUnknownTextResponse(alloc, "foreign-key support mutation outcome is unknown; observe table state before retrying"),
         else => err,
@@ -36759,7 +36778,7 @@ fn queryBuilderFailureResponse(alloc: std.mem.Allocator, err: anyerror) !context
         error.EmbedUpstreamFailure => try contextual_operations.jsonErrorAlloc(alloc, 502, "query embedding provider failed"),
         error.Timeout => try contextual_operations.jsonErrorAlloc(alloc, 504, "query embedding timed out"),
         else => {
-            std.log.warn("query builder failed err={s}", .{@errorName(err)});
+            warnError("query builder failed", err);
             return err;
         },
     };
@@ -37206,7 +37225,7 @@ fn validateWritesAgainstExtensionDataShapes(
 }
 
 fn validateExtensionDataShapeSchema(alloc: std.mem.Allocator, schema_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch |err| switch (err) {
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, schema_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidExtensionShape,
     };
@@ -38302,7 +38321,7 @@ pub fn replicationDestinationsAllowedForIdentity(
     authenticated_identity: ?AuthenticatedIdentity,
     replication_sources_json: []const u8,
 ) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, replication_sources_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, replication_sources_json, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidCreateTableRequest;
     for (parsed.value.array.items) |source| {
@@ -38326,7 +38345,7 @@ pub fn graphResolverDestinationsAllowedForIdentity(
     indexes_json: []const u8,
     single_index: bool,
 ) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     if (single_index) return try graphResolverValueDestinationsAllowed(alloc, authenticated_identity, parsed.value);
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
@@ -39052,7 +39071,7 @@ test "trusted principal allocations preserve ownership of grants and row filters
         \\{"inference_operations":["read","write"],"tables":["docs","images"],"operations":["*","replicate"],"table_operations":{"books":["read","admin"]},"row_filter":{"docs":{"visible":true},"images":{"active":true}}}
         ,
     }) |json| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, json, .{});
         defer parsed.deinit();
         try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{parsed.value.object});
     }
@@ -39162,7 +39181,7 @@ fn unsupportedPublicTableQueryDispatchError(alloc: std.mem.Allocator, body: []co
 }
 
 fn queryBodyHasSortPageControls(alloc: std.mem.Allocator, body: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return false;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return false;
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -39979,18 +39998,18 @@ test "cypher context parameters may differ from the signed template only at bind
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const template = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const template = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"k":{"$source":"/person"},"tier":"gold","n":[1,{"$source":"/x"}]}
     , .{});
-    const bound = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const bound = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"k":"p:1","tier":"gold","n":[1,{"deep":true}]}
     , .{});
     try std.testing.expect(instantiatesTemplate(template, bound));
-    const tampered = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const tampered = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"k":"p:1","tier":"silver","n":[1,2]}
     , .{});
     try std.testing.expect(!instantiatesTemplate(template, tampered));
-    const extra = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const extra = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"k":"p:1","tier":"gold","n":[1,2],"more":1}
     , .{});
     try std.testing.expect(!instantiatesTemplate(template, extra));
@@ -40102,7 +40121,7 @@ pub fn resolveEffectiveRowFilterJson(
 }
 
 fn parseAuthRowFilter(alloc: std.mem.Allocator, json: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch |err| switch (err) {
+    return ant_json.parseFromSlice(ant_json.Value, alloc, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidQueryRequest,
     };
@@ -40184,7 +40203,7 @@ fn resolveAuthRowFilterComponents(
         // Reuse the template workspace even when the request allocator is an
         // arena whose free() cannot reclaim intermediate parser allocations.
         if (!parse_arena.reset(.retain_capacity)) return error.OutOfMemory;
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, parse_arena.allocator(), json, .{}) catch |err| switch (err) {
+        const parsed = ant_json.parseFromSliceLeaky(ant_json.Value, parse_arena.allocator(), json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidQueryRequest,
         };
@@ -40209,7 +40228,7 @@ pub fn validateAuthRowFilterJson(
     alloc: std.mem.Allocator,
     filter_json: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_json, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, filter_json, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     try validateAuthRowFilterValue(parsed.value);
 
@@ -41178,7 +41197,7 @@ test "artifact operations apply source document row filter visibility" {
                 .row_digest = if (i == 0) null else store.sourceRowDigest(FakeReads.public_row),
             }},
         });
-        version.* = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        version.* = try ant_json.parseFromSliceLeaky(ant_json.Value, a, raw, .{});
     }
     var current = try ApiHttpServer.ArtifactLineage.init(a, &.{owner}, &.{});
     try current.addManifest(a, versions[1]);
@@ -42886,7 +42905,7 @@ test "api http classifies catalog-to-serving index convergence without runtime s
     ));
 
     const indexes_json = "{\"semantic_idx\":{\"type\":\"embeddings\",\"dimension\":3},\"sparse_idx\":{\"type\":\"embeddings\",\"sparse\":true},\"full_text_index_v0\":{},\"graph_idx\":{\"type\":\"graph\",\"edge_types\":[]}}";
-    const parsed_indexes = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    const parsed_indexes = try ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{});
     defer parsed_indexes.deinit();
     try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .dense));
     try std.testing.expect(!ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .sparse));
@@ -43235,7 +43254,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
         null,
     );
     defer first.deinit(alloc);
-    var first_json = try std.json.parseFromSlice(std.json.Value, alloc, first.json, .{});
+    var first_json = try ant_json.parseFromSlice(ant_json.Value, alloc, first.json, .{});
     defer first_json.deinit();
     try std.testing.expect(first_json.value.object.get("responses").?.array.items[0].object.get("remote_snapshot") == null);
     const first_hit = first_json.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0].object;
@@ -43995,7 +44014,7 @@ test "api http server serves extension catalog reads" {
     var control_resp = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/extensions/v1/packages/memoryaf/sql-control" });
     defer control_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), control_resp.status);
-    var control = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, control_resp.body, .{});
+    var control = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, control_resp.body, .{});
     defer control.deinit();
     try std.testing.expectEqual(@as(usize, 5), control.value.object.count());
     try std.testing.expectEqualStrings("memoryaf", control.value.object.get("name").?.string);
@@ -44855,7 +44874,7 @@ test "api http server serves connections with partial provider failures" {
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("application/json", resp.content_type.?);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resp.body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, resp.body, .{});
     defer parsed.deinit();
     const connection_list = parsed.value.object.get("connections").?.array.items;
     try std.testing.expectEqual(@as(usize, 3), connection_list.len);
@@ -44892,7 +44911,7 @@ test "api http server serves connections with partial provider failures" {
     var filtered = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/connections?types=external_io" });
     defer filtered.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), filtered.status);
-    var parsed_filtered = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, filtered.body, .{});
+    var parsed_filtered = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, filtered.body, .{});
     defer parsed_filtered.deinit();
     const filtered_list = parsed_filtered.value.object.get("connections").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), filtered_list.len);
@@ -45139,7 +45158,7 @@ test "api http server serves ARD catalogs with public bootstrap and authenticate
     try std.testing.expect(std.mem.indexOf(u8, tenant_catalog.body, "urn:ai:tenant.example.com:antfly:mcp") != null);
     try std.testing.expect(std.mem.indexOf(u8, tenant_catalog.body, "\"type\":\"application/a2a-agent-card+json\"") == null);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tenant_catalog.body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, tenant_catalog.body, .{});
     defer parsed.deinit();
     const entries = parsed.value.object.get("entries").?.array.items;
     try std.testing.expect(entries.len >= 4);
@@ -47683,7 +47702,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, changed.observe(&adapter, ra, &encoded));
     try std.testing.expectEqual(before_ticket_write, fixture.delivered);
     try std.testing.expect((try bound.admit(&adapter, ra, &encoded)) == null);
-    const row = try std.json.parseFromSliceLeaky(std.json.Value, ra, "{\"visits\":3,\"notes\":\"bm90ZXMA/w==\"}", .{});
+    const row = try ant_json.parseFromSliceLeaky(ant_json.Value, ra, "{\"visits\":3,\"notes\":\"bm90ZXMA/w==\"}", .{});
     const tracked_write = try managed_relation.mutatePoint(&adapter, ra, bound.binding, &.{.{ .key = "row", .expected_version = 0, .unique_absence = true, .row = row }});
     try std.testing.expect(tracked_write == .committed);
     const observed = (try bound.admit(&adapter, ra, &encoded)).?;
@@ -50858,7 +50877,7 @@ test "api http server serves fielded full-text search through mcp tools" {
     var parsed_mcp = try mcp.testing.parseToolCallResponse(alloc, raw_query_request_resp.body);
     defer parsed_mcp.deinit();
     const text_content = mcp.testing.findTextContent(parsed_mcp.value.result.content) orelse return error.TestExpectedEqual;
-    var parsed_text_content = try std.json.parseFromSlice(std.json.Value, alloc, text_content, .{});
+    var parsed_text_content = try ant_json.parseFromSlice(ant_json.Value, alloc, text_content, .{});
     defer parsed_text_content.deinit();
     const text_hit = parsed_text_content.value.object
         .get("responses").?.array.items[0].object
@@ -50937,7 +50956,7 @@ test "api http server serves fielded full-text search through mcp tools" {
     try std.testing.expect(parsed_oversized.value.result.structuredContent == null);
     const oversized_text = mcp.testing.findTextContent(parsed_oversized.value.result.content) orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, oversized_text, "avoid _chunks.*") != null);
-    const raw_oversized = try std.json.parseFromSlice(std.json.Value, alloc, oversized_query_resp.body, .{});
+    const raw_oversized = try ant_json.parseFromSlice(ant_json.Value, alloc, oversized_query_resp.body, .{});
     defer raw_oversized.deinit();
     const encoded_oversized_result = try std.json.Stringify.valueAlloc(
         alloc,
@@ -51124,7 +51143,7 @@ test "api http graph operator limits propagate and enforce through public querie
             if (response.status != (if (raised) @as(u16, 200) else 422)) std.debug.print("graph operator case raised={} request={s} response={s}\n", .{ raised, body, response.body });
             try std.testing.expectEqual(@as(u16, if (raised) 200 else 422), response.status);
             if (!raised) {
-                var diagnostic = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+                var diagnostic = try ant_json.parseFromSlice(ant_json.Value, a, response.body, .{});
                 defer diagnostic.deinit();
                 const maximum = diagnostic.value.object.get("maximum");
                 if (maximum == null) std.debug.print("missing graph budget diagnostic request={s} response={s}\n", .{ body, response.body });
@@ -51888,18 +51907,18 @@ test "api http server serves retrieval agent event stream" {
     try std.testing.expectEqualStrings("text/event-stream", a2a_resp.content_type.?);
     const a2a_events = try parseSseEventsAlloc(alloc, a2a_resp.body);
     defer alloc.free(a2a_events);
-    var expected_a2a_hit = try std.json.parseFromSlice(std.json.Value, alloc, "{\"artifact\":{\"name\":\"hit\",\"parts\":[{\"data\":{\"event\":\"hit\"}}]}}", .{});
+    var expected_a2a_hit = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"artifact\":{\"name\":\"hit\",\"parts\":[{\"data\":{\"event\":\"hit\"}}]}}", .{});
     defer expected_a2a_hit.deinit();
-    var expected_a2a_result = try std.json.parseFromSlice(std.json.Value, alloc, "{\"artifact\":{\"name\":\"result\"}}", .{});
+    var expected_a2a_result = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"artifact\":{\"name\":\"result\"}}", .{});
     defer expected_a2a_result.deinit();
-    var expected_a2a_completed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"status\":{\"state\":\"completed\"}}", .{});
+    var expected_a2a_completed = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"status\":{\"state\":\"completed\"}}", .{});
     defer expected_a2a_completed.deinit();
     var saw_a2a_hit = false;
     var saw_a2a_result = false;
     var saw_a2a_completed = false;
     for (a2a_events) |event| {
         if (!std.mem.eql(u8, event.event, "message")) continue;
-        var parsed_event = try std.json.parseFromSlice(std.json.Value, alloc, event.data, .{});
+        var parsed_event = try ant_json.parseFromSlice(ant_json.Value, alloc, event.data, .{});
         defer parsed_event.deinit();
         const value = parsed_event.value;
         if (ant_json.testing.valueIsSubset(expected_a2a_hit.value, value)) saw_a2a_hit = true;
@@ -53958,7 +53977,7 @@ test "api http server updates local table schema through bound write source" {
     defer update_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), update_resp.status);
     try std.testing.expectEqualStrings("application/json", update_resp.content_type.?);
-    var parsed_update = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, update_resp.body, .{
+    var parsed_update = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, update_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_update.deinit();
@@ -55841,7 +55860,7 @@ test "api http server enforces session adoption timeout when configured" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56082,7 +56101,7 @@ test "api http server keeps session maintenance off public request paths" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56178,7 +56197,7 @@ test "api http server can renew owned session leases via explicit maintenance ho
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56323,7 +56342,7 @@ test "api http server keeps session maintenance off internal request paths" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56906,7 +56925,7 @@ test "global multi-query rechecks live permission before each table result" {
     var recovered = try server.handlePublicGlobalMultiQuery(body, recovered_identity);
     defer recovered.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), recovered.status);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, recovered.body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, recovered.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("responses").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 3), reads.query_count);
@@ -57533,7 +57552,7 @@ test "api http server serves runtime schema debug on table and index detail" {
     defer index_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), index_resp.status);
     try std.testing.expectEqualStrings("application/json", index_resp.content_type.?);
-    var parsed_index_contract = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, index_resp.body, .{
+    var parsed_index_contract = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, index_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_index_contract.deinit();
@@ -57622,7 +57641,7 @@ test "api http server serves table index metadata routes" {
     defer list_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), list_resp.status);
     try std.testing.expectEqualStrings("application/json", list_resp.content_type.?);
-    var parsed_list = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, list_resp.body, .{
+    var parsed_list = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, list_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_list.deinit();
@@ -57638,7 +57657,7 @@ test "api http server serves table index metadata routes" {
     defer detail_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), detail_resp.status);
     try std.testing.expectEqualStrings("application/json", detail_resp.content_type.?);
-    var parsed_detail = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, detail_resp.body, .{
+    var parsed_detail = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, detail_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_detail.deinit();
@@ -57652,7 +57671,7 @@ test "api http server serves table index metadata routes" {
     defer artifacts_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), artifacts_resp.status);
     try std.testing.expectEqualStrings("application/json", artifacts_resp.content_type.?);
-    var parsed_artifacts = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, artifacts_resp.body, .{
+    var parsed_artifacts = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, artifacts_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_artifacts.deinit();
@@ -57672,7 +57691,7 @@ test "api http server serves table index metadata routes" {
     });
     defer encoded_table_artifacts_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), encoded_table_artifacts_resp.status);
-    var parsed_encoded_table_artifacts = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded_table_artifacts_resp.body, .{
+    var parsed_encoded_table_artifacts = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, encoded_table_artifacts_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_encoded_table_artifacts.deinit();
@@ -57689,7 +57708,7 @@ test "api http server serves table index metadata routes" {
     defer algebraic_detail_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), algebraic_detail_resp.status);
     try std.testing.expectEqualStrings("application/json", algebraic_detail_resp.content_type.?);
-    var parsed_algebraic_detail = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, algebraic_detail_resp.body, .{
+    var parsed_algebraic_detail = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, algebraic_detail_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_algebraic_detail.deinit();
@@ -58116,7 +58135,7 @@ test "api http server storage status does not block on a direct lsm probe" {
 test "api http server serves local index runtime status" {
     const alloc = std.testing.allocator;
     const index_config_json = "{\"type\":\"full_text\"}";
-    var parsed_config = try std.json.parseFromSlice(std.json.Value, alloc, index_config_json, .{});
+    var parsed_config = try ant_json.parseFromSlice(ant_json.Value, alloc, index_config_json, .{});
     defer parsed_config.deinit();
     const identity = (try indexes_api.indexRuntimeIdentity(alloc, "search_idx", parsed_config.value)).?;
     const LocalIndexStatusResponse = struct {
@@ -58221,7 +58240,7 @@ test "api http server serves local index runtime status" {
     defer detail_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), detail_resp.status);
     try std.testing.expectEqualStrings("application/json", detail_resp.content_type.?);
-    var parsed_contract_detail = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, detail_resp.body, .{
+    var parsed_contract_detail = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, detail_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_contract_detail.deinit();
@@ -58244,7 +58263,7 @@ test "DAG activation observations override index milestones and preserve source 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var resource = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    var resource = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"status":{"readiness_state":"ready","sources":[{"artifact":"edges"}],"milestones":{"queryable":{"reached":true},"complete":{"reached":true}}}}
     , .{});
     for ([_]ApiHttpServer.DagStatusContract.IndexStatus{ .pending, .graph_cycle }) |observed| {
@@ -59140,7 +59159,7 @@ test "api http server unified relational index CRUD uses schema CAS without arti
     try std.testing.expectEqual(@as(u16, 201), created.status);
     try std.testing.expectEqual(@as(u32, 2), try tables_api.schemaVersion(fixture.table.schema_json));
     try std.testing.expect(!try indexes_api.hasIndexConfig(alloc, fixture.table.indexes_json, "by_tag"));
-    var resource = try std.json.parseFromSlice(std.json.Value, alloc, created.body, .{});
+    var resource = try ant_json.parseFromSlice(ant_json.Value, alloc, created.body, .{});
     defer resource.deinit();
     try std.testing.expectEqualStrings("relational", resource.value.object.get("type").?.string);
     try std.testing.expectEqual(@as(usize, 2), resource.value.object.get("keys").?.array.items.len);
@@ -59383,7 +59402,7 @@ test "api http server create index expands schema-derived algebraic config" {
                 "{\"type\":\"algebraic\",\"table\":\"docs\",\"schema_version\":1,\"materializations\":[]}",
                 index_json,
             );
-            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, index_json, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, allocator, index_json, .{});
             defer parsed.deinit();
             try std.testing.expect(parsed.value.object.get("derive_from_schema") == null);
             try std.testing.expect(parsed.value.object.get("group_fields") != null);
@@ -59436,7 +59455,7 @@ test "api http server create index expands schema-derived algebraic config" {
                 "{\"type\":\"algebraic\",\"table\":\"docs\",\"schema_version\":1,\"materializations\":[]}",
                 index_json,
             );
-            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, index_json, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, allocator, index_json, .{});
             defer parsed.deinit();
             try std.testing.expect(parsed.value.object.get("derive_from_schema") == null);
         }
@@ -59471,7 +59490,7 @@ test "api http server create index expands schema-derived algebraic config" {
         "{\"name\":\"sales_rollup\",\"version\":2,\"type\":\"algebraic\"}",
         create_index_resp.body,
     );
-    var parsed_stored = try std.json.parseFromSlice(std.json.Value, alloc, source.indexes_json, .{});
+    var parsed_stored = try ant_json.parseFromSlice(ant_json.Value, alloc, source.indexes_json, .{});
     defer parsed_stored.deinit();
     const stored = parsed_stored.value.object.get("sales_rollup").?.object;
     try std.testing.expect(stored.get("derive_from_schema") == null);
@@ -59715,7 +59734,7 @@ test "api http server serves provisioned index runtime backfill status across sh
     defer detail_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), detail_resp.status);
     try std.testing.expectEqualStrings("application/json", detail_resp.content_type.?);
-    var parsed_contract_detail = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, detail_resp.body, .{
+    var parsed_contract_detail = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, detail_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_contract_detail.deinit();
@@ -60006,7 +60025,7 @@ test "api http server serves table create and drop" {
     defer update_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), update_resp.status);
     try std.testing.expectEqualStrings("application/json", update_resp.content_type.?);
-    var parsed_update = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, update_resp.body, .{
+    var parsed_update = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, update_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_update.deinit();
@@ -61648,7 +61667,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         .source = binding.reads.?,
         .identity = binding.identity,
     };
-    const right = try std.json.parseFromSliceLeaky(std.json.Value, a_ctx, "{\"fields\":[\"_artifacts.declared\"]}", .{});
+    const right = try ant_json.parseFromSliceLeaky(ant_json.Value, a_ctx, "{\"fields\":[\"_artifacts.declared\"]}", .{});
     try std.testing.expectError(error.Forbidden, ApiHttpServer.CatalogJoinExecution.build(&join, a_ctx, "entities", right, null, null));
     // Admission precedes job lookup, even for a shuffle with no left hits.
     var worker_ctx = server.joinContext();
@@ -61936,7 +61955,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     var joined_catalog = ApiHttpServer.CatalogQueryResolver{ .arena = a_ctx, .buffered_reads = &joined_reads };
     join.resolver = &joined_catalog;
     join.identity = binding.identity;
-    const selection = try std.json.parseFromSliceLeaky(std.json.Value, a_ctx, "{\"fields\":[\"_artifacts.summary\"]}", .{});
+    const selection = try ant_json.parseFromSliceLeaky(ant_json.Value, a_ctx, "{\"fields\":[\"_artifacts.summary\"]}", .{});
     var joined = try ApiHttpServer.CatalogJoinExecution.build(&join, a_ctx, "entities", selection, null, null);
     defer joined.deinit(a_ctx);
     try std.testing.expectEqualDeep(audience, joined.req.recorded_context_audience orelse return error.TestUnexpectedResult);
@@ -62481,7 +62500,7 @@ test "api runtime status quarantine wins same-producer status generation" {
 test "api index status uses read runtime status without consulting write source" {
     const alloc = std.testing.allocator;
     const index_config_json = "{\"type\":\"embeddings\",\"external\":true,\"dimension\":3}";
-    var parsed_config = try std.json.parseFromSlice(std.json.Value, alloc, index_config_json, .{});
+    var parsed_config = try ant_json.parseFromSlice(ant_json.Value, alloc, index_config_json, .{});
     defer parsed_config.deinit();
     const identity = (try indexes_api.indexRuntimeIdentity(alloc, "vec", parsed_config.value)).?;
 
@@ -63133,7 +63152,7 @@ test "api index status prefers current same-name incarnation from write source" 
 test "api index status uses propagated remote store runtime status" {
     const alloc = std.testing.allocator;
     const index_config_json = "{\"type\":\"embeddings\",\"external\":true,\"dimension\":3}";
-    var parsed_config = try std.json.parseFromSlice(std.json.Value, alloc, index_config_json, .{});
+    var parsed_config = try ant_json.parseFromSlice(ant_json.Value, alloc, index_config_json, .{});
     defer parsed_config.deinit();
     const identity = (try indexes_api.indexRuntimeIdentity(alloc, "vec", parsed_config.value)).?;
 
@@ -64410,7 +64429,7 @@ test "api http server serves table metadata routes against real metadata service
     defer indexes_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), indexes_resp.status);
     try std.testing.expectEqualStrings("application/json", indexes_resp.content_type.?);
-    var parsed_indexes = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, indexes_resp.body, .{
+    var parsed_indexes = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, indexes_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_indexes.deinit();
@@ -64424,7 +64443,7 @@ test "api http server serves table metadata routes against real metadata service
     defer index_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), index_resp.status);
     try std.testing.expectEqualStrings("application/json", index_resp.content_type.?);
-    var parsed_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, index_resp.body, .{
+    var parsed_index = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, index_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_index.deinit();
@@ -64441,7 +64460,7 @@ test "api http server serves table metadata routes against real metadata service
     defer update_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), update_resp.status);
     try std.testing.expectEqualStrings("application/json", update_resp.content_type.?);
-    var parsed_update = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, update_resp.body, .{
+    var parsed_update = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, update_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_update.deinit();
@@ -66245,7 +66264,7 @@ test "restore job list paginates after authorization filtering" {
     var first = try server.handlePublicListRestoreJobs(identity, .{ .limit = 1, .scope = .table });
     defer first.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), first.status);
-    var first_json = try std.json.parseFromSlice(std.json.Value, alloc, first.body, .{});
+    var first_json = try ant_json.parseFromSlice(ant_json.Value, alloc, first.body, .{});
     defer first_json.deinit();
     const first_jobs = first_json.value.object.get("jobs").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), first_jobs.len);
@@ -66254,7 +66273,7 @@ test "restore job list paginates after authorization filtering" {
 
     var second = try server.handlePublicListRestoreJobs(identity, .{ .limit = 1, .cursor = cursor, .scope = .table });
     defer second.deinit(alloc);
-    var second_json = try std.json.parseFromSlice(std.json.Value, alloc, second.body, .{});
+    var second_json = try ant_json.parseFromSlice(ant_json.Value, alloc, second.body, .{});
     defer second_json.deinit();
     const second_jobs = second_json.value.object.get("jobs").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), second_jobs.len);
@@ -66346,18 +66365,53 @@ test "restore job list bounds authorization scans with an empty continuation pag
 
     var first = try server.handlePublicListRestoreJobs(identity, .{ .limit = 1 });
     defer first.deinit(alloc);
-    var first_json = try std.json.parseFromSlice(std.json.Value, alloc, first.body, .{});
+    var first_json = try ant_json.parseFromSlice(ant_json.Value, alloc, first.body, .{});
     defer first_json.deinit();
     try std.testing.expectEqual(@as(usize, 0), first_json.value.object.get("jobs").?.array.items.len);
     const cursor = try std.fmt.parseUnsigned(u64, first_json.value.object.get("next_cursor").?.string, 10);
 
     var second = try server.handlePublicListRestoreJobs(identity, .{ .limit = 1, .cursor = cursor });
     defer second.deinit(alloc);
-    var second_json = try std.json.parseFromSlice(std.json.Value, alloc, second.body, .{});
+    var second_json = try ant_json.parseFromSlice(ant_json.Value, alloc, second.body, .{});
     defer second_json.deinit();
     const jobs = second_json.value.object.get("jobs").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), jobs.len);
     try std.testing.expectEqualStrings("visible", jobs[0].object.get("backup_id").?.string);
+}
+
+// Both restore fixtures model the same catalog projection, including the
+// default schema and replication sources supplied on create.
+fn testRestoreCatalogSnapshot(created: bool) metadata_api.AdminSnapshot {
+    const tables = if (created)
+        @constCast((&[_]metadata_table_manager.TableRecord{.{
+            .table_id = 1,
+            .name = "docs",
+            .description = "docs table",
+            .schema_json = tables_api.default_schema_json,
+            .indexes_json = tables_api.default_indexes_json,
+            .replication_sources_json = "[]",
+            .placement_role = "data",
+        }})[0..])
+    else
+        @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
+    const ranges = if (created)
+        @constCast((&[_]metadata_table_manager.RangeRecord{.{
+            .group_id = 1,
+            .table_id = 1,
+            .start_key = "",
+            .end_key = null,
+        }})[0..])
+    else
+        @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
+    return .{
+        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+        .tables = tables,
+        .ranges = ranges,
+        .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+        .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
+        .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
+        .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
+    };
 }
 
 test "api http server backs up and restores a table through public routes" {
@@ -66413,34 +66467,7 @@ test "api http server backs up and restores a table through public routes" {
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const tables = if (self.created)
-                @constCast((&[_]metadata_table_manager.TableRecord{.{
-                    .table_id = 1,
-                    .name = "docs",
-                    .description = "docs table",
-                    .indexes_json = tables_api.default_indexes_json,
-                    .placement_role = "data",
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
-            const ranges = if (self.created)
-                @constCast((&[_]metadata_table_manager.RangeRecord{.{
-                    .group_id = 1,
-                    .table_id = 1,
-                    .start_key = "",
-                    .end_key = null,
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
-            return .{
-                .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = tables,
-                .ranges = ranges,
-                .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
-                .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
-                .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-            };
+            return testRestoreCatalogSnapshot(self.created);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
@@ -66483,7 +66510,7 @@ test "api http server backs up and restores a table through public routes" {
     defer backup_resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 201), backup_resp.status);
     try std.testing.expectEqualStrings("application/json", backup_resp.content_type.?);
-    var parsed_backup = try std.json.parseFromSlice(std.json.Value, alloc, backup_resp.body, .{
+    var parsed_backup = try ant_json.parseFromSlice(ant_json.Value, alloc, backup_resp.body, .{
         .allocate = .alloc_always,
     });
     defer parsed_backup.deinit();
@@ -66512,7 +66539,10 @@ test "api http server backs up and restores a table through public routes" {
     var parsed_restore = try std.json.parseFromSlice(restore_jobs.JobState, alloc, terminal_restore, .{ .ignore_unknown_fields = true });
     defer parsed_restore.deinit();
     try std.testing.expectEqual(restore_jobs.Phase.succeeded, parsed_restore.value.phase);
-    try std.testing.expect(std.mem.indexOf(u8, parsed_restore.value.result_json orelse "", "\"triggered\"") != null);
+    const result_json = parsed_restore.value.result_json orelse return error.MissingRestoreResult;
+    var result = try std.json.parseFromSlice(struct { restore: []const u8 }, alloc, result_json, .{ .ignore_unknown_fields = true });
+    defer result.deinit();
+    try std.testing.expectEqualStrings("triggered", result.value.restore);
 
     var lookup = (try read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
     defer lookup.deinit(alloc);
@@ -66611,36 +66641,7 @@ test "api http server durability-pending restore preserves committed metadata" {
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const tables = if (self.created)
-                @constCast((&[_]metadata_table_manager.TableRecord{.{
-                    .table_id = 1,
-                    .name = "docs",
-                    .description = "docs table",
-                    .schema_json = tables_api.default_schema_json,
-                    .indexes_json = tables_api.default_indexes_json,
-                    .replication_sources_json = "[]",
-                    .placement_role = "data",
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
-            const ranges = if (self.created)
-                @constCast((&[_]metadata_table_manager.RangeRecord{.{
-                    .group_id = 1,
-                    .table_id = 1,
-                    .start_key = "",
-                    .end_key = null,
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
-            return .{
-                .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = tables,
-                .ranges = ranges,
-                .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
-                .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
-                .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-            };
+            return testRestoreCatalogSnapshot(self.created);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
@@ -66961,7 +66962,7 @@ test "api http server cluster overwrite restores from read-only repository witho
     var alias_arena = std.heap.ArenaAllocator.init(alloc);
     defer alias_arena.deinit();
     const alias_alloc = alias_arena.allocator();
-    const ready = try std.json.parseFromSliceLeaky(std.json.Value, alias_alloc, "{\"queryable\":true}", .{});
+    const ready = try ant_json.parseFromSliceLeaky(ant_json.Value, alias_alloc, "{\"queryable\":true}", .{});
     const alias_indexes = try aliases.put(alias_alloc, tables_api.default_indexes_json, "live", .{
         .index = "full_text_index_v0",
         .idempotency_key = "before-overwrite",
@@ -67100,11 +67101,11 @@ test "api http server cluster overwrite restores from read-only repository witho
             var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer scratch.deinit();
             const a = scratch.allocator();
-            const original = try std.json.parseFromSliceLeaky(std.json.Value, a, self.state.indexes_json, .{});
+            const original = try ant_json.parseFromSliceLeaky(ant_json.Value, a, self.state.indexes_json, .{});
             const resource = original.object.get(aliases.key).?.object.get("live").?;
             const tag = try aliases.catalogResourceEtag(a, original, resource);
             try std.testing.expectError(error.IndexAliasPreconditionFailed, aliases.remove(a, replacement.indexes_json, "live", tag));
-            const current = try std.json.parseFromSliceLeaky(std.json.Value, a, replacement.indexes_json, .{});
+            const current = try ant_json.parseFromSliceLeaky(ant_json.Value, a, replacement.indexes_json, .{});
             try std.testing.expectEqualStrings("full_text_index_v0", current.object.get(aliases.key).?.object.get("live").?.object.get("index").?.string);
             self.state.definition_replaced = true;
         }
@@ -67254,7 +67255,7 @@ test "api http server cluster overwrite restores from read-only repository witho
     var parsed_terminal = try std.json.parseFromSlice(restore_jobs.JobState, alloc, terminal_restore, .{ .ignore_unknown_fields = true });
     defer parsed_terminal.deinit();
     try std.testing.expectEqual(restore_jobs.Phase.succeeded, parsed_terminal.value.phase);
-    var parsed_result = try std.json.parseFromSlice(std.json.Value, alloc, parsed_terminal.value.result_json orelse return error.TestUnexpectedResult, .{});
+    var parsed_result = try ant_json.parseFromSlice(ant_json.Value, alloc, parsed_terminal.value.result_json orelse return error.TestUnexpectedResult, .{});
     defer parsed_result.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed_result.value.object.get("committed_table_count").?.integer);
     // Model publication succeeding before the job checkpoint. The recovery
@@ -72071,7 +72072,7 @@ test "query builder incomplete generation preserves upstream failure and budget 
     var response = try queryBuilderFailureResponse(a, error.InferenceOutputIncomplete);
     defer response.deinit(a);
     try std.testing.expectEqual(@as(u16, 502), response.status);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("InferenceOutputIncomplete", parsed.value.object.get("error").?.string);
     try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("message").?.string, "token budget") != null);
@@ -72374,7 +72375,7 @@ test "system catalog projects only matching permission and row-filter scopes" {
 fn projectCatalogStatusAlloc(alloc: std.mem.Allocator, body: []const u8, logical_name: []const u8) ![]u8 {
     const label = try (try system_catalog.Target.parse(logical_name)).displayNameAlloc(alloc);
     defer alloc.free(label);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false });
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{ .parse_numbers = false });
     defer parsed.deinit();
     if (parsed.value == .object) {
         if (parsed.value.object.getPtr("name")) |name| name.* = .{ .string = label };
@@ -72454,7 +72455,7 @@ test "system catalog restore listing shares one projection and honors legacy ren
     const identity = AuthenticatedIdentity{ .username = @constCast("operator"), .permissions = &permissions };
     var result = try server.handlePublicListRestoreJobs(identity, .{ .limit = 50 });
     defer result.deinit(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, result.body, .{});
     defer parsed.deinit();
     const jobs = parsed.value.object.get("jobs").?.array.items;
     try std.testing.expectEqual(@as(usize, 40), jobs.len);
@@ -72468,7 +72469,7 @@ test "system catalog restore listing shares one projection and honors legacy ren
     permissions[0] = old_permission;
     var denied = try server.handlePublicListRestoreJobs(identity, .{ .limit = 50 });
     defer denied.deinit(alloc);
-    var denied_json = try std.json.parseFromSlice(std.json.Value, alloc, denied.body, .{});
+    var denied_json = try ant_json.parseFromSlice(ant_json.Value, alloc, denied.body, .{});
     defer denied_json.deinit();
     try std.testing.expectEqual(@as(usize, 0), denied_json.value.object.get("jobs").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 2), fake.snapshots);
@@ -72522,7 +72523,7 @@ test "system catalog graph primary qualifiers bind full target without namespace
         var identity: ?AuthenticatedIdentity = null;
         var bound = try server.bindCatalogQuery(a, .{}, key, body, &identity, null);
         defer bound.deinit();
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, bound.bound_body.?, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, a, bound.bound_body.?, .{});
         defer parsed.deinit();
         const nodes = parsed.value.object.get("graph_queries").?.object.get("q").?.object.get("match").?.object.get("nodes").?.object;
         try std.testing.expectEqualStrings("table:primary", nodes.get("a").?.object.get("table").?.string);
@@ -72538,7 +72539,7 @@ test "system catalog graph primary qualifiers bind full target without namespace
         defer a.free(selector_body);
         var selectors = try server.bindCatalogQuery(a, .{}, key, selector_body, &identity, null);
         defer selectors.deinit();
-        var selected = try std.json.parseFromSlice(std.json.Value, a, selectors.bound_body.?, .{});
+        var selected = try ant_json.parseFromSlice(ant_json.Value, a, selectors.bound_body.?, .{});
         defer selected.deinit();
         const operations = selected.value.object.get("graph_queries").?.object;
         const start = operations.get("walk").?.object.get("traverse").?.object.get("start").?.object.get("identities").?.array.items[0];
@@ -73162,7 +73163,13 @@ test "system catalog identity failures remain unavailable across status adapters
         });
         defer response.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 503), response.status);
-        try std.testing.expectEqualStrings("CatalogRoutingUnavailable", response.body);
+        const Failure = struct { code: []const u8, message: []const u8, retryable: bool, retry_after_ms: u32 };
+        const failure = try std.json.parseFromSlice(Failure, std.testing.allocator, response.body, .{});
+        defer failure.deinit();
+        try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", failure.value.code);
+        try std.testing.expectEqualStrings("Table routing is unavailable. No mutation was admitted.", failure.value.message);
+        try std.testing.expect(failure.value.retryable);
+        try std.testing.expectEqual(@as(u32, 1000), failure.value.retry_after_ms);
     }
 }
 
@@ -73515,7 +73522,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     try std.testing.expectEqual(@as(u16, 200), allowed_read.status);
     try std.testing.expect(std.mem.indexOf(u8, allowed_read.body, "private source text") == null);
     try std.testing.expect(std.mem.indexOf(u8, allowed_read.body, "concept/a") == null);
-    const scoped = try std.json.parseFromSlice(std.json.Value, alloc, allowed_read.body, .{});
+    const scoped = try ant_json.parseFromSlice(ant_json.Value, alloc, allowed_read.body, .{});
     defer scoped.deinit();
     const keys = scoped.value.object.get("results").?.array.items[0].object.get("curation").?.object.get("suppress").?.object.get("keys").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), keys.len);
@@ -73549,7 +73556,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expectEqual(@as(u16, 202), accepted.status);
         try std.testing.expectEqual(before_failure + 1, source.commits);
         try std.testing.expect(std.mem.indexOf(u8, source.tables[1].indexes_json, key) != null);
-        const receipt = try std.json.parseFromSlice(std.json.Value, alloc, accepted.body, .{});
+        const receipt = try ant_json.parseFromSlice(ant_json.Value, alloc, accepted.body, .{});
         defer receipt.deinit();
         try std.testing.expectEqual(@as(i64, @intCast(source.commits)), receipt.value.object.get("metadata_commit").?.object.get("index").?.integer);
         const result = receipt.value.object.get("results").?.array.items[0].object;
@@ -73586,7 +73593,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     var bounded = try resources.handle(&server, budget.allocator(), .entity_suppress, "entities", "", "concept/bounded", "{}", "", .{}, .{});
     try std.testing.expectEqual(@as(u16, 202), bounded.status);
     try std.testing.expectEqual(@as(usize, 64), source.stress_reads);
-    const bounded_result = try std.json.parseFromSlice(std.json.Value, alloc, bounded.body, .{});
+    const bounded_result = try ant_json.parseFromSlice(ant_json.Value, alloc, bounded.body, .{});
     defer bounded_result.deinit();
     try std.testing.expectEqual(@as(usize, 64), bounded_result.value.object.get("results").?.array.items.len);
     bounded.deinit(budget.allocator());
@@ -73628,7 +73635,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         defer created.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), created.status);
         try std.testing.expectEqual(before + 1, source.commits);
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, created.body, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, created.body, .{});
         defer parsed.deinit();
         const proposal_id = parsed.value.object.get("id").?.string;
         const before_retry = source.commits;
@@ -73650,7 +73657,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         var retried = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{}", "", .{}, .{});
         defer retried.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), retried.status);
-        const retry_result = try std.json.parseFromSlice(std.json.Value, alloc, retried.body, .{});
+        const retry_result = try ant_json.parseFromSlice(ant_json.Value, alloc, retried.body, .{});
         defer retry_result.deinit();
         try std.testing.expect(!retry_result.value.object.get("changed").?.bool);
         try std.testing.expect(!retry_result.value.object.get("applied").?.bool);
@@ -73665,7 +73672,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         source.stress_pages = 64;
         var bounded_retry = try resources.handle(&server, budget.allocator(), .proposal_accept, "entities", "", proposal_id, "{}", "", .{}, .{});
         try std.testing.expectEqual(@as(u16, 202), bounded_retry.status);
-        const bounded_replay = try std.json.parseFromSlice(std.json.Value, alloc, bounded_retry.body, .{});
+        const bounded_replay = try ant_json.parseFromSlice(ant_json.Value, alloc, bounded_retry.body, .{});
         defer bounded_replay.deinit();
         try std.testing.expectEqual(@as(usize, 64), bounded_replay.value.object.get("results").?.array.items.len);
         bounded_retry.deinit(budget.allocator());
@@ -73688,14 +73695,14 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expectEqual(before_terminal, source.commits);
         var screened = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/screened\"}", "", .{}, .{});
         defer screened.deinit(alloc);
-        const screening = try std.json.parseFromSlice(std.json.Value, alloc, screened.body, .{});
+        const screening = try ant_json.parseFromSlice(ant_json.Value, alloc, screened.body, .{});
         defer screening.deinit();
         const screen_id = screening.value.object.get("id").?.string;
         const before_reject = source.commits;
         var rejected = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{\"reason\":\"specific project term\"}", "", .{}, .{});
         defer rejected.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), rejected.status);
-        const rejection = try std.json.parseFromSlice(std.json.Value, alloc, rejected.body, .{});
+        const rejection = try ant_json.parseFromSlice(ant_json.Value, alloc, rejected.body, .{});
         defer rejection.deinit();
         try std.testing.expectEqualStrings("rejected", rejection.value.object.get("proposal").?.object.get("state").?.string);
         try std.testing.expect(rejection.value.object.get("changed").?.bool);
@@ -73705,7 +73712,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expectEqual(before_reject + 1, source.commits);
         var reject_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{}", "", .{}, .{});
         defer reject_retry.deinit(alloc);
-        const reject_receipt = try std.json.parseFromSlice(std.json.Value, alloc, reject_retry.body, .{});
+        const reject_receipt = try ant_json.parseFromSlice(ant_json.Value, alloc, reject_retry.body, .{});
         defer reject_receipt.deinit();
         try std.testing.expectEqual(@as(u16, 200), reject_retry.status);
         try std.testing.expect(!reject_receipt.value.object.get("changed").?.bool);
@@ -73716,7 +73723,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         // omits pin_distinct. Its durable decision, not this body, owns that.
         var pin_created = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/pin-a\",\"into\":\"concept/pin-b\"}", "", .{}, .{});
         defer pin_created.deinit(alloc);
-        const pin_record = try std.json.parseFromSlice(std.json.Value, alloc, pin_created.body, .{});
+        const pin_record = try ant_json.parseFromSlice(ant_json.Value, alloc, pin_created.body, .{});
         defer pin_record.deinit();
         const pin_id = pin_record.value.object.get("id").?.string;
         try Run.call(&server, .proposal_reject, "entities", "", pin_id, "{\"pin_distinct\":true}", 202);
@@ -73724,7 +73731,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         var pin_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", pin_id, "{}", "", .{}, .{});
         defer pin_retry.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), pin_retry.status);
-        const pin_receipt = try std.json.parseFromSlice(std.json.Value, alloc, pin_retry.body, .{});
+        const pin_receipt = try ant_json.parseFromSlice(ant_json.Value, alloc, pin_retry.body, .{});
         defer pin_receipt.deinit();
         try std.testing.expectEqualStrings("rejected", pin_receipt.value.object.get("proposal").?.object.get("state").?.string);
         try std.testing.expect(!pin_receipt.value.object.get("applied").?.bool);
@@ -73735,7 +73742,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expect(std.mem.indexOf(u8, repeated.body, "\"state\":\"rejected\"") != null);
         var proposed_direct = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/direct\"}", "", .{}, .{});
         defer proposed_direct.deinit(alloc);
-        const direct = try std.json.parseFromSlice(std.json.Value, alloc, proposed_direct.body, .{});
+        const direct = try ant_json.parseFromSlice(ant_json.Value, alloc, proposed_direct.body, .{});
         defer direct.deinit();
         const direct_id = direct.value.object.get("id").?.string;
         try Run.call(&server, .entity_suppress, "entities", "", "concept/direct", "{\"actor\":\"user\"}", 202);
@@ -73744,7 +73751,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expect(std.mem.indexOf(u8, superseded.body, "\"state\":\"superseded\"") != null);
         var listed = try resources.handle(&server, alloc, .proposals, "entities", "", "", "", "state=all&limit=1", .{}, .{});
         defer listed.deinit(alloc);
-        const page = try std.json.parseFromSlice(std.json.Value, alloc, listed.body, .{});
+        const page = try ant_json.parseFromSlice(ant_json.Value, alloc, listed.body, .{});
         defer page.deinit();
         try std.testing.expectEqual(@as(usize, 1), page.value.object.get("proposals").?.array.items.len);
         try std.testing.expect(page.value.object.get("next_cursor").? != .null);
@@ -73842,7 +73849,7 @@ test "resolver curation HTTP discards a replay observation after a worker handof
     var fixture: Fixture = .{};
     const a = std.testing.allocator;
     var server = ApiHttpServer.init(a, .{
-        .shard_work_routing = .{ .ptr = &fixture, .resolve = Fixture.local },
+        .shard_work_routing = .{ .ptr = &fixture, .resolve_fn = Fixture.local },
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
     }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .linearizable_snapshot = Fixture.snapshot } }, null, null);
     defer server.deinit();
@@ -73869,10 +73876,10 @@ test "resolver curation HTTP remote owner calls retain deadlines and cancellatio
         fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn leader(_: *anyopaque, _: u64) ?u64 {
+        fn leader(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return try a.dupe(u8, "http://owner:8080");
         }
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
@@ -74050,7 +74057,7 @@ test "resolver curation HTTP routing carries deadlines and in-flight cancellatio
         fn absent(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return error.UnexpectedTransport;
         }
         fn routes(ptr: *anyopaque, _: std.mem.Allocator, _: []const u64, _: table_router.RoutePolicy, budget: table_router.RouteBudget) !?[]table_router.GroupRoute {
@@ -74315,11 +74322,11 @@ test "resolver curation HTTP destination checks ignore opaque control metadata" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const payload = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const payload = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"_curation_proposals":{"resolvers":"invalid evidence"},"_resolver_curation":{"resolvers":[{"table":"protected"}]},"_resolver_namespaces":{"resolvers":false}}
     , .{});
     try std.testing.expect(try graphResolverValueDestinationsAllowed(std.testing.allocator, null, payload));
-    const actual = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
+    const actual = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
     try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverValueDestinationsAllowed(std.testing.allocator, null, actual));
 }
 
@@ -74502,7 +74509,7 @@ test "native memory worker budgets slow semantic publication independently from 
 
 test "trusted principal table operations preserve unrelated writes and protect reserved tables" {
     const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, a,
         \\{"tables":["*"],"operations":["read"],"table_operations":{"application":["write"],"managed":["read"]}}
     , .{});
     defer parsed.deinit();
@@ -74526,7 +74533,7 @@ test "trusted principal table operations reject malformed and wildcard grant exp
         \\{"table_operations":{"docs":["unknown"]}}
     };
     for (cases) |raw| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, raw, .{});
         defer parsed.deinit();
         try std.testing.expectError(error.Unauthorized, trustedPrincipalPermissionsFromPayload(a, parsed.value.object));
     }
@@ -74560,7 +74567,7 @@ test "trusted principal table operations preserve discovery hints without granti
 
 test "trusted principal inference operations grant no table or administrative authority" {
     const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, a,
         \\{"inference_operations":["read","write"]}
     , .{});
     defer parsed.deinit();
@@ -74583,7 +74590,7 @@ test "trusted principal inference operations reject malformed and expanded grant
         ,
         \\{"inference_operations":[7]}
     }) |raw| {
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, raw, .{});
         defer parsed.deinit();
         try std.testing.expectError(error.Unauthorized, trustedPrincipalPermissionsFromPayload(a, parsed.value.object));
     }
@@ -74787,7 +74794,7 @@ test "httpx inference gateway native delivery preserves retries and source only 
 
 test "SQL pgwire native mutation denials override wildcard grants and survive cloning" {
     const a = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, a,
         \\{"tables":["*"],"operations":["read","write"],"table_write_exclusions":["antfly_sources","filtered"]}
     , .{});
     defer parsed.deinit();
@@ -74996,7 +75003,7 @@ test "SQL pgwire native transaction proofs route to the original node after payl
         fn status(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://owner");
         }
@@ -75186,7 +75193,7 @@ test "SQL pgwire native session forwarding preserves completion admission at the
         fn status(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://owner");
         }
@@ -75808,7 +75815,7 @@ test "SQL pgwire native HTTP resources forward once with original authority and 
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             if (node != 1) return null;
             return try alloc.dupe(u8, "http://issuer");
         }
@@ -76075,7 +76082,7 @@ test "SQL pgwire native shared resource routing checks persisted ownership" {
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://issuer");
         }
@@ -76236,7 +76243,7 @@ test "admission routing standalone query preserves hierarchy pointers over HTTP"
                 defer response.deinit(alloc);
                 try std.testing.expectEqual(@as(u16, 400), response.status);
                 try std.testing.expectEqualStrings("application/json", response.content_type.?);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body, .{});
                 defer parsed.deinit();
                 const object = parsed.value.object;
                 try std.testing.expectEqualStrings(case.pointer, object.get("pointer").?.string);
@@ -76285,7 +76292,7 @@ test "admission routing table creation preserves permanent validation refusals o
             var response = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = "/tables/docs", .content_type = "application/json", .body = body });
             defer response.deinit(alloc);
             try std.testing.expectEqual(@as(u16, 400), response.status);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("MODEL_RESOURCE_LIMIT", parsed.value.object.get("error").?.string);
             try std.testing.expect(!parsed.value.object.get("retryable").?.bool);
@@ -77145,7 +77152,7 @@ test "index alias production resolver owns its producer cut without a catalog re
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const ready = try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"complete\":true}", .{});
+    const ready = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, "{\"complete\":true}", .{});
     const base = "{\"a\":{\"type\":\"embeddings\",\"_index_incarnation\":41},\"b\":{\"type\":\"embeddings\",\"_index_incarnation\":42}}";
     const first = try alias_catalog.put(scratch, base, "live", .{ .index = "a", .idempotency_key = "1" }, ready, 1);
     const second = try alias_catalog.put(scratch, first, "live", .{ .index = "b", .expected_index = "a", .idempotency_key = "2" }, ready, 2);
@@ -77157,7 +77164,7 @@ test "index alias production resolver owns its producer cut without a catalog re
     const bound = (try iface.vtable.bind_index_aliases.?(iface.ptr, a, "docs", "{\"indexes\":[\"live\"],\"semantic_search\":\"hello\"}")).?;
     defer bound.deinit(a);
     fake.table.indexes_json = second;
-    var document = try std.json.parseFromSlice(std.json.Value, a, bound.body, .{});
+    var document = try ant_json.parseFromSlice(ant_json.Value, a, bound.body, .{});
     defer document.deinit();
     try std.testing.expectEqualStrings("a", document.value.object.get("indexes").?.array.items[0].string);
     try std.testing.expectEqual(@as(i64, 41), document.value.object.get("_index_alias_fences").?.array.items[0].object.get("incarnation").?.integer);
@@ -77512,7 +77519,7 @@ test "trusted principal replication grants are explicit scoped and round trip th
         "{\"table_operations\":{\"docs\":[\"replicate\"]}}",
         "{\"tables\":[\"docs\"],\"operations\":[\"replicate\"]}",
     }) |json| {
-        var payload = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        var payload = try ant_json.parseFromSlice(ant_json.Value, a, json, .{});
         defer payload.deinit();
         const grants = try trustedPrincipalPermissionsFromPayload(a, payload.value.object);
         defer freePermissions(a, grants);
@@ -77548,14 +77555,14 @@ test "index alias admission requires a current response from every routed owner"
             self.calls += 1;
             try std.testing.expectEqual(.read_index, consistency);
             try std.testing.expectEqualStrings(range.start_key, key);
-            var control = try std.json.parseFromSlice(std.json.Value, alloc, opts.relational_topology_json, .{});
+            var control = try ant_json.parseFromSlice(ant_json.Value, alloc, opts.relational_topology_json, .{});
             defer control.deinit();
             const target = control.value.object.get("alias_target").?.object;
             try std.testing.expectEqualStrings("text", target.get("name").?.string);
             try std.testing.expectEqual(@as(i64, @intCast(range.group_id)), target.get("namespace").?.object.get("shard_id").?.integer);
             if (self.calls == 2 and self.second == .missing) return null;
             const behind = self.calls == 2 and self.second == .behind;
-            var config = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"full_text\"}", .{});
+            var config = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"type\":\"full_text\"}", .{});
             defer config.deinit();
             const identity = (try indexes_api.indexRuntimeIdentity(alloc, "text", config.value)).?;
             const item: db_mod.types.DBIndexStats = .{
@@ -77593,7 +77600,7 @@ test "index alias admission requires a current response from every routed owner"
         fake.second = state;
         const resource = try server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{});
         defer std.testing.allocator.free(resource);
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resource, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, resource, .{});
         defer parsed.deinit();
         const milestones = parsed.value.object.get("status").?.object.get("milestones").?;
         try std.testing.expectEqual(state == .caught_up, milestones.object.get("complete").?.object.get("reached").?.bool);
@@ -77644,7 +77651,7 @@ test "api http query binding generation races return retryable unavailable" {
         defer response.deinit(a);
         try std.testing.expectEqual(@as(u16, 502), response.status);
         try std.testing.expectEqual(@as(usize, 0), response.headers.len);
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(case.code, parsed.value.object.get("code").?.string);
         try std.testing.expectEqualStrings("remote_docs", parsed.value.object.get("source").?.string);
@@ -77662,7 +77669,7 @@ test "api http query binding generation races return retryable unavailable" {
             }
         }
         try std.testing.expect(retry_after);
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value.object.get("retryable").?.bool);
         try std.testing.expectEqualStrings("storage_read_temporarily_unavailable", parsed.value.object.get("code").?.string);
@@ -77744,7 +77751,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
             return executeHttpxTestRequest(s, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .headers = headers[0..if (name == null) @as(usize, 2) else 3], .content_type = "application/json", .body = body });
         }
         fn json(a: std.mem.Allocator, response: http_common.HttpResponse) !std.json.Parsed(std.json.Value) {
-            return std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+            return ant_json.parseFromSlice(ant_json.Value, a, response.body, .{});
         }
     };
 
@@ -77916,7 +77923,7 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     const key_principal = try std.fmt.allocPrint(arena, "api-key:{s}", .{key.key.key_id});
     var permissions = [_]usermgr.Permission{read_docs};
     const api_key_identity: ?AuthenticatedIdentity = .{ .metadata_json = @constCast(user_metadata), .username = @constCast("alice"), .credential_principal = key_principal, .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
-    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
+    const body = try ant_json.parseFromSliceLeaky(ant_json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
 
     // A database credential is delegated by name, limited to the named tables.
     const job = try server.createAgentJob(.retrieval, arena, body, api_key_identity, true);

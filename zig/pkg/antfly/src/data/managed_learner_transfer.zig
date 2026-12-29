@@ -155,7 +155,7 @@ fn requireLive(mount: *Mount, live: *const change.Observation, info: *const Reci
     }
 }
 
-fn capturePrefix(mount: *Mount, info: *const Recipient) !Capture {
+fn capturePrefix(mount: *Mount, info: *const Recipient, context: ?membership.Observer.Context) !Capture {
     const a = mount.alloc;
     const io = mount.link.io;
     const driver = &mount.driver;
@@ -165,7 +165,7 @@ fn capturePrefix(mount: *Mount, info: *const Recipient) !Capture {
     const prepared = try replacement.prepare(a);
     try info.require(a, replacement, &prepared);
     if (!std.meta.eql(info.ref, driver.ref)) return error.CheckpointActivationChanged;
-    const live = try observer.read(observer.ptr, a, driver.ref);
+    const live = try observer.observe(a, driver.ref, context);
     try driver.lock.lock(io);
     defer driver.lock.unlock(io);
     try mount.requireCurrent();
@@ -209,8 +209,13 @@ pub fn capture(mount: *Mount, target: Target) !Cut {
 }
 
 pub fn captureFor(mount: *Mount, recipient_info: *const Recipient) !Cut {
+    return captureControlled(mount, recipient_info, null);
+}
+
+pub fn captureControlled(mount: *Mount, recipient_info: *const Recipient, context: ?membership.Observer.Context) !Cut {
+    if (context) |caller| try caller.ensureActive();
     const info = recipient_info.*;
-    var captured = try capturePrefix(mount, &info);
+    var captured = try capturePrefix(mount, &info, context);
     defer captured.prefix.deinit(mount.alloc);
     return captured.cut;
 }
@@ -228,10 +233,15 @@ pub fn send(mount: *Mount, target: Target, expected: *const Cut) !void {
 }
 
 pub fn sendTo(mount: *Mount, recipient_info: *const Recipient, expected: *const Cut) !void {
+    return sendControlled(mount, recipient_info, expected, null);
+}
+
+pub fn sendControlled(mount: *Mount, recipient_info: *const Recipient, expected: *const Cut, context: ?membership.Observer.Context) !void {
+    if (context) |caller| try caller.ensureActive();
     const link = &mount.link;
     const a = mount.alloc;
     const info = recipient_info.*;
-    var current = try capturePrefix(mount, &info);
+    var current = try capturePrefix(mount, &info, context);
     defer current.prefix.deinit(a);
     const replacement = mount.driver.replacement;
     if (expected.catalog_revision < replacement.authorized_revision or current.cut.catalog_revision < expected.catalog_revision)
@@ -250,10 +260,12 @@ pub fn sendTo(mount: *Mount, recipient_info: *const Recipient, expected: *const 
     }
     var sender = try wire.Link.initMembership(a, link.io, mount.driver.local_root, replacement, current.owner, endpoints[0..count], link.executor, .{ .ptr = mount, .accept = reject }, link.max_bytes);
     defer sender.deinit();
-    // Opening the signing channel did local I/O. Recheck the authenticated
-    // catalog and reporter set before reacquiring the Raft lock.
+    // Wait outside the Raft lock, then recheck the catalog, reporter set
+    // and exact leader cut after any in-flight delivery has drained.
+    const delivery = try link.reserveLearnerDelivery(current.prefix.message.to);
+    defer delivery.release();
     const observer = try requireObserver(mount);
-    const live = try observer.read(observer.ptr, a, mount.driver.ref);
+    const live = try observer.observe(a, mount.driver.ref, context);
     {
         try mount.driver.lock.lock(link.io);
         defer mount.driver.lock.unlock(link.io);
@@ -267,6 +279,7 @@ pub fn sendTo(mount: *Mount, recipient_info: *const Recipient, expected: *const 
             status.last_index != status.applied_index or leader.lead_transferee != null or
             leader.pending_snapshot != null or leader.snapshot_in_progress) return error.PlacementNotReady;
     }
+    if (context) |caller| try caller.ensureActive();
     try current.prefix.send(&sender);
 }
 

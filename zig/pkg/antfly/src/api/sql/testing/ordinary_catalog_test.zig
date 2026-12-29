@@ -42,6 +42,8 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     unavailable_reads: usize = 0,
+    lost_reply_pending: bool = false,
+    journal_reads_after_loss: usize = 0,
     locked: bool = false,
     lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
@@ -60,7 +62,16 @@ const Source = struct {
         try self.apply(a, .{ .activate_topology_protocol = bytes });
         return self.index;
     }
-    pub fn ensureLinearizableReadWithContext(_: *@This(), _: Context) !void {}
+    pub fn ensureLinearizableReadWithContext(self: *@This(), _: Context) !void {
+        // The service can recover the exact journal entry before the SQL
+        // client observes the lost reply. Fail that barrier separately
+        // from the client's subsequent outcome RPCs, never the preflight.
+        if (!self.lost_reply_pending) return;
+        try std.testing.expect(!self.locked);
+        self.lost_reply_pending = false;
+        self.journal_reads_after_loss += 1;
+        if (self.hide or self.unavailable_reads != 0) return error.ReadUnavailable;
+    }
     pub fn lockCatalogMutation(self: *@This()) void {
         std.debug.assert(!self.locked);
         self.locked = true;
@@ -117,7 +128,10 @@ const Source = struct {
             allocator.fail_index = allocator.alloc_index;
             allocator.resize_fail_index = allocator.resize_index;
         }
-        if (loss == .after) return error.MetadataMutationOutcomeUnknown;
+        if (loss == .after) {
+            self.lost_reply_pending = true;
+            return error.MetadataMutationOutcomeUnknown;
+        }
         return self.index;
     }
     pub fn waitForTransitionAppliedWithContext(self: *@This(), _: u64, _: Context) !void {
@@ -125,6 +139,7 @@ const Source = struct {
     }
     fn call(raw: *anyopaque, alloc: A, context: Context, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        defer self.lost_reply_pending = false;
         return switch (input) {
             .sql_catalog_prepare => |request| blk: {
                 self.prepares += 1;
@@ -226,6 +241,7 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
             // The namespace journal is also used by CREATE TEMP TABLE.
             const namespace = std.mem.startsWith(u8, sql, "CREATE SCHEMA");
             const reads = source.observations;
+            const barriers = source.journal_reads_after_loss;
             if (namespace) source.unavailable_reads = 1;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
@@ -240,7 +256,8 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
                 continue;
             }
             try std.testing.expectEqual(.committed, receipt.state);
-            if (namespace) try std.testing.expectEqual(reads + 2, source.observations);
+            try std.testing.expectEqual(barriers + 1, source.journal_reads_after_loss);
+            try std.testing.expectEqual(reads + @as(usize, if (namespace) 2 else 0), source.observations);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);
@@ -272,6 +289,7 @@ test "SQL catalog ordinary connectionless database creation returns a recoverabl
     const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
     try std.testing.expectEqual(.unknown, receipt.state);
     try std.testing.expectEqual(@as(usize, 1), source.applied);
+    try std.testing.expectEqual(@as(usize, 1), source.journal_reads_after_loss);
 
     // An unclassified error stops immediately. Persistent read failures
     // remain unknown after three attempts at the same receipt.
@@ -777,8 +795,10 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
             self.hints += 1;
             return error.MetadataSnapshotUnavailable;
         }
-        fn prepare(raw: *anyopaque, _: A, _: u64, _: []const u8, _: preparation.Request, _: Context) ![]u8 {
+        fn prepare(raw: *anyopaque, _: A, _: u64, _: []const u8, _: preparation.Request, context: Context) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.deadline_io == null);
+            try std.testing.expectEqual(self.route_deadline, context.deadline_ns);
             self.preparations += 1;
             return error.Forbidden;
         }
@@ -788,7 +808,7 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
         fn hosted(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+        fn endpoint(_: *anyopaque, _: A, _: u64, _: local.api_routing_budget.RouteBudget) !?[]u8 {
             return error.UnexpectedScalarRoute;
         }
         // The first observation precedes a newly published owner's route
@@ -829,16 +849,27 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
     server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve, .projection_work_route = State.hint } };
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
-    try transport.prepareCohort(&state.range_records, .{});
+    // The caller's awake clock runs in a separate epoch. Every route
+    // refresh and preparation shares the original cohort deadline.
+    var caller = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = std.time.ns_per_s });
+    defer caller.deinit();
+    const clock = local.api_routing_budget.RoutingBudget.initIo(5 * std.time.ns_per_s, caller.io());
+    const context: Context = .{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io };
+    const time = @import("antfly_platform").time;
+    const started = time.monotonicNs();
+    try transport.prepareCohort(&state.range_records, context);
+    try std.testing.expect(transport.deadline_ns.? >= started + 4 * std.time.ns_per_s);
+    try std.testing.expect(transport.deadline_ns.? <= time.monotonicNs() + 4 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(usize, 0), state.calls);
-    try transport.refreshRoutes("items", .{});
+    try transport.refreshRoutes("items", context);
+    try std.testing.expectEqual(transport.deadline_ns, state.route_deadline);
     try std.testing.expectEqual(@as(usize, 3), state.calls);
     try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
     // Losing an optional work-owner hint must still reach the normal
     // preparation path. Neither route nor owner authorization is retryable.
     server.cfg.schema_validation_preparation = .{ .ptr = &state, .prepare_fn = State.prepare };
     const request: preparation.Request = .{ .group_id = 11, .metadata_incarnation = @splat('1'), .id = @splat(2), .provisional_plan = @splat(3), .transition_id = 4, .namespace = .{ .table_id = 1, .shard_id = 11, .range_id = 11 }, .before_schema = "{}", .after_schema = "{}", .selection = .{ .not_null = &.{"n"} } };
-    try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "items", request, .{}));
+    try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "items", request, context));
     try std.testing.expectEqual(@as(usize, 1), state.hints);
     try std.testing.expectEqual(@as(usize, 1), state.preparations);
     try std.testing.expectError(error.Forbidden, transport.refreshRoutes("items", .{}));
@@ -856,7 +887,7 @@ test "SQL catalog ordinary schema preparation waits for the complete route cut b
         fn status(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+        fn endpoint(_: *anyopaque, _: A, _: u64, _: local.api_routing_budget.RouteBudget) !?[]u8 {
             return error.UnexpectedScalarRoute;
         }
         fn resolve(raw: *anyopaque, alloc: A, groups: []const u64, _: router.RoutePolicy, budget: router.RouteBudget) !?[]router.GroupRoute {

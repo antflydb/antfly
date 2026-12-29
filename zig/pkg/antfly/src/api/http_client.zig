@@ -2131,7 +2131,7 @@ pub const ApiHttpClient = struct {
         const preflight_body = if (max_work == 0)
             try self.alloc.dupe(u8, body)
         else blk: {
-            var parsed_query_request = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{ .allocate = .alloc_always });
+            var parsed_query_request = try ant_json.parseFromSlice(ant_json.Value, self.alloc, body, .{ .allocate = .alloc_always });
             defer parsed_query_request.deinit();
             break :blk try std.json.Stringify.valueAlloc(self.alloc, QueryPreflightRequestWire{
                 .query_request = parsed_query_request.value,
@@ -6598,8 +6598,13 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             // Preserve terminal constraint identity across a public HTTP hop;
             // these failures must never become generic retryable conflicts.
             if (message.len != 0 and message[0] == '{') {
-                if (std.json.parseFromSlice(struct { @"error": ?[]const u8 = null }, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+                const Problem = struct { @"error": ?[]const u8 = null, code: ?[]const u8 = null };
+                if (std.json.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
+                    // Only the original key holder can reconcile this result.
+                    // A retryable flag never licenses a fresh transaction here.
+                    if (std.mem.eql(u8, parsed.value.code orelse "", "transaction_outcome_unknown"))
+                        return error.CommitDecisionUnknown;
                     if (parsed.value.@"error") |name| {
                         inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |constraint| {
                             if (std.mem.eql(u8, name, @errorName(constraint))) return constraint;
@@ -6667,7 +6672,7 @@ pub fn contextAudienceDigest(a: std.mem.Allocator, audience: db_mod.types.Record
 pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[64]u8 {
     const field = db_mod.types.RecordedContextAudience.wire_field;
     if (std.mem.indexOf(u8, body, field) == null and std.mem.indexOfScalar(u8, body, '\\') == null) return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const query = parsed.value.object.get("query_request") orelse parsed.value;
@@ -6689,7 +6694,7 @@ fn requireQueryScopeAcks(a: std.mem.Allocator, resp: http_common.HttpResponse, b
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
     const bytes = body orelse return null;
     if (bytes.len == 0) return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const envelope = parsed.value.object.get("query_request") orelse parsed.value;
@@ -7144,7 +7149,9 @@ fn consumerTests() type {
                 try std.testing.expectEqual(constraint, remotePublicBatchError(alloc, 409, body));
                 try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, body));
             }
-            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"other\",\"retryable\":true}"));
             try std.testing.expectEqual(error.Conflict, remotePublicBatchError(alloc, 409, "batch transaction conflicted"));
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, remotePublicBatchError(alloc, 409, "write outcome unknown"));
             try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(

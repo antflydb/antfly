@@ -284,7 +284,9 @@ const TestAntflyEmbedRequest = struct {
 };
 
 const TestAntflyRerankRequest = struct {
-    prompts: []const []const u8,
+    model: []const u8,
+    query: []const u8,
+    documents: []const []const u8,
 };
 
 const TestAntflyGenerateRequest = struct {
@@ -670,22 +672,27 @@ const FakeAntflyProvider = struct {
         if (std.mem.endsWith(u8, req.uri, "/rerank")) {
             var parsed_req = try parseJsonBodyIgnoreUnknown(TestAntflyRerankRequest, alloc, req.body);
             defer parsed_req.deinit();
-            // One score per prompt, in request order: beta outranks alpha,
-            // and any other candidate scores lowest.
-            var scores = std.ArrayListUnmanaged(u8).empty;
-            defer scores.deinit(alloc);
-            try scores.append(alloc, '[');
-            for (parsed_req.value.prompts, 0..) |prompt, i| {
-                if (i > 0) try scores.append(alloc, ',');
-                try scores.appendSlice(alloc, if (std.mem.indexOf(u8, prompt, "beta body") != null)
-                    "0.9"
-                else if (std.mem.indexOf(u8, prompt, "alpha body") != null)
-                    "0.1"
-                else
-                    "0.05");
+            const Score = struct { object: []const u8 = "rerank.score", index: usize, score: f32 };
+            const scores = try alloc.alloc(Score, parsed_req.value.documents.len);
+            defer alloc.free(scores);
+            for (parsed_req.value.documents, scores, 0..) |doc, *score, i| {
+                score.* = .{
+                    .index = i,
+                    .score = if (std.mem.indexOf(u8, doc, "beta body") != null)
+                        0.9
+                    else if (std.mem.indexOf(u8, doc, "alpha body") != null)
+                        0.1
+                    else
+                        0.05,
+                };
             }
-            try scores.append(alloc, ']');
-            const body = try std.fmt.allocPrint(alloc, "{{\"scores\":{s}}}", .{scores.items});
+            const body = try std.json.Stringify.valueAlloc(alloc, .{
+                .object = "list",
+                .model = parsed_req.value.model,
+                .data = scores,
+                .usage = .{ .prompt_tokens = 4, .completion_tokens = 0, .total_tokens = 4 },
+            }, .{});
+            errdefer alloc.free(body);
             return .{
                 .status = 200,
                 .content_type = try alloc.dupe(u8, "application/json"),
@@ -1912,6 +1919,7 @@ test "public api integration rejects table backup during active schema migration
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -2020,6 +2028,7 @@ test "public api integration rejects table restore for migration-state backup ma
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -2137,6 +2146,7 @@ test "public api integration rejects table restore when target already exists" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -2244,6 +2254,7 @@ test "public api integration rejects table restore for mismatched backup manifes
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -2359,6 +2370,7 @@ test "public api integration validates backup and restore request shapes and loc
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -2559,6 +2571,7 @@ test "public api integration backs up drops and restores a table" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -3656,6 +3669,7 @@ test "public api integration supports managed semantic search and sparse embeddi
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -3786,6 +3800,7 @@ test "public api integration adds managed embeddings indexes to existing tables"
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4106,6 +4121,7 @@ test "public api integration restores managed embeddings from table backup" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4288,6 +4304,7 @@ test "public api integration supports managed sparse embeddings generation" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4403,6 +4420,7 @@ test "public api integration supports hybrid query pruner and reranker" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     // Remote Antfly embedders discover capabilities with a timed request,
     // which needs I/O that can run concurrent work. Index validation uses the
     // network view and query embedding the API view; without a backend
@@ -4614,6 +4632,7 @@ test "public api integration supports retrieval agent pipeline queries" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4710,6 +4729,7 @@ test "public api integration supports retrieval agent generation step" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4815,6 +4835,7 @@ test "public api integration supports retrieval agent semantic and hybrid strate
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -4940,6 +4961,7 @@ test "public api integration supports retrieval agent tree search pipeline" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5046,6 +5068,7 @@ test "public api integration supports retrieval agent tree search from roots" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5150,6 +5173,7 @@ test "public api integration supports retrieval agent classification confidence 
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5261,6 +5285,7 @@ test "public api integration supports retrieval agent fixed-body sse streaming" 
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5396,6 +5421,7 @@ test "public api integration retrieval streaming emits clarification events" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5516,6 +5542,7 @@ test "public api integration supports bounded agentic retrieval mode" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5611,6 +5638,7 @@ test "public api integration agentic retrieval selects the best declared query" 
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5704,6 +5732,7 @@ test "public api integration agentic retrieval evaluates misses and falls back t
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5813,6 +5842,7 @@ test "public api integration agentic retrieval can require clarification and con
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -5921,6 +5951,7 @@ test "public api integration restores managed sparse embeddings from table backu
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -6117,6 +6148,7 @@ test "public api integration supports embedding_template remote media helper" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     // Remote Antfly embedders discover capabilities with a timed request,
     // which needs I/O that can run concurrent work. Index validation uses the
     // network view and query embedding the API view; without a backend
@@ -6290,6 +6322,7 @@ test "public api integration supports template chunked remote text enrichment an
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -6541,6 +6574,7 @@ test "public api integration restores chunked managed embeddings from table back
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -6758,6 +6792,7 @@ test "public api integration supports graph queries" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -6979,6 +7014,7 @@ test "public api integration graph queries respect full_index sync level" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -7404,6 +7440,7 @@ test "public api smoke integration queries across split ranges" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -7953,6 +7990,7 @@ test "public api integration serves cluster backup list and restore routes" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -8208,6 +8246,7 @@ test "public api integration does not publish or restore a partial cluster backu
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -8345,6 +8384,7 @@ test "public api integration reports unsupported multi-range tables in cluster b
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -8541,6 +8581,7 @@ test "public api smoke integration commits transaction across split ranges" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -8711,6 +8752,7 @@ test "public api smoke integration commits transactions across two tables atomic
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},
@@ -8915,6 +8957,7 @@ test "public api smoke integration queries after merge finalization" {
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
+    defer provisioned_write_source.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{},

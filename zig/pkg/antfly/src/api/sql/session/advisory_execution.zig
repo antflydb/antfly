@@ -42,18 +42,20 @@ pub const Frame = struct {
 
     /// Return the exact version whose ticket, lease and actor were checked.
     pub fn loadExecuting(self: Frame, a: A, now_ms: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !std.json.Parsed(producer.Record) {
-        try self.fence.validate();
-        try self.actor.validate();
         var owned = (try producer.loadControlled(self.source, a, self.connection, context)) orelse return error.SqlConnectionNotFound;
         errdefer owned.deinit();
-        const record = owned.value;
+        try self.validateExecuting(owned.value, now_ms);
+        return owned;
+    }
+
+    pub fn validateExecuting(self: Frame, record: producer.Record, now_ms: u64) !void {
+        try self.fence.validate();
+        try self.actor.validate();
         if (record.phase != .executing or record.recovery or record.control_effect != null or (record.pending != null and record.pending.?.operation != .renew) or record.ticket == null or
             record.registration.lease.expires_at_ms <= now_ms or !std.mem.eql(u8, record.principal, self.principal) or
             !std.mem.eql(u8, &record.instance, &self.instance)) return error.SqlConnectionBusy;
-        const expected: authority.scopes.CommandFence = .{ .group = record.registration.group, .backend = record.registration.lease.backend, .command = record.ticket.?.command, .database = record.registration.lease.database, .principal = record.registration.lease.principal, .standalone = record.registration.standalone };
-        if (!std.meta.eql(expected, self.fence) or !std.meta.eql(record.actor.session_user, self.actor.session_user) or
+        if (!std.meta.eql(record.fence(), self.fence) or !std.meta.eql(record.actor.session_user, self.actor.session_user) or
             !std.mem.eql(u8, record.actor.credential, self.actor.credential)) return error.SqlConnectionChanged;
-        return owned;
     }
     /// Declarative DDL may be the first operation to need metadata lock
     /// custody. Bind the same native transaction used by advisory locks.

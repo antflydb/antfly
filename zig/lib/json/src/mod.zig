@@ -160,6 +160,7 @@ pub const PreferredBackend = enum {
 pub const BackendSelectionReason = enum {
     explicit_stdlib,
     input_too_small,
+    input_too_large,
     unsupported_target,
     simd_partial_backend,
     type_contains_custom_json_parse,
@@ -225,6 +226,10 @@ pub fn parseFromSliceLeakyWithConfig(
 }
 
 pub fn backendSelectionForSlice(input: []const u8, config: BackendConfig) BackendSelection {
+    return backendSelectionForLength(input.len, config);
+}
+
+fn backendSelectionForLength(len: usize, config: BackendConfig) BackendSelection {
     const simd_supported = simdTargetSupported();
 
     switch (config.preferred_backend) {
@@ -237,7 +242,16 @@ pub fn backendSelectionForSlice(input: []const u8, config: BackendConfig) Backen
         .auto, .simd => {},
     }
 
-    if (input.len < config.simd_min_input_len) {
+    // Structural offsets and quote positions are stored as u32.
+    if (len > std.math.maxInt(u32)) {
+        return .{
+            .requested = config.preferred_backend,
+            .selected = .stdlib,
+            .reason = .input_too_large,
+            .simd_target_supported = simd_supported,
+        };
+    }
+    if (len < config.simd_min_input_len) {
         return .{
             .requested = config.preferred_backend,
             .selected = .stdlib,
@@ -277,7 +291,9 @@ pub fn backendSelectionForTypedSliceWithOptions(
     config: BackendConfig,
 ) BackendSelection {
     const selection = backendSelectionForSlice(input, config);
-    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value) {
+    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value and
+        (options.max_value_len != null or std.mem.indexOfScalar(u8, input, '\\') != null))
+    {
         return .{
             .requested = config.preferred_backend,
             .selected = .stdlib,
@@ -303,6 +319,22 @@ pub fn simdTargetSupported() bool {
     };
 }
 
+// Recursive stage two must not exhaust the stack on untrusted documents.
+// Stage one has already excluded punctuation inside strings.
+fn needsScanner(s: []const u8, index: SimdStructuralIndex) bool {
+    if (index.offsets.len < 128) return false;
+    var depth: usize = 0;
+    for (index.offsets) |offset| switch (s[offset]) {
+        '[', '{' => {
+            depth += 1;
+            if (depth >= 128) return true;
+        },
+        ']', '}' => depth -|= 1,
+        else => {},
+    };
+    return false;
+}
+
 fn parseFromSliceSimdCompat(
     comptime T: type,
     allocator: Allocator,
@@ -311,6 +343,8 @@ fn parseFromSliceSimdCompat(
 ) ParseError(Scanner)!Parsed(T) {
     var structural_index = try simd_stage1.buildStructuralIndexAlloc(allocator, s);
     defer structural_index.deinit(allocator);
+    if (structural_index.has_non_ascii and !std.unicode.utf8ValidateSlice(s)) return error.SyntaxError;
+    if (needsScanner(s, structural_index)) return std.json.parseFromSlice(T, allocator, s, options);
 
     if (T == Value) {
         return simd_value.parseValueFromSlice(allocator, s, options, structural_index);
@@ -334,6 +368,8 @@ fn parseFromSliceLeakySimdCompat(
 ) ParseError(Scanner)!T {
     var structural_index = try simd_stage1.buildStructuralIndexAlloc(allocator, s);
     defer structural_index.deinit(allocator);
+    if (structural_index.has_non_ascii and !std.unicode.utf8ValidateSlice(s)) return error.SyntaxError;
+    if (needsScanner(s, structural_index)) return std.json.parseFromSliceLeaky(T, allocator, s, options);
 
     if (T == Value) {
         return simd_value.parseValueFromSliceLeaky(allocator, s, options, structural_index);
@@ -489,13 +525,14 @@ test "auto typed selection stays on stdlib for custom jsonParse subtrees" {
     try std.testing.expectEqual(.type_contains_custom_json_parse, selection.reason);
 }
 
-test "auto typed selection stays on stdlib when ignoring unknown fields" {
+test "auto typed selection retains stdlib for explicit limits when ignoring unknown fields" {
     const T = struct {
         count: u32,
     };
 
     const selection = backendSelectionForTypedSliceWithOptions(T, &repeatBytesComptime("0123456789", 32), .{
         .ignore_unknown_fields = true,
+        .max_value_len = 16,
     }, .{ .simd_min_input_len = 32 });
 
     try std.testing.expectEqual(.auto, selection.requested);
@@ -619,4 +656,107 @@ test "borrowed vector payload decoding keeps scratch independent of array length
     try objectFields(fixed.allocator(), input, &.{ "memory_record_version", "value" }, &fields);
     try std.testing.expect(fields[1].?.len > 1536 * 6);
     try std.testing.expect(fixed.end_index < 16 * 1024);
+}
+
+test "indexed dynamic fields preserve cursors and options between typed fields" {
+    const T = struct { head: u32, data: Value, more: ?Value, tail: []const u8 };
+    const input =
+        \\{"head":1.0,"data":{"s":"a\"b","n":42,"n":1.00},"more":[null,"🎵"],"tail":"done"}
+    ;
+    const opts: ParseOptions = .{ .parse_numbers = false, .duplicate_field_behavior = .use_last };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    var parsed = try parseFromSliceWithConfig(T, std.testing.allocator, input, opts, cfg);
+    defer parsed.deinit();
+    try std.testing.expectEqual(1, parsed.value.head);
+    try std.testing.expectEqualStrings("a\"b", parsed.value.data.object.get("s").?.string);
+    try std.testing.expectEqualStrings("1.00", parsed.value.data.object.get("n").?.number_string);
+    try std.testing.expectEqualStrings("🎵", parsed.value.more.?.array.items[1].string);
+    try std.testing.expectEqualStrings("done", parsed.value.tail);
+}
+
+test "ignored plain fields validate syntax and deep dynamic values use the scanner" {
+    const T = struct { id: u32, tag: enum { first, last } };
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    const input =
+        \\{"skip":[{"key":true}],"id":2e1,"tag":"1"}
+    ;
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    var parsed = try parseFromSliceWithConfig(T, std.testing.allocator, input, opts, cfg);
+    defer parsed.deinit();
+    try std.testing.expectEqual(20, parsed.value.id);
+    try std.testing.expectEqual(.last, parsed.value.tag);
+    if (parseFromSliceWithConfig(T, std.testing.allocator, "{\"skip\":[01],\"id\":0,\"tag\":1}", opts, cfg)) |unexpected| {
+        unexpected.deinit();
+        return error.AcceptedInvalidNumber;
+    } else |_| {}
+    try std.testing.expectError(error.SyntaxError, parseFromSliceWithConfig(Value, std.testing.allocator, "\"\xff\"", .{}, cfg));
+    const deep = repeatBytesComptime("[", 150) ++ "0" ++ repeatBytesComptime("]", 150);
+    var tree = try parseFromSliceWithConfig(Value, std.testing.allocator, deep, .{}, cfg);
+    defer tree.deinit();
+}
+
+test "automatic SIMD distinguishes absent nullable fields from null" {
+    const a = std.testing.allocator;
+    const T = struct { required: ?u32, optional: ?u32 = null };
+    const options: ParseOptions = .{ .ignore_unknown_fields = true };
+    const pad = repeatBytesComptime(" ", 256);
+    const missing = "{}" ++ pad;
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(T, a, missing, options));
+    if (parseFromSlice(T, a, missing, options)) |unexpected| {
+        unexpected.deinit();
+        return error.AcceptedMissingField;
+    } else |err| try std.testing.expectEqual(error.MissingField, err);
+    var parsed = try parseFromSlice(T, a, "{\"required\":null}" ++ pad, options);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.required == null and parsed.value.optional == null);
+}
+
+test "automatic SIMD accepts byte arrays as well as strings" {
+    const T = struct { bytes: []const u8 };
+    const a = std.testing.allocator;
+    const options: ParseOptions = .{ .ignore_unknown_fields = true };
+    const input = "{\"bytes\":[0,127,255]}" ++ repeatBytesComptime(" ", 256);
+    var expected = try std.json.parseFromSlice(T, a, input, options);
+    defer expected.deinit();
+    var parsed = try parseFromSlice(T, a, input, options);
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(expected.value, parsed.value);
+}
+
+test "SIMD preserves slice sentinels for empty and populated JSON arrays" {
+    const T = struct { bytes: [:0]const u8 };
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "{\"bytes\":[]}", "{\"bytes\":[1,2]}", "{\"bytes\":\"abc\"}" }) |input| {
+        var parsed = try parseFromSliceWithConfig(T, a, input, .{}, .{ .simd_min_input_len = 0 });
+        defer parsed.deinit();
+        const bytes = parsed.value.bytes;
+        try std.testing.expectEqual(0, bytes[bytes.len]);
+    }
+}
+
+test "oversized documents bypass the u32 structural index" {
+    if (@bitSizeOf(usize) <= 32) return error.SkipZigTest;
+    const selection = backendSelectionForLength(std.math.maxInt(u32) + 1, .{ .preferred_backend = .simd });
+    try std.testing.expectEqual(.stdlib, selection.selected);
+    try std.testing.expectEqual(.input_too_large, selection.reason);
+}
+
+test "SIMD enum parsing follows slice semantics even with a value-only hook" {
+    const Tag = enum(u8) {
+        normal = 1,
+        custom = 2,
+
+        pub fn jsonParseFromValue(_: Allocator, _: Value, _: ParseOptions) std.json.ParseFromValueError!@This() {
+            return .custom;
+        }
+    };
+    for ([_][]const u8{ "\"normal\"", "\"1\"", "1" }) |input| {
+        const expected = try std.json.parseFromSlice(Tag, std.testing.allocator, input, .{});
+        defer expected.deinit();
+        const actual = try parseFromSliceWithConfig(Tag, std.testing.allocator, input, .{}, .{ .preferred_backend = .simd, .simd_min_input_len = 0 });
+        defer actual.deinit();
+        try std.testing.expectEqual(expected.value, actual.value);
+    }
 }

@@ -1081,18 +1081,8 @@ def exercise_metadata_voters(binary, directory):
         generation = claim(a, 0)
         old_token = a.request("token")
         expect(json.loads(old_token)["generation"], generation)
-        value = json.dumps(
-            {
-                "job_id": "rsj_0123456789abcdef0123456789abcdef",
-                "owner": "alice",
-                "state": "queued",
-                "request": "{}",
-                "created_at_ms": 1,
-                "updated_at_ms": 1,
-                "expires_at_ms": 0,
-            },
-            separators=(",", ":"),
-        )
+        value = a.request("queued-record alice")
+        expect(json.loads(value)["owner"], "alice")
 
         # Establish a fully independent history with the very same numeric
         # owner and generation. Only the original token's incarnation differs.
@@ -1130,7 +1120,9 @@ def exercise_metadata_voters(binary, directory):
         a.kill()
         start(c)
         c.check("poll alice", "queued")
+        c.check("read", value)
         c.check("poll mallory", "null")
+        c.check("poll alice 2", "null")
         c.check("token", "error NotLeader")
         b.kill()
         c.check("poll alice", "error ReadUnavailable")
@@ -1171,6 +1163,7 @@ def exercise_metadata_voters(binary, directory):
         expect(json.loads(current)["lease_term"], next_generation)
         c.check(f"finish {current}", "succeeded")
         a.check("poll alice", "succeeded")
+        a.check("poll alice 2", "null")
     finally:
         for peer in nodes + other_nodes:
             peer.kill(verify=False)

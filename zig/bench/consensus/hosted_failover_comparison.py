@@ -140,6 +140,15 @@ def verify(rows, engine, profile, pairs=25, payload_bytes=0):
         measured = phase(profile)
     else:
         measured = phase("steady")
+    # A complete cold history alone cannot prove which guarantees the
+    # clients requested. Check all profiles against the same contract.
+    if (
+        measured.get("write_sync_level") != "write"
+        or measured.get("read_consistency") != "read_index"
+    ):
+        raise ValueError(
+            f"{profile} requires write acknowledgments and read_index reads"
+        )
     if not (
         measured["data_backend"] == measured["metadata_backend"] == engine
         and measured["default_full_text"]

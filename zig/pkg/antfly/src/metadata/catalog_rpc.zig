@@ -27,6 +27,7 @@ const api_table_catalog = @import("../api/table_catalog.zig");
 const routes = @import("http_routes.zig");
 
 var schema_admission_diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+var checkpoint_admission_diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 
 pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *httpx.Context, transport: enum { json, schema, retirement, scope, population }) !httpx.Response {
     const raw_population = transport == .population;
@@ -136,13 +137,24 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     // failure must not preserve a stale not-proposed response header.
     try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
     if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
-    const start_ns = if (raw_schema) @import("antfly_platform").time.monotonicNs() else 0;
+    const checkpoint = input == .change_managed_checkpoint;
+    const start_ns = if (raw_schema or checkpoint) @import("antfly_platform").time.monotonicNs() else 0;
     const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
         if (raw_schema) {
             const now = @import("antfly_platform").time.monotonicNs();
             if (schema_admission_diagnostics.admit(now))
                 std.log.warn("schema validation admission deferred submitted={} budget_ms={d} elapsed_ms={d} err={s}", .{
                     submitted, forwarding.remaining_ms, (now -| start_ns) / std.time.ns_per_ms, @errorName(err),
+                });
+        }
+        // The operator sees an unknown outcome for both an interrupted RPC
+        // and an unavailable proof. Retain the local reason and elapsed
+        // budget without logging a signed command or any voter material.
+        if (checkpoint and system_catalog.httpStatus(err) >= 500) {
+            const now = @import("antfly_platform").time.monotonicNs();
+            if (checkpoint_admission_diagnostics.admit(now))
+                std.log.warn("managed checkpoint catalog deferred err={s} budget_ms={d} elapsed_ms={d}", .{
+                    @errorName(err), forwarding.remaining_ms, (now -| start_ns) / std.time.ns_per_ms,
                 });
         }
         if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);

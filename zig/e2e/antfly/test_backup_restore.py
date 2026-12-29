@@ -93,6 +93,7 @@ from recovery_files import (
 )
 from replication_coverage import assert_catalog_outcome
 from replication_recovery_workload import (
+    assert_generated_coverage,
     assert_recovery_index,
     assert_strong_scan,
     assert_workload_state,
@@ -1333,11 +1334,17 @@ def _lookup_doc_from_url(
     *,
     timeout_s=10.0,
     consistency: str | None = None,
+    fields: str | None = None,
 ) -> dict | None:
+    params = {}
+    if consistency is not None:
+        params["consistency"] = consistency
+    if fields is not None:
+        params["fields"] = fields
     try:
         response = session.get(
             f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
-            params={"consistency": consistency} if consistency is not None else None,
+            params=params or None,
             timeout=timeout_s,
         )
         if response.status_code >= 400:
@@ -1542,6 +1549,46 @@ def _remote_backup_location(backend: str) -> str:
 
     prefix = f"antfly-backup-e2e/{scheme}/{time.time_ns()}"
     return f"{scheme}://{bucket}/{prefix}"
+
+
+def _native_lifecycle_reads(cluster, session, query):
+    yield from _lifecycle_catalog_reads(
+        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
+    )
+
+
+def _lifecycle_catalog_reads(origins, session, query):
+    body = json.dumps(query).encode()
+    for origin in origins:
+        response = session.post(
+            origin + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        if response.status_code in (409, 503, 504):
+            continue
+        assert response.ok, (response.status_code, response.text)
+        yield response.json()
+
+
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
+        boot = observed.get("record") or {}
+        if (
+            observed["registration_current"]
+            and boot.get("phase") == "ready"
+            and boot["generation"] > previous_generation
+        ):
+            return boot
+    return None
 
 
 def _create_native_archive(cluster, session, payload):
@@ -2267,6 +2314,42 @@ def test_unique_claim_probes_are_independent_bounded_and_joined(monkeypatch, fai
     assert all(session.closed and session.used for session in sessions)
 
 
+def _matches_batch_document(actual, expected):
+    if actual is None:
+        return False
+    if "_embeddings" not in expected:
+        return actual == expected
+    # The ordinary document projection omits external embeddings. A projected
+    # dense vector is a JSON array even when the batch supplied packed f32s.
+    # Require the full document and exact stored precision for every input.
+    supplied = expected["_embeddings"]
+    observed = actual.get("_embeddings")
+    if not isinstance(supplied, dict) or not isinstance(observed, dict):
+        return False
+    if {k: v for k, v in actual.items() if k != "_embeddings"} != {
+        k: v for k, v in expected.items() if k != "_embeddings"
+    }:
+        return False
+    for name, vector in supplied.items():
+        value = observed.get(name)
+        if not isinstance(value, list) or not value:
+            return False
+        try:
+            if isinstance(vector, str):
+                raw = base64.b64decode(vector, validate=True)
+            elif isinstance(vector, list):
+                raw = struct.pack(f"<{len(vector)}f", *vector)
+            else:
+                # A descriptor or a sparse field omitted from the projection
+                # cannot prove the submitted values.
+                return False
+            if struct.pack(f"<{len(value)}f", *value) != raw:
+                return False
+        except (ValueError, OverflowError, struct.error):
+            return False
+    return True
+
+
 def _batch_cluster_docs_when_writable(
     cluster,
     session: requests.Session,
@@ -2340,6 +2423,11 @@ def _batch_cluster_docs_when_writable(
             # after admission. A reported abort is safe to retry; constraint
             # violations and unknown outcomes do not match either response.
             return None
+        if (
+            last_response.status_code == 409
+            and last_response.text.strip() == "write outcome unknown"
+        ):
+            return "outcome_unknown"
         if (retry_delay := precommit_batch_retry_delay(last_response)) is not None:
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
@@ -2353,8 +2441,6 @@ def _batch_cluster_docs_when_writable(
                 # pre-commit abort. Reconcile effects without another write.
                 return {"code": "transaction_outcome_unknown"}
         if last_response.status_code == 409:
-            if last_response.text.strip() == "write outcome unknown":
-                return {"code": "transaction_outcome_unknown"}
             try:
                 payload = last_response.json()
             except ValueError:
@@ -2406,8 +2492,9 @@ def _batch_cluster_docs_when_writable(
                         key,
                         timeout_s=min(10.0, remaining),
                         consistency="read_index",
+                        fields="*,_embeddings" if "_embeddings" in expected else None,
                     )
-                    if actual != expected:
+                    if not _matches_batch_document(actual, expected):
                         return False
                     matched += 1
                 for key in deletes:
@@ -2683,6 +2770,7 @@ class ThreeByThreeBackupCluster:
         shared_bootstrap_admin: bool = False,
         enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
+        metadata_peer_stack: ExitStack | None = None,
         repair_placements: bool = False,
         default_shards_per_table: int = 3,
         data_voters: int | None = None,
@@ -2721,6 +2809,10 @@ class ThreeByThreeBackupCluster:
         self.process_env = dict(os.environ)
         if shared_bootstrap_admin:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = secrets.token_hex(16)
+        else:
+            # A caller's own cluster settings must not silently turn distinct
+            # bootstrap accounts into one shared principal in the fixture.
+            self.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_INSTANCE", None)
         self.repair_failed_stores = repair_failed_stores
         self.voter_primary_keyrings: dict[int, Path] = {}
         self.voter_consensus_keyrings: dict[int, dict[str, str]] = {}
@@ -2790,6 +2882,13 @@ class ThreeByThreeBackupCluster:
             setup.callback(self.port_reservations.close)
 
             self.metadata_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.metadata_peer_links = None
+            if metadata_peer_stack is not None:
+                from tenant_peer_links import peer_links
+
+                self.metadata_peer_links = metadata_peer_stack.enter_context(
+                    peer_links(self.metadata_raft_ports)
+                )
             self.metadata_admin_ports = list(self.port_reservations.reserve_many(3))
             self.metadata_admin_urls = [
                 f"http://{self.host}:{port}" for port in self.metadata_admin_ports
@@ -2935,10 +3034,18 @@ class ThreeByThreeBackupCluster:
         write_private_fixture(self.config_path, config)
 
     def _metadata_command(self, node_id: int, *, recover=False) -> list[str]:
+        config_path = self.config_path
+        if self.metadata_peer_links is not None:
+            config = json.loads(config_path.read_text())
+            config["metadata"]["raft_urls"].update(
+                self.metadata_peer_links.urls[node_id]
+            )
+            config_path = self.root / f"voter-{node_id}.json"
+            write_private_fixture(config_path, config)
         command = [
             *self.metadata_command_prefix,
             "--config",
-            str(self.config_path),
+            str(config_path),
             "--id",
             str(node_id),
             "--raft-host",
@@ -4701,6 +4808,8 @@ def three_by_three_backup_cluster(
     with ExitStack() as stack:
         if isinstance(options, dict):
             options = options.copy()
+            if options.pop("metadata_peer_faults", False):
+                options["metadata_peer_stack"] = stack
             if fixture := options.pop("inference_config_fixture", None):
                 options["inference_config"] = request.getfixturevalue(fixture)
             if options.pop("shared_document_artifacts", False):
@@ -5562,6 +5671,52 @@ def test_setup_batch_observes_tenant_keys_as_single_path_segments():
     ]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_setup_batch_observes_external_vectors_without_replaying(packed):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    vector = [4.02, -2.75]
+    raw = struct.pack("<2f", *vector)
+    supplied = base64.b64encode(raw).decode() if packed else vector
+    expected = {"body": "row", "_embeddings": {"profiles": supplied}}
+    projected = {
+        "body": "row",
+        "_embeddings": {"profiles": list(struct.unpack("<2f", raw))},
+    }
+    for other in (
+        {"body": "row"},
+        {**projected, "body": "older"},
+        {"body": "row", "_embeddings": {"profiles": [4.02]}},
+        {"body": "row", "_embeddings": {"profiles": [4.02, -2.74]}},
+        {"body": "row", "_embeddings": {"different": vector}},
+    ):
+        assert not _matches_batch_document(other, expected)
+
+    session = Mock()
+    session.post.return_value = SimpleNamespace(
+        status_code=409, text="write outcome unknown"
+    )
+    session.get.return_value = Mock(status_code=200, json=lambda: projected)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster, session, "rows", inserts={"item": expected}
+        )
+        is None
+    )
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+    assert session.get.call_args.kwargs["params"] == {
+        "consistency": "read_index",
+        "fields": "*,_embeddings",
+    }
+
+
 def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
     from types import SimpleNamespace
 
@@ -5574,10 +5729,14 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
         calls.append("post")
         assert kwargs["timeout"] == 30
         clock[0] = 30.0
-        return SimpleNamespace(status_code=409, text="write outcome unknown")
+        response = requests.Response()
+        response.status_code = 409
+        response._content = b"write outcome unknown"
+        return response
 
-    def lookup(_session, _base, _table, key, *, timeout_s, consistency):
+    def lookup(_session, _base, _table, key, *, timeout_s, consistency, fields):
         assert consistency == "read_index"
+        assert fields is None
         calls.append(key)
         assert timeout_s == 10
         if key == "a" and calls.count(key) == 2:
@@ -7787,6 +7946,7 @@ def _wait_for_active_leann(cluster, group, node, name):
         ring,
         name,
         replicated=cluster.backend == "quepaxa",
+        poll=True,
     )
     assert wait_until(probe, timeout_s=30), (primary, name, cluster.debug_logs())
 
@@ -8235,6 +8395,41 @@ def test_vector_probe_reports_server_error_without_retry_or_payload(tmp_path):
     assert "private" not in message.lower()
     assert "query_failed_InternalFailure" in message
     assert "query_failed_FileNotFound" in message
+
+
+def test_mixed_profile_probe_waits_for_majority_skip_after_restart(monkeypatch):
+    from types import SimpleNamespace
+
+    import replication_recovery_workload as workload
+
+    samples = iter(((34, 32, False), (35, 33, False), (35, 33, True)))
+
+    def status(url, *, timeout):
+        assert url == "http://replica/tables/mixed/indexes/generated"
+        assert 0 < timeout <= 5
+        covered, skipped, healthy = next(samples)
+        coverage = dict(
+            source_total=35,
+            covered=covered,
+            skipped=skipped,
+            produced=2,
+            healthy=healthy,
+        )
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"status": {"coverage": coverage}}
+        )
+
+    def settle(probe, *, timeout_s):
+        assert timeout_s == 45
+        assert not probe()
+        assert not probe()
+        return probe()
+
+    monkeypatch.setattr(workload, "wait_until", settle)
+    assert_generated_coverage(
+        SimpleNamespace(get=status), "http://replica", "mixed", skipped=33, produced=2
+    )
+    assert next(samples, None) is None
 
 
 def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatch):
@@ -8940,7 +9135,7 @@ _REPLAY_CAUSES = {
         b"ProcessFdQuotaExceeded SystemFdQuotaExceeded".split()
     ),
     "publication_deferred": _PUBLICATION_DEFERRALS,
-    "proposal_deferred": _PUBLICATION_DEFERRALS,
+    "proposal_deferred": _PUBLICATION_DEFERRALS | {b"TopologyChanged"},
     "publication_rejected": frozenset(
         b"stale_source stale_catalog sealed_source invalid_output baseline_pending "
         b"graph_cycle graph_constraint_capacity graph_constraint_pending".split()
@@ -9146,6 +9341,14 @@ def _replay_observation(path, offset=0, *, groups=()):
                 if cause in _REPLAY_CAUSES[event]:
                     label = f"{event}_{cause.decode('ascii')}"
                     labels.append(label)
+                    if event == "proposal_deferred" and (
+                        phase := re.search(
+                            rb" ledger=(true|false) phase=(work|routing|prepare|submit) error=",
+                            line,
+                        )
+                    ):
+                        origin = "ledger" if phase[1] == b"true" else "direct"
+                        labels.append(f"{label}_{origin}_{phase[2].decode('ascii')}")
                     if event == "publication_rejected" and (
                         mode := re.search(
                             rb"artifact publication rejected mode=(publish|census|complete_streams|reconcile_units|append_chunks|prune_chunks|request_extraction) producer=",
@@ -9293,6 +9496,30 @@ def test_replay_observation_distinguishes_split_owners(tmp_path):
     assert summary == _replay_observation(path, cut)
     assert summary["publication_deferred"] == 3
     assert summary["generated_last"] == (2, 1)
+    assert "private" not in repr(summary)
+
+
+def test_replay_observation_attributes_topology_deferrals_to_the_failed_phase(tmp_path):
+    path = tmp_path / "node.log"
+    path.write_bytes(
+        b"artifact publication proposal deferred group_id=31 chunk=0 ledger=true phase=routing error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=1 ledger=false phase=submit error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=31 chunk=2 ledger=true phase=private error=TopologyChanged\n"
+        b"artifact publication proposal deferred group_id=50 chunk=0 ledger=true phase=work error=private\n"
+    )
+    summary = _replay_observation(path, groups=(31, 50))
+    assert summary["proposal_deferred"] == 4
+    assert summary["proposal_deferred_TopologyChanged"] == 3
+    assert summary["by_group"][31] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 2,
+        "proposal_deferred_TopologyChanged_ledger_routing": 1,
+    }
+    assert summary["by_group"][50] == {
+        "proposal_deferred": 2,
+        "proposal_deferred_TopologyChanged": 1,
+        "proposal_deferred_TopologyChanged_direct_submit": 1,
+    }
     assert "private" not in repr(summary)
 
 
@@ -10786,6 +11013,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             )
             assert result is not None and result["inserted"] == len(page)
             if generated:
+                # A successful profile ranking alone leaves generated skips
+                # unaccounted for. Settle both projections at each batch cut
+                # before adding more work to the replacement history.
                 _check_vector_probes(
                     cluster,
                     session,
@@ -10793,9 +11023,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                     [("profiles", _leann_vector(offset), page[0])],
                     apis=[writer],
                     timeout_s=120,
-                    loaded_profiles=offset + len(page)
-                    if cluster.backend == "quepaxa"
-                    else None,
+                    loaded_profiles=offset + len(page),
                 )
         profile_probes = [
             ("profiles", _leann_vector(i), profile_keys[i])
@@ -10839,15 +11067,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             total = len(profile_keys) + len(expected)
             produced = sum("content" in row for row in expected.values())
             for api in apis:
-                coverage = _check_response(
-                    session.get(f"{api}/tables/{table}/indexes/generated", timeout=10)
-                )["status"]["coverage"]
-                assert coverage["source_total"] == coverage["covered"] == total, (
-                    coverage
+                assert_generated_coverage(
+                    session, api, table, total - produced, produced
                 )
-                assert coverage["produced"] == produced, coverage
-                assert coverage["skipped"] == total - produced, coverage
-                assert coverage["healthy"] is True, coverage
         if leann:
             for node in voters:
                 _wait_for_active_leann(cluster, group, node, "profiles")
@@ -13605,6 +13827,23 @@ def _rotate_raft_snapshots(
     return reference, None
 
 
+def _frozen_statement_detail(exc):
+    """Parse the two PGWire receipts accepted by the frozen import fixture."""
+    try:
+        detail = json.loads(exc.diag.message_detail or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(detail, dict) or not isinstance(detail.get("retryable"), bool):
+        return {}
+    if detail.keys() == {"retryable"}:
+        return detail
+    if detail.keys() == {"transaction_id", "retryable"}:
+        tx = detail["transaction_id"]
+        if isinstance(tx, str) and re.fullmatch("[0-9a-f]{32}", tx):
+            return detail
+    return {}
+
+
 def _advance_frozen_checkpoint(db, amount):
     """Retry one refused compaction setup write, only outside a transaction."""
     psycopg = pytest.importorskip("psycopg")
@@ -13619,16 +13858,124 @@ def _advance_frozen_checkpoint(db, amount):
             or exc.sqlstate != "58000"
             or exc.diag.message_primary
             != "The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator."
-            or not isinstance(
-                detail := json.loads(exc.diag.message_detail or "{}"), dict
-            )
-            or detail.keys() != {"retryable"}
-            or detail["retryable"] is not True
+            or _frozen_statement_detail(exc) != {"retryable": True}
         ):
             raise
         time.sleep(0.25)
         result = db.execute(statement)
     assert result.rowcount == 1
+
+
+def _drive_frozen_compaction(cluster, db, amount):
+    """Observe a lost reply on a fresh connection without issuing another UPDATE."""
+    psycopg = pytest.importorskip("psycopg")
+    try:
+        _advance_frozen_checkpoint(db, amount)
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        # This fixture is the only writer. Each amount is assigned once, in
+        # increasing order, after the import commits 53. A stale read or a
+        # different row cannot establish this particular update.
+        detail = _frozen_statement_detail(exc)
+        if (
+            db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            or detail.get("retryable") is not False
+        ):
+            raise
+        if "transaction_id" in detail:
+            _observe_committed_transaction(
+                cluster,
+                cluster.pgwire_ports.index(db.info.port),
+                detail["transaction_id"],
+            )
+        with cluster.connect() as observer:
+            observed = partial(
+                _frozen_read,
+                observer,
+                "SELECT amount FROM frozen_transfer WHERE id = 1",
+                [(amount,)],
+            )
+            if not wait_until(observed, timeout_s=30):
+                raise
+        print("confirmed a frozen checkpoint update after an uncertain reply")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "visible",
+        "committed",
+        "aborted",
+        "committed_stale",
+        "stale",
+        "active",
+        "retryable",
+        "zero",
+        "receipt",
+        "invalid",
+        "missing",
+    ],
+)
+def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+
+    state = psycopg.pq.TransactionStatus
+    info = SimpleNamespace(transaction_status=state.IDLE, port=1002)
+    identified = case in ("committed", "aborted", "committed_stale")
+    tx = "a" * 32
+    detail = {
+        "retryable": '{"retryable":true}',
+        "zero": '{"retryable":0}',
+        "receipt": '{"retryable":false,"transaction_id":"abc"}',
+        "invalid": "{",
+        "missing": None,
+    }.get(case, '{"retryable":false}')
+    if identified:
+        detail = json.dumps(dict(retryable=False, transaction_id=tx))
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(message_detail=detail)
+
+    def lose_reply(statement):
+        if case == "active":
+            info.transaction_status = state.INTRANS
+        raise Unknown()
+
+    writer = SimpleNamespace(
+        autocommit=True,
+        info=info,
+        execute=Mock(side_effect=lose_reply),
+    )
+    observer = Mock(autocommit=True)
+    stale = case in ("stale", "committed_stale")
+    observer.execute.return_value.fetchall.return_value = [(53 if stale else 54,)]
+    cluster = SimpleNamespace(
+        connect=lambda: nullcontext(observer), pgwire_ports=[1001, 1002]
+    )
+    decision = Mock(
+        side_effect=AssertionError("aborted") if case == "aborted" else None
+    )
+    monkeypatch.setitem(globals(), "_observe_committed_transaction", decision)
+    if case in ("visible", "committed"):
+        _drive_frozen_compaction(cluster, writer, 54)
+    else:
+        with pytest.raises(AssertionError if stale or case == "aborted" else Unknown):
+            _drive_frozen_compaction(cluster, writer, 54)
+    if identified:
+        decision.assert_called_once_with(cluster, 1, tx)
+    else:
+        decision.assert_not_called()
+    writer.execute.assert_called_once_with(
+        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    )
+    if stale or case in ("visible", "committed"):
+        observer.execute.assert_called_once_with(
+            "SELECT amount FROM frozen_transfer WHERE id = 1"
+        )
+    else:
+        observer.execute.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -13782,14 +14129,10 @@ def _finish_transaction_once(cluster, db, statement):
             assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
-        detail = json.loads(exc.diag.message_detail or "{}")
-        tx = detail.get("transaction_id")
-        if (
-            not isinstance(tx, str)
-            or not re.fullmatch("[0-9a-f]{32}", tx)
-            or detail.get("retryable") is not False
-        ):
+        detail = _frozen_statement_detail(exc)
+        if "transaction_id" not in detail or detail["retryable"] is not False:
             raise
+        tx = detail["transaction_id"]
 
     _observe_transaction_decision(
         cluster, cluster.pgwire_ports.index(db.info.port), tx, expected
@@ -16603,7 +16946,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _advance_frozen_checkpoint(db, amount)
+                    _drive_frozen_compaction(cluster, db, amount)
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
