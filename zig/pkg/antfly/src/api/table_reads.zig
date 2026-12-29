@@ -17744,6 +17744,26 @@ fn documentArtifactManifestsRemote(
     return try parseStorageKernelDocumentArtifactManifestsResponse(alloc, result.body);
 }
 
+fn boundedPrivacyCensus(opts: db_mod.types.ScanOptions) bool {
+    const version = opts.privacy_policy_version orelse return false;
+    // CoverageCensus consumes inspection status as its document payload.
+    // A mixed query or an unversioned request cannot use that exception.
+    return opts.privacy_status and opts.limit > 0 and opts.limit <= 100 and !std.mem.allEqual(u8, &version, 0) and
+        opts.row_policy_principal_proof.len == 0 and opts.row_policy_database.len == 0 and
+        !opts.isRelational() and opts.required_sql_indexes.len == 0 and opts.relational_allowed_indexes == null and
+        opts.relation_owner_minter == null and !opts.sql_document_preimage and !opts.include_range_proofs and
+        !opts.cypher_node_keys_only and opts.cypher_presence_fields.len == 0 and opts.cypher_projection_json.len == 0 and
+        opts.fields.len == 0 and opts.filter_query_json.len == 0 and !opts.include_content_hashes and opts.artifact_view == .descriptive;
+}
+
+fn remoteScanError(err: anyerror) anyerror {
+    return switch (err) {
+        error.Timeout => error.DeadlineExceeded,
+        error.Cancelled => error.Canceled,
+        else => err,
+    };
+}
+
 /// Stream one snapshot-stable remote-shard read into the downstream response.
 /// A scan is one read transaction, so executors without streaming support must
 /// fail closed instead of silently stitching independently-versioned pages.
@@ -17763,14 +17783,17 @@ fn scanRemoteToSink(
     // contract while downstream writes provide byte-level backpressure.
     const StreamAdapter = struct {
         downstream: ScanStreamSink,
+        options: *const db_mod.types.ScanOptions,
 
         fn start(raw: *anyopaque, _: std.mem.Allocator, _: http_common.StreamingResponse) anyerror!void {
             const adapter: *@This() = @ptrCast(@alignCast(raw));
+            try checkScanOptionsActive(adapter.options.*);
             try adapter.downstream.start();
         }
 
         fn writeAll(raw: *anyopaque, bytes: []const u8) anyerror!void {
             const adapter: *@This() = @ptrCast(@alignCast(raw));
+            try checkScanOptionsActive(adapter.options.*);
             try adapter.downstream.write(bytes);
         }
 
@@ -17784,7 +17807,7 @@ fn scanRemoteToSink(
             } };
         }
     };
-    var stream_adapter = StreamAdapter{ .downstream = sink };
+    var stream_adapter = StreamAdapter{ .downstream = sink, .options = &opts };
     var streaming_client = http_client.ApiHttpClient.init(alloc, executor);
     const stream_body = try encodeScanRequest(alloc, from_key, to_key, opts);
     defer alloc.free(stream_body);
@@ -17806,21 +17829,22 @@ fn scanRemoteToSink(
         cancellation,
         stream_adapter.writer(),
         opts,
-    ) catch |err| switch (err) {
-        error.Timeout => return error.DeadlineExceeded,
-        error.Cancelled => return error.Canceled,
-        else => return err,
-    };
-    if (streamed) |handled| if (handled) return true;
+    ) catch |err| return remoteScanError(err);
+    // The capability probe can consume part or all of the caller's budget.
+    // Recheck successful completion too, including an empty stream.
+    const remaining_ms = try scanRemainingTimeoutMs(opts);
+    if (streamed == true) return true;
     // Metadata workers can use an executor without response streaming. A
     // bounded value-free census is still one request over one owner snapshot;
     // never paginate ordinary document reads to emulate that snapshot.
-    if (opts.row_policy_principal_proof.len == 0 and opts.privacy_status and opts.limit > 0 and opts.limit <= 100) {
-        var response = try streaming_client.fetchGroupScanControlled(base_uri, group_id, table_name, stream_body, timeout_ms, cancellation);
+    if (boundedPrivacyCensus(opts)) {
+        var response = streaming_client.fetchGroupScanControlled(base_uri, group_id, table_name, stream_body, remaining_ms, cancellation) catch |err| return remoteScanError(err);
         defer response.deinit(alloc);
-        _ = try scanRemainingTimeoutMs(opts);
+        try checkScanOptionsActive(opts);
         try sink.start();
+        try checkScanOptionsActive(opts);
         try sink.write(response.body);
+        try checkScanOptionsActive(opts);
         return true;
     }
     // Surface this as retryable availability rather than an internal error;
@@ -21203,6 +21227,104 @@ fn consumerTests() type {
                 NullSink.iface(),
             ));
             try std.testing.expectEqual(@as(usize, 0), executor.buffered_calls);
+        }
+
+        test "remote scan fails closed on a canceled or partially served privacy census" {
+            const Fake = struct {
+                const Mode = enum { buffered, cancel_probe, cancel_start, cancel_write, cancel_done, cancel_buffered, denied, partial, unconfirmed };
+                const version: [64]u8 = @splat('a');
+                const row = "{\"_id\":\"a\",\"current\":true}\n";
+                mode: Mode,
+                cancelled: std.atomic.Value(bool) = .init(false),
+                buffered: usize = 0,
+                streamed: usize = 0,
+                timeout: ?u32 = null,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.buffered += 1;
+                    try std.testing.expect(req.timeout_ms.? <= self.timeout.?);
+                    try std.testing.expect(req.cancellation != null and !req.cancellation.?.isCancelled());
+                    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"_privacy_status\":true") != null);
+                    if (self.mode == .cancel_buffered) self.cancelled.store(true, .release);
+                    if (self.mode == .unconfirmed) return .{ .status = 200, .body = try a.dupe(u8, row) };
+                    const headers = try a.alloc(http_common.Header, 1);
+                    headers[0] = .{ .name = try a.dupe(u8, "X-Antfly-Privacy-Fence"), .value = try a.dupe(u8, &version) };
+                    return .{ .status = 200, .body = try a.dupe(u8, row), .headers = headers };
+                }
+
+                fn executeStream(raw: *anyopaque, a: std.mem.Allocator, req: http_common.HttpRequest, writer: http_common.StreamWriter) !bool {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.streamed += 1;
+                    self.timeout = req.timeout_ms;
+                    switch (self.mode) {
+                        .buffered, .cancel_buffered, .unconfirmed => return false,
+                        .cancel_probe => {
+                            self.cancelled.store(true, .release);
+                            return false;
+                        },
+                        .denied => {
+                            try writer.start(a, .{ .status = 403 });
+                            return false;
+                        },
+                        .cancel_start => self.cancelled.store(true, .release),
+                        else => {},
+                    }
+                    try writer.start(a, .{ .status = 200, .headers = &.{.{ .name = "X-Antfly-Privacy-Fence", .value = &version }} });
+                    if (self.mode == .cancel_write) self.cancelled.store(true, .release);
+                    try writer.writeAll(row);
+                    if (self.mode == .cancel_done) self.cancelled.store(true, .release);
+                    return self.mode != .partial;
+                }
+
+                fn run(self: *@This(), input: db_mod.types.ScanOptions, capture: *ScanResponseCapture) !bool {
+                    var opts = input;
+                    opts.cancellation = db_mod.types.CancellationToken.fromAtomic(&self.cancelled);
+                    opts.execution_deadline_ns = platform_time.monotonicNs() +| 30 * std.time.ns_per_s;
+                    return scanRemoteToSink(.{ .ptr = self, .vtable = &.{ .execute = execute, .execute_stream = executeStream } }, std.testing.allocator, "http://peer", 7, "docs", "", "", opts, capture.sink());
+                }
+            };
+            const census: db_mod.types.ScanOptions = .{ .privacy_original = true, .privacy_status = true, .privacy_policy_version = Fake.version, .include_documents = true, .limit = 100 };
+            for (std.enums.values(Fake.Mode)) |mode| {
+                var fake = Fake{ .mode = mode };
+                var capture = ScanResponseCapture.initProtected(std.testing.allocator);
+                defer capture.deinit();
+                const result = fake.run(census, &capture);
+                switch (mode) {
+                    .buffered => try std.testing.expect(try result),
+                    .denied => try std.testing.expectError(error.Forbidden, result),
+                    .unconfirmed => try std.testing.expectError(error.StorageReadTemporarilyUnavailable, result),
+                    .partial => try std.testing.expectError(error.InvalidRemoteResponse, result),
+                    else => try std.testing.expectError(error.Canceled, result),
+                }
+                try std.testing.expectEqual(@as(usize, 1), fake.streamed);
+                const buffered = mode == .buffered or mode == .cancel_buffered or mode == .unconfirmed;
+                try std.testing.expectEqual(@as(usize, @intFromBool(buffered)), fake.buffered);
+                // A completed prefix is owned by the sink. It must not be replayed.
+                const wrote = mode == .buffered or mode == .partial or mode == .cancel_done;
+                try std.testing.expectEqualStrings(if (wrote) Fake.row else "", capture.bytes.items);
+            }
+            for (0..6) |case| {
+                var opts = census;
+                switch (case) {
+                    0 => opts.privacy_policy_version = null,
+                    1 => opts.limit = 101,
+                    2 => opts.privacy_status = false,
+                    3 => opts.relational_query_json = "{}",
+                    4 => opts.include_content_hashes = true,
+                    5 => {
+                        opts.row_policy_principal_proof = "opaque.capability";
+                        opts.row_policy_database = "default";
+                    },
+                    else => unreachable,
+                }
+                var fake = Fake{ .mode = .buffered };
+                var capture = ScanResponseCapture.initProtected(std.testing.allocator);
+                defer capture.deinit();
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, fake.run(opts, &capture));
+                try std.testing.expectEqual(@as(usize, 0), fake.buffered);
+                try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+            }
         }
 
         test "remote graph metric fingerprints require exact lowercase hex" {

@@ -1934,6 +1934,9 @@ pub const ApiHttpClient = struct {
         };
         if (handled != true) {
             if (status_writer.status == 401 or status_writer.status == 403) return error.Forbidden;
+            // Only a capability miss before the first response callback
+            // permits a buffered request. A sink may already own the prefix.
+            if (status_writer.status != 0 or status_writer.error_body.items.len != 0) return error.InvalidRemoteResponse;
             return handled;
         }
         if (remoteGroupScanError(status_writer.status, status_writer.error_body.items)) |err| return err;
