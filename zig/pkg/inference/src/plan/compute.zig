@@ -726,9 +726,6 @@ pub const PlanCompute = struct {
     /// Frames submit without waiting; each waits for its predecessor first
     /// (`setPipelined`). One frame runs while the host encodes the next.
     pipelined: bool = false,
-    /// Hand a pipelined frame's commands over before its predecessor has
-    /// been waited for. Null takes `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD`.
-    stream_ahead: ?bool = null,
     /// The one-value result the frame that computes it copies into a mapped
     /// token slot (`stageToken`).
     /// One-value results the frames that compute them copy into mapped token
@@ -1924,16 +1921,6 @@ pub const PlanCompute = struct {
         return interval;
     }
 
-    /// A pipelined frame's commands go to the device before its predecessor
-    /// has been waited for, so the GPU never idles between planned steps.
-    /// Metal, M4 Max, ReleaseFast, 256 tokens, same token ids: Gemma 4 E2B
-    /// 127.0 -> 133.3 tok/s at 4k and 119.6 -> 125.4 at 18k, E4B 78.9 ->
-    /// 80.6, Qwen3-0.6B 225.8 -> 243.8, SmolLM2-135M 365.2 -> 426.0.
-    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=0` holds them until the wait.
-    fn streamAheadEnabled() bool {
-        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", true);
-    }
-
     /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
     /// plan's `n`th forward: its size, its first and last call, and what
     /// ended it.
@@ -2170,14 +2157,15 @@ pub const PlanCompute = struct {
             stage.staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
         if (self.pipelined) {
-            // The host encoded this frame while its predecessor ran. With
-            // `stream_ahead` its commands go to the device now, behind the
-            // predecessor's: held until the host has seen that one finish,
-            // they leave the device idle between every two steps (0.3 to
-            // 0.4 ms a token for the executor's steps on an M4 Max, most of
-            // it the time a fresh submission takes to start). The frame
-            // itself is still submitted after the wait.
-            if (self.stream_ahead orelse streamAheadEnabled()) self.inner.decoderRuntimeStreamFrameAhead();
+            // The host encoded this frame while its predecessor ran. Its
+            // commands go to the device now, behind the predecessor's: held
+            // until the host has seen that one finish, they left the device
+            // idle between every two steps (Metal, M4 Max, same token ids:
+            // Gemma 4 E2B 127.0 -> 133.3 tok/s at 4k, Qwen3-0.6B 225.8 ->
+            // 243.8, SmolLM2-135M 365.2 -> 426.0). The frame itself is still
+            // submitted after the wait. A backend without command streaming
+            // (CUDA plans submit segments above) has no such entry.
+            self.inner.decoderRuntimeStreamFrameAhead();
             try self.inner.decoderRuntimeWaitSubmittedFrame();
             return self.inner.decoderRuntimeSubmitFrame();
         }
