@@ -840,6 +840,43 @@ pub const JsonApiClient = struct {
             return mapUnexpectedStatus(response.status);
     }
 
+    /// A successful status alone does not establish that a compatible
+    /// endpoint honored If-Match. Compare the media tag first. If the JSON
+    /// representation differs, it must describe this exact object generation.
+    fn verifyReadTag(
+        self: *JsonApiClient,
+        alloc: Allocator,
+        bucket: []const u8,
+        key: []const u8,
+        opts: types.GetOptions,
+        meta: *const types.ObjectMetadata,
+        response: *const TransportResponse,
+    ) !void {
+        const expected = opts.if_match_etag orelse return;
+        if (!std.mem.eql(u8, meta.bucket, bucket) or !std.mem.eql(u8, meta.key, key)) return error.PreconditionFailed;
+        if (sameEntityTag(expected, response.etag)) return;
+
+        const generation = opts.version_id orelse meta.version_id orelse response.generation orelse return error.PreconditionFailed;
+        validateGeneration(generation) catch return error.PreconditionFailed;
+        // Normally the initial metadata lookup already supplied the JSON
+        // tag. On the direct path, only an ambiguous response needs another
+        // request. Never consult the current head to verify a past range.
+        var captured: ?types.ObjectMetadata = null;
+        defer if (captured) |*value| value.deinit(alloc);
+        if (opts.skip_metadata_probe) {
+            if (opts.cancellation) |token| try token.check();
+            captured = self.statObjectVersion(alloc, bucket, key, generation, opts.cancellation) catch |err| switch (err) {
+                error.FileNotFound => return error.PreconditionFailed,
+                else => return err,
+            };
+        }
+        const evidence = if (captured) |*value| value else meta;
+        if (!std.mem.eql(u8, evidence.bucket, bucket) or
+            !std.mem.eql(u8, evidence.key, key) or
+            !std.mem.eql(u8, evidence.version_id orelse return error.PreconditionFailed, generation) or
+            !sameEntityTag(expected, evidence.etag)) return error.PreconditionFailed;
+    }
+
     fn getObject(
         self: *JsonApiClient,
         alloc: Allocator,
@@ -919,6 +956,7 @@ pub const JsonApiClient = struct {
         if (opts.version_id) |expected| if (meta.version_id) |actual| {
             if (!std.mem.eql(u8, actual, expected)) return error.PreconditionFailed;
         };
+        try self.verifyReadTag(alloc, bucket, key, opts, &meta, &response);
         meta.content_length = @intCast(response.body.len);
         if (opts.skip_metadata_probe) {
             if (response.etag) |value| meta.etag = try alloc.dupe(u8, value);
@@ -1949,6 +1987,21 @@ fn parseListResponse(alloc: Allocator, body: []const u8) !types.ListResult {
     };
 }
 
+// JSON exposes bare tags while HTTP can quote the same opaque value.
+// A weak tag, wildcard or malformed list cannot prove a strong match.
+fn entityTagValue(value: []const u8) ?[]const u8 {
+    if (types.isStrongEtag(value)) return value[1 .. value.len - 1];
+    if (value.len == 0 or std.mem.eql(u8, value, "*")) return null;
+    for (value) |c| if (c < 0x21 or c == 0x7f or c == '"' or c == ',') return null;
+    return value;
+}
+
+fn sameEntityTag(expected: []const u8, actual: ?[]const u8) bool {
+    const left = entityTagValue(expected) orelse return false;
+    const right = entityTagValue(actual orelse return false) orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
 fn appendConditionalHeaders(alloc: Allocator, headers: *std.ArrayListUnmanaged(HeaderPair), if_match_etag: ?[]const u8, if_none_match: bool) !void {
     if (if_match_etag) |value| try headers.append(alloc, .{ "If-Match", value });
     if (if_none_match) try headers.append(alloc, .{ "If-None-Match", "*" });
@@ -2331,6 +2384,12 @@ fn testGenerationPinnedReads(alloc: Allocator, client_alloc: Allocator) !void {
                         .content_type = try request_alloc.dupe(u8, "text/plain"),
                     };
                 },
+                3 => {
+                    try std.testing.expectEqual(HttpMethod.GET, method);
+                    try std.testing.expectEqualStrings("https://storage.googleapis.com/storage/v1/b/bucket/o/folder%2Fdoc.txt?generation=42", url);
+                    try std.testing.expectEqual(@as(?usize, metadata_response_limit), max_response_size);
+                    return .{ .status = 200, .body = try request_alloc.dupe(u8, "{\"name\":\"folder/doc.txt\",\"etag\":\"etag-1\",\"generation\":\"42\",\"size\":\"11\"}") };
+                },
                 else => return error.UnexpectedCall,
             }
         }
@@ -2374,7 +2433,7 @@ fn testGenerationPinnedReads(alloc: Allocator, client_alloc: Allocator) !void {
     try std.testing.expect(direct.conditional_etag_verified);
     try std.testing.expectEqualStrings("42", direct.metadata.version_id.?);
     try std.testing.expectEqualStrings("text/plain", direct.metadata.content_type.?);
-    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
 }
 
 test "json api metadata falls back to the always-available crc32c checksum" {
@@ -2876,6 +2935,83 @@ test "gcs upload generation ownership survives allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "gcs conditional reads require matching media or generation-bound JSON evidence" {
+    const a = std.testing.allocator;
+    const State = struct {
+        media: ?[]const u8 = "\"actual\"",
+        generation: ?[]const u8 = "7",
+        metadata: []const u8 = "{\"name\":\"row\",\"etag\":\"json\",\"generation\":\"7\"}",
+        probes: usize = 0,
+
+        fn request(raw: ?*anyopaque, alloc: Allocator, _: HttpMethod, url: []const u8, headers: []const HeaderPair, _: ?[]const u8, _: ?[]const u8, limit: ?usize, _: ?types.CancellationToken, _: TransportOptions) !TransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.indexOf(u8, url, "alt=media") == null) {
+                try std.testing.expect(std.mem.endsWith(u8, url, "/o/row?generation=7"));
+                try std.testing.expectEqual(@as(?usize, metadata_response_limit), limit);
+                self.probes += 1;
+                return .{ .status = 200, .body = try alloc.dupe(u8, self.metadata) };
+            }
+            try expectHeader(headers, "Range", "bytes=0-0");
+            try std.testing.expectEqual(@as(?usize, 1), limit);
+            // Reproduce a compatible endpoint returning 206 even on a stale
+            // If-Match. The payload may only be handed off after verification.
+            var result = TransportResponse{ .status = 206, .body = try alloc.dupe(u8, "x") };
+            errdefer result.deinit(alloc);
+            if (self.media) |value| result.etag = try alloc.dupe(u8, value);
+            if (self.generation) |value| result.generation = try alloc.dupe(u8, value);
+            return result;
+        }
+    };
+    var state = State{};
+    var provider = JsonApiClient.initWithRequestFn(a, try jsonApiClientConfigAlloc(a), &state, State.request);
+    var client = provider.client();
+    defer client.deinit();
+    var opts = types.GetOptions{
+        .range = .{ .offset = 0, .length = 1 },
+        .max_response_bytes = 1,
+        .if_match_etag = "actual",
+        .skip_metadata_probe = true,
+    };
+    var direct = try client.getObject("bucket", "row", opts);
+    defer direct.deinit(a);
+    try std.testing.expect(direct.conditional_etag_verified);
+    try std.testing.expectEqual(@as(usize, 0), state.probes);
+
+    opts.if_match_etag = "stale";
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    try std.testing.expectEqual(@as(usize, 1), state.probes);
+    state.generation = null;
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    try std.testing.expectEqual(@as(usize, 1), state.probes);
+
+    opts.if_match_etag = "json";
+    opts.version_id = "7";
+    for ([_]bool{ true, false }) |skip| {
+        opts.skip_metadata_probe = skip;
+        const before = state.probes;
+        var pinned = try client.getObject("bucket", "row", opts);
+        defer pinned.deinit(a);
+        try std.testing.expect(pinned.conditional_etag_verified);
+        try std.testing.expectEqual(before + 1, state.probes);
+    }
+    state.media = "\"json\"";
+    state.metadata = "{\"name\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}";
+    try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+
+    state.media = "\"actual\"";
+    opts.skip_metadata_probe = true;
+    for ([_][]const u8{
+        "{\"name\":\"row\",\"etag\":\"json\",\"generation\":\"8\"}",
+        "{\"name\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}",
+        "{\"name\":\"row\",\"bucket\":\"other\",\"etag\":\"json\",\"generation\":\"7\"}",
+        "{\"name\":\"row\",\"etag\":\"json\"}",
+        "{\"name\":\"row\",\"etag\":\"W/\\\"json\\\"\",\"generation\":\"7\"}",
+    }) |bad| {
+        state.metadata = bad;
+        try std.testing.expectError(error.PreconditionFailed, client.getObject("bucket", "row", opts));
+    }
 }
 
 test "gcs exact reads reject contradictory response generations with and without metadata probes" {

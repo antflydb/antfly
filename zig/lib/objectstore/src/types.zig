@@ -278,9 +278,9 @@ pub const GetOptions = struct {
     /// `error.PreconditionFailed` rather than data from another object version.
     if_match_etag: ?[]const u8 = null,
     part_number: ?u32 = null,
-    /// Avoid a separate provider metadata request when the caller only needs
-    /// the response body and response-derived metadata. Defaults to false so
-    /// existing callers retain complete metadata semantics.
+    /// Skip the initial metadata request when response-derived metadata is
+    /// sufficient. A conditional read may still need a bounded lookup of
+    /// the exact generation to verify a different media ETag (GCS).
     skip_metadata_probe: bool = false,
     /// Bound successful body bytes buffered by transports for this request.
     /// Provider error responses may use a separate bounded transport ceiling.
@@ -445,9 +445,9 @@ pub const GetResult = struct {
     response_status: ?u16 = null,
     response_etag_strong: bool = false,
     response_range: ?ContentRange = null,
-    /// The provider enforced the supplied If-Match condition on this successful
-    /// GET. Media and JSON metadata can expose different ETag representations;
-    /// callers may use this proof instead of comparing those representations.
+    /// The provider adapter verified the supplied If-Match condition for
+    /// the returned object. When media and JSON ETags differ, the adapter
+    /// can verify the tag against metadata for the same generation.
     /// Hosts that do not supply this proof retain response-evidence validation.
     conditional_etag_verified: bool = false,
     body: []u8,
