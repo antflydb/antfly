@@ -121,13 +121,13 @@ pub fn scratchBytes(query: Query, visible_start: usize, visible_end: usize) !usi
     return (try plan(query, visible_start, visible_end)).scratch_bytes;
 }
 
-/// The most scratch a call of under eight rows can need at any visible
-/// range: every head of every row at the most splits such a row takes. A
-/// planned forward asks for this, so its recorded layout fits every later
-/// step (`cuda_compute.takeOpScratch`); wider calls split at most 16 ways
-/// and are sized from their range.
+/// The most scratch a call of up to `per_row_max_rows` rows can need at any
+/// visible range: every head of every row at the most splits such a row
+/// takes. A planned forward asks for this, so its recorded layout fits every
+/// later step (`cuda_compute.takeOpScratch`); wider calls split at most 16
+/// ways and are sized from their range.
 pub fn narrowScratchBound(query: Query) usize {
-    if (query.rows >= 8) return 0;
+    if (query.rows > per_row_max_rows) return 0;
     return @as(usize, query.rows) * query.q_heads * 64 * partial_width * @sizeOf(f32);
 }
 
