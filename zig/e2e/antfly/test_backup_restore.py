@@ -13618,6 +13618,23 @@ def _rotate_raft_snapshots(
     return reference, None
 
 
+def _frozen_statement_detail(exc):
+    """Parse the two PGWire receipts accepted by the frozen import fixture."""
+    try:
+        detail = json.loads(exc.diag.message_detail or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(detail, dict) or not isinstance(detail.get("retryable"), bool):
+        return {}
+    if detail.keys() == {"retryable"}:
+        return detail
+    if detail.keys() == {"transaction_id", "retryable"}:
+        tx = detail["transaction_id"]
+        if isinstance(tx, str) and re.fullmatch("[0-9a-f]{32}", tx):
+            return detail
+    return {}
+
+
 def _advance_frozen_checkpoint(db, amount):
     """Retry one refused compaction setup write, only outside a transaction."""
     psycopg = pytest.importorskip("psycopg")
@@ -13632,16 +13649,124 @@ def _advance_frozen_checkpoint(db, amount):
             or exc.sqlstate != "58000"
             or exc.diag.message_primary
             != "The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator."
-            or not isinstance(
-                detail := json.loads(exc.diag.message_detail or "{}"), dict
-            )
-            or detail.keys() != {"retryable"}
-            or detail["retryable"] is not True
+            or _frozen_statement_detail(exc) != {"retryable": True}
         ):
             raise
         time.sleep(0.25)
         result = db.execute(statement)
     assert result.rowcount == 1
+
+
+def _drive_frozen_compaction(cluster, db, amount):
+    """Observe a lost reply on a fresh connection without issuing another UPDATE."""
+    psycopg = pytest.importorskip("psycopg")
+    try:
+        _advance_frozen_checkpoint(db, amount)
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        # This fixture is the only writer. Each amount is assigned once, in
+        # increasing order, after the import commits 53. A stale read or a
+        # different row cannot establish this particular update.
+        detail = _frozen_statement_detail(exc)
+        if (
+            db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+            or detail.get("retryable") is not False
+        ):
+            raise
+        if "transaction_id" in detail:
+            _observe_committed_transaction(
+                cluster,
+                cluster.pgwire_ports.index(db.info.port),
+                detail["transaction_id"],
+            )
+        with cluster.connect() as observer:
+            observed = partial(
+                _frozen_read,
+                observer,
+                "SELECT amount FROM frozen_transfer WHERE id = 1",
+                [(amount,)],
+            )
+            if not wait_until(observed, timeout_s=30):
+                raise
+        print("confirmed a frozen checkpoint update after an uncertain reply")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "visible",
+        "committed",
+        "aborted",
+        "committed_stale",
+        "stale",
+        "active",
+        "retryable",
+        "zero",
+        "receipt",
+        "invalid",
+        "missing",
+    ],
+)
+def test_frozen_compaction_observes_only_the_exact_update(monkeypatch, case):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+
+    state = psycopg.pq.TransactionStatus
+    info = SimpleNamespace(transaction_status=state.IDLE, port=1002)
+    identified = case in ("committed", "aborted", "committed_stale")
+    tx = "a" * 32
+    detail = {
+        "retryable": '{"retryable":true}',
+        "zero": '{"retryable":0}',
+        "receipt": '{"retryable":false,"transaction_id":"abc"}',
+        "invalid": "{",
+        "missing": None,
+    }.get(case, '{"retryable":false}')
+    if identified:
+        detail = json.dumps(dict(retryable=False, transaction_id=tx))
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(message_detail=detail)
+
+    def lose_reply(statement):
+        if case == "active":
+            info.transaction_status = state.INTRANS
+        raise Unknown()
+
+    writer = SimpleNamespace(
+        autocommit=True,
+        info=info,
+        execute=Mock(side_effect=lose_reply),
+    )
+    observer = Mock(autocommit=True)
+    stale = case in ("stale", "committed_stale")
+    observer.execute.return_value.fetchall.return_value = [(53 if stale else 54,)]
+    cluster = SimpleNamespace(
+        connect=lambda: nullcontext(observer), pgwire_ports=[1001, 1002]
+    )
+    decision = Mock(
+        side_effect=AssertionError("aborted") if case == "aborted" else None
+    )
+    monkeypatch.setitem(globals(), "_observe_committed_transaction", decision)
+    if case in ("visible", "committed"):
+        _drive_frozen_compaction(cluster, writer, 54)
+    else:
+        with pytest.raises(AssertionError if stale or case == "aborted" else Unknown):
+            _drive_frozen_compaction(cluster, writer, 54)
+    if identified:
+        decision.assert_called_once_with(cluster, 1, tx)
+    else:
+        decision.assert_not_called()
+    writer.execute.assert_called_once_with(
+        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    )
+    if stale or case in ("visible", "committed"):
+        observer.execute.assert_called_once_with(
+            "SELECT amount FROM frozen_transfer WHERE id = 1"
+        )
+    else:
+        observer.execute.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -13795,14 +13920,10 @@ def _finish_transaction_once(cluster, db, statement):
             assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
-        detail = json.loads(exc.diag.message_detail or "{}")
-        tx = detail.get("transaction_id")
-        if (
-            not isinstance(tx, str)
-            or not re.fullmatch("[0-9a-f]{32}", tx)
-            or detail.get("retryable") is not False
-        ):
+        detail = _frozen_statement_detail(exc)
+        if "transaction_id" not in detail or detail["retryable"] is not False:
             raise
+        tx = detail["transaction_id"]
 
     _observe_transaction_decision(
         cluster, cluster.pgwire_ports.index(db.info.port), tx, expected
@@ -16429,7 +16550,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _advance_frozen_checkpoint(db, amount)
+                    _drive_frozen_compaction(cluster, db, amount)
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
