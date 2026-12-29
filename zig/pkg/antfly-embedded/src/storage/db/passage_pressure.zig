@@ -166,6 +166,7 @@ fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
 const Sample = struct {
     // A null tier in an explicit diagnostic request means unfiltered.
     tier: ?usize = null,
+    interleaved: bool = false,
     mode: []const u8,
     exact: bool = false,
 };
@@ -175,7 +176,8 @@ fn searchSample(db: anytype, rows: usize, q: usize, work: ?*Work, sample: ?*Samp
     defer arena.deinit();
     const a = arena.allocator();
     const query = generated(rows + q);
-    const term: ?[]const u8 = if (sample) |s| if (s.tier) |t| tiers[t].word else null else groups[q % groups.len];
+    const interleaved = sample == null or sample.?.interleaved;
+    const term: ?[]const u8 = if (interleaved) groups[q % groups.len] else if (sample.?.tier) |t| tiers[t].word else null;
     const filter: []const u8 = if (term) |word| try std.json.Stringify.valueAlloc(a, .{ .match = .{ .field = "body", .text = word } }, .{}) else "";
     const req: types.SearchRequest = .{
         .index_name = "vec",
@@ -203,6 +205,8 @@ fn searchSample(db: anytype, rows: usize, q: usize, work: ?*Work, sample: ?*Samp
         const scorer = execution.passage_selected orelse return error.MissingRouteDecision;
         if (sample) |s| {
             s.exact = std.mem.eql(u8, scorer, "exact_native_filter");
+            if (s.interleaved and (profile.native_filter_candidate_count != rows / groups.len or
+                (s.exact and profile.exact_candidate_count != rows / groups.len))) return error.WrongFilterPopulation;
             if (s.tier) |t| {
                 if (profile.native_filter_candidate_count != tiers[t].rows) return error.WrongFilterPopulation;
                 if (s.exact and profile.exact_candidate_count != tiers[t].rows) return error.IncompleteExactScan;
@@ -234,7 +238,7 @@ fn searchSample(db: anytype, rows: usize, q: usize, work: ?*Work, sample: ?*Samp
         defer projection.deinit();
         if (!std.mem.eql(u8, projection.value.page, hit.id) or !std.mem.startsWith(u8, hit.id, "row-")) return error.WrongPage;
         const id = try std.fmt.parseInt(u32, hit.id[4..], 10);
-        const eligible = if (sample) |s| if (s.tier) |t| tierPosition(id) < tiers[t].rows else true else id % groups.len == q % groups.len;
+        const eligible = if (interleaved) id % groups.len == q % groups.len else if (sample.?.tier) |t| tierPosition(id) < tiers[t].rows else true;
         if (id >= rows or !eligible or std.mem.indexOfScalar(u32, answer.ids[0..rank], id) != null) return error.InvalidPassageHit;
         answer.ids[rank] = id;
         answer.scores[rank] = hit.score orelse return error.MissingVectorScore;
@@ -607,6 +611,59 @@ pub fn checkSubgroupPublication(comptime DB: type, path: []const u8) !void {
                 try std.testing.expectEqualSlices(u32, &expected.ids, &answer.ids);
                 try std.testing.expectEqualSlices(f32, &expected.scores, &answer.scores);
             }
+        }
+    }
+}
+
+// Exercise the service flags on the same immutable tree. The probe records
+// reordering but does not enable it, and "auto" leaves dispatch to the DB.
+pub fn checkAdaptiveRouting(comptime DB: type, path: []const u8) !void {
+    const a = std.heap.page_allocator;
+    var first: Result = undefined;
+    for (0..3) |i| {
+        var manager = Manager.init(.{});
+        defer manager.deinit(a);
+        manager.adaptive_rerank = i != 0;
+        manager.small_filter_exact = i != 0;
+        var cache = Cache.init(a, 64 * 1024 * 1024);
+        cache.attachResourceManager(&manager);
+        defer cache.deinit();
+        const db = try DB.openOwned(a, path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer db.closeOwned();
+        if (i == 0) {
+            try configure(db, a);
+            _ = try ingest(db, active_rows, true);
+            try db.runUntilIdle();
+            try db.sync(false);
+        }
+        try db.waitForCurrentSyncLevel(.full_index);
+        var probe = hbc.PassageRerankProbe{};
+        const saved = hbc.passage_rerank_probe;
+        defer hbc.passage_rerank_probe = saved;
+        hbc.passage_rerank_probe = &probe;
+        var work: Work = .{};
+        var broad = Sample{ .mode = "auto" };
+        const result = try searchSample(db, active_rows, 0, &work, &broad);
+        try std.testing.expect(!broad.exact);
+        try std.testing.expectEqual(i != 0, probe.reordered != 0);
+        if (i == 1) first = result;
+        if (i == 2) {
+            try std.testing.expectEqualSlices(u32, &first.ids, &result.ids);
+            try std.testing.expectEqualSlices(f32, &first.scores, &result.scores);
+        }
+        if (i != 0) {
+            var narrow = Sample{ .mode = "auto", .interleaved = true };
+            const auto = try searchSample(db, active_rows, 3, &work, &narrow);
+            try std.testing.expect(narrow.exact);
+            narrow.mode = "exact";
+            const exact = try searchSample(db, active_rows, 3, &work, &narrow);
+            try std.testing.expectEqualSlices(u32, &exact.ids, &auto.ids);
+            try std.testing.expectEqualSlices(f32, &exact.scores, &auto.scores);
         }
     }
 }

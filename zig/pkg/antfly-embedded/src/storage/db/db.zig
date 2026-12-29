@@ -151466,6 +151466,12 @@ test "certified subgroup training from pinned source WAL survives reopen" {
     try @import("passage_pressure.zig").checkSubgroupPublication(DB, dir.path());
 }
 
+test "dense search route flags reach external batches and filtered exact scoring after reopen" {
+    var dir = try TestDirectory.init("passage-routing");
+    defer dir.cleanup();
+    try @import("passage_pressure.zig").checkAdaptiveRouting(DB, dir.path());
+}
+
 test "fixed-size post-ingest memory cycles" {
     var dir = try TestDirectory.init("memory-cycles");
     defer dir.cleanup();

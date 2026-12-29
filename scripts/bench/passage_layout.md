@@ -776,9 +776,33 @@ python3 "$probe" "$binary" zig-out/controlled-metadata.json \
 
 #### Four-bit scoring and filter selectivity
 
-These experiments run only in the test binary. Keep the 768-dimensional
+The study controls below run in the test binary. Keep the 768-dimensional
 cosine index, effort 0.50 and k of 100 fixed. From the Zig directory,
 set `probe` and `binary` as above. Give each output a fresh path.
+
+Two independent, off-by-default server switches let a matched reader
+study reuse one published tree. They require no wider codes or rebuild.
+
+* `ANTFLY_EXPERIMENT_ADAPTIVE_RERANK=1` enables the adaptive batch
+  order for external four-bit cosine boundary reranking. Exhaustive
+  and distance-threshold requests keep their existing behavior.
+  Statistical bounds can change which candidates reach exact scoring.
+  Compare recall and ordered agreement separately.
+* `ANTFLY_EXPERIMENT_SMALL_FILTER_EXACT=1` lets the planner try an
+  exact scan for a small positive native filter on external four-bit
+  cosine indexes. Cap the probe at 512 candidates, six times the
+  requested result count, the ordinary exact work limit and 2 MiB
+  of float32 payload. Existing exact observations within a factor
+  of two take precedence. The conservative I/O guard can still veto
+  a probe. Check `route_reason` for `exact_small_filter_probe` and
+  count eligible requests before attributing a latency difference.
+
+Run `antfly-hbc-routing-test` for the cost guards and the embedded
+external-vector regression. It checks automatic dispatch and exact
+filtered results after reopening. Measure the control, each switch
+alone and both together, then repeat in reverse order. Keep timing
+separate from profiling and verify the immutable posting inventory
+and tenant-scoped results for every arm.
 
 ```sh
 pressure_study() {
