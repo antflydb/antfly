@@ -25761,18 +25761,28 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(scalar);
         if (denseDeviceF32(scalar)) |scale| {
             if (scale.elemCount() != 1) return null;
-            return rmsNormAddDeviceScaledTensor(ctx, input, weight, residual, scale, dim, eps);
+            return rmsNormAddDeviceScaledTensor(ctx, input, weight, residual, scalar, scale, dim, eps);
         }
-        if (buf.metal_tensor != null or buf.mutable_state or buf.lazy_entry != null or buf.lazy_multiply != null or
-            buf.integer_storage or hasHostView(buf) or bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or
-            buf.data.len != 1) return null;
-        const value = buf.data[0];
-        if (!std.math.isFinite(value)) return null;
-        return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, value);
+        if (buf.mutable_state or buf.lazy_multiply != null or buf.integer_storage or bufHasAnyQuantizedStorage(buf)) return null;
+        if (buf.metal_tensor == null and buf.lazy_entry == null and !hasHostView(buf) and buf.native_dense_bytes == null and buf.data.len == 1) {
+            const value = buf.data[0];
+            if (!std.math.isFinite(value)) return null;
+            return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, value);
+        }
+        // A model weight (lazily resolved): the kernel reads it where it
+        // lives on the device; a host-resident one is read here.
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        var resolved = self.ownedMetalTensorFromCt(scalar) catch return null;
+        defer self.retireTemporaryWorkspaceValue(&resolved);
+        if (resolved.elemCount() != 1 or resolved.dtype != .f32) return null;
+        if (resolved.isDevice()) return rmsNormAddDeviceScaledTensor(ctx, input, weight, residual, scalar, resolved, dim, eps);
+        const host = resolved.toHostSlice() catch return null;
+        if (host.len != 1 or !std.math.isFinite(host[0])) return null;
+        return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, host[0]);
     }
 
     /// One row, the scale a one-element device tensor read by the kernel.
-    fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
+    fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
         if (dim == 0 or disableRuntimeElementwise()) return null;
@@ -25798,9 +25808,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             output.deviceHandle(),
             output.deviceByteOffset(),
         );
+        if (rc == 1) {
+            // Without the frame's SIMD-group row norms (outside a plan
+            // frame, as a plan's first ask runs) the norm-add takes its own
+            // kernel and the scale its own dispatch, so the entry answers
+            // the same in and out of frames.
+            self.retireTemporaryWorkspaceValue(&output);
+            const plain = (try rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, 1.0)) orelse return null;
+            defer freeOp(ctx, plain);
+            return try self.computeBackend().multiply(plain, scalar);
+        }
         if (rc != 0) {
             self.retireTemporaryWorkspaceValue(&output);
-            if (rc == 1) return null;
             return error.MetalRuntimeUnavailable;
         }
         return try self.ctFromOwnedMetalTensor(output);
@@ -66758,8 +66777,22 @@ test "metal_compute: fused Q/K/V head norms match the split head norms and the n
     defer cb.free(plain);
     const then_scaled = try cb.multiply(plain, scale_device);
     defer cb.free(then_scaled);
-    const device_scaled = (try cb.rmsNormAddOutputScaleTensor(x, w, r, scale_device, hidden, eps)) orelse return error.SkipZigTest;
+    // Outside a frame the device-held scale takes the norm-add and a scale
+    // dispatch; inside a frame with SIMD-group row norms, the one kernel.
+    const unframed_scaled = (try cb.rmsNormAddOutputScaleTensor(x, w, r, scale_device, hidden, eps)) orelse return error.TestUnexpectedResult;
+    defer cb.free(unframed_scaled);
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    cb.decoderRuntimeSetParallelRowKernels(true);
+    const device_scaled = (try cb.rmsNormAddOutputScaleTensor(x, w, r, scale_device, hidden, eps)) orelse return error.TestUnexpectedResult;
     defer cb.free(device_scaled);
+    const framed_plain = (try cb.rmsNormAddTensor(x, w, r, hidden, eps)) orelse return error.TestUnexpectedResult;
+    defer cb.free(framed_plain);
+    const framed_then = try cb.multiply(framed_plain, scale_device);
+    defer cb.free(framed_then);
+    cb.decoderRuntimeSetParallelRowKernels(false);
+    try cb.decoderRuntimeSubmitAndWaitFrame();
+    const got_unframed = try cb.toFloat32(unframed_scaled, allocator);
+    defer allocator.free(got_unframed);
     const got = try cb.toFloat32(scaled, allocator);
     defer allocator.free(got);
     const got_device = try cb.toFloat32(device_scaled, allocator);
@@ -66767,5 +66800,8 @@ test "metal_compute: fused Q/K/V head norms match the split head norms and the n
     const want = try cb.toFloat32(then_scaled, allocator);
     defer allocator.free(want);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
-    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_device)));
+    const want_framed = try cb.toFloat32(framed_then, allocator);
+    defer allocator.free(want_framed);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_framed)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_device)));
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_unframed)));
 }
