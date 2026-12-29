@@ -1262,8 +1262,11 @@ const split_left_cutover_body =
 const split_right_cutover_body =
     \\{"inserts":{"doc:m":{"title":"mid","body":"hello middle side","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_index"}
 ;
+// These scenarios assert that the just-written text is searchable. The
+// VOPR manual executor only queues work at write durability. Ask the actual
+// transaction coordinator for text visibility before testing its readers.
 const split_post_batch_body =
-    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}}}
+    \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"}},"sync_level":"full_text"}
 ;
 const split_left_post_batch_body =
     \\{"inserts":{"doc:b":{"title":"beta","body":"hello left beta","status":"published"}},"sync_level":"full_index"}
@@ -12486,7 +12489,7 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
     try std.testing.expectEqual(@as(usize, 3), parsed_indexes.value.len);
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello clustered world","status":"published"},"doc:b":{"title":"beta","body":"secondary clustered document","status":"draft"}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello clustered world","status":"published"},"doc:b":{"title":"beta","body":"secondary clustered document","status":"draft"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":2") != null);
@@ -12673,7 +12676,7 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
@@ -16547,7 +16550,7 @@ fn forwardPublicTableIo(scenario: *PublicDocumentScenario) !void {
     const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello forwarded world","status":"published","created_at":"2026-03-01T00:00:00Z"},"doc:y":{"title":"gamma","body":"hello forwarded extra","status":"published","created_at":"2026-03-20T00:00:00Z"},"doc:x":{"title":"beta","body":"hello hidden","status":"draft","created_at":"2026-03-10T00:00:00Z"},"doc:w":{"title":"alpine","body":"wild forwarded token","status":"published","created_at":"2026-03-12T00:00:00Z"}}}
+        \\{"inserts":{"doc:z":{"title":"zeta","body":"hello forwarded world","status":"published","created_at":"2026-03-01T00:00:00Z"},"doc:y":{"title":"gamma","body":"hello forwarded extra","status":"published","created_at":"2026-03-20T00:00:00Z"},"doc:x":{"title":"beta","body":"hello hidden","status":"draft","created_at":"2026-03-10T00:00:00Z"},"doc:w":{"title":"alpine","body":"wild forwarded token","status":"published","created_at":"2026-03-12T00:00:00Z"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
@@ -16649,7 +16652,7 @@ fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
     const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}}}
+        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":5") != null);

@@ -3752,6 +3752,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         published_admission: bool = false,
+        displaced: bool = false,
         position_hint: sc.PositionHint = .{ .load = currentPosition },
         telemetry_statement_id: u128 = 0,
         admission_deadline_ns: ?u64,
@@ -3860,9 +3861,12 @@ pub const ProvisionedTableReadSource = struct {
             const self = get(raw);
             const req = self.request.*;
             const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .published_statement = self.publishedLocal(), .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
-            self.held = (try switch (self.route) {
+            self.held = (switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
                 .remote => |remote| Client.captureRankedTraced(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0, self.telemetry_statement_id),
+            } catch |err| {
+                if (err == error.PublishedOwnerDisplaced and opts.published_statement) self.displaced = true;
+                return err;
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
@@ -3878,7 +3882,10 @@ pub const ProvisionedTableReadSource = struct {
         fn pinPublished(raw: *anyopaque) !sc.Reader(RoutedRankedPin) {
             const self = get(raw);
             const remote = if (self.prepared_remote) |*prepared| prepared else return error.SqlStatementSnapshotRequired;
-            try remote.pinPublished();
+            remote.pinPublished() catch |err| {
+                if (err == error.PublishedOwnerDisplaced) self.displaced = true;
+                return err;
+            };
             const entry = sc.Reader(RoutedRankedPin){
                 .proof = remote.proof,
                 .remote = true,
@@ -4027,6 +4034,10 @@ pub const ProvisionedTableReadSource = struct {
             turn.queue = self.capture_queue;
         prepared.capture_turn = &turn;
         defer prepared.capture_turn = null;
+        defer {
+            prepared.displaced.deinit(a);
+            prepared.displaced = .empty;
+        }
         var queued_polls: usize = 0;
         var attempts: usize = 0;
         const profile = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null;
@@ -4276,7 +4287,10 @@ pub const ProvisionedTableReadSource = struct {
         for (groups, participants, 0..) |*state, *participant, i| {
             try checkQueryDeadline(admission);
             const f = prepared.fenceAt(i, admission_deadline, req.cancellation);
-            const route: table_router.GroupRoute = if (batch_routes) |routes| blk: {
+            const route: table_router.GroupRoute = if (prepared.displaced.get(f.route.group_id)) |previous| blk: {
+                const r = router orelse return error.GroupLeaderUnavailable;
+                break :blk (try table_router.placementRoute(a, self.catalog, r, f.route.group_id, previous)) orelse return error.GroupLeaderUnavailable;
+            } else if (batch_routes) |routes| blk: {
                 const owned = routes[i];
                 routes[i] = .local; // The group now owns any remote URI.
                 break :blk owned;
@@ -4396,7 +4410,19 @@ pub const ProvisionedTableReadSource = struct {
             binding.view.joined_snapshot = try binding.coordinator.openSnapshotInputs(binding.alloc, targets, consistency, req.cancellation, req.execution_deadline_ns, &joined);
             return joined.result.?;
         };
-        var result = try sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, options);
+        var result = sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, options) catch |err| {
+            // All capture lanes have joined. Retry only through the normal
+            // bounded admission path after releasing every partial reader.
+            if (router) |r| for (groups) |*group| {
+                if (!group.displaced) continue;
+                const node = switch (group.route) {
+                    .remote => |remote| remote.node_id,
+                    .local => r.localNodeId(),
+                };
+                try prepared.displaced.put(a, group.catalog_fence.route.group_id, node);
+            };
+            return err;
+        };
         result.parallel = parallel;
         return result;
     }
@@ -4497,6 +4523,9 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const PreparedSpanRead = struct {
+        // Populated only on an explicit pre-capture rejection. Never carry
+        // endpoint choices across statements or poison a healthy peer globally.
+        displaced: std.AutoHashMapUnmanaged(u64, u64) = .empty,
         statement_minimums: []const u64 = &.{},
         statement_floor_time: ?u128 = null,
         statement_floor_domain: ?[16]u8 = null,

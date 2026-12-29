@@ -436,6 +436,21 @@ pub fn resolveGroupRoute(
         }
     }
 
+    return placementRoute(alloc, catalog, router, group_id, null);
+}
+
+/// An acknowledged pre-capture rejection invalidates a leader hint for
+/// this group only. Walk the current placement starting after that owner.
+/// A candidate still has to prove its own prefix under the original fence.
+pub fn placementRoute(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    router: HostedGroupRouter,
+    group_id: u64,
+    after: ?u64,
+) !?GroupRoute {
+    try router.budget.check();
+    const local_node_id = router.localNodeId();
     const maybe_router_node_ids = try router.groupNodeIds(alloc, group_id);
     const placement_node_ids = maybe_router_node_ids orelse blk: {
         var snapshot = try routingSnapshot(catalog, router.budget);
@@ -451,8 +466,18 @@ pub fn resolveGroupRoute(
     };
     defer alloc.free(placement_node_ids);
 
-    for (placement_node_ids) |node_id| {
-        if (node_id == local_node_id) continue;
+    const start = if (after) |previous|
+        if (std.mem.indexOfScalar(u64, placement_node_ids, previous)) |idx| idx + 1 else 0
+    else
+        0;
+    for (0..placement_node_ids.len) |offset| {
+        try router.budget.check();
+        const node_id = placement_node_ids[(start + offset) % placement_node_ids.len];
+        if (node_id == after) continue;
+        if (node_id == local_node_id) {
+            if (after != null and router.localStatus(group_id) == .active) return .local;
+            continue;
+        }
         if (try router.nodeStatusChecked(node_id, group_id)) |status| {
             if (status != .active) continue;
         }
@@ -461,7 +486,7 @@ pub fn resolveGroupRoute(
         }
     }
 
-    if (local_status == .active) return .local;
+    if (after == null and router.localStatus(group_id) == .active) return .local;
     return null;
 }
 
@@ -1289,7 +1314,15 @@ fn consumerTests() type {
             const a = std.testing.allocator;
             const routes = catalog_router.router();
             try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused) == null);
+            // A routing hint can name a follower while the elected leader's
+            // first report is in flight. Never visit a bootstrapping owner.
+            try std.testing.expect(try placementRoute(a, catalog.iface(), routes, 77, 1) == null);
             catalog.ready = true;
+            for ([_]u64{ 1, 2 }) |previous| {
+                var next = (try placementRoute(a, catalog.iface(), routes, 77, previous)) orelse return error.TestExpectedRemoteServingRoute;
+                defer next.deinit(a);
+                try std.testing.expectEqual(3 - previous, next.remote.node_id);
+            }
             for ([_]anyerror{ error.Timeout, error.ConnectionResetByPeer, error.RestoreValidationPending, error.Canceled }) |err|
                 try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, err) == null);
             var replacement = (try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused)).?;

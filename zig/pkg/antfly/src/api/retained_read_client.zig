@@ -664,11 +664,20 @@ pub const Client = struct {
                 header_count += 1;
             }
         }
-        // NEVER retry: capture/open may have allocated a capability; next may
-        // already have advanced. Unknown handles are bounded by owner expiry.
+        // Never resend this RPC. A local scheduler can prove it refused
+        // admission before dispatch. Only then may the statement coordinator
+        // reacquire its unpublished cohort within the original budget.
+        var delivery: http.RequestDeliveryTracker = .{};
         if (dispatched) |sent| sent.* = true;
-        var response = self.executor.execute(a, .{ .method = .POST, .uri = self.uri, .headers = header_storage[0..header_count], .content_type = "application/json", .body = body, .timeout_ms = timeout, .cancellation = if (cancellation) |*value| value else null, .max_response_bytes = rpc.max_response_bytes }) catch |err| {
+        var response = self.executor.execute(a, .{ .method = .POST, .uri = self.uri, .headers = header_storage[0..header_count], .content_type = "application/json", .body = body, .timeout_ms = timeout, .cancellation = if (cancellation) |*value| value else null, .max_response_bytes = rpc.max_response_bytes, .delivery_tracker = &delivery }) catch |err| {
             self.poisoned.store(true, .release);
+            if (delivery.load() == .not_sent) {
+                if (dispatched) |sent| sent.* = false;
+                if (err == error.ConcurrencyUnavailable) switch (request.operation) {
+                    .admit, .ranked_prepare, .ranked_fence, .ranked_pin => return error.Backpressured,
+                    else => {},
+                };
+            }
             return err;
         };
         errdefer response.deinit(a);
@@ -1872,6 +1881,39 @@ fn consumerTests() type {
             try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1));
             try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1));
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+        }
+
+        test "retained read client search cohort retries only proven unsent scheduler refusals during admission" {
+            const Fixture = struct {
+                state: http.RequestDeliveryTracker.State,
+                calls: usize = 0,
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    const tracker = req.delivery_tracker orelse return error.MissingDeliveryTracker;
+                    switch (self.state) {
+                        .not_sent => tracker.markNotSent(),
+                        .may_have_been_sent => tracker.markMayHaveBeenSent(),
+                        .unknown => {},
+                    }
+                    return error.ConcurrencyUnavailable;
+                }
+            };
+            const alloc = std.testing.allocator;
+            for ([_]http.RequestDeliveryTracker.State{ .not_sent, .unknown, .may_have_been_sent }) |state| {
+                for ([_]@FieldType(rpc.Request, "operation"){ .ranked_prepare, .ranked_pin, .ranked_search, .next }) |operation| {
+                    var fixture: Fixture = .{ .state = state };
+                    const client = try Client.create(alloc, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
+                    defer client.destroy();
+                    const request = rpc.Request{ .operation = operation, .connection = client.connection, .schema_version = 5, .lease_ms = 1000 };
+                    var dispatched = false;
+                    const retryable = state == .not_sent and (operation == .ranked_prepare or operation == .ranked_pin);
+                    try std.testing.expectError(if (retryable) error.Backpressured else error.ConcurrencyUnavailable, client.callInPhase(alloc, request, null, client.rpcDeadline(request), &dispatched, .ordinary));
+                    try std.testing.expectEqual(state != .not_sent, dispatched);
+                    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+                }
+            }
         }
 
         test "retained read client preserves canonical admission, normalization and graph failures without replay" {

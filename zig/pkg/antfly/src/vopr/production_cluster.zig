@@ -1598,14 +1598,7 @@ pub const Fixture = struct {
             .pool_max_per_host = 16,
         });
         self.raft_executor_live = true;
-        self.public_executor = io_http_executor.IoHttpExecutor.init(alloc, self.sim.io(), .{
-            .keep_alive = true,
-            .connect_timeout_ms = 0,
-            .read_timeout_ms = 0,
-            .write_timeout_ms = 0,
-            .pool_max_connections = 16,
-            .pool_max_per_host = 8,
-        });
+        self.public_executor = self.newPublicExecutor();
         self.public_executor_live = true;
         if (self.liveAuthorizationEnabled()) {
             self.auth_store = usermgr.MemoryStore.init(alloc);
@@ -3134,10 +3127,27 @@ pub const Fixture = struct {
         );
     }
 
+    fn newPublicExecutor(self: *Fixture) io_http_executor.IoHttpExecutor {
+        return io_http_executor.IoHttpExecutor.init(self.alloc, self.sim.io(), .{
+            .keep_alive = true,
+            .connect_timeout_ms = 0,
+            .read_timeout_ms = 0,
+            .write_timeout_ms = 0,
+            .pool_max_connections = 16,
+            .pool_max_per_host = 8,
+        });
+    }
+
     pub fn restartPublicScenarioDataServer(self: *Fixture, index: usize) !void {
         try self.stopDataServerForRestart(index);
         errdefer self.data_server_paused[index] = false;
         try self.restartDataServerFor(index, .public_scenario);
+        // This scenario starts a new verification client after the process
+        // fault. Invalidate pooled sockets to the retired listener even if
+        // its replacement bound the same URL. Preserve the internal pools.
+        if (self.public_executor.activeRequestCount() != 0) return error.PublicClientBusy;
+        self.public_executor.deinit();
+        self.public_executor = self.newPublicExecutor();
     }
 
     fn restartDataServer(self: *Fixture, index: usize) !void {
