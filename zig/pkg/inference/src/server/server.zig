@@ -7323,7 +7323,7 @@ pub const Node = struct {
             .prompt_cache_key = if (prompt_cache_requested) prompt_cache_key else null,
         };
         const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
+            if (use_metal_whole_model) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
             gpt_config,
             generation_config,
             kv_dtype,
@@ -19736,6 +19736,8 @@ pub const Node = struct {
                 .metal_whole_model
             else if (model.session.backend() == .cuda)
                 .cuda_device
+            else if (model.session.backend() == .metal)
+                .metal_device
             else
                 .standard,
             gpt_config,

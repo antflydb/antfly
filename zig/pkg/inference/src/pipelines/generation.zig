@@ -639,6 +639,7 @@ fn validateKvCachePolicy(config: GenerationConfig) !void {
 }
 
 pub const GenerationKvRoute = decoder_storage.Route;
+pub const generationPagedKvRoute = decoder_storage.pagedRoute;
 
 const generationKvCapacityPolicy = decoder_storage.capacityPolicy;
 
@@ -12767,6 +12768,20 @@ test "Metal ring admission excludes decode paths that require materialized KV" {
         try std.testing.expect(!decoder_storage.ringRequestEligible(decoderStorageRequest(config), false));
         try std.testing.expectEqual(.full_history, generationKvCapacityPolicyForRoute(.metal_whole_model, model_config, config, .f16));
     }
+}
+
+test "a Metal request off the whole-model route budgets the split window ring its paged storage keeps" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_kv_storage.zig").MetalKvStorage.splitSwaKvRingEnabled() or decoder_storage.slidingTrimForced())
+        return error.SkipZigTest;
+    const model_config = gpt_mod.Config{ .family = .gemma, .num_hidden_layers = 6, .position_encoding = .rope, .sliding_window = 512, .sliding_window_pattern = 6, .ple_hidden_size = 256 };
+    const greedy = GenerationConfig{ .temperature = 0 };
+    // The planned/eager Metal storage rings exactly when the request is ring
+    // eligible (`prepareChunkWindow`), so admission must not budget history.
+    try std.testing.expectEqual(generationKvCapacityPolicyForRoute(.metal_whole_model, model_config, greedy, .f16), generationKvCapacityPolicyForRoute(generationPagedKvRoute(.metal), model_config, greedy, .f16));
+    try std.testing.expectEqual(.split_swa_ring, generationKvCapacityPolicyForRoute(generationPagedKvRoute(.metal), model_config, greedy, .f16));
+    try std.testing.expectEqual(.full_history, generationKvCapacityPolicyForRoute(generationPagedKvRoute(.metal), model_config, .{ .temperature = 0, .prompt_cache_enabled = true }, .f16));
+    try std.testing.expectEqual(.full_history, generationKvCapacityPolicyForRoute(generationPagedKvRoute(.native), model_config, greedy, .f16));
 }
 
 test "qualification-only exact hybrid ring admits sampled and grammar eager decode" {
