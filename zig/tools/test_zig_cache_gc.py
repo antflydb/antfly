@@ -64,6 +64,138 @@ class CacheTest(unittest.TestCase):
     def discover(self, zig, cache, keys):
         return {key: self.mapping[key] for key in keys}
 
+    def direct_record(self, output):
+        journal = gc.start_direct_journal(self.cache, 12345)
+        (journal / "0").write_bytes(
+            KEY.encode() + b"\0" + os.fsencode(output) + b"\0\0"
+        )
+        (journal / "1.tmp").write_bytes(b"interrupted")
+        return journal
+
+    def test_direct_build_checks_activity_and_respects_preview(self):
+        journal = self.direct_record(self.new)
+        maker = os.getppid()
+        fresh = self.cache / f"{gc.DIRECT}{maker}"
+        index = self.cache / gc.INDEX
+        before = index.read_bytes()
+        with (
+            mock.patch.object(Path, "cwd", return_value=self.root),
+            mock.patch.object(
+                subprocess, "check_output", return_value="/a/maker build test"
+            ) as command,
+            mock.patch.object(gc, "idle", return_value=False) as probe,
+            mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
+        ):
+            gc.direct_build(self.cache, "zig", maker)
+            probe.assert_called_once_with(self.root, maker)
+            probe.return_value = True
+            command.return_value = "/a/maker build --watch"
+            gc.direct_build(self.cache, "zig", maker)
+            command.return_value = "/a/maker build test"
+            for mode in ("0", "dry-run"):
+                os.environ["ANTFLY_ZIG_CACHE_GC"] = mode
+                gc.direct_build(self.cache, "zig", maker)
+            self.assertTrue(journal.exists() and self.old.exists())
+            self.assertFalse(fresh.exists())
+            self.assertEqual(index.read_bytes(), before)
+            os.environ["ANTFLY_ZIG_CACHE_GC"] = "1"
+            gc.direct_build(self.cache, "zig", maker)
+            self.assertTrue(fresh.is_dir() and self.new.exists())
+            self.assertFalse(journal.exists() or self.old.exists())
+
+    def test_direct_receipt_with_same_timestamp_as_index(self):
+        journal = self.direct_record(self.new)
+        stamp = (self.cache / gc.INDEX).stat().st_mtime_ns
+        os.utime(journal / "receipt", ns=(stamp, stamp))
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.new.exists())
+
+    def test_receipt_is_published_only_after_a_complete_write(self):
+        with mock.patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                gc.start_direct_journal(self.cache, 12345)
+        self.assertEqual(list(gc.direct_journals(self.cache)), [])
+
+    def test_changed_index_keeps_direct_observations_as_history(self):
+        journal = self.direct_record(self.old)
+        with mock.patch.object(gc, "idle", return_value=False):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue(journal.exists())
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertTrue(self.new.exists())
+        self.assertIn(NEW, gc.read_index(self.cache / gc.INDEX).targets[KEY])
+
+    def test_interrupted_receipt_cannot_block_the_next_build(self):
+        journal = self.cache / f"{gc.DIRECT}12345"
+        journal.mkdir()
+        (journal / "receipt").write_text("partial")
+        gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertFalse(journal.exists())
+
+    def test_wrapper_replaces_direct_observation_without_replay(self):
+        journal = self.direct_record(self.old)
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(journal.exists() or self.old.exists())
+            self.assertEqual(gc.read_index(self.cache / gc.INDEX).targets, self.current)
+
+    def test_committed_direct_observations_never_roll_back_wrapper(self):
+        journal = self.direct_record(self.old)
+        with mock.patch.object(gc, "idle", return_value=True):
+            with mock.patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertTrue(journal.exists())
+            self.old.mkdir(exist_ok=True)
+            (self.old / "test_zcu.o").touch()
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+            self.assertEqual(gc.read_index(self.cache / gc.INDEX).targets, self.current)
+            self.assertFalse(journal.exists())
+
+    def test_direct_nonflat_consumer_keeps_its_compiler_inputs(self):
+        # A compiler may emit a debug bundle alongside the executable.
+        # It cannot be retired as a flat artifact, but still owns inputs.
+        consumer = self.historical("1" * 32)
+        (consumer / "probe.dSYM").mkdir()
+        journal = self.direct_record(self.new)
+        (journal / "2").write_bytes(
+            b"\0".join(
+                [OTHER.encode(), os.fsencode(consumer), os.fsencode(self.old), b"", b""]
+            )
+        )
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertTrue(self.old.exists())
+        self.assertEqual(
+            gc.read_index(self.cache / gc.INDEX).targets[OTHER][consumer.name], [OLD]
+        )
+
+    def test_busy_sweep_preserves_direct_receipt_after_interrupted_unlink(self):
+        journal = self.direct_record(self.old)
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.object(Path, "unlink", side_effect=OSError("busy")),
+        ):
+            with self.assertRaises(OSError):
+                gc.collect("zig", self.cache, self.current)
+        self.old.mkdir(exist_ok=True)
+        (self.old / "test_zcu.o").touch()
+        with mock.patch.object(gc, "idle", return_value=False):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue(journal.exists())
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertEqual(gc.read_index(self.cache / gc.INDEX).targets, self.current)
+
+    def test_busy_wrapper_leaves_live_direct_journal(self):
+        journal = self.direct_record(self.new)
+        with mock.patch.object(gc, "idle", return_value=False):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue((journal / "0").exists() and self.old.exists())
+
     def test_preview_busy_retry_and_reuse(self):
         with mock.patch.object(gc, "idle", return_value=False):
             gc.collect("zig", self.cache, self.current)
@@ -915,6 +1047,70 @@ pub fn build(b: *std.Build) void {
             )
             self.assertTrue((root / "zig-out/bin/same").is_file())
             self.assertEqual(list(journal.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_plain_build_retires_previous_object_without_launcher(self):
+        zig = os.environ.get("ZIG", "zig")
+        if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
+            self.skipTest("requires Zig 0.17.0")
+        parent = ROOT / ".zig-cache"
+        parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            root = Path(tmp) / "zig"
+            self.install_recorder(root)
+            (root / "tools").mkdir()
+            (root.parent / "scripts").mkdir()
+            shutil.copy(gc.ACTIVITY, root.parent / "scripts")
+            shutil.copy(ROOT / "tools/zig_cache_gc.py", root / "tools")
+            (root / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").automatic(b, "tools/zig_cache_gc.py");
+    const obj = b.addObject(.{ .name = "probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("small.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .freestanding }),
+        .optimize = .ReleaseSmall,
+    }) });
+    obj.use_llvm = false;
+    const install = b.addInstallFile(obj.getEmittedBin(), "probe.o");
+    b.getInstallStep().dependOn(&install.step);
+    b.step("also", "same compiler").dependOn(&install.step);
+}
+""")
+            cache = root / ".zig-cache"
+            env = dict(
+                os.environ, ZIG_LOCAL_CACHE_DIR=str(cache), ANTFLY_ZIG_CACHE_GC="1"
+            )
+
+            def build(value):
+                (root / "small.zig").write_text(
+                    f"export fn answer() u32 {{ return {value}; }}"
+                )
+                subprocess.check_call(
+                    [zig, "build", "install", "also", "-j2"], cwd=root, env=env
+                )
+
+            # This fixture has an isolated cache. A separate build running
+            # at the parent repository would otherwise veto the fixture.
+            env.update(
+                CACHE_GC_ZIG_PROC_NAMES="fixturezig",
+                CACHE_GC_RUST_PROC_NAMES="fixturecargo",
+            )
+            build(42)
+            (first,) = cache.glob("o/*/probe.o")
+            self.assertEqual(len(list(gc.direct_journals(cache))), 1)
+            build(43)
+            (second,) = set(cache.glob("o/*/probe.o")) - {first}
+            stamp = second.stat().st_mtime_ns
+            subprocess.check_call([zig, "build"], cwd=root, env=env)
+            self.assertFalse(first.exists())
+            self.assertEqual(second.stat().st_mtime_ns, stamp)
+            self.assertTrue((cache / gc.INDEX).exists())
+            self.assertEqual(len(list(gc.direct_journals(cache))), 1)
+
+            # An unavailable or broken optional helper must not fail Zig.
+            (root / "tools/zig_cache_gc.py").write_text("raise SystemExit(7)")
+            subprocess.check_call([zig, "build"], cwd=root, env=env)
 
     def test_decoder_fails_closed(self):
         import io
