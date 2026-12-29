@@ -58018,7 +58018,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
     const public_port_base: u16 = 24_100;
     const raft_port_base: u16 = 24_200;
     var alloc_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = alloc_state.deinit();
+    defer if (alloc_state.deinit() != 0) @panic("multi-owner DataServer history leaked allocations");
     const alloc = alloc_state.allocator();
     var tmp = @import("antfly_local_sources").common_test_directory.fastTmpDir(.{}); // vopr-audit: allow(host_filesystem) the LSM and Raft image backends remain explicit differential boundaries
     defer tmp.cleanup();
@@ -58345,6 +58345,44 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
         .vtable = &.{ .execute = Metadata.execute },
     };
 
+    // The standard listener and executor use native TCP, even on a manual
+    // runtime. Publish the production peer handler on the scheduler's
+    // network so replay includes frame delivery and connection failures.
+    const PeerNetwork = struct {
+        executor: antfly.common.http.IoHttpExecutor,
+        listeners: [3]?antfly.raft.transport.HttpxRuntime = @splat(null),
+        last_request_counts: [3]u64 = @splat(0),
+
+        fn listen(self: *@This(), allocator: std.mem.Allocator, scheduler_io: std.Io, server: *DataServer, index: usize) ![]const u8 {
+            std.debug.assert(self.listeners[index] == null);
+            const raft = server.data_raft orelse return error.MissingDataRaft;
+            self.listeners[index] = try antfly.raft.transport.HttpxRuntime.startAt(
+                allocator,
+                scheduler_io,
+                raft.host.http_host.server.executor(),
+                "127.0.0.1",
+                raft_port_base + @as(u16, @intCast(index)),
+            );
+            return self.listeners[index].?.base_uri;
+        }
+
+        fn close(self: *@This(), index: usize) void {
+            if (self.listeners[index]) |*listener| {
+                self.last_request_counts[index] = listener.requestCount();
+                listener.deinit();
+            }
+            self.listeners[index] = null;
+        }
+    };
+    var peers: PeerNetwork = .{ .executor = antfly.common.http.IoHttpExecutor.init(alloc, io, .{
+        .keep_alive = true,
+        .connect_timeout_ms = 0,
+        .read_timeout_ms = 0,
+        .write_timeout_ms = 0,
+        .pool_max_connections = 32,
+        .pool_max_per_host = 16,
+    }) };
+    defer peers.executor.deinit();
     var raft_uris: [3][]u8 = undefined;
     var raft_uri_count: usize = 0;
     defer for (raft_uris[0..raft_uri_count]) |uri| alloc.free(uri);
@@ -58358,32 +58396,44 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
         // Publish every node's stop before driving cancellation. HTTP request
         // leases are released by scheduler-owned tasks; joining a client from
         // this outer frame before those tasks unwind cannot make progress.
-        for (&servers, &initialized) |*server, is_initialized| {
-            if (is_initialized) server.beginTeardown();
+        peers.executor.beginShutdown();
+        for (&servers, &initialized, &peers.listeners) |*server, is_initialized, *peer| {
+            if (!is_initialized) continue;
+            server.beginTeardown();
+            if (server.data_raft) |raft| raft.beginTransportShutdown();
+            if (peer.*) |*listener| listener.requestStop();
         }
         if (hosted_http_executor) |*executor| executor.beginShutdown();
         _ = vopr_io.cancelAndDrainTasksForTeardown(alloc, 10_000) catch
             @panic("multi-owner DataServer teardown failed to drain scheduler tasks");
+        std.debug.assert(peers.executor.activeRequestCount() == 0);
         if (hosted_http_executor) |*executor| {
             std.debug.assert(executor.activeRequestCount() == 0);
             executor.deinit();
         }
-        for (&servers, &initialized) |*server, is_initialized| {
+        for (&servers, &initialized, 0..) |*server, is_initialized, i| {
             if (is_initialized) {
+                peers.close(i);
                 if (server.distributed_read_http_executor) |executor|
                     std.debug.assert(executor.activeRequestCount() == 0);
                 server.deinit();
             }
         }
     }
+    // A restart reuses this exact configuration, including both virtual
+    // endpoints, the borrowed executor, and the production sender queue.
+    const metadata_executors = [_]antfly.common.http.RequestExecutor{metadata_executor};
+    var node_configs: [3]DataServerConfig = undefined;
     for (&servers, 0..) |*server, i| {
-        server.* = try DataServer.initFromMetadataApiUrls(alloc, .{
+        node_configs[i] = .{
             .bind_port = public_port_base + @as(u16, @intCast(i)),
             .raft_bind_port = raft_port_base + @as(u16, @intCast(i)),
             .replica_root_dir = roots[i],
             .replica_catalog_path = null,
             .data_raft_state_backend = .file_image,
-            .data_raft_async_send_worker_count = 0,
+            .data_raft_request_executor = peers.executor.executor(),
+            .data_raft_listener_external = true,
+            .data_raft_async_send_worker_count = 1,
             .work_cost_port = service_rate_adapters[i].iface(),
             .store_registration = .{
                 .node_id = i + 1,
@@ -58391,20 +58441,20 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
                 .api_url = "http://pending.vopr",
             },
             .backend_runtime = runtime.ptr(),
-            .metadata_request_executors = &.{metadata_executor},
+            .metadata_request_executors = &metadata_executors,
             .api_server_cfg = .{
                 .internal_service_secret = internal_service_secret,
                 .internal_service_issuer = internal_service_issuer,
             },
-        }, &.{"http://metadata.vopr"});
+        };
+        server.* = try DataServer.initFromMetadataApiUrls(alloc, node_configs[i], &.{"http://metadata.vopr"});
         initialized[i] = true;
     }
 
     for (&servers, 0..) |*server, i| {
-        const raft = server.data_raft orelse return error.MissingDataRaft;
-        try raft.start();
-        raft_uris[i] = try raft.baseUri(alloc);
+        raft_uris[i] = try alloc.dupe(u8, try peers.listen(alloc, io, server, i));
         raft_uri_count += 1;
+        server.store_registration.?.raft_url = raft_uris[i];
         try server.startPublicHttp();
         api_uris[i] = try server.baseUri(alloc);
         api_uri_count += 1;
@@ -58706,22 +58756,17 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
     const Shared = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
-        runtime: *backend_runtime_mod.BackendRuntime,
-        metadata_executor: antfly.common.http.RequestExecutor,
-        internal_service_secret: []const u8,
-        internal_service_issuer: []const u8,
+        node_configs: *const [3]DataServerConfig,
         service_rate_model: *vopr.service_rate.Model,
-        work_cost_adapters: *[3]ServiceRateAdapter,
         slowed_node_id: vopr.id.StableId,
         raft_round_operation_id: vopr.id.StableId,
         node_slow_fault_id: vopr.id.StableId,
-        roots: *[3][:0]u8,
         servers: *[3]DataServer,
         initialized: *[3]bool,
         node_lifecycle: *[3]NodeLifecycle,
         api_uris: *[3][]u8,
         raft_uris: *[3][]u8,
-        stores: *[3]antfly.metadata.table_manager.StoreRecord,
+        peers: *PeerNetwork,
         ranges: *[3]antfly.metadata.table_manager.RangeRecord,
         placements: *[9]antfly.raft.reconciler.PlacementIntent,
         merge_records: *[1]antfly.metadata.MergeTransitionRecord,
@@ -58788,12 +58833,9 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
                     break;
                 };
             }
-            for (self.servers, 0..) |*server, i| {
+            for (self.servers, 0..) |_, i| {
                 if (!self.initialized[i]) continue;
-                self.node_lifecycle[i] = .quiescing;
-                self.initialized[i] = false;
-                server.deinit();
-                self.node_lifecycle[i] = .stopped;
+                self.stopNode(i);
             }
             self.done = true;
         }
@@ -59428,52 +59470,38 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
             return error.VoprDataServerWatermarkConvergenceTimeout;
         }
 
+        // The external listener borrows the host's request executor. Stop
+        // and join it on the scheduler before destroying the host, on both
+        // ordinary completion and a mid-history restart.
+        fn stopNode(self: *@This(), index: usize) void {
+            self.node_lifecycle[index] = .quiescing;
+            self.servers[index].beginTeardown();
+            if (self.peers.listeners[index]) |*peer| peer.requestStop();
+            self.servers[index].quiesceBackgroundWork();
+            self.peers.close(index);
+            self.initialized[index] = false;
+            self.servers[index].deinit();
+            self.node_lifecycle[index] = .stopped;
+        }
+
         fn restartNode(self: *@This(), index: usize) !void {
             self.node_lifecycle[index] = .quiescing;
             while (self.driver_active[index]) {
                 if (self.driver_failure) |err| return err;
                 try self.io.sleep(.fromMilliseconds(1), .awake);
             }
-            self.servers[index].quiesceBackgroundWork();
-            self.initialized[index] = false;
-            self.servers[index].deinit();
-            self.node_lifecycle[index] = .stopped;
-            self.alloc.free(self.api_uris[index]);
-            self.alloc.free(self.raft_uris[index]);
-
+            self.stopNode(index);
             self.node_lifecycle[index] = .starting;
-            self.servers[index] = try DataServer.initFromMetadataApiUrls(self.alloc, .{
-                // A process restart retains its production service identity.
-                // Reusing the virtual ports also lets already-queued Raft
-                // frames reach the new incarnation instead of retrying a
-                // permanently stale endpoint.
-                .bind_port = public_port_base + @as(u16, @intCast(index)),
-                .raft_bind_port = raft_port_base + @as(u16, @intCast(index)),
-                .replica_root_dir = self.roots[index],
-                .replica_catalog_path = null,
-                .data_raft_state_backend = .file_image,
-                .data_raft_async_send_worker_count = 0,
-                .work_cost_port = self.work_cost_adapters[index].iface(),
-                .store_registration = .{
-                    .node_id = index + 1,
-                    .store_id = index + 1,
-                    .api_url = "http://pending.vopr",
-                },
-                .backend_runtime = self.runtime,
-                .metadata_request_executors = &.{self.metadata_executor},
-                .api_server_cfg = .{
-                    .internal_service_secret = self.internal_service_secret,
-                    .internal_service_issuer = self.internal_service_issuer,
-                },
-            }, &.{"http://metadata.vopr"});
+            self.servers[index] = try DataServer.initFromMetadataApiUrls(self.alloc, self.node_configs[index], &.{"http://metadata.vopr"});
             self.initialized[index] = true;
-            const raft = self.servers[index].data_raft orelse return error.MissingDataRaft;
-            try raft.start();
-            self.raft_uris[index] = try raft.baseUri(self.alloc);
+            // Keep the advertised addresses alive across failed restarts too.
+            const raft_uri = try self.peers.listen(self.alloc, self.io, &self.servers[index], index);
+            try std.testing.expectEqualStrings(self.raft_uris[index], raft_uri);
+            self.servers[index].store_registration.?.raft_url = self.raft_uris[index];
             try self.servers[index].startPublicHttp();
-            self.api_uris[index] = try self.servers[index].baseUri(self.alloc);
-            self.stores[index].api_url = self.api_uris[index];
-            self.stores[index].raft_url = self.raft_uris[index];
+            const api_uri = try self.servers[index].baseUri(self.alloc);
+            defer self.alloc.free(api_uri);
+            try std.testing.expectEqualStrings(self.api_uris[index], api_uri);
             try self.publishAndSyncSnapshot();
             self.node_lifecycle[index] = .running;
         }
@@ -59481,22 +59509,17 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
     var shared = Shared{
         .alloc = alloc,
         .io = io,
-        .runtime = runtime.ptr(),
-        .metadata_executor = metadata_executor,
-        .internal_service_secret = internal_service_secret,
-        .internal_service_issuer = internal_service_issuer,
+        .node_configs = &node_configs,
         .service_rate_model = &service_rate_model,
-        .work_cost_adapters = &service_rate_adapters,
         .slowed_node_id = service_nodes[2].id,
         .raft_round_operation_id = raft_round_operation.id,
         .node_slow_fault_id = node_three_slow_fault_id,
-        .roots = &roots,
         .servers = &servers,
         .initialized = &initialized,
         .node_lifecycle = &node_lifecycle,
         .api_uris = &api_uris,
         .raft_uris = &raft_uris,
-        .stores = &stores,
+        .peers = &peers,
         .ranges = &ranges,
         .placements = &placements,
         .merge_records = &merge_records,
@@ -59534,6 +59557,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
         try vopr_io.scheduler().enumerateReady(&enabled, alloc);
         try enabled.canonicalize();
         if (enabled.items.items.len == 0) {
+            if (replay_failure) |err| return err;
             if (shared.driver_failure) |err| return err;
             if (shared.failure) |err| {
                 std.log.err("multi-owner DataServer VOPR failed stage={} err={s}", .{ shared.stage, @errorName(err) });
@@ -59639,12 +59663,15 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
         };
         try vopr_io.scheduler().executeReady(selected.id, &events, alloc);
         transitions += 1;
-        // The integrity history includes quiescence and owner projections,
-        // then restarts the current leader. Budget the complete recovery:
-        // bounded 10 ms leader polling takes about 8,700 choices, versus
-        // 3,500 for the document-only history. Keep the latter's bound intact.
-        const transition_budget: usize = if (coordinated) 10_000 else 8_000;
+        // Besides the driver and application work, each peer RPC now
+        // schedules sender, HTTP server and virtual socket transitions.
+        // The histories take about 38k (UNIQUE/FK) and 21k (documents)
+        // choices. The independent driver-round bound still limits polling.
+        const transition_budget: usize = if (coordinated) 48_000 else 28_000;
         if (transitions > transition_budget) {
+            // After divergence the fallback scheduler only drives teardown.
+            // A later timeout must preserve the original replay failure.
+            if (replay_failure) |err| return err;
             std.log.err(
                 "multi-owner DataServer VOPR transition budget stage={} donor_leader={?} receiver_leader={?} now_ns={} rounds={any}",
                 .{
@@ -59712,6 +59739,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
             replay_failure = error.VoprDataServerReplayDiverged;
         }
     }
+    if (replay_failure) |err| return err;
     if (shared.driver_failure) |err| {
         std.log.err("multi-owner DataServer VOPR driver failed err={s}", .{@errorName(err)});
         return err;
@@ -59720,12 +59748,15 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
         std.log.err("multi-owner DataServer VOPR action failed stage={} err={s}", .{ shared.stage, @errorName(err) });
         return err;
     }
-    if (replay_failure) |err| return err;
     // Work contracts cover record and replay without a wall-clock timeout.
     // The 1 ms polling regression exceeded 1,200 rounds per node; the 10 ms
-    // cadence needs about 190 for documents and 345 with UNIQUE/FK ownership,
+    // cadence needs about 140 for documents and 255 with UNIQUE/FK ownership,
     // while retaining the complete transition history in both cases.
     for (shared.driver_rounds) |rounds| try std.testing.expect(rounds <= 400);
+    for (&peers.listeners, peers.last_request_counts) |listener, requests| {
+        try std.testing.expect(listener == null);
+        try std.testing.expect(requests > 0);
+    }
     const observation = shared.observation orelse return error.MissingMergeObservation;
     try std.testing.expectEqual(.finalized, observation.donor.phase);
     try std.testing.expectEqual(.finalized, observation.receiver.phase);
