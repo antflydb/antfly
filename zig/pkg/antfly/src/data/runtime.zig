@@ -16676,6 +16676,15 @@ pub const DataServer = struct {
     ) !*IncomingLearnerMount {
         if (self.managed_file_running.swap(true, .acq_rel)) return error.ReadUnavailable;
         defer self.managed_file_running.store(false, .release);
+        return self.openManagedReplacementOriginalLocked(old, source_manifest, endpoints);
+    }
+
+    fn openManagedReplacementOriginalLocked(
+        self: *DataServer,
+        old: *const IncomingLearnerMount.Original,
+        source_manifest: []const u8,
+        endpoints: []const @import("../raft/transport/managed_cohort.zig").Endpoint,
+    ) !*IncomingLearnerMount {
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         const keys = self.managed_range_keys orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const a = self.alloc;
@@ -16761,7 +16770,8 @@ pub const DataServer = struct {
     /// Pin only a quiescent old voter. Errors leave no selectable source
     /// until both encrypted files and the authenticated receipt are durable.
     fn sealCheckpointSource(self: *DataServer, a: std.mem.Allocator, group: u64, store: u64, context: CheckpointContext) !CheckpointOwner.Response {
-        if (self.checkpoint_owners.contains(group) or self.managed_file_running.swap(true, .acq_rel)) return error.ReadUnavailable;
+        if (self.checkpoint_owners.contains(group)) return error.ReadUnavailable;
+        try CheckpointOwner.acquireFiles(&self.managed_file_running, context, self.dataRaftIo() orelse return error.ReadUnavailable);
         defer self.managed_file_running.store(false, .release);
         const target = try self.managedFileAdminTarget(a, group, store, context);
         defer target.ticket.deinit();
@@ -16923,11 +16933,13 @@ pub const DataServer = struct {
         if (state.mount != null) return;
         if (state.receiver != null) return error.ReadUnavailable;
         const endpoints = try self.checkpointOwnerEndpoints(a, state, replacement, context);
+        try CheckpointOwner.acquireFiles(&self.managed_file_running, context, state.io);
+        defer self.managed_file_running.store(false, .release);
         if (state.original()) |slot| {
             const group = state.ref.data_group;
             const catalog = try self.managedFileAdminTarget(a, group, state.node.store_id, context);
             defer catalog.ticket.deinit();
-            state.mount = try self.openManagedReplacementOriginal(&.{
+            state.mount = try self.openManagedReplacementOriginalLocked(&.{
                 .authority = state.floor(),
                 .owner = .{ .node = state.node.node_id, .group_id = group, .replica = slot + 1, .generation = replacement.generation },
                 .replacement = replacement,
@@ -16936,7 +16948,7 @@ pub const DataServer = struct {
             }, state.assignment.value.start.source_manifest, endpoints);
         } else {
             const request = try state.incoming();
-            state.mount = try self.openManagedReplacementIncoming(state.reservation.?.placement, &request, endpoints);
+            state.mount = try self.openManagedReplacementIncomingLocked(state.reservation.?.placement, &request, endpoints);
         }
         self.store_status_dirty.store(true, .release);
     }
@@ -17065,7 +17077,9 @@ pub const DataServer = struct {
                     if (!std.meta.eql(observed, cut.*)) return error.CheckpointActivationChanged;
                 } else {
                     const endpoints = try self.checkpointOwnerEndpoints(a, state, replacement, context);
-                    state.receiver = try self.beginManagedLearnerTransfer(state.target(&request), cut, endpoints);
+                    try CheckpointOwner.acquireFiles(&self.managed_file_running, context, state.io);
+                    defer self.managed_file_running.store(false, .release);
+                    state.receiver = try self.beginManagedLearnerTransferLocked(state.target(&request), cut, endpoints);
                 }
                 return state.status(a);
             },
@@ -17218,6 +17232,15 @@ pub const DataServer = struct {
     ) !*LearnerTransfer.Receiver {
         if (self.managed_file_running.swap(true, .acq_rel)) return error.ReadUnavailable;
         defer self.managed_file_running.store(false, .release);
+        return self.beginManagedLearnerTransferLocked(target, cut, endpoints);
+    }
+
+    fn beginManagedLearnerTransferLocked(
+        self: *DataServer,
+        target: LearnerTransfer.Target,
+        cut: *const LearnerTransfer.Cut,
+        endpoints: []const ManagedRaftRanges.cohort.Endpoint,
+    ) !*LearnerTransfer.Receiver {
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         try cut.ref.validate();
@@ -17242,6 +17265,15 @@ pub const DataServer = struct {
     ) !*IncomingLearnerMount {
         if (self.managed_file_running.swap(true, .acq_rel)) return error.ReadUnavailable;
         defer self.managed_file_running.store(false, .release);
+        return self.openManagedReplacementIncomingLocked(placement, request, endpoints);
+    }
+
+    fn openManagedReplacementIncomingLocked(
+        self: *DataServer,
+        placement: @import("managed_replica.zig").StoragePlacement,
+        request: *const ReplacementReplica.IncomingMount,
+        endpoints: []const @import("../raft/transport/managed_cohort.zig").Endpoint,
+    ) !*IncomingLearnerMount {
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         const cfg = self.managedReplacementConfig(self.managed_range_keys orelse return error.ManagedPrimaryKeyPolicyUnavailable);
