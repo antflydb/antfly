@@ -26794,6 +26794,19 @@ fn cropStampRejection(stamp: []const u8, line: []const u8) ?RegionRecoveryOutcom
     };
 }
 
+// A split page's lower band includes the original footer. Keep its
+// independent text for review, but never count the stamp as corroboration.
+fn stampedReviewBand(unit: document_extraction_mod.Unit, box: [4]f64, stamp: []const u8, line: []const u8) bool {
+    if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
+        box[3] != @as(f64, @floatFromInt(unit.ocr_rendered_height orelse return false))) return false;
+    const text = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
+    const end = std.mem.lastIndexOfAny(u8, text, "\r\n") orelse return false;
+    if (!pdf_evidence.matchesStampToken(std.mem.trim(u8, text[end + 1 ..], &std.ascii.whitespace), stamp)) return false;
+    const body = text[0..end];
+    return document_extraction_mod.footerEvidence(stamp, body) == .absent and
+        document_extraction_mod.hasMeaningfulOcrContent(body);
+}
+
 fn retainDetectedReview(alloc: Allocator, work: Allocator, unit: *document_extraction_mod.Unit, box: [4]f64, line: []const u8, model: []const u8) !RegionRecoveryOutcome {
     return retainDetectedDetail(alloc, work, unit, box, line, model, null);
 }
@@ -26805,7 +26818,9 @@ fn retainDetectedDetail(alloc: Allocator, work: Allocator, unit: *document_extra
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
     if (pdf_evidence.hasImageMarkup(line)) return .generated_description;
     if (pdf_evidence.nativeStamp(unit.text)) |stamp| {
-        if (cropStampRejection(stamp, line)) |rejection| return rejection;
+        if (cropStampRejection(stamp, line)) |rejection| {
+            if (rejection != .footer_echo or detail_info == null or !stampedReviewBand(unit.*, box, stamp, line)) return rejection;
+        }
     } else {
         if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
         // Some readers join the final identifier to a row of labels.
@@ -26956,10 +26971,19 @@ test "content aware OCR binds overlapping details without promoting a failed pag
     try std.testing.expect(try retainDetectedDetail(a, a, &unit, .{ 0, 0, 600, 450 }, "AB00000013", "alternate", detail) == .reference_mismatch);
     try std.testing.expect(unit.grounded_page_json == null);
     try std.testing.expect(try retainDetectedDetail(a, a, &unit, .{ 0, 0, 600, 450 }, "Message", "alternate", detail) == .review_only);
-    try std.testing.expect(try retainDetectedDetail(a, a, &unit, .{ 0, 350, 600, 800 }, "Sticker", "alternate", detail) == .review_only);
+    const lower = [4]f64{ 0, 350, 600, 800 };
+    for ([_][]const u8{ "AB00000012", "---\n**AB00000012**", "AB00000012\nAB00000012", "Note AB00000012", "AB00000012\nNote" }) |echo| {
+        try std.testing.expect(try retainDetectedDetail(a, a, &unit, lower, echo, "alternate", detail) == .footer_echo);
+    }
+    try std.testing.expect(try retainDetectedDetail(a, a, &unit, lower, "Note AB00000013\nAB00000012", "alternate", detail) == .reference_mismatch);
+    const stamped = "Meeting notes\r\n\r\n**AB00000012**";
+    try std.testing.expect(try retainDetectedDetail(a, a, &unit, .{ 0, 0, 600, 450 }, stamped, "alternate", detail) == .footer_echo);
+    try std.testing.expect(try retainDetectedDetail(a, a, &unit, lower, stamped, "alternate", null) == .footer_echo);
+    try std.testing.expect(try retainDetectedDetail(a, a, &unit, lower, stamped, "alternate", detail) == .review_only);
     const page = try std.json.parseFromSlice(grounded_page.Page, a, unit.grounded_page_json.?, .{});
     defer page.deinit();
     try std.testing.expect(page.value.candidates.len == 2 and page.value.candidates[1].box[1] == 350 and page.value.candidates[0].detail.?.rotation_ccw == 90);
+    try std.testing.expectEqualStrings(stamped, page.value.candidates[1].text);
     try std.testing.expectEqualStrings("AB00000012", unit.text);
     try std.testing.expectEqualStrings("failed_ocr", unit.extraction_status.?);
     unit.ocr_recovery = doc.Recovery.init("alternate", 2, .regions, .review);
