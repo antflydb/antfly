@@ -2895,6 +2895,10 @@ fn reportMergeCandidateStatuses(
     try reportHealthyStoreStatuses(node, group_statuses[0..]);
 }
 
+// The metadata-only harness drives ordinary split intents directly. Use the
+// same non-document shape as the Raft transition tests for those cases.
+const split_test_schema = @import("../raft/service.zig").test_transition_table_contract.schema_json;
+
 fn createActiveTableRanges(
     workflow: *metadata_table_workflow.TableWorkflow,
     cluster: *MetadataHttpClusterVopr,
@@ -2915,7 +2919,7 @@ fn createActiveTableRangesWithSummary(
     wait_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
     var desired = table;
-    desired.requires_statement_timeline = desired.eligibleForFreshTimeline();
+    desired.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(cluster.alloc, table);
     const summary = try workflow.createTableWithRanges(&cluster.node(leader_index), desired, ranges);
     const expected_active = blk: {
         if (ranges.len > 0 and summary.placement_upserts > 0) {
@@ -3638,6 +3642,217 @@ test "modeled DB configurator supplies stable physical-root incarnations" {
     try std.testing.expect(first.external_root_incarnation != rebound.external_root_incarnation);
 }
 
+const StatementService = metadata_service.MetadataHttpService;
+const StatementActivation = @import("storage/statement_activation.zig");
+const StatementRoutes = @import("http_routes.zig");
+const StatementRequest = api_operation.RequestContext;
+const DecoderActivation = @import("topology_protocol.zig").Activation;
+
+// DataServers run separately from the metadata-only Raft simulation. Share
+// the real activation, split and grant code with production. Only the Raft
+// driver, transport and simulated roster live here.
+const StatementRuntime = struct {
+    executor: http_common.RequestExecutor,
+    io: std.Io,
+    activation: DecoderActivation,
+    rounds: StatementService.SplitRounds = .{},
+    cursor: StatementService.ActivationCursor = .{},
+    parent_after: u64 = 0,
+    split_after: u64 = 0,
+    worker: std.atomic.Value(bool) = .init(false),
+    owners: std.Io.RwLock = .init,
+    canceled: std.atomic.Value(bool) = .init(false),
+
+    fn roster(cluster: *MetadataHttpClusterVopr, status: raft_engine.core.Status) !@import("reallocation_request.zig").MembershipFingerprint {
+        var ids: [VoprPublicClusterFixture.node_count]u64 = undefined;
+        if (cluster.cluster.configs.len != ids.len) return error.TableTopologyProtocolUpgradeRequired;
+        for (cluster.cluster.configs, &ids) |cfg, *id| id.* = cfg.host.http.host.local_node_id;
+        return confirmRoster(ids, status.conf_state);
+    }
+
+    fn confirmRoster(configured: [VoprPublicClusterFixture.node_count]u64, conf: raft_engine.core.ConfState) !@import("reallocation_request.zig").MembershipFingerprint {
+        var ids = configured;
+        if (conf.voters.len != ids.len or conf.voters_outgoing.len != 0 or
+            conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave)
+            return error.TableTopologyProtocolUpgradeRequired;
+        for (ids) |id| if (id == 0 or std.mem.indexOfScalar(u64, conf.voters, id) == null)
+            return error.TableTopologyProtocolUpgradeRequired;
+        std.mem.sort(u64, &ids, {}, std.sort.asc(u64));
+        for (ids[1..], ids[0 .. ids.len - 1]) |next, prior| if (next == prior) return error.TableTopologyProtocolUpgradeRequired;
+        return @import("reallocation_request.zig").membershipFingerprint(&ids);
+    }
+
+    fn allowCopy(ptr: *anyopaque, queued: transition_state.SplitTransitionRecord, copying: bool) !bool {
+        if (!copying or queued.transition_id == 0) return false;
+        const driver: *PublicApiLinearizableReadDriver = @ptrCast(@alignCast(ptr));
+        const cluster = driver.cluster orelse return false;
+        const store = cluster.node(driver.node_index).sim().runtime.svc.host.owned_metadata_store orelse return false;
+        var scratch = std.heap.ArenaAllocator.init(cluster.alloc);
+        defer scratch.deinit();
+        const row = try store.nextActiveSplitTransition(scratch.allocator(), cluster.metadata_group_id, queued.transition_id - 1) orelse return false;
+        if (row.transition_id != queued.transition_id or row.attempt_epoch != queued.attempt_epoch or
+            row.source_group_id != queued.source_group_id or row.destination_group_id != queued.destination_group_id or
+            row.table_contract.table_id != queued.table_contract.table_id or !std.mem.eql(u8, row.table_contract.table_name, queued.table_contract.table_name) or
+            row.rollback_reason != null) return false;
+        return switch (row.phase) {
+            .prepare, .bootstrap_peer, .replay_deltas => true,
+            else => false,
+        };
+    }
+};
+
+test "metadata VOPR statement activation requires the exact stable voter roster" {
+    var voters = [_]u64{ 3, 1, 2 };
+    const conf = raft_engine.core.ConfState{ .voters = &voters };
+    const ordered = [_]u64{ 1, 2, 3 };
+    try std.testing.expectEqualDeep(@import("reallocation_request.zig").membershipFingerprint(&ordered), try StatementRuntime.confirmRoster(ordered, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(.{ 1, 2, 2 }, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(.{ 1, 2, 4 }, conf));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = voters[0..2] }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = &voters, .voters_outgoing = &voters }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, StatementRuntime.confirmRoster(ordered, .{ .voters = &voters, .learners_next = voters[0..1] }));
+}
+
+// Hold the simulated store alive across callbacks and concurrent owner RPCs.
+// No scheduler lock is held across an outbound installation.
+const StatementOwner = struct {
+    node: MetadataHttpNodeVopr,
+    state: *StatementRuntime,
+    term: u64,
+    alloc: std.mem.Allocator,
+    metadata_group_id: u64,
+    internal_service_secret: []const u8 = vopr_internal_service_secret,
+    internal_service_issuer: []const u8 = "metadata-vopr",
+
+    fn open(cluster: *MetadataHttpClusterVopr) !StatementOwner {
+        const state = if (cluster.statements) |*runtime| runtime else return error.TableTopologyProtocolUpgradeRequired;
+        if (!state.owners.tryLockShared(state.io)) return error.NotLeader;
+        errdefer state.owners.unlockShared(state.io);
+        cluster.scheduler_gate.lock();
+        defer cluster.scheduler_gate.unlock();
+        const index = cluster.currentMetadataLeaderIndex() orelse return error.NotLeader;
+        const node = cluster.node(index);
+        const status = node.sim().raftStatus(cluster.metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term == 0) return error.NotLeader;
+        return .{ .node = node, .state = state, .term = status.hard.current_term, .alloc = cluster.alloc, .metadata_group_id = cluster.metadata_group_id };
+    }
+
+    fn close(self: *StatementOwner) void {
+        self.state.owners.unlockShared(self.state.io);
+    }
+
+    pub fn projectedStore(self: *StatementOwner) ?*metadata_storage.ApplyStore {
+        return self.node.sim().runtime.svc.host.owned_metadata_store;
+    }
+
+    pub fn statementExecutor(self: *StatementOwner) http_common.RequestExecutor {
+        return self.state.executor;
+    }
+
+    pub fn statementIo(self: *StatementOwner) std.Io {
+        return self.state.io;
+    }
+
+    pub fn statementRounds(self: *StatementOwner) *StatementService.SplitRounds {
+        return &self.state.rounds;
+    }
+
+    pub fn statementLeaderTerm(self: *StatementOwner, request: StatementRequest) !u64 {
+        try request.ensureActive();
+        const cluster = self.node.cluster;
+        cluster.scheduler_gate.lock();
+        defer cluster.scheduler_gate.unlock();
+        if (cluster.teardown_requested or cluster.currentMetadataLeaderIndex() != self.node.index) return error.NotLeader;
+        const status = self.node.sim().raftStatus(self.metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term != self.term) return error.NotLeader;
+        if (!std.meta.eql(try StatementRuntime.roster(cluster, status), self.state.activation.membership_fingerprint))
+            return error.TableTopologyProtocolUpgradeRequired;
+        return self.term;
+    }
+
+    pub fn ensureLinearizableReadWithContext(self: *StatementOwner, request: StatementRequest) !void {
+        _ = try self.statementLeaderTerm(request);
+        const target = try authoritativePublicApiRoutingNode(self.node, .{
+            .deadline_ns = request.deadline_ns,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        }, &self.node.cluster.linearizable_read_drivers[self.node.index]);
+        if (target.index != self.node.index) return error.NotLeader;
+        _ = try self.statementLeaderTerm(request);
+    }
+
+    fn requireDecoder(self: *StatementOwner, request: StatementRequest) !void {
+        _ = try self.statementLeaderTerm(request);
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const actual = (try store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!actual.satisfies(self.state.activation)) return error.TableTopologyProtocolUpgradeRequired;
+    }
+
+    pub fn checkMountedSplitActivation(self: *StatementOwner, term: u64, request: StatementRequest) !void {
+        if (term != self.term) return error.NotLeader;
+        try self.ensureLinearizableReadWithContext(request);
+        try self.requireDecoder(request);
+    }
+
+    pub fn ensureMountedSplitActivation(_: *StatementOwner, _: StatementRequest) !void {
+        // This fixture has only Raft voters and never enrolls a mounted group.
+        return error.TableTopologyProtocolUpgradeRequired;
+    }
+
+    pub fn submitStatement(self: *StatementOwner, term: u64, command: metadata_storage.TransitionCommand, request: StatementRequest) !void {
+        if (term != self.term) return error.NotLeader;
+        try self.requireDecoder(request);
+        try self.node.proposeInTerm(&.{command}, self.term, request);
+        _ = try self.statementLeaderTerm(request);
+    }
+
+    fn deliver(ptr: *anyopaque, intent: StatementActivation.Intent, digest: [32]u8, route: StatementActivation.Range, request: StatementRequest) anyerror!StatementActivation.Ack {
+        const self: *StatementOwner = @ptrCast(@alignCast(ptr));
+        return StatementService.deliverStatementFor(self, intent, digest, route, request);
+    }
+
+    fn advance(self: *StatementOwner, record: transition_state.SplitTransitionRecord, previous: ?transition_state.TransitionPhase, phase: transition_state.TransitionPhase) !void {
+        const request = StatementRequest{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+        const command = try StatementService.statementSplitCommand(self, record, previous, phase, request) orelse return error.InvalidTableTransitionFence;
+        try StatementService.advanceStatementSplit(self, self.term, command.advance_statement_split, request);
+    }
+
+    fn copyProgress(self: *StatementOwner) !void {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const row = try store.nextActiveSplitTransition(scratch.allocator(), self.metadata_group_id, 0) orelse return;
+        if (row.phase != .prepare and row.phase != .bootstrap_peer) return;
+        const observation = try self.node.observeSplitTransition(row.transition_id) orelse return;
+        const phase = metadata_service.statementCopyPhase(.{
+            .record = row,
+            .execution = @import("transition_controller.zig").TransitionController.describeSplit(row, observation),
+        }) orelse return;
+        try self.advance(row, row.phase, phase);
+    }
+
+    fn step(self: *StatementOwner) !bool {
+        const installer = StatementService.StatementInstaller{ .ptr = self, .deliver = deliver };
+        try self.requireDecoder(.{});
+        const cancellation = api_operation.CancellationToken.fromAtomic(&self.state.canceled);
+        const parents = StatementService.resumeStatementParents(self, &self.state.parent_after, null, installer, cancellation);
+        const split = StatementService.resumeStatementSplit(self, &self.state.split_after, null, cancellation);
+        try StatementService.resumeStatementFor(self, &self.state.cursor, installer, cancellation);
+        try split;
+        try parents;
+        try self.copyProgress();
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        for ([_]u64{ VoprPublicClusterFixture.table_id, VoprPublicClusterFixture.tenant_table_id }) |id| {
+            const table = try store.getTable(scratch.allocator(), self.metadata_group_id, id) orelse return false;
+            if (!table.requires_statement_timeline or table.statement_timeline == null) return false;
+        }
+        _ = try self.statementLeaderTerm(.{});
+        return true;
+    }
+};
+
 pub const MetadataHttpNodeVopr = struct {
     cluster: *MetadataHttpClusterVopr,
     index: usize,
@@ -4249,12 +4464,35 @@ pub const MetadataHttpNodeVopr = struct {
             } });
         }
         for (plan.table_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_table = record });
-        for (plan.split_admissions) |admission| try commands.append(self.cluster.alloc, .{ .admit_split_transition = .{
-            .expected_source_epoch = admission.expected_source_epoch,
-            .record = admission.record,
-        } });
+        if (self.cluster.statements != null and plan.split_admissions.len != 0) {
+            try self.proposeTransitionCommands(commands.items);
+            commands.clearRetainingCapacity();
+            var owner = try StatementOwner.open(self.cluster);
+            defer owner.close();
+            for (plan.split_admissions) |admission| {
+                const row = admission.record;
+                if (row.phase != .prepare or row.attempt_epoch == 0 or row.attempt_epoch - 1 != admission.expected_source_epoch)
+                    return error.InvalidTableTransitionFence;
+                try owner.advance(row, null, .prepare);
+            }
+        } else {
+            for (plan.split_admissions) |admission| try commands.append(self.cluster.alloc, .{ .admit_split_transition = .{
+                .expected_source_epoch = admission.expected_source_epoch,
+                .record = admission.record,
+            } });
+        }
         for (plan.range_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_range = record });
-        for (plan.split_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_split_transition = record });
+        for (plan.split_upserts) |record| {
+            if (self.cluster.statements != null) {
+                if (record.rollback_reason != null) {
+                    var owner = try StatementOwner.open(self.cluster);
+                    defer owner.close();
+                    try owner.advance(record, record.phase, .rolling_back);
+                }
+                continue;
+            }
+            try commands.append(self.cluster.alloc, .{ .upsert_split_transition = record });
+        }
         for (plan.merge_upserts) |record| try commands.append(self.cluster.alloc, .{ .upsert_merge_transition = record });
         for (plan.placement_removals) |record| {
             if (!containsProjectedPlacementIntentGroup(projected_intents, record.group_id)) continue;
@@ -4297,6 +4535,10 @@ pub const MetadataHttpNodeVopr = struct {
     }
 
     fn proposeTransitionCommands(self: MetadataHttpNodeVopr, commands: []const metadata_storage.TransitionCommand) anyerror!void {
+        return self.proposeInTerm(commands, null, .{});
+    }
+
+    fn proposeInTerm(self: MetadataHttpNodeVopr, commands: []const metadata_storage.TransitionCommand, term: ?u64, request: StatementRequest) anyerror!void {
         if (commands.len == 0) return;
 
         self.cluster.scheduler_gate.lock();
@@ -4328,7 +4570,9 @@ pub const MetadataHttpNodeVopr = struct {
 
             var attempts: usize = 0;
             command_retry: while (attempts < 8) : (attempts += 1) {
+                request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
                 const target_index = self.cluster.currentMetadataLeaderIndex() orelse {
+                    if (term != null) return voprMutationError(error.NotLeader, operation_may_have_been_admitted);
                     // Nested/concurrent callers must not advance every
                     // election clock while the recovery owner is trying to
                     // establish one candidate. Their mutation is retryable;
@@ -4354,6 +4598,10 @@ pub const MetadataHttpNodeVopr = struct {
                         return voprMutationError(err, operation_may_have_been_admitted);
                     continue;
                 };
+                if (term) |expected| {
+                    if (target_index != self.index or leader_status.soft.role != .leader or leader_status.hard.current_term != expected)
+                        return voprMutationError(error.NotLeader, operation_may_have_been_admitted);
+                }
                 const proposal_index = leader_status.last_index + 1;
                 self.cluster.node(target_index).sim().propose(self.cluster.metadata_group_id, encoded) catch |err| switch (err) {
                     error.NotLeader => {
@@ -4370,6 +4618,7 @@ pub const MetadataHttpNodeVopr = struct {
                 // applied; otherwise a stale leader can acknowledge a command
                 // that is subsequently overwritten.
                 for (0..16) |_| {
+                    request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
                     self.cluster.stepAll() catch |err|
                         return voprMutationError(err, operation_may_have_been_admitted);
                     const raft_status = self.cluster.cluster.node(target_index).raftStatus(self.cluster.metadata_group_id) orelse break;
@@ -4382,6 +4631,7 @@ pub const MetadataHttpNodeVopr = struct {
                         break :command_retry;
                     }
                 }
+                if (term != null) return error.MetadataMutationOutcomeUnknown;
             } else {
                 for (self.cluster.cluster.nodes, 0..) |*node, index| {
                     if (node.raftStatus(self.cluster.metadata_group_id)) |raft_status| {
@@ -4403,6 +4653,7 @@ pub const MetadataHttpNodeVopr = struct {
             @max(@as(usize, 4), @min(commands.len * 2, @as(usize, 16)));
         var rounds: usize = 0;
         while (rounds < settle_rounds) : (rounds += 1) {
+            request.ensureActive() catch |err| return voprMutationError(err, operation_may_have_been_admitted);
             self.cluster.stepAll() catch |err|
                 return voprMutationError(err, operation_may_have_been_admitted);
         }
@@ -4591,6 +4842,7 @@ pub const MetadataHttpClusterVopr = struct {
     metadata_leader_recovery_in_flight: std.atomic.Value(bool) = .init(false),
     metadata_proposal_post_apply_failure: ?anyerror = null,
     next_reallocation_request_id: u128 = 1,
+    statements: ?StatementRuntime = null,
     data_plane_ownership: DataPlaneOwnership = .co_located,
     /// Borrowed production RPC adapter when data groups live in external owners.
     external_shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
@@ -4830,6 +5082,7 @@ pub const MetadataHttpClusterVopr = struct {
         defer self.scheduler_gate.unlock();
         if (self.teardown_requested) return;
         self.teardown_requested = true;
+        if (self.statements) |*state| state.canceled.store(true, .release);
         for (self.cluster.nodes, 0..) |*host, index| {
             if (self.cluster.node_live[index] and !self.restart_in_progress[index]) host.runtime.svc.beginTransportShutdown();
         }
@@ -4894,6 +5147,21 @@ pub const MetadataHttpClusterVopr = struct {
             if (!self.virtual_network.serializedDrainBusy()) return true;
         }
         return false;
+    }
+
+    // The caller holds the scheduler gate and the ReadIndex mutex. External
+    // split actions request a fresh source grant through this same driver.
+    // Let the independent scheduler own those actions and all Raft ticks.
+    fn stepReadIndexLocked(self: *MetadataHttpClusterVopr) !void {
+        if (self.data_plane_ownership != .external) return self.stepAll();
+        if (!try self.waitForSerializedDrain()) return;
+        for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
+        _ = try self.virtual_network.drainDue(null);
+        for (0..self.cluster.nodes.len) |i| {
+            try self.cluster.node(i).runtime.svc.runRaftProgressOnly();
+            _ = try self.virtual_network.drainDue(null);
+        }
+        _ = try self.virtual_network.advanceTicks(1);
     }
 
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
@@ -4988,6 +5256,8 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn restartNode(self: *MetadataHttpClusterVopr, index: usize) !void {
+        if (self.statements) |*state| state.owners.lockUncancelable(state.io);
+        defer if (self.statements) |*state| state.owners.unlock(state.io);
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         if (index >= self.cluster.nodes.len) return error.InvalidNodeIndex;
@@ -5420,6 +5690,9 @@ pub const MetadataHttpClusterVopr = struct {
     fn refreshLocalTransitions(self: *MetadataHttpClusterVopr, index: usize) !void {
         const sim = self.cluster.node(index);
         const transition_svc = if (sim.runtime.svc.transition_svc) |*svc| svc else return;
+        if (self.statements != null) {
+            transition_svc.split_driver_guard = .{ .ptr = &self.linearizable_read_drivers[index], .allow = StatementRuntime.allowCopy };
+        }
         const store = sim.runtime.svc.host.owned_metadata_store orelse return;
 
         const split_records = try store.listSplitTransitions(self.alloc, self.metadata_group_id);
@@ -6317,7 +6590,7 @@ fn applyCreateTableMutation(
     var workflow = metadata_table_workflow.TableWorkflow.init(node.cluster.alloc);
     defer workflow.deinit();
     var table = api_tables.deriveTableRecord(table_name, req);
-    table.requires_statement_timeline = table.eligibleForFreshTimeline();
+    table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(node.cluster.alloc, table);
     _ = try workflow.createTable(&target, table, api_tables.deriveInitialRange(table));
     try target.runRound();
 }
@@ -6572,14 +6845,13 @@ const PublicApiLinearizableReadDriver = struct {
     }
 
     fn ensureUntil(self: *@This(), budget: api_table_catalog.RoutingBudget) !PublicApiLinearizableReadProof {
+        try budget.checkpoint();
         self.ensure_mutex.lockUncancelable(self.io());
         defer self.ensure_mutex.unlock(self.io());
         const cluster = self.cluster orelse return error.MetadataLinearizableReadTimeout;
         cluster.scheduler_gate.lock();
         defer cluster.scheduler_gate.unlock();
-        if (budget.deadline_ns) |deadline| {
-            if (budget.nowNs() >= deadline) return error.DeadlineExceeded;
-        }
+        try budget.checkpoint();
         const status_before = cluster.cluster.node(self.node_index).raftStatus(cluster.metadata_group_id) orelse
             return error.MetadataLinearizableReadTimeout;
         if (status_before.soft.role != .leader) return error.NotLeader;
@@ -6597,10 +6869,8 @@ const PublicApiLinearizableReadDriver = struct {
 
         var rounds: usize = 0;
         while (rounds < self.max_rounds) : (rounds += 1) {
-            if (budget.deadline_ns) |deadline| {
-                if (budget.nowNs() >= deadline) return error.DeadlineExceeded;
-            }
-            try cluster.stepAll();
+            try cluster.stepReadIndexLocked();
+            try budget.checkpoint();
             const read_index = self.completedReadIndex(sequence) orelse continue;
             const status_after = cluster.cluster.node(self.node_index).raftStatus(cluster.metadata_group_id) orelse
                 return error.MetadataLinearizableReadTimeout;
@@ -6620,6 +6890,13 @@ const PublicApiLinearizableReadDriver = struct {
         return error.MetadataLinearizableReadTimeout;
     }
 };
+
+test "metadata VOPR canceled statement read stops before entering Raft" {
+    var driver = PublicApiLinearizableReadDriver{ .node_index = 0 };
+    const canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, driver.ensureUntil(.{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectEqual(@as(u64, 0), driver.request_sequence);
+}
 
 test "public api linearizable read driver ignores a delayed earlier generation" {
     var driver = PublicApiLinearizableReadDriver{ .node_index = 2 };
@@ -6863,6 +7140,14 @@ pub const MetadataAdminVoprSource = struct {
             .ptr = self,
             .vtable = &.{
                 .system_catalog = systemCatalog,
+                .ensure_store_root_readiness = decoderReadiness,
+                .ensure_store_root_signing_readiness = decoderReadiness,
+                .ensure_schema_reader_readiness = decoderReadiness,
+                .statement_preparation = statementPreparation,
+                .statement_barrier = statementGrant(StatementRoutes.StatementBarrierGrant, metadata_http_server.AdminSource.readStatementBarrier),
+                .statement_source = statementGrant(StatementRoutes.StatementSourceGrant, metadata_http_server.AdminSource.readStatementSource),
+                .statement_parent = statementGrant(StatementRoutes.StatementParentReply, metadata_http_server.AdminSource.readStatementParent),
+                .statement_split_delivery = statementGrant(StatementRoutes.StatementSplitReply, metadata_http_server.AdminSource.readStatementSplitDelivery),
                 .catalog_identity = catalogIdentity,
                 .head = head,
                 .linearizable_head = linearizableHead,
@@ -6893,6 +7178,43 @@ pub const MetadataAdminVoprSource = struct {
                 .request_merge = requestMerge,
             },
         };
+    }
+
+    fn statementOwner(ptr: *anyopaque, request: api_operation.RequestContext) !StatementOwner {
+        try request.ensureActive();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var owner = try StatementOwner.open(self.node.cluster);
+        errdefer owner.close();
+        try owner.requireDecoder(request);
+        return owner;
+    }
+
+    fn decoderReadiness(ptr: *anyopaque, request: StatementRequest) !metadata_api.StoreDecoderReadiness {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        try owner.requireDecoder(request);
+        return .{ .activated_version = owner.state.activation.version };
+    }
+
+    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementActivation.Intent {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const plan = try metadata_http_server.AdminSource.readStatementPreparation(store, owner.metadata_group_id, alloc, request, input);
+        _ = try owner.statementLeaderTerm(request);
+        return plan;
+    }
+
+    fn statementGrant(comptime Result: type, comptime read: anytype) *const fn (*anyopaque, std.mem.Allocator, StatementRequest, StatementRoutes.StatementPreparationRequest) anyerror!Result {
+        return struct {
+            fn call(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !Result {
+                var owner = try statementOwner(ptr, request);
+                defer owner.close();
+                return read(&owner, alloc, request, input);
+            }
+        }.call;
     }
 
     /// Model the production read protocol against the actual replicated
@@ -8113,7 +8435,7 @@ pub const VoprPublicClusterFixture = struct {
             .{
                 .group_id = data_group_id,
                 .table_id = table_id,
-                .start_key = "doc:a",
+                .start_key = if (data_plane_ownership == .external) "" else "doc:a",
                 .end_key = "doc:m",
             },
             .{
@@ -8416,6 +8738,59 @@ pub const VoprPublicClusterFixture = struct {
         try self.cluster.node(leader_index).completeReplicationSourceCutoverRetirementDurable(expected);
     }
 
+    // All metadata voters here are concrete instances of the same linked
+    // decoder. Check every live replica's applied incarnation and actual
+    // stable Raft configuration before reserving that proof for this roster.
+    pub fn configureStatementTransport(self: *VoprPublicClusterFixture, executor: http_common.RequestExecutor) !void {
+        const cluster = &self.cluster;
+        if (cluster.data_plane_ownership != .external or cluster.statements != null) return error.InvalidArgument;
+        const leader = cluster.currentMetadataLeaderIndex() orelse return error.NotLeader;
+        const node = cluster.node(leader);
+        const identity = try node.metadataIncarnation() orelse return error.MetadataIncarnationUnavailable;
+        const status = node.sim().raftStatus(metadata_group_id) orelse return error.NotLeader;
+        const fingerprint = try StatementRuntime.roster(cluster, status);
+        for (cluster.cluster.node_live, 0..) |live, index| {
+            if (!live or cluster.restart_in_progress[index]) return error.SimulationNodeUnavailable;
+            const peer = cluster.node(index);
+            const observed = peer.sim().raftStatus(metadata_group_id) orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!std.meta.eql(try StatementRuntime.roster(cluster, observed), fingerprint) or
+                !std.meta.eql((try peer.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable, identity))
+                return error.TableTopologyProtocolUpgradeRequired;
+        }
+        const activation = DecoderActivation{
+            .incarnation = identity,
+            .member_count = node_count,
+            .membership_fingerprint = fingerprint,
+            .version = @import("topology_protocol.zig").current_version,
+            .statement_decoder_v1 = true,
+        };
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
+        defer self.alloc.free(encoded);
+        try node.proposeInTerm(&.{.{ .activate_topology_protocol = encoded }}, status.hard.current_term, .{});
+        cluster.statements = .{ .executor = executor, .io = self.sim.io(), .activation = activation };
+        errdefer cluster.statements = null;
+        var owner = try StatementOwner.open(cluster);
+        defer owner.close();
+        try owner.requireDecoder(.{});
+    }
+
+    /// One control-round owner drives the same durable queue, barrier,
+    /// parent decision and successor installation as the production service.
+    pub fn runStatementRound(self: *VoprPublicClusterFixture) !bool {
+        const state = if (self.cluster.statements) |*runtime| runtime else return error.TableTopologyProtocolUpgradeRequired;
+        if (state.worker.swap(true, .acq_rel)) return false;
+        defer state.worker.store(false, .release);
+        var owner = StatementOwner.open(&self.cluster) catch |err| switch (err) {
+            error.NotLeader => return false,
+            else => return err,
+        };
+        defer owner.close();
+        return owner.step() catch |err| switch (err) {
+            error.NotLeader, error.ReadUnavailable, error.MetadataLinearizableReadTimeout, error.CatalogRoutingSnapshotTimeout, error.StatementPlacementChanged, error.InvalidTimelineOwner, error.SplitBootstrapIncomplete, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream => false,
+            else => return err,
+        };
+    }
+
     /// Admit a structural transition into the metadata quorum while real,
     /// externally owned DataServers execute the data-plane commands. Keeping
     /// this operation on the deployment-shaped fixture avoids teaching a
@@ -8480,37 +8855,47 @@ pub const VoprPublicClusterFixture = struct {
     ) !?data_mod.RangeTransitionPhase {
         const leader_index = currentMetadataLeaderIndex(&self.cluster) orelse
             return null;
-        const observation = try self.cluster.node(leader_index).observeSplitTransition(transition_id) orelse
-            return null;
-        return observation.status.phase;
+        const node = self.cluster.node(leader_index);
+        const rows = try node.listProjectedSplitTransitions(self.alloc);
+        defer node.freeProjectedSplitTransitions(self.alloc, rows);
+        const row = rows[findSplitTransition(rows, transition_id) orelse return null];
+        return switch (row.phase) {
+            .prepare => .prepare,
+            .bootstrap_peer => .bootstrap_peer,
+            .replay_deltas => .replay_deltas,
+            .cutover_pending, .finalizing => .cutover_ready,
+            .finalized => .finalized,
+            .rolling_back => .rolling_back,
+            .rolled_back => .rolled_back,
+        };
     }
 
-    /// Publish the finalized transition marker, then atomically replace the
-    /// old range with its two post-split ranges and retire the marker. These
-    /// are deliberately separate reconcile commits: readers must never see
-    /// unfenced topology before the terminal transition is durable.
-    pub fn retireExternalDataSplit(
-        self: *VoprPublicClusterFixture,
-        transition_id: u64,
-    ) !void {
-        if (!try self.externalDataSplitFinalized(transition_id))
-            return error.ExternalDataSplitNotFinalized;
-        const leader_index = currentMetadataLeaderIndex(&self.cluster) orelse
-            return error.MetadataLeaderUnavailable;
-        var workflow = metadata_table_workflow.TableWorkflow.init(self.alloc);
-        defer workflow.deinit();
-        try workflow.bootstrapDesiredFromCommitted(&self.cluster.node(leader_index));
-
-        const terminal = try self.cluster.node(leader_index).reconcileOnceEnsuringLease(workflow.controlLoop());
-        if (terminal.split_upserts != 1 or terminal.split_removals != 0 or
-            terminal.range_upserts != 0 or terminal.range_removals != 0)
-            return error.ExternalDataSplitTerminalPublicationMismatch;
-        try self.cluster.stepAll();
-
-        const removal = try self.cluster.node(leader_index).reconcileOnceEnsuringLease(workflow.controlLoop());
-        if (removal.split_removals != 1 or removal.range_upserts != 2)
-            return error.ExternalDataSplitTopologyPublicationMismatch;
-        try self.cluster.stepAll();
+    /// Native publication commits both routes and the terminal transition
+    /// together. Only retire the marker after observing that exact cut.
+    pub fn retireExternalDataSplit(self: *VoprPublicClusterFixture, transition_id: u64) !void {
+        var owner = try StatementOwner.open(&self.cluster);
+        defer owner.close();
+        const request = StatementRequest{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+        try owner.ensureLinearizableReadWithContext(request);
+        var snapshot = try owner.node.adminSnapshot();
+        defer owner.node.freeAdminSnapshot(&snapshot);
+        const row = snapshot.split_transitions[findSplitTransition(snapshot.split_transitions, transition_id) orelse return error.ExternalDataSplitNotFinalized];
+        if (row.phase != .finalized or row.table_contract.table_id != table_id) return error.ExternalDataSplitNotFinalized;
+        const boundary = row.split_key orelse return error.ExternalDataSplitTopologyPublicationMismatch;
+        var left = false;
+        var right = false;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table_id) continue;
+            if (range.group_id == row.source_group_id) left = std.mem.eql(u8, range.end_key orelse "", boundary);
+            if (range.group_id == row.destination_group_id) right = std.mem.eql(u8, range.start_key, boundary) and
+                (range.end_key == null) == (row.source_range_end == null) and
+                std.mem.eql(u8, range.end_key orelse "", row.source_range_end orelse "");
+        }
+        if (!left or !right) return error.ExternalDataSplitTopologyPublicationMismatch;
+        try owner.submitStatement(owner.term, .{ .remove_split_transition = .{ .transition_id = transition_id } }, request);
+        const remaining = try owner.node.listProjectedSplitTransitions(self.alloc);
+        defer owner.node.freeProjectedSplitTransitions(self.alloc, remaining);
+        if (findSplitTransition(remaining, transition_id) != null) return error.ExternalDataSplitTerminalPublicationMismatch;
     }
 
     fn initializeExternalProjectedTables(
@@ -8547,7 +8932,7 @@ pub const VoprPublicClusterFixture = struct {
         const tenant_ranges = [_]metadata_table_manager.RangeRecord{.{
             .group_id = tenant_data_group_id,
             .table_id = tenant_table_id,
-            .start_key = "tenant:a",
+            .start_key = "",
             .end_key = null,
         }};
         const tenant_summary = try workflow.createTableWithRanges(&self.cluster.node(self.metadata_leader_index), .{
@@ -10890,6 +11275,7 @@ fn metadataVoprCreateActiveTable(
     _ = try metadataVoprCreateTableWithRanges(cluster, workflow, .{
         .table_id = table_id,
         .name = table_name,
+        .schema_json = split_test_schema,
         .desired_replica_count = desired_replica_count,
         .min_ranges = 1,
     }, ranges[0..], 16);
@@ -10909,7 +11295,7 @@ fn metadataVoprCreateTableWithRanges(
     max_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
     var desired = table;
-    desired.requires_statement_timeline = desired.eligibleForFreshTimeline();
+    desired.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(cluster.alloc, table);
     var rounds: usize = 0;
     while (rounds < max_rounds) : (rounds += 1) {
         const leader_index = try metadataVoprLeaderIndex(cluster);
@@ -11724,6 +12110,12 @@ test "metadata-only cluster preserves external data placements without shadow re
     });
     try std.testing.expectEqual(@as(usize, 3), summary.placement_upserts);
     for (0..8) |_| try cluster.stepAll();
+
+    const read_leader = cluster.currentMetadataLeaderIndex() orelse return error.TestExpectedEqual;
+    const before = cluster.manual_clock.clock().nowRealtimeMs();
+    const proof = try cluster.linearizable_read_drivers[read_leader].ensureUntil(.{});
+    try std.testing.expectEqual(read_leader, (try proof.authoritativeNode(&cluster)).index);
+    try std.testing.expectEqual(before, cluster.manual_clock.clock().nowRealtimeMs());
 
     const intents = try cluster.node(leader_index).listProjectedPlacementIntents(std.testing.allocator);
     defer cluster.node(leader_index).freeProjectedPlacementIntents(std.testing.allocator, intents);
@@ -12829,8 +13221,8 @@ test "metadata VOPR http cluster drives split intent through the control loop" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 45,
-        .requires_statement_timeline = true,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, .{
@@ -13024,6 +13416,7 @@ test "metadata VOPR http cluster drives automatic split through the control loop
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 451,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13360,6 +13753,7 @@ test "metadata VOPR http cluster completes automatic split after metadata leader
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4515,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13461,6 +13855,7 @@ test "metadata VOPR http cluster completes automatic split after metadata leader
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4516,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13568,6 +13963,7 @@ test "metadata VOPR http cluster completes automatic split under delayed raft tr
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4517,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -13673,6 +14069,7 @@ test "metadata VOPR http cluster completes automatic split after leader restart 
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4519,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -13774,6 +14171,7 @@ test "metadata VOPR http cluster completes automatic split after source group le
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4544,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -13876,6 +14274,7 @@ test "metadata VOPR http cluster completes automatic split after destination gro
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4545,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -14004,6 +14403,7 @@ test "metadata VOPR http cluster completes automatic split after leader partitio
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 4521,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 64);
@@ -15219,6 +15619,7 @@ test "metadata VOPR http cluster survives leader restart before forced automatic
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 453,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -15331,6 +15732,7 @@ test "metadata VOPR http cluster publishes split topology after finalize" {
     try createActiveTableRanges(&workflow, &cluster, leader_index, .{
         .table_id = 47,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 32);
@@ -15518,6 +15920,7 @@ test "metadata VOPR http cluster provisions split destination replicas across no
     const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
         .table_id = 481,
         .name = "docs",
+        .schema_json = split_test_schema,
         .desired_replica_count = 3,
         .min_ranges = 1,
     }, initial_ranges[0..], 40);

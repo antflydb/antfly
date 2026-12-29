@@ -33,6 +33,19 @@ pub const ServiceAuth = struct {
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
 
+    /// A standalone admin listener has no public catalog or API workers.
+    pub fn privateListener(self: *ServiceAuth) httpx.Middleware {
+        return httpx.Middleware.bind("catalog-authority", self, struct {
+            fn handle(credentials: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) anyerror!httpx.Response {
+                const uri = ctx.request.uri;
+                if (classify(ctx.request.method, uri.path, uri.query orelse "").needsCredential(false)) {
+                    if (try credentials.rejection(ctx)) |denied| return denied;
+                }
+                return next.call(ctx);
+            }
+        }.handle);
+    }
+
     fn rejection(self: ServiceAuth, ctx: *httpx.Context) !?httpx.Response {
         const path = ctx.request.uri.path;
         var token: ?[]const u8 = null;

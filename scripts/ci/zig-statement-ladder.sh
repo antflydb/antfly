@@ -45,6 +45,7 @@ if [[ "$stage" == release ]]; then
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
+        production-cluster-baseline-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
@@ -53,6 +54,10 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "metadata VOPR statement activation requires the exact stable voter roster"
+        "metadata VOPR canceled statement read stops before entering Raft"
+        "metadata-only cluster preserves external data placements without shadow replicas"
+        "full cluster production data plane baseline exact replay"
         "distributed txn rewrite admission closes current and historical dependencies before any pin"
         "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort"
         "httpx inference gateway native delivery never drops a projection after rejection"

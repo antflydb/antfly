@@ -334,6 +334,10 @@ pub const Fixture = struct {
     metadata: ?*metadata_vopr.VoprPublicClusterFixture = null,
     metadata_sources: [node_count]metadata_vopr.MetadataAdminVoprSource = undefined,
     metadata_servers: [node_count]metadata_http_server.MetadataHttpServer = undefined,
+    metadata_auth: @import("../metadata/catalog_admission.zig").ServiceAuth = .{
+        .primary = .{ .secret = internal_service_secret, .issuer = internal_service_issuer },
+    },
+    statements_ready: bool = false,
     metadata_server_count: usize = 0,
     metadata_listeners: [node_count]metadata_http_test_runtime.Runtime = undefined,
     metadata_listener_count: usize = 0,
@@ -1523,14 +1527,15 @@ pub const Fixture = struct {
             self.metadata_sources[index] = .{ .node = self.metadata.?.cluster.node(index) };
             self.metadata_servers[index] = metadata_http_server.MetadataHttpServer.init(
                 alloc,
-                .{},
+                .{ .internal_service_auth_capability = @import("../api/internal_service_auth.zig").capability(.enforce, false) },
                 self.metadata_sources[index].iface(),
             );
             self.metadata_server_count += 1;
-            self.metadata_listeners[index] = try metadata_http_test_runtime.Runtime.startShared(
+            self.metadata_listeners[index] = try metadata_http_test_runtime.Runtime.startSharedWithAdmission(
                 alloc,
                 self.sim.io(),
                 &self.metadata_servers[index],
+                self.metadata_auth.privateListener(),
             );
             self.metadata_listener_count += 1;
             self.metadata_base_uris[index] = try self.metadata_listeners[index].baseUri(alloc);
@@ -1639,6 +1644,7 @@ pub const Fixture = struct {
         self.transition_executor_live = true;
         for (self.metadata_base_uris[0..self.metadata_uri_count]) |uri|
             try self.waitForHttpListener(self.executor.executor(), uri);
+        try self.metadata.?.configureStatementTransport(self.executor.executor());
         self.phase = .metadata_http_ready;
         std.log.debug("production data-plane VOPR started metadata HTTP listeners", .{});
 
@@ -2413,34 +2419,58 @@ pub const Fixture = struct {
         return error.ProductionHttpListenerStartupTimeout;
     }
 
-    fn publishDataServerEndpoint(self: *Fixture, index: usize) !void {
-        for (0..128) |round| {
-            const leader_index = self.metadata.?.cluster.currentMetadataLeaderIndex() orelse {
-                try self.recoverMetadataLeadership(round);
-                try self.metadata.?.cluster.stepAll();
-                continue;
-            };
-            self.metadata.?.cluster.node(leader_index).upsertStore(.{
-                .store_id = index + 1,
-                .node_id = index + 1,
-                .api_url = self.data_api_uris[index],
-                .raft_url = self.data_raft_uris[index],
-                .role = "data",
-                .health_class = "healthy",
-                .failure_domain = if (index == 0) "rack-a" else if (index == 1) "rack-b" else "rack-c",
-                .live = true,
-            }) catch |err| switch (err) {
-                error.NotLeader => {
-                    try self.recoverMetadataLeadership(round);
+    fn registerDataServer(self: *Fixture, index: usize) !void {
+        for (0..256) |_| {
+            self.data_servers[index].registerNodeIfConfigured() catch |err| switch (err) {
+                error.NotLeader,
+                error.StoreRegistrationNotVisible,
+                => {
+                    if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
+                        if (try self.metadata.?.cluster.campaignBestMetadataCandidate())
+                            self.metadata_recovery_campaigns +|= 1;
+                    }
+                    // Keep the restart fencing handshake metadata-only. A
+                    // full data-control round publishes more competing status
+                    // mutations before the replacement incarnation is
+                    // registered and can starve leader recovery.
                     try self.metadata.?.cluster.stepAll();
+                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                     continue;
                 },
                 else => return err,
             };
-            try self.data_servers[index].acceptAuthoritativeStoreRegistration(index + 1, index + 1);
             return;
         }
         return error.ProductionDataServerEndpointPublicationTimeout;
+    }
+
+    fn publishDataServerEndpoint(self: *Fixture, index: usize) !void {
+        // Both initial registration and restart publish the root, live reporter
+        // and actual transport addresses through the normal registration RPC.
+        try self.registerDataServer(index);
+
+        // The simulated cluster owns these disposable physical roots. Enroll
+        // them once. A restarted server has to recover the same identity.
+        const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const enrollment = @import("../metadata/store_root_enrollment.zig");
+        const cluster = &self.metadata.?.cluster;
+        const leader = cluster.node(cluster.currentMetadataLeaderIndex() orelse return error.MetadataLeaderUnavailable);
+        const root = self.data_roots[index];
+        var identity = try keys.load(self.alloc, self.sim.io(), root);
+        defer std.crypto.secureZero(u8, &identity.seed);
+        var pq = try keys.preparePqIdentity(self.alloc, self.sim.io(), root);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        var proof: enrollment.HybridProof = undefined;
+        const request = try proof.sign(.{
+            .metadata_incarnation = (try leader.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
+            .node_id = index + 1,
+            .store_id = index + 1,
+            .root_incarnation = identity.root_incarnation,
+            .public_key = identity.public_key,
+        }, identity, &pq);
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(encoded);
+        try leader.proposeTransitionCommand(.{ .apply_store_root_enrollment = encoded });
     }
 
     fn waitForPublishedDataServerEndpoints(self: *Fixture) !void {
@@ -2455,6 +2485,8 @@ pub const Fixture = struct {
                     var found = false;
                     for (snapshot.stores) |store| {
                         if (store.store_id != store_index + 1 or store.node_id != store_index + 1) continue;
+                        if (store.reporter_incarnation == 0 or store.replica_root_incarnation == 0 or
+                            std.mem.allEqual(u8, &store.replica_root_public_key, 0)) continue;
                         if (!std.mem.eql(u8, store.api_url, self.data_api_uris[store_index]) or
                             !std.mem.eql(u8, store.raft_url, self.data_raft_uris[store_index])) continue;
                         found = true;
@@ -2570,6 +2602,9 @@ pub const Fixture = struct {
         self.control_round_active = true;
         defer self.control_round_active = false;
         try self.runDataControlRound();
+        // Run the same recovery owner outside the Raft driver. An install
+        // must be able to commit on the independent data driver while we wait.
+        if (try self.metadata.?.runStatementRound()) self.statements_ready = true;
         self.noteStandbyScalingWait("metadata quorum progress", 0);
         try self.metadata.?.cluster.stepAll();
         if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null and self.driver_rounds % 8 == 7) {
@@ -2957,30 +2992,7 @@ pub const Fixture = struct {
         // the reporter incarnation and rebinding its advertised endpoints.
         // Register through the production metadata path so delayed reports
         // from the destroyed process are fenced and leader routing can move.
-        var registered = false;
-        for (0..256) |_| {
-            self.data_servers[index].registerNodeIfConfigured() catch |err| switch (err) {
-                error.NotLeader,
-                error.StoreRegistrationNotVisible,
-                => {
-                    if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
-                        if (try self.metadata.?.cluster.campaignBestMetadataCandidate())
-                            self.metadata_recovery_campaigns +|= 1;
-                    }
-                    // Keep the restart fencing handshake metadata-only. A
-                    // full data-control round publishes more competing status
-                    // mutations before the replacement incarnation is
-                    // registered and can starve leader recovery.
-                    try self.metadata.?.cluster.stepAll();
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
-                else => return err,
-            };
-            registered = true;
-            break;
-        }
-        if (!registered) return error.ProductionDataRestartRegistrationTimeout;
+        try self.registerDataServer(index);
         for (self.data_servers[0..self.data_server_count], 0..) |*server, server_index| {
             if (!self.data_server_live[server_index]) continue;
             try server.refreshRemoteMetadataSnapshot();
@@ -3324,6 +3336,11 @@ pub const Fixture = struct {
             std.log.debug("production data-plane VOPR elected group leader group={}", .{group_id});
         }
 
+        for (0..128) |_| {
+            try self.runOneControlRound();
+            if (self.statements_ready) break;
+        } else return error.ProductionStatementInitializationTimeout;
+        for (&self.data_servers) |*server| try server.refreshRemoteMetadataSnapshot();
         var left_write = self.sim.io().async(runWrite, .{
             self,
             0,
@@ -5850,7 +5867,7 @@ pub const Fixture = struct {
                 return std.mem.lessThan(u8, left.start_key, right.start_key);
             }
         }.less);
-        if (ordered.items.len == 0 or !std.mem.eql(u8, ordered.items[0].start_key, "doc:a") or
+        if (ordered.items.len == 0 or ordered.items[0].start_key.len != 0 or
             ordered.items[ordered.items.len - 1].end_key != null)
             return error.ProductionStandbyScalingInvalidRangeCover;
         for (ordered.items, 0..) |range, index| {
