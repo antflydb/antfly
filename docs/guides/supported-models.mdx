@@ -213,23 +213,6 @@ Rejected with HTTP 400 before any load. Some of these do not merely fail; they w
 
 **Chunk overlap.** `/chunk` returns `InvalidChunkOverlap` when `target_tokens` is not larger than `overlap_tokens`; equal values fail too. Set both together when using small chunks.
 
-## Checking a Model Before Running It
-
-`smoke --inspect-only` reports what Antfly makes of a bundle without loading weights:
-
-```bash
-antfly inference smoke ~/.antfly/inference/models/unsloth/Qwen3-1.7B-GGUF "hi" --inspect-only
-```
-
-```
-gguf path=.../Qwen3-1.7B-UD-Q4_K_XL.gguf architecture=qwen3 tensors=310 metadata=32
-  gpt family=qwen3 layers=28 heads=16 kv_heads=8 hidden=2048 head_dim=128 ...
-  unsupported_tensor_types=none
-  missing_required_tensors=none
-```
-
-A non-zero `missing_required_tensors` count means the architecture was recognized but its tensor names could not be mapped: the signature of an unsupported or fused layout.
-
 ## Next Steps
 
 - [Antfly Inference](/docs/guides/inference): pulling, storing, and configuring the models this page certifies

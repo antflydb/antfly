@@ -1371,7 +1371,9 @@ tools by their former commands:
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 | `antfly inference metal-info` | `antfly-inference-dev metal-info` (architecture independent, in every dev build) |
 | `antfly inference cuda-info --e4b-q8-prefill-smoke`, `--gguf-meta`, `--gemma4-parity`, `--gemma4-hf-parity`, `--gemma4-cross-parity`, `--gemma4-cross-rmse`, `--gemma4-cross-layer0` | `antfly-inference-dev cuda-check <same flags>` (architecture independent, in every dev build); the shipped `cuda-info` keeps the device probe, `--smoke` and `--artifact-identity` |
-| `antfly inference smoke <target> <prompt> --draft-model <draft>` | `antfly-inference-dev gpt mtp-pair --model <target> <draft>`; the shipped `smoke` keeps its other flags |
+| `antfly inference smoke <target> <prompt> --draft-model <draft>` | `antfly-inference-dev gpt mtp-pair --model <target> <draft>` |
+| `antfly inference smoke <dir> <prompt> --inspect-only` | `antfly-inference-dev inspect <dir>` (architecture independent, in every dev build; GGUF only). The shipped `antfly` CLI has no `smoke` or `inspect` |
+| `antfly inference smoke <dir> <prompt> [--max-tokens N ...]` (generation) | `antfly inference generate <dir> <prompt> ...`; smoke's own load and decode loop is gone |
 | `antfly inference compare ...`, `compile-artifact ...`, `run-artifact ...` | `antfly-inference-dev compare ...`, `compile-artifact ...`, `run-artifact ...` (they load through the server's model manager, so only all-architecture dev builds, without `-Ddev-architectures`, have them) |
 
 ### Pruned-build crashes

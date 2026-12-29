@@ -99,7 +99,7 @@ is `blk.1.ffn_gate_up_exps.weight` with shape `[2816, 1408, 128]`.
 - [x] Document the Unsloth Dynamic target and support matrix.
 - [x] Make `antfly inference pull ...:gguf` auto-selection prefer Unsloth
   `UD-Q4_K_*` files when they are present.
-- [x] Use `antfly inference smoke --inspect-only` as the lightweight GGUF inspection
+- [x] Use `antfly-inference-dev inspect` as the lightweight GGUF inspection
   helper. It reports the exact tensor-type histogram, unsupported tensor types,
   missing required tensors, and unmapped GGUF tensor names for a target model
   directory.
@@ -128,8 +128,9 @@ is `blk.1.ffn_gate_up_exps.weight` with shape `[2816, 1408, 128]`.
 
 ## Smoke Recipe
 
-`antfly inference smoke` is the canonical command for this validation. No separate
-Unsloth-specific smoke command is needed.
+`antfly-inference-dev inspect` checks the tensor contract and
+`antfly inference generate` runs the text smoke. No separate Unsloth-specific
+command is needed.
 
 Pull the target GGUF:
 
@@ -140,7 +141,7 @@ antfly inference pull unsloth/gemma-4-26B-A4B-it-GGUF:gguf:UD-Q4_K_M
 Inspect the downloaded model without running generation:
 
 ```sh
-antfly inference smoke ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF "hello" --inspect-only
+antfly-inference-dev inspect ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF
 ```
 
 Expected inspection conditions:
@@ -151,10 +152,27 @@ Expected inspection conditions:
 - tensor histogram matches the recorded `UD-Q4_K_M` header, allowing for
   upstream file revisions
 
+`inspect` is architecture independent and in every `antfly-inference-dev`
+build; a `-Ddev-architectures` build reports only models of the families it
+carries. It reads GGUF metadata and tensor headers only, so it runs in seconds
+on any model size, and it rejects non-GGUF bundles. A non-zero
+`missing_required_tensors` count means the architecture was recognized but its
+tensor names could not be mapped: the signature of an unsupported or fused
+layout. Its output on a small model:
+
+```
+model=generator gguf=true mmproj=false safetensors=false tokenizer=huggingface
+gguf path=.../qwen3-0.6b-q4_k_m.gguf architecture=qwen3 tensors=310 metadata=32
+  gpt family=qwen3 layers=28 heads=16 kv_heads=8 ... hidden=1024 head_dim=128 ...
+  tensor_types=3
+  unsupported_tensor_types=none
+  missing_required_tensors=none
+```
+
 Run a short generation smoke:
 
 ```sh
-antfly inference smoke ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF "hello" --max-tokens 4
+antfly inference generate ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF "hello" --max-tokens 4
 ```
 
 The default backend is `auto`. Do not force `--backend native` for the normal
@@ -168,7 +186,7 @@ backend budget because the weight file is about 16 GiB and the default Metal
 budget is lower:
 
 ```sh
-antfly inference smoke ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF "hello" \
+antfly inference generate ~/.antfly/inference/models/unsloth/gemma-4-26B-A4B-it-GGUF "hello" \
   --backend metal --backend-budget-mb 18000 --max-tokens 4
 ```
 
@@ -190,10 +208,10 @@ The smoke still reports packed MoE expert tensors separately as
 `packed_moe_expert_tensors`; those are expected Gemma 4 expert-pack samples,
 not unmapped decoder weights.
 
-The remaining proof gap is the quantized execution assertion. If `antfly inference smoke`
-does not print enough runtime counters to prove direct quantized execution for
-this model, add or expose those counters in smoke output before marking the real
-text smoke complete.
+The remaining proof gap is the quantized execution assertion. If
+`antfly inference generate` does not print enough runtime counters to prove
+direct quantized execution for this model, expose those counters before marking
+the real text smoke complete.
 
 ## Implementation Notes
 

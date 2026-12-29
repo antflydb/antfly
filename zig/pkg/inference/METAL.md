@@ -244,7 +244,7 @@ now documented in Production Architecture below.
   weights, falling back to private upload when unsupported (rollback env
   vars below). Quant slot storage/prepare unification and the host-fallback
   ABI are in Production Architecture > Quantized Weights.
-- `antfly inference smoke --inspect-only` reports the largest non-quantized
+- `antfly-inference-dev inspect <model-dir>` reports the largest non-quantized
   GGUF tensors alongside quantized samples, for spotting dense 2D tensors
   inside a nominally quantized model file.
 
