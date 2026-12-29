@@ -813,7 +813,12 @@ fn compareDevice(comptime backend: Backend, directory: []const u8) !void {
         try validateCase(std.testing.allocator, case, cpu);
         try validateCase(std.testing.allocator, case, gpu);
         try std.testing.expectEqual(cpu.prompt_tokens, gpu.prompt_tokens);
-        try std.testing.expectEqual(cpu.attention_work_items, gpu.attention_work_items);
+        // CUDA groups classification windows into one padded forward pass;
+        // the CPU runs them serially, so only same-grouping work is equal.
+        if (backend == .cuda and case.compiled.schema.classifications.len != 0)
+            try std.testing.expect(gpu.attention_work_items >= cpu.attention_work_items)
+        else
+            try std.testing.expectEqual(cpu.attention_work_items, gpu.attention_work_items);
         try std.testing.expect(std.meta.eql(cpu.descriptor, gpu.descriptor));
         try std.testing.expect(sameSample(cpu.sample, gpu.sample));
     }
