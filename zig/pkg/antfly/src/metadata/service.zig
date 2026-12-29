@@ -2279,7 +2279,8 @@ pub fn linearizableCatalogRoutingSnapshot(
         error.DeadlineExceeded => return error.CatalogRoutingSnapshotTimeout,
         else => return err,
     };
-    return try svc.catalogRoutingSnapshot(request.deadline_ns);
+    const platform_clock = @import("../api/table_catalog.zig").RoutingBudget{};
+    return try svc.catalogRoutingSnapshot(platform_clock.deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation }));
 }
 
 fn logMetadataRunRoundPhase(name: []const u8, elapsed_ns: u64) void {
@@ -13787,10 +13788,14 @@ pub const MetadataHttpService = struct {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const contract = row.table_contract;
         const table = try store.getTable(a, self.metadata_group_id, contract.table_id) orelse return false;
-        // CREATE reserved this route before the initial visibility cut. A
-        // fresh split must use that cut, but recovery may finish an older one.
-        if (admitting and table.awaitingStatementTimeline()) return error.InvalidTableTransitionFence;
-        if (table.statement_timeline == null) return false;
+        // Use the complete definition here. A compact split proposal cannot
+        // distinguish a relational range from an unmarked document range.
+        // A pending CREATE may place voters but cannot admit a fresh split.
+        if (table.statement_timeline == null) {
+            if (admitting and (table.awaitingStatementTimeline() or
+                try metadata_table_manager.documentTimelineRequired(a, table))) return error.InvalidTableTransitionFence;
+            return false;
+        }
         if (!std.mem.eql(u8, table.name, contract.table_name)) return error.InvalidTableTransitionFence;
         return true;
     }

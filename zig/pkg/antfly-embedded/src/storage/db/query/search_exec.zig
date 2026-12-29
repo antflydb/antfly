@@ -412,6 +412,9 @@ pub const SearchTextQueryExecutor = struct {
     /// Internal second pass for one source selected on this same snapshot.
     /// This ordinal is never taken from the public request.
     pinned_parent_ordinal: ?u32 = null,
+    /// Only a statement that owns the generated index and its source
+    /// transaction can certify visible source ordinals before grouping.
+    pinned_source_ordinals: bool = false,
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     storage_manager: ?*@import("../../resource_manager.zig").ResourceManager = null,
     storage_io: ?std.Io = null,
@@ -17939,6 +17942,36 @@ pub fn searchTextQuery(
     };
 }
 
+// The count scanner visits live postings one segment at a time. Project
+// bounded batches of eligible posting numbers through that same snapshot.
+// Only distinct parent ordinals survive a batch. No ranked hits or source
+// payloads are needed, even when one parent contributes many passages.
+const PinnedSourceCount = struct {
+    snapshot: *const index_mod.IndexSnapshot,
+    predicate: ?search_mod.DocNumPredicate,
+    parents: roaring.RoaringBitmap,
+    docs: [256]u32 = undefined,
+    used: usize = 0,
+
+    fn collect(ctx: *anyopaque, doc: u32) anyerror!bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.predicate) |gate| if (!try gate.allows(gate.ptr, doc)) return false;
+        self.docs[self.used] = doc;
+        self.used += 1;
+        if (self.used == self.docs.len) try self.flush();
+        return true;
+    }
+
+    fn flush(self: *@This()) !void {
+        if (self.used == 0) return;
+        const a = self.parents.alloc;
+        const ordinals = try self.snapshot.docOrdinalsForDocNumsAlloc(a, self.docs[0..self.used]) orelse return error.UnsupportedQueryRequest;
+        defer a.free(ordinals);
+        for (ordinals) |ordinal| try self.parents.add(ordinal);
+        self.used = 0;
+    }
+};
+
 fn searchTextQueryScoped(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -18600,6 +18633,29 @@ fn searchTextQueryScoped(
             defer permit.release();
             try checkSearchRequestDeadline(effective_req);
             if (effective_req.count_only) {
+                if (executor.pinned_source_ordinals and group_chunk_parents and effective_req.hierarchy_group_level == .source and
+                    !requires_field_sort and !late_visibility_paginate and !unresolved_stored_filters and
+                    !executor.filter_candidate_presence and (effective_req.resolved_doc_filter == null or resolved_ordinal_filter_handled) and
+                    try snapshot.hasDocOrdinalCoverage())
+                {
+                    var source_count = PinnedSourceCount{
+                        .snapshot = snapshot,
+                        .predicate = doc_predicate,
+                        .parents = roaring.RoaringBitmap.init(query_scratch),
+                    };
+                    defer source_count.parents.deinit();
+                    var window = try search_mod.collectCountWindow(query_scratch, snapshot, search_query, .{
+                        .control = search_control,
+                        .predicate = .{ .ptr = &source_count, .allows = PinnedSourceCount.collect },
+                        .limit = snapshot.liveDocCount(),
+                        .materialize = false,
+                    });
+                    defer window.deinit();
+                    if (window.total_hits_relation != .exact) return error.QueryCandidateBudgetExceeded;
+                    try source_count.flush();
+                    try search_control.check();
+                    return .{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(source_count.parents.cardinality()), .total_hits_relation = .exact };
+                }
                 const options = search_mod.CountCandidateOptions{
                     .control = search_control,
                     .predicate = doc_predicate,

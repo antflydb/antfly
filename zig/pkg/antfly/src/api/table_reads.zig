@@ -197,7 +197,7 @@ fn DistributedReadBoundary(comptime Source: type) type {
             return Source.queryWithDelivery(ptr, alloc, table_name, req, consistency, requested_delivery) catch |err| return normalizeDistributedQueryOperationalError(err);
         }
 
-        fn readRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+        fn readRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, rows: db_mod.types.RelationMembers.View, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
             // A retained request can only reduce rows supplied by its original
             // owner. Never resolve a fresh set of groups for a missing window.
             try checkQueryDeadline(req);
@@ -205,7 +205,7 @@ fn DistributedReadBoundary(comptime Source: type) type {
             const self: *Source = @ptrCast(@alignCast(ctx));
             const group_ids = try table_catalog.resolveGroupsForSpanUntil(alloc, self.catalog, table_name, "", "", queryRoutingDeadline(self.catalog, req));
             defer alloc.free(group_ids);
-            const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
+            const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), rows.ids, aggregations_json);
             const shard_generations = if (base.shard_identity_read_generations.len != 0)
                 try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
             else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
@@ -4278,7 +4278,7 @@ pub const ProvisionedTableReadSource = struct {
             all_raft = all_raft and fence.route.execution == .replicated;
         }
         const router = if (self.distributed_router) |r| r.withBudget(.fromRequest(opts)) else null;
-        const batch_routes = if (router != null and all_raft and router.?.vtable.resolve_group_routes != null) blk: {
+        const batch_routes = if (router != null and all_raft and prepared.displaced.count() == 0 and router.?.vtable.resolve_group_routes != null) blk: {
             const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .lookup);
             defer if (timer) |t| t.end();
             break :blk (try table_router.resolveGroupRoutes(a, self.catalog, router.?, prepared.group_ids, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -4289,7 +4289,11 @@ pub const ProvisionedTableReadSource = struct {
             const f = prepared.fenceAt(i, admission_deadline, req.cancellation);
             const route: table_router.GroupRoute = if (prepared.displaced.get(f.route.group_id)) |previous| blk: {
                 const r = router orelse return error.GroupLeaderUnavailable;
-                break :blk (try table_router.placementRoute(a, self.catalog, r, f.route.group_id, previous)) orelse return error.GroupLeaderUnavailable;
+                if (try table_router.placementRoute(a, self.catalog, r, f.route.group_id, previous)) |next| break :blk next;
+                // The elected owner may remount on the only readable node.
+                // No alternate means re-resolve normally on the next turn.
+                _ = prepared.displaced.remove(f.route.group_id);
+                return error.GroupLeaderUnavailable;
             } else if (batch_routes) |routes| blk: {
                 const owned = routes[i];
                 routes[i] = .local; // The group now owns any remote URI.
@@ -12431,18 +12435,17 @@ test "retained read client search cohort keeps typed count exclusions on the ind
     try std.testing.expectEqual(0, shard.offset);
     try std.testing.expectEqual(0, shard.limit);
     try std.testing.expect(!shard.count_only and !shard.include_stored and !shard.include_all_fields);
-    try std.testing.expect(shard.filter_text == null and shard.exclusion_text == null);
+    try std.testing.expect(shard.filter_text.? == .phrase and shard.exclusion_text.? == .match_phrase);
     try std.testing.expect(req.filter_text.? == .phrase and req.exclusion_text.? == .match_phrase);
     const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
     defer a.free(wire);
     var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
     defer remote.deinit(a);
     try std.testing.expectEqual(0, remote.req.limit);
-    const clauses = remote.req.full_text.?.bool_query;
-    try std.testing.expectEqual(1, clauses.must.len);
-    try std.testing.expectEqual(1, clauses.must_not.len);
-    try std.testing.expectEqualStrings("fox", clauses.must[0].phrase.terms[1]);
-    try std.testing.expectEqualStrings("bad wolf", clauses.must_not[0].match_phrase.text);
+    try std.testing.expect(remote.req.full_text.? == .match_all);
+    try std.testing.expect(remote.req.filter_text.? == .phrase and remote.req.exclusion_text.? == .match_phrase);
+    try std.testing.expectEqualStrings("fox", remote.req.filter_text.?.phrase.terms[1]);
+    try std.testing.expectEqualStrings("bad wolf", remote.req.exclusion_text.?.match_phrase.text);
     req.remote_snapshot = "explicit";
     try std.testing.expect(!requiresStatementCount(true, req));
     req.remote_snapshot = null;
@@ -12643,6 +12646,7 @@ const StatementRelations = struct {
         const req = self.original;
         var rows = StatementRows{};
         defer rows.by_id.deinit(alloc);
+        defer rows.by_artifact.deinit(alloc);
         for (parts) |part| try rows.include(alloc, req, part.hits, false);
         if (!statement_fusion.enabled(req)) for (req.captured_relations) |name| {
             if (!db_mod.types.isRetrieverListRelation(name)) continue;
@@ -12665,6 +12669,7 @@ const StatementRelations = struct {
 
 const StatementRows = struct {
     by_id: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty,
+    by_artifact: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty,
 
     fn include(self: *StatementRows, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, hits: []const db_mod.types.SearchHit, comptime retain: bool) !void {
         for (hits) |*hit| {
@@ -12675,22 +12680,25 @@ const StatementRows = struct {
                 saved.* = .{ .id = try alloc.dupe(u8, hit.id), .stored_data = try alloc.dupe(u8, source) };
                 break :blk saved;
             } else hit;
-            const slot = try self.by_id.getOrPut(alloc, row.id);
+            const index = if (hit.artifact_ref != null) &self.by_artifact else &self.by_id;
+            const slot = try index.getOrPut(alloc, row.id);
             if (slot.found_existing) return error.CatalogGenerationChanged;
             slot.value_ptr.* = row;
         }
     }
 
-    fn read(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, ids: []const []const u8, json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+    fn read(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: *const db_mod.types.SearchResult, members: db_mod.types.RelationMembers.View, json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
         const self: *StatementRows = @ptrCast(@alignCast(ctx));
         const requests = try query_api.parseAggregationRequestsJson(a, json);
         defer query_api.freeAggregationRequests(a, requests);
         if (!aggregation_contract.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
-        const hits = try a.alloc(db_mod.types.SearchHit, ids.len);
+        if (members.artifacts.len != 0 and members.artifacts.len != members.ids.len) return error.CatalogGenerationChanged;
+        const hits = try a.alloc(db_mod.types.SearchHit, members.ids.len);
         defer a.free(hits);
-        for (ids, hits) |id, *hit| {
+        for (members.ids, hits, 0..) |id, *hit, i| {
             try checkQueryDeadline(req);
-            hit.* = (self.by_id.get(id) orelse return error.CatalogGenerationChanged).*;
+            const index = if (members.artifacts.len != 0 and members.artifacts[i]) &self.by_artifact else &self.by_id;
+            hit.* = (index.get(id) orelse return error.CatalogGenerationChanged).*;
         }
         var input = try statementWindow(req);
         input.aggregations_json = json;
@@ -12913,42 +12921,20 @@ fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
     return local_query_contract.primaryStatementRows(req) or queryNeedsDistributedTextStats(req);
 }
 
-// A count has no scoring window. Apply typed text predicates with the
-// same analyzer and immutable postings as the one scorer. The structured
-// scope (including the complete row grant) stays on the pinned owner.
-// The query nodes borrow the coordinator's arena through reader release.
+// Only the owner can distinguish an indexed primary predicate from a
+// predicate on the parent of a generated member. Keep typed predicates
+// separate until the owner has pinned its catalog and source transaction.
 fn textCountShardRequest(arena: std.mem.Allocator, req: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
     if (!requiresStatementCount(true, req) or !queryNeedsDistributedTextStats(req) or
         req.full_text_queries.len > 1 or req.order_by.len != 0 or req.merge_config != null or
         req.highlight != null or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
         (req.return_mode != .parent and req.return_mode != .member)) return error.UnsupportedQueryRequest;
-    var owner = req;
-    if (req.filter_text != null or req.exclusion_text != null) {
-        // A named artifact scorer and its primary predicate can refer to
-        // different indexes. Do not transplant a filter between analyzers.
-        if (req.full_text_queries.len != 0 or req.query != .match_all) return error.UnsupportedQueryRequest;
-        const base = req.full_text orelse return error.UnsupportedQueryRequest;
-        const Text = db_mod.types.TextQuery;
-        var required: [2]Text = undefined;
-        var n: usize = 0;
-        if (base != .match_all) {
-            required[n] = base;
-            n += 1;
-        }
-        if (req.filter_text) |predicate| {
-            required[n] = predicate;
-            n += 1;
-        }
-        owner.full_text = .{ .bool_query = .{
-            .must = try arena.dupe(Text, required[0..n]),
-            .must_not = if (req.exclusion_text) |predicate| try arena.dupe(Text, &.{predicate}) else &.{},
-        } };
-        owner.filter_text = null;
-        owner.exclusion_text = null;
-    }
+    if ((req.filter_text != null or req.exclusion_text != null) and
+        (req.full_text_queries.len != 0 or req.query != .match_all or req.full_text == null))
+        return error.UnsupportedQueryRequest;
     // Reuse the zero-window count plan. This also transfers any distributed
     // floor to the coordinator and removes coordinator-only grant callbacks.
-    return (try planShard(arena, owner, true, true)) orelse error.UnsupportedQueryRequest;
+    return (try planShard(arena, req, true, true)) orelse error.UnsupportedQueryRequest;
 }
 
 fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, allow_primary: bool) !?db_mod.types.SearchRequest {
@@ -13300,6 +13286,9 @@ const RoutedRankedPin = struct {
             .local => |read| try read.search(a, lists),
             .remote => |*read| try read.search(a, lists),
         };
+        // A remote owner encoded the hierarchy with this worker's masks.
+        // Local pins still carry raw ancestor bodies for the final encoder.
+        if (self.owner == .remote) db_mod.types.ProjectedAncestors.markWorkerOutput(self.request, result.hits);
         const page = if (lists.len == 0 and self.request.dense_queries.len == 0 and self.request.limit == 0 and self.request.aggregations_json.len != 0)
             @import("antfly_local_sources").api_aggregation_plan.statementScanPage(self.request)
         else
@@ -13307,6 +13296,59 @@ const RoutedRankedPin = struct {
         return .{ .request = page, .result = result };
     }
 };
+
+test "retained read client search cohort projects a remote source ancestor exactly once" {
+    const Peer = struct {
+        const request: db_mod.types.SearchRequest = .{
+            .return_mode = .member,
+            .hierarchy_include_source = true,
+            .hierarchy_source_include_all_fields = false,
+            .hierarchy_source_fields = &.{"tags.1.name"},
+        };
+        fn execute(_: *anyopaque, a: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            var hits = [_]db_mod.types.SearchHit{.{
+                .id = @constCast("af1:chunk:ZA:Yw:1"),
+                .score = 1,
+                .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("d"), .name = @constCast("c"), .chunk_id = 1 },
+                .ancestor_source_data = @constCast("{\"tags\":[{\"name\":\"first\"},{\"name\":\"second\",\"hidden\":2}]}"),
+            }};
+            var encoded = try query_api.encodeQueryResponses(a, "docs", request, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1, .read_revision = 6, .target_revision = 6 });
+            errdefer encoded.deinit(a);
+            const headers = try a.alloc(http_common.Header, 1);
+            errdefer a.free(headers);
+            const name = try a.dupe(u8, metadata_api.catalog_route_fence_ack_header);
+            errdefer a.free(name);
+            headers[0] = .{ .name = name, .value = try a.dupe(u8, metadata_api.catalog_route_fence_ack_value) };
+            return .{ .status = 200, .body = encoded.json, .headers = headers };
+        }
+    };
+    const a = std.testing.allocator;
+    var peer = Peer{};
+    var client: @import("retained_read_client.zig").Client = .{
+        .alloc = a,
+        .executor = .{ .ptr = &peer, .vtable = &.{ .execute = Peer.execute } },
+        .uri = @constCast("http://peer"),
+        .route = @constCast("route"),
+        .schema_version = 5,
+        .deadline_ns = std.math.maxInt(u64),
+        .token = .{ .incarnation = 7, .sequence = 2, .slot = 0 },
+        .connection = 1,
+    };
+    var pin = RoutedRankedPin{ .request = Peer.request, .owner = .{ .remote = .{
+        .client = &client,
+        .proof = .{ .table_id = 2, .group_id = 3, .topology_epoch = 4, .schema_version = 5, .read_revision = 6, .target_revision = 6, .identity_generation = 9 },
+        .pinned = true,
+    } } };
+    var page = try pin.searchShard(a, &.{&.{}});
+    defer page.result.deinit();
+    try std.testing.expectEqual(1, page.result.hits.len);
+    try std.testing.expect(page.result.hits[0].projected_ancestors.source);
+    var final = try query_api.encodeQueryResponses(a, "docs", Peer.request, .{}, page.result);
+    defer final.deinit(a);
+    var restored = try local_query_contract.parseRemoteSearchResult(a, final.json);
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("{\"tags\":[{\"name\":\"second\"}]}", restored.hits[0].ancestor_source_data.?);
+}
 
 /// The caller owns the physical leases through encoding. No table lookup or
 /// new search session may occur between collecting statistics and reduction.
@@ -14114,6 +14156,55 @@ fn resolveRoutedUnits(
     }
 }
 
+// Borrow only the immutable shard hits. A literal document can have exactly
+// the public ID of a generated member. Grouped rows still have one source or
+// unit owner regardless of which passage produced the winning hit.
+const RankedOwners = struct {
+    const Member = @import("antfly_local_sources").storage_db_query_member_identity;
+    members: std.HashMapUnmanaged(*const db_mod.types.SearchHit, void, Member.HitContext, std.hash_map.default_max_load_percentage) = .empty,
+    rows: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.members.deinit(alloc);
+        self.rows.deinit(alloc);
+    }
+
+    fn include(self: *@This(), alloc: std.mem.Allocator, req: *const db_mod.types.SearchRequest, hit: *const db_mod.types.SearchHit) !void {
+        const raw = (req.return_mode == .member or req.return_mode == .chunk) and
+            !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit;
+        const duplicate = if (raw)
+            (try self.members.getOrPut(alloc, hit)).found_existing
+        else
+            (try self.rows.getOrPut(alloc, hit.id)).found_existing;
+        if (duplicate) return error.CatalogGenerationChanged;
+    }
+};
+
+test "retained read client search cohort distinguishes member aliases but rejects duplicate owners" {
+    const a = std.testing.allocator;
+    const literal: db_mod.types.SearchHit = .{ .id = @constCast("af1:chunk:ZG9j:Ym9keV9jaHVua3M:0") };
+    const chunk: db_mod.types.SearchHit = .{
+        .id = literal.id,
+        .artifact_ref = .{ .document_id = @constCast("doc"), .name = @constCast("body_chunks"), .kind = .chunk, .chunk_id = 0 },
+    };
+    for ([_]bool{ false, true }) |reverse| {
+        var owners = RankedOwners{};
+        defer owners.deinit(a);
+        const req: db_mod.types.SearchRequest = .{ .return_mode = .member };
+        try owners.include(a, &req, if (reverse) &chunk else &literal);
+        try owners.include(a, &req, if (reverse) &literal else &chunk);
+        const same_chunk = chunk;
+        const same_document = literal;
+        try std.testing.expectError(error.CatalogGenerationChanged, owners.include(a, &req, &same_chunk));
+        try std.testing.expectError(error.CatalogGenerationChanged, owners.include(a, &req, &same_document));
+    }
+    var grouped = RankedOwners{};
+    defer grouped.deinit(a);
+    const req: db_mod.types.SearchRequest = .{ .hierarchy_grouped_matches = true };
+    try grouped.include(a, &req, &literal);
+    try std.testing.expectError(error.CatalogGenerationChanged, grouped.include(a, &req, &chunk));
+}
+
 fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations, sort_schema: ?storage_schema.TableSchema) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
@@ -14192,9 +14283,8 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     const fuse_lists = statement_fusion.enabled(req);
     const requests = try query_api.parseAggregationRequestsJson(alloc, req.aggregations_json);
     defer query_api.freeAggregationRequests(alloc, requests);
-    // Disjoint source ranges cannot both own the same primary key.
     // Reject ambiguous ownership before deduplication, even off page.
-    var owners: std.StringHashMapUnmanaged(void) = .empty;
+    var owners = RankedOwners{};
     defer owners.deinit(alloc);
     const supports_numeric = if (comptime routed_pins) false else db_mod.aggregations.NumericMetric.supports(requests);
     var numeric = false;
@@ -14224,11 +14314,11 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         if (results[i].hits.len > candidate_limit - total) return error.QueryCandidateBudgetExceeded;
         // A unit can have postings on several owners, but each owner's
         // selected prefix must still contain distinct identities.
-        if (routed_pins and units) owners.clearRetainingCapacity();
-        if (routed_pins) for (results[i].hits) |hit| {
+        if (routed_pins and units) owners.rows.clearRetainingCapacity();
+        if (routed_pins) for (results[i].hits) |*hit| {
             try checkQueryDeadline(req);
             if (units and hit.chunk_hits.len != 0) return error.InvalidRemoteResponse;
-            if ((try owners.getOrPut(alloc, hit.id)).found_existing) return error.CatalogGenerationChanged;
+            try owners.include(alloc, &req, hit);
         };
         total += results[i].hits.len;
     }
@@ -39050,6 +39140,45 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u32, 2), (try statementWindow(request)).limit);
             request.offset = std.math.maxInt(u32);
             try std.testing.expectError(error.QueryCandidateBudgetExceeded, statementWindow(request));
+        }
+
+        test "retained relation aggregates distinguish literal and generated rows before page selection" {
+            const a = std.testing.allocator;
+            const req: db_mod.types.SearchRequest = .{
+                .return_mode = .member,
+                .relation_aggregations_json =
+                \\{"page":{"from":"$query_results","aggregation":{"type":"sum","field":"amount"}},
+                \\ "window":{"from":"$candidates","aggregation":{"type":"sum","field":"amount"}}}
+                ,
+            };
+            const id = "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0";
+            var hits = [_]db_mod.types.SearchHit{
+                .{ .id = @constCast(id), .stored_data = @constCast("{\"amount\":2}") },
+                .{
+                    .id = @constCast(id),
+                    .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("doc"), .name = @constCast("body_chunks"), .chunk_id = 0 },
+                    .stored_data = @constCast("{\"amount\":5}"),
+                },
+            };
+            inline for ([_]bool{ false, true }) |retain| {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                var rows = StatementRows{};
+                try rows.include(arena.allocator(), req, &hits, retain);
+                try std.testing.expectError(error.CatalogGenerationChanged, rows.include(arena.allocator(), req, hits[1..], retain));
+                var result = db_mod.types.SearchResult{ .alloc = a, .hits = hits[1..], .total_hits = 2 };
+                defer {
+                    result.hits = &.{};
+                    result.deinit();
+                }
+                try result.recordRelationMembers("$candidates", &hits);
+                var meta = query_api.QueryResponseMeta{};
+                defer meta.deinit(a);
+                try query_post_processing.applyRelationAggregations(a, req, &result, &meta, .{ .relation_aggregations = .{ .ctx = &rows, .read = StatementRows.read } });
+                try std.testing.expectEqual(2, meta.aggregation_results.len);
+                try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+                try std.testing.expectEqual(@as(f64, 7), try std.fmt.parseFloat(f64, meta.aggregation_results[1].value_json.?));
+            }
         }
 
         test "retained relation aggregates use private rows without a current group reader" {

@@ -4040,13 +4040,10 @@ pub const MetadataHttpNodeVopr = struct {
             return error.MissingMetadataStore;
         const alloc = self.cluster.alloc;
         const group = self.cluster.metadata_group_id;
-        const projection = if (table_name) |name| point: {
-            const deadline = (api_table_catalog.RoutingBudget{}).deadlineFrom(budget);
-            break :point if (with_definition)
-                try store.captureCatalogTableDefinition(alloc, group, name, deadline)
-            else
-                try store.captureCatalogTableProjection(alloc, group, name, deadline);
-        } else try store.captureCatalogProjectionWithBudget(alloc, group, budget);
+        const projection = if (table_name) |name|
+            try store.captureCatalogTablePoint(alloc, group, name, budget, with_definition)
+        else
+            try store.captureCatalogProjectionWithBudget(alloc, group, budget);
         return .{
             .metadata_group_id = self.cluster.metadata_group_id,
             .metadata_incarnation = projection.metadata_incarnation,

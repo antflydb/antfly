@@ -2595,6 +2595,10 @@ pub fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !vo
     if (resolved.artifact_ref) |artifact_ref| try reconcileArtifactRef(alloc, &hit.artifact_ref, artifact_ref);
 
     for (hit.chunk_hits) |*chunk_hit| {
+        // A source-only lexical match is its own evidence. A literal
+        // document key may spell an unrelated public artifact ID. Keep
+        // its primary identity across every externalization pass.
+        if (hit.artifact_ref == null and chunk_hit.artifact_ref == null and std.mem.eql(u8, hit.id, chunk_hit.id)) continue;
         try externalizeChunkHitIdentity(alloc, chunk_hit);
     }
 }
@@ -4713,6 +4717,22 @@ test "externalizeSearchResultArtifactIds preserves public nested identity and re
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "externalizeSearchResultArtifactIds preserves source-only evidence at a literal public artifact ID" {
+    const a = std.testing.allocator;
+    const literal = "af1:chunk:c291cmNl:cGFydHM:0";
+    var hit = types.SearchHit{ .id = try a.dupe(u8, literal) };
+    defer hit.deinit(a);
+    hit.chunk_hits = try a.alloc(types.ChunkHit, 1);
+    hit.chunk_hits[0] = .{ .id = &.{} };
+    hit.chunk_hits[0].id = try a.dupe(u8, literal);
+    for (0..2) |_| {
+        try externalizeSearchHitIdentity(a, &hit);
+        try std.testing.expect(hit.artifact_ref == null);
+        try std.testing.expect(hit.chunk_hits[0].artifact_ref == null);
+        try std.testing.expectEqualStrings(literal, hit.chunk_hits[0].id);
+    }
 }
 
 test "externalizeSearchResultArtifactIds rejects mismatched public nested provenance" {

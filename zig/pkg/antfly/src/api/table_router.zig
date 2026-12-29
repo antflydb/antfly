@@ -14,7 +14,6 @@
 // limitations under the License.
 
 const std = @import("std");
-const metadata_admin = @import("../metadata/admin.zig");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -455,14 +454,7 @@ pub fn placementRoute(
     const placement_node_ids = maybe_router_node_ids orelse blk: {
         var snapshot = try routingSnapshot(catalog, router.budget);
         defer catalog.freeAdminSnapshot(&snapshot);
-        const placements = try metadata_admin.listGroupPlacement(alloc, &snapshot, group_id);
-        defer metadata_admin.freePlacementRefs(alloc, placements);
-        var nodes = try std.ArrayListUnmanaged(u64).initCapacity(alloc, placements.len);
-        errdefer nodes.deinit(alloc);
-        for (placements) |intent| {
-            try nodes.append(alloc, intent.record.local_node_id);
-        }
-        break :blk try nodes.toOwnedSlice(alloc);
+        break :blk try catalogNodes(null, alloc, group_id, &snapshot, router.budget);
     };
     defer alloc.free(placement_node_ids);
 
@@ -667,7 +659,7 @@ fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, gr
     return catalogNodes(router, alloc, group_id, &snapshot, budget);
 }
 
-fn catalogNodes(router: *CatalogBackedGroupRouter, alloc: std.mem.Allocator, group_id: u64, snapshot: *const metadata_api.AdminSnapshot, budget: RouteBudget) ![]u64 {
+fn catalogNodes(router: ?*CatalogBackedGroupRouter, alloc: std.mem.Allocator, group_id: u64, snapshot: *const metadata_api.AdminSnapshot, budget: RouteBudget) ![]u64 {
     var node_ids = std.ArrayListUnmanaged(u64).empty;
     errdefer node_ids.deinit(alloc);
     var quepaxa = true;
@@ -679,8 +671,10 @@ fn catalogNodes(router: *CatalogBackedGroupRouter, alloc: std.mem.Allocator, gro
         if (containsNodeId(node_ids.items, intent.record.local_node_id)) continue;
         try node_ids.append(alloc, intent.record.local_node_id);
     }
-    if (quepaxa and node_ids.items.len > 1)
-        preferReachable(router, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
+    if (router) |source| {
+        if (quepaxa and node_ids.items.len > 1)
+            preferReachable(source, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
+    }
     return try node_ids.toOwnedSlice(alloc);
 }
 

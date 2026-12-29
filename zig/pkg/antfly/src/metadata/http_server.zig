@@ -1065,6 +1065,7 @@ pub const AdminSource = struct {
         const activation = @import("storage/statement_activation.zig");
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
             .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
+            .io = request.deadline_io,
             .cancellation = request.cancellation,
         };
         const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
@@ -1117,8 +1118,7 @@ pub const AdminSource = struct {
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        const deadline = (api_table_catalog.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
-        const point = store.captureCatalogTableProjection(svc.alloc, svc.metadata_group_id, table_name, deadline) catch |err| switch (err) {
+        const point = store.captureCatalogTablePoint(svc.alloc, svc.metadata_group_id, table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation }, false) catch |err| switch (err) {
             error.InvalidDerivedCatalogIndex => return error.MetadataSnapshotUnavailable,
             else => return err,
         };
@@ -1145,7 +1145,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
-        return try svc.catalogTableRoutingSnapshot(table_name, request.deadline_ns);
+        return try svc.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
     }
 
     fn metadataServiceRoutingToken(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
@@ -1401,7 +1401,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         try request.ensureActive();
-        return try svc.catalogTableRoutingSnapshot(table_name, request.deadline_ns);
+        return try svc.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
     }
 
     fn metadataHttpServiceRoutingToken(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
@@ -1883,7 +1883,7 @@ pub const MetadataHttpServer = struct {
                 return error.WriteFailed;
             }
             if (self.ctx.application_deadline_ns) |deadline_ns| {
-                if (platform_time.monotonicNs() >= deadline_ns) {
+                if (api_table_catalog.RoutingBudget.initIo(null, self.ctx.application_deadline_io).nowNs() >= deadline_ns) {
                     self.failure.* = .timed_out;
                     return error.WriteFailed;
                 }
@@ -1968,7 +1968,7 @@ pub const MetadataHttpServer = struct {
             return metadataReadError(ctx, error.Canceled);
         }
         if (ctx.application_deadline_ns) |deadline_ns| {
-            if (platform_time.monotonicNs() >= deadline_ns) {
+            if (api_table_catalog.RoutingBudget.initIo(null, ctx.application_deadline_io).nowNs() >= deadline_ns) {
                 response.deinit();
                 return metadataReadError(ctx, error.CatalogRoutingSnapshotTimeout);
             }
@@ -2107,7 +2107,7 @@ pub const MetadataHttpServer = struct {
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").ProvisioningRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid provisioning owner");
         defer parsed.deinit();
         if (parsed.value.node_id == 0) return ctx.status(400).text("invalid provisioning owner");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var result = callback(self.source.ptr, ctx.allocator, requestContext(ctx), parsed.value.node_id) catch |err| return metadataReadError(ctx, err);
         defer result.catalog.deinit(ctx.allocator);
         return self.trackedJson(ctx, result);
@@ -2120,7 +2120,7 @@ pub const MetadataHttpServer = struct {
         var parsed = std.json.parseFromSlice(@import("restore_staging.zig").AuthorityRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid staging owner");
         defer parsed.deinit();
         parsed.value.validate() catch return ctx.status(400).text("invalid staging owner");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var result = callback(self.source.ptr, ctx.allocator, requestContext(ctx), parsed.value) catch |err| switch (err) {
             error.RestoreStagingScopeChanged => return ctx.status(403).text("restore staging scope changed"),
             else => return metadataReadError(ctx, err),
@@ -2136,7 +2136,9 @@ pub const MetadataHttpServer = struct {
         return @min(remaining_ms, max_routing_request_budget_ms);
     }
 
-    fn applyRoutingBudget(ctx: *httpx.Context) !void {
+    // Only callbacks with a bare platform-clock timestamp need a conversion.
+    // Typed operations preserve their executor clock through response encoding.
+    fn applyPlatformRoutingBudget(ctx: *httpx.Context) !void {
         const now_ns = platform_time.monotonicNs();
         const routed_deadline = now_ns +| (try routingTimeoutMs(ctx)) * std.time.ns_per_ms;
         const deadline_ns = @min(routed_deadline, @import("../request_deadline.zig").platformDeadline(ctx) orelse routed_deadline);
@@ -2145,18 +2147,15 @@ pub const MetadataHttpServer = struct {
         ctx.application_deadline_io = null;
     }
 
-    fn privacyPolicyRequestContext(ctx: *httpx.Context) !operation.RequestContext {
+    fn routingRequestContext(ctx: *httpx.Context) !operation.RequestContext {
         @import("../request_deadline.zig").tighten(ctx, try routingTimeoutMs(ctx));
-        var request = requestContext(ctx);
-        request.deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&ctx.io);
+        const request = requestContext(ctx);
         try request.ensureActive();
         return request;
     }
 
     fn metadataLinearizableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
-        const request = requestContext(ctx);
-        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var result = self.source.linearizableRoutingSnapshot(request) catch |err| return metadataReadError(ctx, err);
         defer self.source.freeRoutingSnapshot(&result);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2278,7 +2277,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataTableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid table routing snapshot request");
         defer parsed.deinit();
         const request = requestContext(ctx);
@@ -2290,9 +2289,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingToken(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
-        const request = requestContext(ctx);
-        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.linearizable_routing_token orelse return ctx.status(404).text("routing token unsupported");
         const token = capture(self.source.ptr, request) catch |err| return metadataReadError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2306,7 +2303,7 @@ pub const MetadataHttpServer = struct {
         if (token.len == 0 or self.internal_service_auth_capability == null) return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null or ctx.application_deadline_invalid)
             return ctx.status(400).text("shared budget required");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         if (body.len == 0 or body.len > 8192) return ctx.status(400).text("invalid preparation request");
         var parsed = std.json.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
@@ -2314,7 +2311,6 @@ pub const MetadataHttpServer = struct {
         parsed.value.validate() catch return ctx.status(400).text("invalid preparation request");
         var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
         defer scratch.deinit();
-        const request = requestContext(ctx);
         if (parsed.value.barrier_round != null) {
             const lookup = self.source.vtable.statement_barrier orelse return ctx.status(503).text("split barrier unavailable");
             const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
@@ -2366,12 +2362,11 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(metadata_api.OwnerReadinessRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid owner readiness request");
         defer parsed.deinit();
         if (parsed.value.table_id == 0 or parsed.value.owners.len == 0 or parsed.value.owners.len > 1024) return ctx.status(400).text("invalid owner readiness request");
-        const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.owner_readiness orelse return ctx.status(503).text("owner readiness unavailable");
         const result = capture(self.source.ptr, parsed.value, request) catch |err| return metadataReadError(ctx, err);
@@ -2383,7 +2378,7 @@ pub const MetadataHttpServer = struct {
         const scopes = @import("../api/source_scope_metadata.zig");
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const input = scopes.wire.decodeRequest(ctx.allocator, (try ctx.body()) orelse "") catch |err| return if (err == error.OutOfMemory) err else ctx.status(400).text("invalid source scope request");
         const identity_fn = self.source.vtable.catalog_identity orelse return ctx.status(503).text("metadata identity unavailable");
         const identity = identity_fn(self.source.ptr) catch |err| return metadataReadError(ctx, err);
@@ -2420,7 +2415,7 @@ pub const MetadataHttpServer = struct {
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const bytes = (try ctx.body()) orelse return ctx.status(400).text("missing publication operation");
         if (bytes.len > publication.max_transport_bytes) return ctx.status(400).text("publication operation too large");
         var parsed = std.json.parseFromSlice(publication.Request, ctx.allocator, bytes, .{}) catch
@@ -2469,7 +2464,7 @@ pub const MetadataHttpServer = struct {
         if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null) return ctx.status(403).text("authenticated service required");
         if (ctx.header(routes.routing_remaining_ms_header) == null) return ctx.status(400).text("shared budget required");
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = feeds.parseRequest(ctx.allocator, (try ctx.body()) orelse "") catch return ctx.status(400).text("invalid changefeed state request");
         defer parsed.deinit();
         const identity_fn = self.source.vtable.catalog_identity orelse return ctx.status(503).text("metadata identity unavailable");
@@ -2512,7 +2507,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataDecisionAdmission(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(metadata_api.DecisionAdmissionRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch return ctx.status(400).text("invalid decision admission request");
         defer parsed.deinit();
@@ -2526,7 +2521,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRaftSnapshotPolicy(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         var parsed = std.json.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
         defer parsed.deinit();
@@ -2540,7 +2535,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataPrivacyPolicyBinding(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        const request = privacyPolicyRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid privacy binding request");
         defer parsed.deinit();
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
@@ -2551,10 +2546,9 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataLinearizableTableRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const request = routingRequestContext(ctx) catch |err| return metadataReadError(ctx, err);
         var parsed = parseTableRoutingSnapshotRequest(ctx) catch return ctx.status(400).text("invalid table routing snapshot request");
         defer parsed.deinit();
-        const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         var result = self.source.linearizableTableRoutingSnapshot(parsed.value.table_name, request) catch |err| return metadataReadError(ctx, err);
         defer self.source.freeRoutingSnapshot(&result);
@@ -2563,7 +2557,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingChange(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         const parsed = std.json.parseFromSlice(metadata_api.CatalogRoutingChangeRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid routing change request");
@@ -2600,7 +2594,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataAwaitRoute(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const body = (try ctx.body()) orelse "";
         const parsed = std.json.parseFromSlice(metadata_api.CatalogRouteResolveRequest, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid catalog route request");
@@ -2763,7 +2757,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRoutingSnapshot(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        applyPlatformRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
         const request = requestContext(ctx);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         var result = self.source.routingSnapshot(request.deadline_ns) catch |err| return metadataReadError(ctx, err);
@@ -6283,6 +6277,7 @@ test "metadata routing server converts relative budget to local deadline" {
         }
 
         fn linearizableRoutingSnapshot(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+            try std.testing.expect(request.deadline_io != null);
             return routingSnapshot(ptr, request.deadline_ns);
         }
 
@@ -6342,7 +6337,7 @@ test "metadata routing server converts relative budget to local deadline" {
     var default_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &default_request);
     defer default_ctx.deinit();
     const default_before_ns = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&default_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&default_ctx);
     const default_deadline_ns = default_ctx.application_deadline_ns orelse return error.TestExpectedDeadline;
     try std.testing.expect(default_deadline_ns >= default_before_ns + (MetadataHttpServer.max_routing_request_budget_ms - 100) * std.time.ns_per_ms);
     try std.testing.expect(default_deadline_ns <= platform_time.monotonicNs() + MetadataHttpServer.max_routing_request_budget_ms * std.time.ns_per_ms);
@@ -6353,7 +6348,7 @@ test "metadata routing server converts relative budget to local deadline" {
     var capped_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &capped_request);
     defer capped_ctx.deinit();
     const capped_before_ns = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&capped_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&capped_ctx);
     const capped_deadline_ns = capped_ctx.application_deadline_ns orelse return error.TestExpectedDeadline;
     try std.testing.expect(capped_deadline_ns >= capped_before_ns + (MetadataHttpServer.max_routing_request_budget_ms - 100) * std.time.ns_per_ms);
     try std.testing.expect(capped_deadline_ns <= platform_time.monotonicNs() + MetadataHttpServer.max_routing_request_budget_ms * std.time.ns_per_ms);
@@ -6365,7 +6360,7 @@ test "metadata routing server converts relative budget to local deadline" {
     defer ingress_ctx.deinit();
     const ingress_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s;
     ingress_ctx.application_deadline_ns = ingress_deadline_ns;
-    try MetadataHttpServer.applyRoutingBudget(&ingress_ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&ingress_ctx);
     try std.testing.expectEqual(ingress_deadline_ns, ingress_ctx.application_deadline_ns.?);
 
     source.observed_deadline_ns = null;
@@ -6388,15 +6383,19 @@ test "metadata routing server converts relative budget to local deadline" {
     );
     defer linearizable_request.deinit();
     try linearizable_request.headers.append(routes.routing_remaining_ms_header, "125");
-    var linearizable_ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &linearizable_request);
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+    defer clock.deinit();
+    var linearizable_ctx = httpx.Context.init(std.testing.allocator, clock.io(), &linearizable_request);
     defer linearizable_ctx.deinit();
-    const linearizable_before_ns = platform_time.monotonicNs();
     var linearizable_response = try server.metadataLinearizableRoutingSnapshot(&linearizable_ctx);
     defer linearizable_response.deinit();
     try std.testing.expectEqual(@as(u16, 200), linearizable_response.status.code);
     const linearizable_observed = source.observed_deadline_ns orelse return error.TestExpectedDeadline;
-    try std.testing.expect(linearizable_observed >= linearizable_before_ns + 125 * std.time.ns_per_ms);
-    try std.testing.expect(linearizable_observed <= platform_time.monotonicNs() + 125 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 7125 * std.time.ns_per_ms), linearizable_observed);
+    try clock.advance(125 * std.time.ns_per_ms);
+    var expired = try server.trackedRoutingSnapshotJsonUntil(&linearizable_ctx, try @TypeOf(source).routingSnapshot(&source, null));
+    defer expired.deinit();
+    try std.testing.expectEqual(@as(u16, 504), expired.status.code);
 
     source.observed_deadline_ns = null;
     var table_request = try httpx.Request.init(
@@ -9635,24 +9634,24 @@ test "public execution routing budgets translate the ingress executor clock" {
     defer ctx.deinit();
     @import("../request_deadline.zig").tighten(&ctx, 100);
     const before = platform_time.monotonicNs();
-    try MetadataHttpServer.applyRoutingBudget(&ctx);
+    try MetadataHttpServer.applyPlatformRoutingBudget(&ctx);
     const after = platform_time.monotonicNs();
     try std.testing.expect(ctx.application_deadline_io == null);
     try std.testing.expect(ctx.application_deadline_ns.? >= before + 100 * std.time.ns_per_ms);
     try std.testing.expect(ctx.application_deadline_ns.? <= after + 100 * std.time.ns_per_ms);
     @import("../request_deadline.zig").tighten(&ctx, 50);
     try clock.advance(50 * std.time.ns_per_ms);
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyRoutingBudget(&ctx));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyPlatformRoutingBudget(&ctx));
 
     ctx.application_deadline_ns = null;
     try request.headers.append(routes.routing_remaining_ms_header, "250");
     @import("../request_deadline.zig").tighten(&ctx, 100);
-    const privacy_request = try MetadataHttpServer.privacyPolicyRequestContext(&ctx);
+    const privacy_request = try MetadataHttpServer.routingRequestContext(&ctx);
     try std.testing.expect(privacy_request.deadline_io != null);
     try std.testing.expectEqual(@as(?u64, 7150 * std.time.ns_per_ms), privacy_request.deadline_ns);
     try clock.advance(100 * std.time.ns_per_ms);
     try std.testing.expectError(error.DeadlineExceeded, privacy_request.ensureActive());
-    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.privacyPolicyRequestContext(&ctx));
+    try std.testing.expectError(error.DeadlineExceeded, MetadataHttpServer.routingRequestContext(&ctx));
 }
 
 test "SQL pgwire native metadata system catalog distinguishes preflight from accepted failures" {

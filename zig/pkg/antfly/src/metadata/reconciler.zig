@@ -516,14 +516,25 @@ pub const Reconciler = struct {
         defer manager.freeSplitTransitions(self.alloc, desired_splits);
         const desired_merges = try manager.listDesiredMergeTransitions(self.alloc);
         defer manager.freeMergeTransitions(self.alloc, desired_merges);
-        for (desired_splits) |*record| {
+        // Keep deferred intents in the epoch and reallocation checks. Only
+        // the ready prefix may provision a destination or enter the batch.
+        // An existing split must still be able to finish or roll back.
+        var ready_count: usize = 0;
+        for (desired_splits, 0..) |*record, i| {
             if (findSplitRecord(current.split_transitions, record.transition_id) == null) {
+                const id = record.table_contract.table_id;
+                if (current_tables.get(id) orelse manager.tables.get(id)) |table| {
+                    if (table.awaitingStatementTimeline()) continue;
+                }
                 @import("relational_topology_admission.zig").prepare(self.alloc, &record.table_contract, current.stores) catch |err| switch (err) {
                     error.RelationalTopologyProtocolUpgradeRequired, error.RelationalTopologyMigrationUnsupported => record.table_contract.integrity_protocol = .none,
                     else => return err,
                 };
             }
+            if (i != ready_count) std.mem.swap(transition_state.SplitTransitionRecord, record, &desired_splits[ready_count]);
+            ready_count += 1;
         }
+        const ready_splits = desired_splits[0..ready_count];
         for (desired_merges) |*record| {
             if (findMergeRecord(current.merge_transitions, record.transition_id) == null) {
                 @import("relational_topology_admission.zig").prepare(self.alloc, &record.table_contract, current.stores) catch |err| switch (err) {
@@ -532,7 +543,7 @@ pub const Reconciler = struct {
                 };
             }
         }
-        const split_provisioning_ranges = try allocSplitProvisioningRanges(self.alloc, desired_ranges, desired_splits);
+        const split_provisioning_ranges = try allocSplitProvisioningRanges(self.alloc, desired_ranges, ready_splits);
         defer self.alloc.free(split_provisioning_ranges);
 
         // A forced rebalance and a range transition both change Raft
@@ -553,7 +564,7 @@ pub const Reconciler = struct {
         const protected_placement_groups = try allocUnconvergedPlacementGroups(
             self.alloc,
             current,
-            desired_splits,
+            ready_splits,
             desired_merges,
             &evidence,
         );
@@ -749,7 +760,7 @@ pub const Reconciler = struct {
                 );
             }
         }
-        for (desired_splits) |desired| {
+        for (ready_splits) |desired| {
             const existing = findSplitRecord(current.split_transitions, desired.transition_id);
             if (existing == null) {
                 if (desired.table_contract.integrity_protocol == .none and
@@ -1177,6 +1188,10 @@ pub const Reconciler = struct {
 
         table_loop: for (current.tables) |table| {
             if (table.sql_persistence != null) continue;
+            if (table.awaitingStatementTimeline()) {
+                if (require_conclusive_scan) planning_conclusive = false;
+                continue;
+            }
             if (remaining_cluster_budget == 0) break;
             var guard = current.topology_guard;
 
@@ -1197,7 +1212,7 @@ pub const Reconciler = struct {
             // headroom for the opposite direction.
             var merge_slots = visible -| min_shards_per_table -| active.pending_merges;
             var split_slots = max_shards_per_table -| visible -| active.pending_splits;
-            if (self.config.allow_automatic_merges and !table.awaitingStatementTimeline() and merge_slots != 0) {
+            if (self.config.allow_automatic_merges and merge_slots != 0) {
                 var i: usize = 0;
                 while (i + 1 < table_ranges.len and merge_slots != 0 and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
                     const left = table_ranges[i];
@@ -4864,6 +4879,54 @@ test "metadata reconciler provisions split destination without publishing overla
     try std.testing.expectEqual(@as(usize, 0), plan.split_upserts.len);
 }
 
+test "metadata reconciler keeps primary placement while a requested split awaits statement activation" {
+    const a = std.testing.allocator;
+    var manager = table_manager.TableManager.init(a);
+    defer manager.deinit();
+    const table: table_manager.TableRecord = .{ .table_id = 10, .name = "docs", .desired_replica_count = 1, .requires_statement_timeline = true };
+    const source: table_manager.RangeRecord = .{ .group_id = 101, .range_id = 101, .table_id = 10, .start_key = "" };
+    try manager.upsertTable(table);
+    try manager.upsertRange(source);
+    try manager.requestSplit(.{ .transition_id = 7003, .table_id = 10, .source_group_id = 101, .destination_group_id = 103, .split_key = "doc:m" });
+    const candidates = [_]@import("state.zig").CandidatePlacementInfo{.{
+        .node_id = 1,
+        .role = "data",
+        .failure_domain = "",
+        .priority = 0,
+        .status_tag = .preferred,
+        .retain_current = true,
+    }};
+    var reconciler = Reconciler.init(a);
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&manager, &.{1}, &candidates, .{
+        .tables = &.{table},
+        .ranges = &.{source},
+        .reallocation_request = .{ .request_id = 1, .requested_at_ms = 1 },
+    });
+    defer plan.deinit(a);
+    try std.testing.expect(findPlacementIntent(plan.placement_upserts, 101, 1) != null);
+    try std.testing.expect(findPlacementIntent(plan.placement_upserts, 103, 1) == null);
+    try std.testing.expectEqual(0, plan.range_upserts.len);
+    try std.testing.expectEqual(0, plan.split_admissions.len);
+    try std.testing.expect(!plan.range_reallocation_complete and plan.clear_reallocation_request == null);
+
+    // The manager retains the requested attempt until the catalog is ready.
+    const requested = try manager.listDesiredSplitTransitions(a);
+    defer manager.freeSplitTransitions(a, requested);
+    try std.testing.expectEqual(1, requested.len);
+    const admitted = try manager.listRanges(a);
+    defer manager.freeRanges(a, admitted);
+    var recovery = try reconciler.computePlan(&manager, &.{1}, &candidates, .{
+        .tables = &.{table},
+        .ranges = admitted,
+        .split_transitions = requested,
+    });
+    defer recovery.deinit(a);
+    try std.testing.expect(findPlacementIntent(recovery.placement_upserts, 103, 1) != null);
+    try std.testing.expectEqual(0, recovery.split_admissions.len);
+    try std.testing.expectEqual(1, recovery.split_steps.len);
+}
+
 test "metadata reconciler never publishes a split epoch without atomic admission" {
     var manager = table_manager.TableManager.init(std.testing.allocator);
     defer manager.deinit();
@@ -7534,6 +7597,25 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         .max_shards_per_table = 8,
         .median_key_lookup = lookup.iface(),
     });
+    {
+        var pending = tables[0];
+        pending.requires_statement_timeline = true;
+        var waiting = table_manager.TableManager.init(std.testing.allocator);
+        defer waiting.deinit();
+        try waiting.upsertTable(pending);
+        try waiting.upsertRange(ranges[0]);
+        var blocked = try reconciler.computePlan(&waiting, &.{}, &.{}, .{
+            .tables = &.{pending},
+            .ranges = ranges,
+            .placement_intents = &placements,
+            .stores = &stores,
+            .reallocation_request = .{ .request_id = 1, .requested_at_ms = 1 },
+        });
+        defer blocked.deinit(std.testing.allocator);
+        try std.testing.expectEqual(0, blocked.split_admissions.len);
+        try std.testing.expectEqual(0, waiting.split_intents.count());
+        try std.testing.expect(!blocked.range_reallocation_complete);
+    }
     var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
         .tables = tables,
         .ranges = ranges,

@@ -174,12 +174,42 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         assert parent["_id"] == "doc"
         assert parent["_source"] == {"tags": visible}
 
+    # A source-only match can have the same external ID as another
+    # document's generated passage. Nested evidence keeps its typed key.
+    source_only = {
+        **query,
+        "full_text_search": {"field": "title", "match": "triangularkey"},
+        "fields": ["title"],
+        "hierarchy": {
+            "group_by": {
+                "level": "source",
+                "matches": {"limit": 1, "fields": ["title"]},
+            }
+        },
+    }
+    literal = _query(api, table, source_only)
+    (parent,) = literal["hits"]["hits"]
+    assert parent["_id"] == alias
+    (child,) = parent["hierarchy"]["matches"]
+    assert child["_id"] == alias
+    assert child["_source"] == docs[alias]
+    assert not child.get("hierarchy", {}).get("parent_doc_key")
+
     ordered = {**query, "order_by": [{"field": "_id"}]}
+    live = _query(api, table, {**ordered, "profile": True})
+    statement_read_time(live, 3, "published")
+    assert live["live_read"] and not live.get("remote_snapshot")
     # Snapshot capture can report a retryable index_rebuilding while the
     # last replica catches up. Replay every page on the first ready snapshot.
-    response = wait_until(lambda: _query(api, table, ordered), timeout_s=30)
+    response = wait_until(
+        lambda: _query(api, table, ordered, retain=True), timeout_s=30
+    )
     assert response is not None
     expected = response["hits"]["hits"]
+    assert [h["_sort"] for h in live["hits"]["hits"]] == [h["_sort"] for h in expected]
+    assert [h["_source"] for h in live["hits"]["hits"]] == [
+        h["_source"] for h in expected
+    ]
     assert [h["_id"] for h in expected] == [alias, alias, "doc"]
     assert expected[0]["_source"] == docs[alias]
     assert expected[1]["hierarchy"]["parent_doc_key"] == "doc"

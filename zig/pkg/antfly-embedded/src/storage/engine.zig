@@ -724,7 +724,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 106 resolves grouped unit evidence on the captured ranked reader.
 /// Version 107 adds bounded timeline merge pages and receiver progress.
 /// Version 108 preserves the ordered merge write versions and TTL sources.
-pub const descriptor_version: u32 = 108;
+pub const descriptor_version: u32 = 109;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

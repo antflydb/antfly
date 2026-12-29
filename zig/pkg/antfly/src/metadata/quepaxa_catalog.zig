@@ -264,6 +264,91 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
 }
 
+// A fresh split checks every voter when encoding the reservation. An
+// existing activation and enrollment for this roster need no earlier
+// quorum probe. Merge nominations use a separate proposal path.
+fn prepareSplitActivation(group: anytype, request: RequestContext) !void {
+    try request.ensureActive();
+    if (try group.mountedSuccessorReady()) return;
+    try group.ensureMountedSuccessorActivation(request);
+}
+
+test "QuePaxa split planning reuses only a matching mounted activation and enrollment" {
+    const Fixture = struct {
+        ready: bool = true,
+        checks: usize = 0,
+        attempts: usize = 0,
+
+        fn mountedSuccessorReady(self: *@This()) !bool {
+            self.checks += 1;
+            return self.ready;
+        }
+
+        fn ensureMountedSuccessorActivation(self: *@This(), _: RequestContext) !void {
+            self.attempts += 1;
+            return error.ApplicationDecoderUnavailable;
+        }
+    };
+    var group = Fixture{};
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, prepareSplitActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectEqual(0, group.checks);
+    try prepareSplitActivation(&group, .{});
+    try std.testing.expectEqual(0, group.attempts);
+    group.ready = false;
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareSplitActivation(&group, .{}));
+    try std.testing.expectEqual(1, group.attempts);
+}
+
+test "QuePaxa split planning rejects fresh unmarked documents without blocking recovery or relational owners" {
+    const Table = @import("table_manager.zig").TableRecord;
+    const Catalog = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        metadata_group_id: u64 = 21,
+        table: Table = .{ .table_id = 7, .name = "docs" },
+
+        pub fn projectedStore(self: *@This()) ?*@This() {
+            return self;
+        }
+
+        pub fn getTable(self: *@This(), _: std.mem.Allocator, group: u64, id: u64) !?Table {
+            try std.testing.expectEqual(self.metadata_group_id, group);
+            try std.testing.expectEqual(self.table.table_id, id);
+            return self.table;
+        }
+
+        pub fn statementSplitBasis(_: *@This(), _: u64, _: u64, _: anytype) !?@import("storage/raft_apply_contract.zig").SplitBasis {
+            return .{ .mounted = true, .activation = @splat(1), .generation = 2, .active = false, .ranges = 1 };
+        }
+    };
+    const plan = @import("service.zig").MetadataHttpService.statementSplitCommand;
+    var owner = Catalog{};
+    const row: @import("transition_state.zig").SplitTransitionRecord = .{
+        .transition_id = 3,
+        .attempt_epoch = 1,
+        .source_group_id = 101,
+        .destination_group_id = 102,
+        .split_key = "m",
+        .table_contract = .{ .table_id = owner.table.table_id, .table_name = owner.table.name },
+    };
+    for ([_]bool{ false, true }) |marked| {
+        owner.table.requires_statement_timeline = marked;
+        try std.testing.expectError(error.InvalidTableTransitionFence, plan(&owner, row, null, .prepare, .{}));
+        try std.testing.expect(try plan(&owner, row, .prepare, .bootstrap_peer, .{}) == null);
+    }
+    owner.table.statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 3 };
+    const command = try plan(&owner, row, null, .prepare, .{}) orelse return error.ExpectedStatementSplit;
+    try std.testing.expect(command == .advance_statement_split and command.advance_statement_split.mounted_reservation);
+
+    // The same compact contract carries no information about storage mode.
+    owner.table.statement_timeline = null;
+    owner.table.requires_statement_timeline = false;
+    owner.table.schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    try std.testing.expect(try plan(&owner, row, null, .prepare, .{}) == null);
+}
+
 fn reservedJobAuthorityKey(key: []const u8) bool {
     return std.mem.eql(u8, key, ranked.key) or std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, raft_restore_placement_key) or
@@ -1364,7 +1449,7 @@ pub fn Group(comptime Peer: type) type {
                 }
 
                 pub fn ensureMountedSuccessorActivation(planner: *@This(), ctx: RequestContext) !void {
-                    try planner.group.ensureMountedSuccessorActivation(ctx);
+                    try prepareSplitActivation(planner.group, ctx);
                 }
             };
             if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;

@@ -4829,8 +4829,10 @@ pub const SearchResult = struct {
         }
         const owned_name = try self.alloc.dupe(u8, name);
         errdefer self.alloc.free(owned_name);
+        const artifacts = try RelationMembers.artifactMask(self.alloc, hits);
+        errdefer if (artifacts.len != 0) self.alloc.free(artifacts);
         const grown = try self.alloc.realloc(self.relation_members, self.relation_members.len + 1);
-        grown[grown.len - 1] = .{ .name = owned_name, .ids = ids };
+        grown[grown.len - 1] = .{ .name = owned_name, .ids = ids, .artifacts = artifacts };
         self.relation_members = grown;
     }
 
@@ -4910,8 +4912,29 @@ pub const RelationMembers = struct {
     name: []u8,
     ids: [][]u8,
 
+    // A literal document can share a public ID with a generated member.
+    // Capture the namespace before a later stage discards either hit.
+    // Document-only relations need no additional allocation.
+    artifacts: []bool = &.{},
+
+    pub const View = struct {
+        ids: []const []const u8,
+        artifacts: []const bool = &.{},
+    };
+
+    pub fn artifactMask(alloc: Allocator, hits: []const SearchHit) ![]bool {
+        for (hits, 0..) |*hit, i| if (hit.artifact_ref != null) {
+            const mask = try alloc.alloc(bool, hits.len);
+            @memset(mask[0..i], false);
+            for (hits[i..], mask[i..]) |*row, *member| member.* = row.artifact_ref != null;
+            return mask;
+        };
+        return &.{};
+    }
+
     pub fn deinit(self: RelationMembers, alloc: Allocator) void {
         alloc.free(self.name);
+        if (self.artifacts.len != 0) alloc.free(self.artifacts);
         for (self.ids) |id| alloc.free(id);
         alloc.free(self.ids);
     }

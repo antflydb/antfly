@@ -17372,7 +17372,7 @@ pub const DataServer = struct {
                         const node = mounted.workOwnerHint(group_id) orelse return err;
                         const local = self.store_registration orelse return err;
                         if (node == local.node_id) return err;
-                        const uri = (try dataReadRouterNodeBaseUriForGroup(self, alloc, group_id, node, .{
+                        const uri = (try dataPeerUriForGroup(self, alloc, group_id, node, .{
                             .clock = budget,
                             .cancellation = cancellation,
                         })) orelse return error.GroupLeaderUnavailable;
@@ -26227,10 +26227,6 @@ pub const DataServer = struct {
         const local = self.store_registration orelse return null;
         if (node == local.node_id) return .local;
         const uri = (try dataReadRouterNodeBaseUriForGroup(ptr, alloc, group, node, budget)) orelse return null;
-        if (self.read_endpoint_backoff.coolingDown(uri, self.dataRaftMonotonicNs())) {
-            alloc.free(uri);
-            return null;
-        }
         return .{ .remote = .{ .node_id = node, .base_uri = uri } };
     }
 
@@ -29154,6 +29150,15 @@ pub const DataServer = struct {
 
     fn dataReadRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const uri = (try self.dataPeerUriForGroup(alloc, group_id, node_id, budget)) orelse return null;
+        if (self.read_endpoint_backoff.coolingDown(uri, self.dataRaftMonotonicNs())) {
+            alloc.free(uri);
+            return null;
+        }
+        return uri;
+    }
+
+    fn dataPeerUriForGroup(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
         if (self.remote_metadata) |metadata| {
             const peers = try metadata.acquireControlReadGeneration(budget);
             defer peers.release();
