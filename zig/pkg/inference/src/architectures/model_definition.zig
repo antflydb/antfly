@@ -103,6 +103,15 @@ pub fn hasPayload(comptime tag: ArchType) bool {
     return comptime @FieldType(ArchConfig, @tagName(tag)) != noreturn;
 }
 
+/// False in a development build that compiles no ArchConfig family (for
+/// example `-Ddev-architectures=inkling2`): no architecture session can exist.
+pub fn hasAnyPayload() bool {
+    return comptime blk: {
+        for (@typeInfo(ArchType).@"enum".field_names) |name| if (@FieldType(ArchConfig, name) != noreturn) break :blk true;
+        break :blk false;
+    };
+}
+
 /// Builds `ArchConfig.tag`, or fails when this build excludes the family.
 fn arch(comptime tag: ArchType, value: anytype) error{ArchitectureNotBuilt}!ArchConfig {
     if (comptime @FieldType(ArchConfig, @tagName(tag)) == noreturn) return built.notBuilt(comptime arch_families.get(tag));

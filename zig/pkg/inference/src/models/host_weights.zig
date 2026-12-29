@@ -1634,7 +1634,8 @@ pub fn preservesMappedF32(arch: ArchConfig, mf: manifest_mod.ModelManifest) bool
     if (!mf.jina_adapter_selection_captured or usesJinaRetrievalAdapter(mf, .native)) return false;
     return switch (arch) {
         .gpt => |config| config.family != .gpt2 and !config.usesMoe(),
-        .modern_bert, .gliner_modern_bert => |config| config.laya == null,
+        .modern_bert => |config| config.laya == null,
+        .gliner_modern_bert => |config| config.laya == null,
         .bert, .nomic_bert, .embedding_gemma2, .deberta, .t5, .whisper, .florence, .clip, .clap, .gliner, .gliner_boundary, .layoutlmv3 => true,
     };
 }
@@ -2381,6 +2382,7 @@ pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []con
     defer file.deinit(allocator);
     try gguf_mod.format.validateTensorDataRanges(&file, mapped.data.len);
     const arch = try model_definition.detectArchitectureWithGgufFile(allocator, model_path, manifest, &file);
+    if (comptime !model_definition.hasPayload(.gpt)) return 0;
     if (std.meta.activeTag(arch) != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
     return ple.estimateParsedBytes(&file);
 }

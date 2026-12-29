@@ -343,7 +343,8 @@ pub fn cudaSupportsArch(arch_config: ArchConfig, model_manifest: *const manifest
 pub fn glinerCudaBudgetFloor(arch_config: ArchConfig, encoded_bytes: u64) !runtime.tier.memory.Limits {
     if (encoded_bytes == 0) return .{};
     const cfg = switch (arch_config) {
-        .modern_bert, .gliner_modern_bert => |config| config,
+        .modern_bert => |config| config,
+        .gliner_modern_bert => |config| config,
         else => return .{},
     };
     const weights = std.math.cast(usize, encoded_bytes) orelse return error.ResourceLimitExceeded;

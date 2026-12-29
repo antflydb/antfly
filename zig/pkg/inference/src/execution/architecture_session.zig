@@ -3260,6 +3260,7 @@ pub fn hasInvalidPublishedModelHeader(session: Session) bool {
 /// entry. Forwarded/custom host callbacks retain their original raw contract;
 /// a provider/config hint alone cannot authorize an owned result envelope.
 pub fn gemmaCudaOwnedTextWidth(session: Session) ?usize {
+    if (comptime !model_definition.hasPayload(.embedding_gemma2)) return null;
     if (session.vtable != &arch_vtable) return null;
     const model = session.model_lifetime orelse return null;
     if (model.destroy_fn != archClose or model.quiesce_fn != archQuiesce or model.owner != session.ptr) return null;
@@ -7969,7 +7970,7 @@ pub fn configureSharedCacheAdmissionForSession(
             defer pin.release();
             try cache.installRetirementDomainOutsideExecution(&pin);
         }
-        if (comptime build_options.enable_metal) if (self.backend_type == .metal and self.arch_config == .gpt) {
+        if (comptime build_options.enable_metal and model_definition.hasPayload(.gpt)) if (self.backend_type == .metal and self.arch_config == .gpt) {
             try device_weights.prepareMetalReaderTemporalPatch(gpuBackendData(self), self.arch_config.gpt);
         };
     } else {
@@ -9076,7 +9077,11 @@ fn archValidateProgramInputs(ptr: *anyopaque, inputs: []const @import("capture.z
         .bert => |cfg| {
             _ = try bert_arch.validateBertForwardInputs(cfg, bi.input_ids, bi.attention_mask, bi.token_type_ids, bi.batch, bi.seq_len);
         },
-        .deberta, .gliner => |cfg| {
+        .deberta => |cfg| {
+            if (cfg.hidden_size == 0 or cfg.num_attention_heads == 0 or cfg.hidden_size % cfg.num_attention_heads != 0 or bi.seq_len > cfg.max_position_embeddings or bi.token_type_ids != null) return error.InvalidInputShape;
+            for (bi.input_ids) |id| if (id < 0 or id >= cfg.vocab_size) return error.InvalidTokenId;
+        },
+        .gliner => |cfg| {
             if (cfg.hidden_size == 0 or cfg.num_attention_heads == 0 or cfg.hidden_size % cfg.num_attention_heads != 0 or bi.seq_len > cfg.max_position_embeddings or bi.token_type_ids != null) return error.InvalidInputShape;
             for (bi.input_ids) |id| if (id < 0 or id >= cfg.vocab_size) return error.InvalidTokenId;
         },
@@ -9127,7 +9132,8 @@ fn archProgramForward(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator:
     const bi = (try programTextInputs(inputs)).text;
     const hidden = switch (self.arch_config) {
         .bert => |cfg| try bert_arch.forwardCtWithControl(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.token_type_ids, bi.batch, bi.seq_len, cb.execution_control),
-        .deberta, .gliner => |cfg| try deberta_arch.forwardCt(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len, false),
+        .deberta => |cfg| try deberta_arch.forwardCt(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len, false),
+        .gliner => |cfg| try deberta_arch.forwardCt(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len, false),
         .gliner_boundary => |cfg| try deberta_arch.forwardCt(cb, allocator, cfg.encoder.toDeberta(), bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len, false),
         .modern_bert => |cfg| try modern_bert_arch.forwardCT(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len),
         .nomic_bert => |cfg| try nomic_bert_arch.forwardCT(cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.token_type_ids, bi.batch, bi.seq_len),
@@ -9137,7 +9143,8 @@ fn archProgramForward(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator:
     defer cb.free(hidden);
     const width = switch (self.arch_config) {
         .bert => |cfg| cfg.hidden_size,
-        .deberta, .gliner => |cfg| cfg.hidden_size,
+        .deberta => |cfg| cfg.hidden_size,
+        .gliner => |cfg| cfg.hidden_size,
         .gliner_boundary => |cfg| cfg.encoder.hidden_size,
         .modern_bert => |cfg| cfg.hidden_size,
         .nomic_bert => |cfg| cfg.hidden_size,
@@ -10631,7 +10638,7 @@ fn maybeApplyPooler(
 fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").ShapeInputs, batch: usize) !?@import("../backends/session.zig").RunGeometry {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
     if (inputs.len() == 0) return null;
-    if (self.backend_type == .pjrt and self.arch_config == .gliner_boundary) {
+    if (comptime model_definition.hasPayload(.gliner_boundary)) if (self.backend_type == .pjrt and self.arch_config == .gliner_boundary) {
         if (inputs.named("head.text_states")) |states| {
             const queries = inputs.named("head.query_states") orelse return error.MissingInputs;
             if (states.shape.len != 3 or queries.shape.len != 3 or states.shape[0] != batch or queries.shape[0] != batch or states.shape[1] <= 0 or queries.shape[1] <= 0) return error.InvalidInputShape;
@@ -10645,8 +10652,8 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
             const workspace = std.math.mul(usize, count, @as(usize, cfg.encoder.hidden_size) * 12) catch return error.ResourceLimitExceeded;
             return .{ .sequence = 1, .output_bytes = std.math.mul(usize, count, @sizeOf(f32)) catch return error.ResourceLimitExceeded, .workspace_bytes = workspace };
         }
-    }
-    if (self.backend_type == .pjrt and self.arch_config == .gpt) {
+    };
+    if (comptime model_definition.hasPayload(.gpt)) if (self.backend_type == .pjrt and self.arch_config == .gpt) {
         if (inputs.named("audio_values")) |audio| {
             if (audio.dtype != .f32 or audio.shape.len != 3 or audio.shape[0] != 1 or audio.shape[1] <= 0 or audio.shape[2] <= 0 or batch != 1) return error.InvalidInputShape;
             const metadata = auxiliaryProjectorStore(self) orelse return error.MissingProjector;
@@ -10681,7 +10688,7 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
             const rows: usize = @intCast(ids.shape[1]);
             return try @import("../architectures/frontends/decoder.zig").geometry(cfg, rows, rows);
         }
-    }
+    };
     const first = inputs.get(0);
     if (first.shape.len < 2 or first.shape[1] <= 0) return null;
     const input_seq: usize = @intCast(first.shape[1]);
@@ -11238,6 +11245,7 @@ fn cudaCloseRequiresOwnerEmpty(lifetime: *const Session.ModelLifetime, current: 
 }
 
 fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig").Context) void {
+    if (comptime !model_definition.hasAnyPayload()) unreachable;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
     if (self.cooperative_metal) |*owned| owned.deinit();
     self.cooperative_metal = null;
