@@ -618,9 +618,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             "requested_split_preserves_rows_on_both_ranges",
             "autoscaling_finalizes_shard_split_from_size_threshold",
             "requested_reallocation_merges_undersized_ranges",
+            "autoscaling_adds_data_node_and_assigns_placements",
+            "autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads",
         ):
             node = f"test_scaling.py::test_{case}[{engine}]"
             assert extended[len(base) :].count(node) == 1
+        cold = f"test_scaling.py::test_autoscaling_adds_data_node_and_assigns_placements[{engine}-cold-metadata]"
+        assert extended[len(base) :].count(cold) == 1
         for fault in ("reply_loss", "follower_delivery"):
             assert (
                 sum(
@@ -670,7 +674,12 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
 
 @pytest.mark.parametrize(
     "fixture",
-    ["drain_scaling_cluster", "split_scaling_cluster", "manual_merge_cluster"],
+    [
+        "drain_scaling_cluster",
+        "scale_out_scaling_cluster",
+        "split_scaling_cluster",
+        "manual_merge_cluster",
+    ],
 )
 def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, fixture):
     recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
@@ -694,9 +703,16 @@ def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, f
         for replicas, port in ((1, 8000), (3, 8001), (3, 8000)):
             cluster.replication_factor = replicas
             node = f"test_scaling.py::test_split[{replicas}-{port}-{engine}]"
-            item = SimpleNamespace(nodeid=node, funcargs={fixture: cluster})
+            scaling_out = fixture == "scale_out_scaling_cluster"
+            value = (cluster, True) if scaling_out else cluster
+            item = SimpleNamespace(nodeid=node, funcargs={fixture: value})
+            if scaling_out:
+                cluster.data_base_urls = ["http://data:8001"]
             hook = recorder.pytest_runtest_call(item)
             next(hook)
+            if scaling_out:
+                # Only requests to the newly bound listener should count.
+                cluster.data_base_urls = ["http://data:8000"]
             requests.get(f"http://data:{port}/db/v1/tables/t/documents/k")
             with pytest.raises(StopIteration):
                 next(hook)

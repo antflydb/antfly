@@ -638,8 +638,10 @@ apply to every added case. Check
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through
 the active data gateways and metadata endpoints in passing tests. The
-recovery matrix includes manual splits, size-triggered splits and requested
-merges on three-replica scaling clusters. Single-replica runs are excluded.
+recovery matrix covers manual and size-triggered splits, requested merges,
+scale-out with live or cold-restarted metadata, and node drain through final
+removal on three-replica clusters. It tracks the data listeners as membership
+changes. Single-replica runs are excluded.
 The managed relational pair moves metadata ownership with two DELETE tickets
 on one pgwire connection. One has been acknowledged and the other has only
 been prepared. The original connection must recover the first receipt and
