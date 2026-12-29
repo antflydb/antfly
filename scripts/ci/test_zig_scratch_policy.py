@@ -1543,7 +1543,7 @@ class HybridProofPolicy(unittest.TestCase):
             meta + "quepaxa_successor_plan.zig": [
                 ("sign", "ConsensusProof", 4, 1),
             ],
-            meta + "quepaxa_successor_reconciliation.zig": [
+            server + "replication/quepaxa_successor_client.zig": [
                 ("execute", "authority", 6, 1),
             ],
             meta + "schema_validation/root_epoch.zig": [
@@ -3337,9 +3337,22 @@ class HybridProofPolicy(unittest.TestCase):
                 self.assertIn("." + resolver + "(", flow)
                 self.assertIn(".owner_store_id", flow)
 
-        owner = function_flow((api / "table_router.zig").read_text(), "nativeOwnerUri")
+        router = (api / "table_router.zig").read_text()
+        owner = function_flow(router, "nativeOwnerUri")
         self.assertNotIn(".nodeBaseUri(", owner)
-        self.assertIn("catalog.adminSnapshotWithBudget(self.budget.clock)", owner)
+        self.assertIn(
+            "catalog.adminSnapshotWithBudget(catalogBudget(catalog,self.budget))", owner
+        )
+        budget = function_flow(router, "catalogBudget")
+        self.assertIn("catalog.budget(catalog.deadlineFrom(route.clock))", budget)
+        self.assertIn(
+            "budget.cancellation=route.cancellationorelseroute.clock.cancellation",
+            budget,
+        )
+        self.assertIn(
+            "storeForStoreId(snapshot.stores,store_id)orelsereturnnull", owner
+        )
+        self.assertIn("if(!storeUsableForRemoteWrites(store))returnnull", owner)
         self.assertIn(
             "metadata_api.nativeOwnerDataUri(alloc,snapshot.stores,node_id,store_id)",
             owner,
@@ -5606,9 +5619,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn("deferrequest.deinit()", flow)
         client = (api / "managed_point_client.zig").read_text()
         exchange = function_flow(client, "exchange")
-        self.assertIn("scratch=ops.sensitiveScratch(a)", exchange)
-        self.assertIn("valueAlloc(scratch.allocator(),outgoing,", exchange)
-        self.assertIn("deferscratch.allocator().free(body)", exchange)
+        self.assertIn("constcontext=tryadmission.bind(caller)", exchange)
+        self.assertIn(
+            "self.probeVoters(a,route,request,caller,context,is_write)", exchange
+        )
+        probe = function_flow(client, "probeVoters")
+        scratch = probe.index("scratch=ops.sensitiveScratch(a)")
+        encode = probe.index("valueAlloc(scratch.allocator(),outgoing,", scratch)
+        self.assertIn("deferscratch.allocator().free(body)", probe[encode:])
+        for privacy in (
+            "outgoing.lookup.include_data_urls=false",
+            "outgoing.lookup.include_grant_authority=false",
+            "outgoing.lookup.sql_principal=null",
+        ):
+            self.assertIn(privacy, probe[:encode])
 
     def test_managed_projection_restricts_decryption_at_the_owner(self):
         api = ROOT / "antfly/src/api"
@@ -6161,30 +6185,51 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(publish, observer)
         self.assertLess(observer, sync.index("reconcile.prepareRetirementsDurable("))
         lock = sync.rindex("lockAtomic(&self.data_raft_mutex);", 0, publish)
-        self.assertIn("deferself.data_raft_mutex.unlock();", sync[lock:publish])
-        # Leaving the critical section during publication lets a fast
-        # automatic exit run before the owner knows its placement generation.
-        depth = 0
-        for token in sync[publish:observer]:
-            depth += (token == "{") - (token == "}")
-            if depth < 0:
-                self.fail("Raft publication lock released before observation binding")
+
+        # Publication and observer binding are atomic. Placement reads borrow
+        # the arrays, so both reader locks must also cover serialization.
+        def assert_locked(flow, mutex, start, use, through):
+            self.assertLess(start, use)
+            self.assertLess(use, through)
+            unlock = f"self.{mutex}.unlock();"
+            self.assertIn("defer" + unlock, flow[start:use])
+            self.assertEqual(flow[start:through].count(unlock), 1)
+            depth = 0
+            for token in flow[start:through]:
+                depth += (token == "{") - (token == "}")
+                self.assertGreaterEqual(depth, 0, f"{mutex} released before last use")
+
+        assert_locked(sync, "data_raft_mutex", lock, publish, observer)
         reader = (src / "internal/raft_placement.zig").read_text()
-        read = function_flow(reader, "read")
-        self.assertLess(
-            read.index("data_raft_reconcile_mutex.tryLock("),
-            read.index("data_raft_mutex.tryLock("),
+        dispatch = function_flow(reader, "read")
+        self.assertIn(
+            'returnBoundary.call("read",self.boundary_dispatch,self.read_fn,.{self.ptr,alloc,request})',
+            dispatch,
         )
-        self.assertLess(
-            read.index("data_raft_mutex.tryLock("), read.index("provider.placementAt(")
-        )
+        self.assertIn(".read_fn=Adapter.read", function_flow(reader, "bind"))
+        read = function_flow(reader[reader.index("fn bind(") :], "read")
+
+        def acquisition(mutex):
+            return read.index(
+                f"if(!self.{mutex}.tryLock())returnerror.PlacementNotReady;"
+            )
+
+        reconcile = acquisition("data_raft_reconcile_mutex")
+        intent = read.index("self.last_data_raft_local_intents")
+        live = acquisition("data_raft_mutex")
+        placement = read.index("provider.placementAt(")
+        serialize = read.index("returnstd.json.Stringify.valueAlloc(a,view,")
+        self.assertLess(intent, live)
+        assert_locked(read, "data_raft_reconcile_mutex", reconcile, intent, serialize)
+        assert_locked(read, "data_raft_mutex", live, placement, serialize)
         handler = (src / "api/httpx_handler.zig").read_text()
         endpoint = function_flow(handler, "internalRaftPlacement")
-        self.assertLess(
-            endpoint.index("authenticateInternalServiceRequest("),
-            endpoint.index("reader.read_fn("),
+        check = endpoint.index(
+            "if(!identity.is_internal_service)returntextResponse(ctx,403,"
         )
-        self.assertIn("!identity.is_internal_service", endpoint)
+        self.assertLess(endpoint.index("authenticateInternalServiceRequest("), check)
+        self.assertLess(check, endpoint.index("reader.read("))
+        self.assertNotIn("reader.read_fn(", endpoint)
 
     def test_managed_raft_wal_uses_shared_admission_for_open_and_staging(self):
         src = ROOT / "antfly/src"
@@ -6379,16 +6424,31 @@ class QueryAuthorizationPolicy(unittest.TestCase):
     def test_protected_snapshot_staging_checks_format_before_writes(self):
         src = ROOT / "antfly/src"
         catalog = (src / "metadata/quepaxa_replica_host.zig").read_text()
-        for name in ("installLiveDonor", "writeCatalogGeneration"):
+        stage = function_flow(catalog, "stageCatalogSnapshot")
+        self.assertIn("varsource=donor;", stage)
+        self.assertEqual(stage.count(".required_snapshot_prefix="), 1)
+        self.assertLess(
+            stage.index(
+                "source.history.transfer.required_snapshot_prefix="
+                "trymetadata_snapshot.requiredPrefix(self.log.config)"
+            ),
+            stage.index("trysource.stageSnapshot("),
+        )
+        for name, donor, publish in (
+            ("installLiveDonor", "donor", "self.publishLiveGenerationLocked("),
+            ("writeCatalogGeneration", "source", "generation.publishTracked("),
+        ):
             flow = function_flow(catalog, name)
+            load = flow.index("tryself.loadCatalogCheckpoint(dir,generation,key)")
             self.assertLess(
-                flow.index("metadata_snapshot.requiredPrefix(cfg)"),
-                flow.index("transfer.required_snapshot_prefix=prefix"),
+                flow.index(f"tryself.stageCatalogSnapshot({donor},dir)"), load
             )
-            self.assertLess(
-                flow.index("transfer.required_snapshot_prefix=prefix"),
-                flow.index("transfer.downloadVoterSnapshot("),
-            )
+            self.assertLess(load, flow.index(publish))
+            self.assertNotIn(".downloadVoterSnapshot", flow)
+            self.assertNotIn(".stageSnapshot(", flow)
+        load = function_flow(catalog, "loadCatalogCheckpoint")
+        self.assertIn("trymetadata_snapshot.Snapshot.openGeneration(", load)
+        self.assertIn("trymetadata_snapshot.protection(&owner,cfg)", load)
         snapshot = (src / "metadata/quepaxa_snapshot.zig").read_text()
         prefix = function_flow(snapshot, "requiredPrefix")
         self.assertIn("protection(&owner,cfg)", prefix)
@@ -6402,17 +6462,57 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn(
                 "required_snapshot_prefix=Snapshot.protected_native_magic", flow
             )
+        catch_up = function_flow(replica, "prepareSnapshotCatchUp")
+        self.assertLess(
+            catch_up.index("donor.history.transfer.required_snapshot_prefix="),
+            catch_up.index("trydonor.stageSnapshot("),
+        )
+        peer = (src / "quepaxa/peer.zig").read_text()
+        self.assertIn(
+            "tryself.history.transfer.stageVoterSnapshot(",
+            function_flow(peer, "stageSnapshot"),
+        )
         client = (src / "quepaxa/handoff_client.zig").read_text()
+        stage = function_flow(client, "stageVoterSnapshot")
+        self.assertLess(
+            stage.index(
+                "if(!tryself.downloadVoterSnapshotWith(a,io,file,index,progress))"
+                "returnerror.ApplicationSnapshotUnavailable;"
+            ),
+            stage.index("renamePreserve("),
+        )
+        self.assertIn(
+            "self.downloadChunks(a,io,file,index,.voter_snapshot_chunk,progress)",
+            function_flow(client, "downloadVoterSnapshotWith"),
+        )
+        self.assertIn(
+            "!std.mem.startsWith(u8,bytes,required))returnerror.InvalidApplicationSnapshot",
+            function_flow(client, "requireSnapshotPrefix"),
+        )
         for name in ("downloadApplicationSnapshotWith", "downloadChunks"):
             flow = function_flow(client, name)
             self.assertLess(
-                flow.index("self.requireSnapshotPrefix("),
+                flow.index("tryself.requireSnapshotPrefix("),
                 flow.index("file.writePositionalAll("),
             )
+        # A resumed spool can predate protected enrollment. Require a fresh
+        # on-disk prefix check before any bytes can be appended.
         chunks = function_flow(client, "downloadChunks")
-        self.assertLess(
-            chunks.index("file.readPositionalAll(io,header"),
-            chunks.index("file.writePositionalAll("),
+        before = chunks[: chunks.index("file.writePositionalAll(")]
+        resume = before.index(
+            "if(chunk.offset!=0andself.required_snapshot_prefix!=null)"
+        )
+        header = before.index("file.readPositionalAll(io,header", resume)
+        compare = before.index(
+            "!std.mem.eql(u8,header[0..required.len],required)", header
+        )
+        invalid = before.index(
+            "tryspool_state.clear(io);tryfile.setLength(io,0);returnerror.InvalidApplicationSnapshot;",
+            compare,
+        )
+        self.assertIn(
+            "if(chunk.offset==0){tryself.requireSnapshotPrefix(piece.bytes);",
+            before[invalid:],
         )
         retained = function_flow(replica, "selectCompactedSuccessor")
         admission = retained.index("self.native_policy.openCompacted(")
@@ -6569,8 +6669,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ): 1,
                     ("antfly/src/api/table_reads.zig", "source", capability): 3,
                     ("antfly/src/api/table_reads.zig", "physicalSource", capability): 2,
-                    (boundary_path, "lookup", capability): 1,
-                    (boundary_path, "lookupGroupLocal", capability): 1,
+                    (boundary_path, "lookupOptions", capability): 1,
                 }
             ),
         )
@@ -6579,12 +6678,61 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "supports_credential_filtered_lookup:bool=false,",
             "".join(t.value for t in tokens(boundary)),
         )
-        for name in ("lookup", "lookupGroupLocal"):
+        guard = function_flow(boundary, "lookupOptions")
+        self.assertIn(
+            "if(opts.credential_filter_json.len!=0and!self.supports_credential_filtered_lookup)returnerror.UnsupportedCredentialFilter;",
+            guard[: guard.index("varfenced=opts")],
+        )
+        self.assertIn("returnfenced;", guard)
+        for name, result, dispatches in (
+            ("lookup", "fenced", 1),
+            ("lookupGroupLocal", "fenced_opts", 2),
+        ):
             flow = function_flow(boundary, name)
             self.assertIn(
-                "if(opts.credential_filter_json.len!=0and!self.supports_credential_filtered_lookup)returnerror.UnsupportedCredentialFilter;",
+                f"const{result}=tryself.lookupOptions(alloc,table_name,key,opts);",
                 flow[: flow.index("BoundaryAbi.call(")],
             )
+            self.assertEqual(flow.count("BoundaryAbi.call("), dispatches)
+            self.assertEqual(flow.count(f"key,{result},consistency"), dispatches)
+
+    def test_captured_group_joins_request_budget_and_keeps_ingress_identity(self):
+        boundary = (ROOT / "antfly-embedded/src/api/table_read_source.zig").read_text()
+        capture = function_flow(boundary, "lookupCapturedGroup")
+        ingress, local = capture.split("varfence=captured;", 1)
+        check, read = ingress.split("returnself.lookupGroupLocal(", 1)
+        for admission in (
+            "captured.validate()",
+            "captured.admission_cancellation.check()",
+            "@min(deadline,translated)",
+            ".request=request.cancellationorelse.none",
+            ".admission=captured.admission_cancellation",
+            "request.cancellation=pair.token()",
+            "constgroup=captured.route.group_id",
+            "ingress.metadata_group_id!=captured.metadata_group_id",
+            "!std.meta.eql(ingress.metadata_incarnation,captured.metadata_incarnation)",
+            "ingress.table_id!=captured.table_id",
+            "ingress.topology_epoch!=captured.topology_epoch",
+            "!std.meta.eql(ingress.route,captured.route)",
+            "returnerror.TopologyChanged",
+        ):
+            self.assertIn(admission, check)
+        self.assertIn("alloc,group,table_name,key,request,consistency", read)
+        self.assertIn(
+            "fence.admission_cancellation=request.cancellationorelse.none", local
+        )
+        self.assertIn(
+            "fence.admission_deadline_ns=request.execution_deadline_ns", local
+        )
+        self.assertIn("fence.admission_deadline_io=request.execution_io", local)
+        self.assertIn(
+            "if(local.vtable.lookup_group_local_routed!=null){local.route_fence=fence;request.route_captured_group=true;}",
+            local,
+        )
+        self.assertIn(
+            "local.lookupGroupLocal(alloc,group,table_name,key,request,consistency)",
+            local,
+        )
 
     def test_tenant_document_reads_bind_principal_and_caller(self):
         source = (
@@ -6614,26 +6762,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
     def test_artifact_evidence_reads_keep_the_selected_route_and_request(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
         scoped = function_flow(server, "contextGroupRead")
-        read = scoped.index(".lookupGroupLocal(")
+        read = scoped.index("reads.lookupCapturedGroup(")
         self.assertIn("request.ensureActive()", scoped[:read])
         self.assertIn(
             "request.ensureActive()", scoped[read : scoped.index("returnresult;")]
         )
         options = function_flow(server, "artifactReadOptions")
         for binding in (
-            ".route_captured_group=true",
+            ".retry_remote_read_index=true",
             ".execution_deadline_ns=request.deadline_ns",
             ".execution_io=request.deadline_io",
             ".cancellation=request.cancellation",
         ):
             self.assertIn(binding, options)
         self.assertIn("artifactReadOptions(request,query)", scoped[:read])
-        self.assertIn("artifactEvidenceSource(reads,fence,control)", scoped[:read])
+        wave = server.split("const AudienceWave = struct", 1)[1]
+        self.assertIn(
+            'reads.lookupCapturedGroup(slot.arena.allocator(),fence,name,"",opts,.read_index)',
+            function_flow(wave, "run"),
+        )
         audience = function_flow(server, "collectRecordedContextAudience")
         self.assertIn("artifactReadOptions(request,control)", audience)
-        self.assertIn(
-            'fence.route.group_id,table,"",control,.read_index', scoped[read:]
-        )
+        self.assertIn('alloc,fence,table,"",control,.read_index', scoped[read:])
 
         # A private report must authorize the same owner as the public report.
         reports = function_flow(server, "readArtifactDependencies")
@@ -6669,7 +6819,10 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "checkLookupOptionsActive(opts)",
             "group_id!=fence.route.group_id",
             "consistency!=.read_index",
-            "PrivateLookup.isCapturedGroupRead(key,opts)",
+            "constcontrols=table_read_source.PrivateLookup",
+            "if(controls.isCapturedGroupRead(key,opts))return;",
+            "if(fence.route.execution==.native_localandcontrols.isCapturedNativeStatus(opts))return;",
+            "returnerror.InvalidArgument;",
         ):
             self.assertIn(check, validator)
         resident, hosted = source.split(
@@ -6690,8 +6843,38 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "orelsereturnerror.StorageReadTemporarilyUnavailable", routed[choose:send]
         )
-        self.assertIn("forwarded.route_captured_group=false", routed[choose:send])
-        self.assertIn("routed.internal_service_secret", routed[choose:send])
+        self.assertIn(
+            "routed.destinationLookupOptions(opts,destination==.remote)",
+            routed[choose:send],
+        )
+        self.assertIn(
+            "if(opts.retry_remote_read_indexandfence.route.execution!=.native_local)"
+            "returnrouted.lookupReplicatedGroup(alloc,group_id,table_name,key,opts,.read_index);",
+            routed[pin:choose],
+        )
+        binding = function_flow(hosted, "bindRouteFence")
+        self.assertLess(
+            binding.index("validateCatalogRouteFenceUntil("),
+            binding.index("routed.catalog=pinned.source()"),
+        )
+        destination = function_flow(hosted, "destinationLookupOptions")
+        check = destination.index(
+            "self.internal_service_secretorelsereturnerror.StorageReadTemporarilyUnavailable"
+        )
+        clear = destination.index("forwarded.route_captured_group=false")
+        self.assertIn("if(remote){", destination[:check])
+        self.assertIn(
+            "if(secret.len==0)returnerror.StorageReadTemporarilyUnavailable",
+            destination[check:clear],
+        )
+        for name, remote in (
+            ("lookupViaRoute", "route==.remote"),
+            ("lookupAcrossActivePlacements", "true"),
+        ):
+            flow = function_flow(hosted, name)
+            call = flow.index("lookupRemote(self.internalExecutor()")
+            self.assertIn(f"self.destinationLookupOptions(opts,{remote})", flow[:call])
+            self.assertIn("group_id,table_name,key,forwarded,consistency", flow[call:])
         self.assertIn("group_id,table_name,key,forwarded,.read_index", routed[send:])
         for provider in (
             resident.split("pub const ProvisionedTableReadSource =", 1)[1],
@@ -6745,17 +6928,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for value in ("table_id", "owner_id", "table_epoch", "owner_epoch"):
             self.assertIn(f"self.{value}!=next.{value}", confirm)
         read = function_flow(runtime, "readContextGroup")
-        before, after = read.split("scoped.lookupGroupLocal(", 1)
+        before, after = read.split("reads.lookupCapturedGroup(", 1)
         for step in (
             "RoutingSession.initWithBudget(",
             "ContextReadIdentity.resolve(&session,request)",
             "session.tableRanges(table_id),request.key",
             "session.groupFence(group)",
-            "scoped.route_fence=fence",
+            "fence.table_id!=table_id",
+            "fence.admission_deadline_ns=budget.deadline_ns",
+            "fence.admission_cancellation=budget.cancellation",
         ):
             self.assertIn(step, before)
         for option in (
-            ".route_captured_group=true",
+            'alloc,fence,table,"",',
+            ".retry_remote_read_index=true",
             ".execution_deadline_ns=budget.deadline_ns",
             ".cancellation=budget.cancellation",
             ".read_index",

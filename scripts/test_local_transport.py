@@ -865,13 +865,15 @@ def collected_cases(module, *selectors):
 
 def test_owner_inventory_matches_pytest_collection():
     module = "test_sql_boot_enrollment.py"
-    cases = collected_cases(
+    cases = collected_ids(
         module,
+        "test_sql_restore_successor.py",
         "-k",
         "test_encrypted_private_fk_owner_loss or "
         "test_sql_boot_pin_survives_metadata_failover_and_owner_restart or "
         "test_encrypted_fk_distinct_owners or "
-        "test_enrolled_owner_becomes_encrypted_replacement_voter",
+        "test_enrolled_owner_becomes_encrypted_replacement_voter or "
+        "test_unlogged_restore_",
     )
     # The plaintext controls and Debug-only fault injection point cannot
     # qualify an encrypted packaged deployment.
@@ -885,10 +887,8 @@ def test_owner_inventory_matches_pytest_collection():
     }
     assert excluded <= set(cases)
     packaged = [case for case in cases if case not in excluded]
-    assert len(packaged) == 28
-    assert packaged == sorted(
-        local.expected_cases({"test_sql_boot_enrollment": local.OWNER_CASES})
-    )
+    assert len(packaged) == 33
+    assert packaged == sorted(local.expected_cases(local.FOCUSED[local.OWNER_FOCUS]))
 
 
 def test_replica_inventory_matches_pytest_collection():
@@ -899,9 +899,20 @@ def test_replica_inventory_matches_pytest_collection():
     cases = collected_ids(*selectors)
     assert len(cases) == 78
     assert cases == sorted(local.expected_cases(matrix))
-    assert (
-        "test_backup_restore.py::test_raft_encrypted_directory_checkpoint_with_clear_wal"
-    ) in cases
+    backup = "test_backup_restore.py::"
+    assert {
+        backup + "test_raft_encrypted_directory_checkpoint_with_clear_wal",
+        backup + "test_raft_encrypted_frozen_generation",
+        backup + "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter",
+        backup + "test_raft_encrypted_frozen_checkpoint_installs_on_replacement",
+        backup + "test_quepaxa_encrypted_frozen_replacement[full-history]",
+        backup + "test_quepaxa_encrypted_frozen_replacement[checkpoint]",
+    } <= set(cases)
+    assert {
+        backup + f"test_encrypted_replica_handoff[{kind}-{direction}]"
+        for kind in ("document", "relational")
+        for direction in ("raft-quepaxa", "quepaxa-raft")
+    } <= set(cases)
     for backend in ("raft", "quepaxa"):
         assert (
             "test_index_source_proof.py::"

@@ -476,7 +476,7 @@
     ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create"],
     ["stageMountedCompaction", "writeStreamingAll", "snapshot_files.create"],
     ["stageCompactionSnapshot", "openFile"],
-    ["prepareSnapshotCatchUp", "openFile", "snapshot_files.create"],
+    ["prepareSnapshotCatchUp", "openFile"],
     ["openReplica", "openFile", "openFile", "snapshot_files.create"],
     ["verifyVoterSnapshot", "openFile"],
     ["checkedVoterSnapshot", "openFile"],
@@ -544,7 +544,6 @@
   ],
   "antfly/src/metadata/quepaxa_replica_host.zig": [
     ["compactLiveCatalog", "snapshot_files.create"],
-    ["installLiveDonor", "snapshot_files.create"],
     ["writeCatalogGeneration", "snapshot_files.create"]
   ],
   "antfly/src/metadata/quepaxa_snapshot.zig": [
@@ -603,6 +602,7 @@
     ["load", "openFile"],
     ["save", "createFileAtomic", "writeStreamingAll"],
     ["downloadApplicationSnapshotWith", "writePositionalAll"],
+    ["stageVoterSnapshot", "snapshot_files.create"],
     ["downloadChunks", "setLength", "setLength", "setLength", "setLength", "writePositionalAll"]
   ],
   "antfly/src/quepaxa/peer.zig": [

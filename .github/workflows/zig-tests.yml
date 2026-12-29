@@ -982,8 +982,10 @@ jobs:
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
             zig/e2e/antfly/test_catalog_mutations.py \
             zig/e2e/antfly/test_released_root_proofs.py \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_compaction_observes_only_the_exact_update \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_transfer_restarts_only_after_confirmed_abort \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
             zig/e2e/antfly/test_sql_restore_successor.py::test_restore_owner_requires_selected_boot_and_current_source \
             zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_exact_owner_and_newer_cancellation \
