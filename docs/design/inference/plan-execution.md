@@ -18230,6 +18230,93 @@ its cosine deficit.
 - Metal BF16 attention tiles for the block (lib/tile `simd_rows` d64 landed
   on plan-2106-tilemove), segment masks for packed images.
 
+## Gemma 4 E2B and E4B decode on Metal plans against the whole-model route, 2026-12-29
+
+Goal: planned greedy decode (`--mode eager` with
+`ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1`; `ANTFLY_INFERENCE_PLAN_STATS=1`
+names the route) at least as fast as the compiled whole-model route, with
+the same token ids and no more memory than it uses, so the whole-model
+route and the live executor can be deleted. That goal is not met yet.
+
+### What failed, and the verified causes
+
+- **Fused ops stayed gated to other models.** `rmsNormAddTensor` answered only
+  under the A4B resident schedule, `gatedFfnNoBias` only for LightOnOCR's
+  shapes or A4B, and Metal had no greedy head entry. gpt.zig asked for them
+  and the plan remembered the decline. All of these now accept by shape and
+  format: the single-row Q4_0 gated FFN, `linearNoBiasQkv` through the
+  weights' slots, the plan rewrite `greedy-head` (`linearNoBias` read only by
+  `argmaxTokenTensor` → `linearNoBiasArgmaxLastRowSuppressTensor`, the Q6_K
+  head screen, which declines shapes the screen does not serve),
+  `rmsNormQkvHeadsRope` (new: Q/K head norm + RoPE and V's bare norm in one
+  kernel), and shared-KV layers that normalize, rotate and scale only their
+  queries on planned steps.
+- **Every step diverged after the fused head entry landed** (88 tok/s, 0
+  guided). The kernel needed an active frame. The plan's first, eager ask
+  ran outside one and declined, while replays inside frames answered, so the
+  outcome was mixed. Beginning a frame of its own failed behind a pipelined
+  step's deferred frame (`FrameAlreadyActive`). The entry now dispatches on a
+  command buffer of its own outside frames. Its position also had to be
+  declared a step operand (`traits.stepOperands`).
+- **A one-row projection with the activation in its epilogue (the per-layer
+  input gate) was slower.** Its kernel ran four threadgroups per launch,
+  20 µs against 10 µs for the projection and activation multiply it
+  replaced. It was removed.
+- The Q/K head kernel was passed eps 0 (V took the model's eps). It now gets
+  the model's eps, matching the split kernel bit for bit (test below).
+
+### Before and after (wolfspider M4 Max, ReleaseFast, 256 tokens, same session)
+
+Whole-model = compiled whole-model route (non-plan). Plan = planned steps.
+tok/s (ms/token), peak MiB. Token ids are identical in every row
+(E2B 8eb885c1 / 26ba155c / c7083931 at 4k / 18k / 124k).
+
+| Model, depth | Whole-model (non-plan) | Plan before (bin13) | Plan after (9605a871c4) |
+|---|---|---|---|
+| E2B 4k | 135.9 (7.36), 1114 | 121.3 (8.24), 863 | 127.2 (7.86), 1069 |
+| E2B 18k | 126.5 (7.90), 1243 | 118.3 (8.45), 960 | 119.9 (8.34), 1175 |
+| E2B 124k | 71.7 (13.95), 1401 | 68.9 (14.52), 1401 | 69.3 (14.43), 1401 |
+| E4B 4k | 82.3 (12.15), 1731 | 76.2 (13.12), 1370 | 78.9 (12.67), 1688 |
+| E4B 18k | 77.4 (12.92), 2080 | not run | 73.6 (13.58), 1954 |
+
+Dispatches per E2B step: 833 before, 557 after, 518 for the whole-model
+route. Plan memory at 4k grew by the greedy head screen's Q4_0 proxy of the
+Q6_K table (262,144 × 1,536 → 226 MB), the same copy the whole-model route
+holds. Long prompts hold the screen off on both routes, so 124k is unchanged.
+Qwen3-0.6B (226.7 → 226.5 tok/s), SmolLM2-135M (369.9 → 371.6) and
+LightOnOCR-3 0.8B kept their outputs and speed.
+
+**Where the E2B gap is now (measured):** the plan's GPU time equals the
+whole-model route's (gpu_ms 2382 against 2379 over the same request). The
+remaining ~0.5 ms per token at 4k is the GPU idling between planned steps.
+Committing the next frame before waiting for a deferred one (9605a871c4)
+did not change it. E4B still uses more GPU time on the plan (5168 against
+4878 ms), so it has a kernel gap of its own.
+
+Per-dispatch marginal costs (`ANTFLY_METAL_TRACE_DISPATCH_REPEAT=<kernel>=3`,
+E2B 4k, 96 tokens) gave the attribution: the Q6_K head as one exhaustive
+linear 0.84 ms; Q4_0 one-row GEMV 7–16 µs; gate/up pair 21–40 µs; norm,
+RoPE and scale kernels 1.5–3.5 µs.
+
+### Tests
+
+Debug on wolfspider, filtered, all passed: `metal_compute: fused Q/K/V head
+norms match the split head norms and the norm-add output scale matches
+norm-add then scale` (new), `GPT plain KV cache steps ... through a plan`,
+`plan compute runs backend rewrites of chains and branching subgraphs`,
+`plan compute rewrites a linearTriple root ...`, the four `metal greedy Q6_K
+head` tests and `metal split QKV heads ...`. The `GPT greedy planned steps`
+tests skip on native.
+
+### Not done
+
+- Close the inter-step GPU idle on planned steps (streamed submission like
+  the whole-model route's), then E4B's kernel gap. Until both are closed,
+  the whole-model route and the live executor stay.
+- A layer output scale held only on the device still costs one scale
+  dispatch per layer: the norm-add kernel takes its scale as a constant.
+- The PLE gate projection still runs as projection + activation multiply.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
