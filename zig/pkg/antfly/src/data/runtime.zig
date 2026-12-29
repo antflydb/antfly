@@ -12966,7 +12966,7 @@ pub const DataServer = struct {
                     alloc: std.mem.Allocator,
                     marker: @import("native_initial_fk_retirement.zig").Marker,
                     owner: *antfly.public_api.ProvisionedKernelOwnerSource,
-                    deadline_ns: ?u64,
+                    request: antfly.public_api.operation.RequestContext,
                     initialized_root: ?u128,
 
                     fn verify(raw: *anyopaque) !void {
@@ -12985,7 +12985,7 @@ pub const DataServer = struct {
                             .raft => {},
                             .mounted, .unavailable => return error.InitialChildPublicationChanged,
                         };
-                        const observed = try server.write_source.catalog.sqlRelationBinding(check.alloc, .{ .retired_group = check.marker.group_id }, check.deadline_ns);
+                        const observed = try server.write_source.catalog.sqlRelationBindingForRequest(check.alloc, .{ .retired_group = check.marker.group_id }, check.request);
                         const retired = observed.native_retired_image orelse return error.InitialChildPublicationChanged;
                         if (observed.native_group_active or !std.mem.eql(u8, &retired.metadata_incarnation, &check.marker.metadata_incarnation) or
                             !retired.namespace.eql(check.marker.namespace) or
@@ -13000,7 +13000,7 @@ pub const DataServer = struct {
                     .alloc = a,
                     .marker = marker,
                     .owner = owner,
-                    .deadline_ns = self.write_source.catalog.requestBudget(context).deadline_ns,
+                    .request = context,
                     .initialized_root = if (state.value.native_child_binding) |receipt| receipt.binding.physical_root_incarnation else null,
                 };
                 try self.liveRuntimeWriteSource().retireMarkedNativeFkReplica(a, marker.group_id, state.value.plan.child.name, .{ .ptr = &authorization, .run = Authorization.verify });
@@ -13322,7 +13322,7 @@ pub const DataServer = struct {
                     if (work.target != .parent or work.target.parent.action != .cancel) return pending;
                     const parent = work.native_owner orelse return pending;
                     const table = work.target.parent.table_id;
-                    const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = parent.owner_node_id, .binding_table = table }, context.deadline_ns);
+                    const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = parent.owner_node_id, .binding_table = table }, context);
                     const stamp = observed.record orelse return pending;
                     const prior = observed.initialized orelse return pending;
                     if (!observed.registration_current or stamp.phase != .recovering or !stamp.unclean_restart or stamp.generation <= prior.boot_generation or
@@ -25720,7 +25720,7 @@ pub const DataServer = struct {
         try context.ensureActive();
         const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
         const signed_boot = receipt.native_boot orelse return error.InvalidGenerationPublication;
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = proof.identity.node_id }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = proof.identity.node_id }, context);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
         if (!observed.registration_current or boot.reporter_incarnation != proof.reporter_incarnation or
             !std.meta.eql(boot.identity, proof.identity)) return error.SqlRelationOwnerChanged;
@@ -26447,7 +26447,7 @@ pub const DataServer = struct {
 
     fn initialChildSigner(self: *DataServer, a: std.mem.Allocator, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, node: u64, context: antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
         try context.ensureActive();
-        const observed = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = node }, context.deadline_ns);
+        const observed = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = node }, context);
         const boot = observed.record orelse return error.SqlRelationOwnerChanged;
         if (!observed.registration_current or boot.identity.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &boot.identity.public_key, &root.public_key)) return error.SqlRelationOwnerChanged;
@@ -46050,7 +46050,9 @@ pub const DataServer = struct {
         // reservations, then require the existing terminal journal's exact
         // group proof and compare it against the real cold primary stamp.
         if (comptime linked_storage and @import("../metadata/topology_protocol.zig").current_version >= @import("../metadata/topology_protocol.zig").sql_relation_persistence_version) {
-            const observed = try self.write_source.catalog.sqlRelationBinding(self.alloc, .{ .retired_group = group_id }, self.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(self.alloc, .{ .retired_group = group_id }, .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            });
             if (observed.native_group_active) return .retained;
             if (observed.retired_group != null or observed.native_retired_image != null or (observed.unpublished_retirement != null and observed.unpublished_retirement_committed)) {
                 const source = try self.ensureKernelOwnerSource();
@@ -46108,8 +46110,13 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        const raw = try self.status_source.systemCatalog(a, .{ .fk_generation_publication_authority = true, .deadline_ns = deadline }, .{ .fk_initial_create_status = proof.child_table_id });
+        // Classification shares a single request budget. The catalog may use
+        // a different clock, including after a cold restart on Darwin.
+        const context: antfly.public_api.operation.RequestContext = .{
+            .fk_generation_publication_authority = true,
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+        };
+        const raw = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_status = proof.child_table_id });
         const job = try std.json.parseFromSliceLeaky(@import("../metadata/fk_generation_publication.zig").InitialPublication, a, raw, .{});
         try job.validateState(a);
         if (job.plan.child.table_id != proof.child_table_id or job.plan.child_ranges.len != 1 or job.plan.child_ranges[0].group_id != group or
@@ -46138,7 +46145,7 @@ pub const DataServer = struct {
             // owner restart. A retained classification would discard the journal.
             if (job.phase == .canceling) return .retiring;
             if (job.phase != .canceled or job.native_initialized != null) return error.InitialChildPublicationChanged;
-            const current = try self.write_source.catalog.sqlRelationBinding(a, .{ .retired_group = group }, deadline);
+            const current = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .retired_group = group }, context);
             if (current.native_group_active) return .retained;
             break :blk incarnation;
         };

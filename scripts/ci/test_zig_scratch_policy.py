@@ -3323,6 +3323,26 @@ class HybridProofPolicy(unittest.TestCase):
                 "entry.installed.?.verifyEnrollment(", function_flow(store, method)
             )
 
+    def test_native_recovery_binding_uses_one_request_across_clock_domains(self):
+        src = ROOT / "antfly/src"
+        runtime = (src / "data/runtime.zig").read_text()
+        # The storage executor is outside the catalog clock domain.
+        self.assertNotRegex(runtime, r"\.sqlRelationBinding\s*\(")
+        check = function_flow(runtime, "checkNativeInitialChild")
+        self.assertIn(".systemCatalog(a,context,", check)
+        self.assertIn(
+            ".sqlRelationBindingForRequest(a,.{.retired_group=group},context)", check
+        )
+        self.assertEqual(check.count(".deadline_ns="), 1)
+        catalog = (src / "api/table_catalog.zig").read_text()
+        crossing = function_flow(catalog, "sqlRelationBindingForRequest")
+        self.assertIn("context.ensureActive()", crossing)
+        self.assertIn("self.requestBudget(context).deadline_ns", crossing)
+        budget = function_flow(catalog, "requestBudget")
+        self.assertIn("self.deadlineFrom(", budget)
+        self.assertIn(".io=context.deadline_io", budget)
+        self.assertIn(".cancellation=context.cancellation", budget)
+
     def test_native_recovery_routes_do_not_use_metadata_issuer_addresses(self):
         api = ROOT / "antfly/src/api"
         for path, method, resolver in (

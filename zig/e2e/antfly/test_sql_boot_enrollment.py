@@ -164,7 +164,13 @@ def _sql(server, statement, *, api_url=None, recovery_probe=False):
 
 
 @pytest.mark.parametrize(
-    "field", ["catalog_receipt", "ddl_receipt", "mutation_outcome"]
+    "field",
+    [
+        "catalog_receipt",
+        "ddl_receipt",
+        "mutation_outcome",
+        pytest.param(None, id="ambiguous-read-without-receipt"),
+    ],
 )
 def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field):
     class Server:
@@ -177,14 +183,24 @@ def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field):
         status_code = 503
 
         def json(self):
-            return {
+            result = {
                 "code": "53300",
                 "transaction_status": "idle",
                 "retryable": True,
-                "message": "The relation catalog publication is not ready to authorize "
-                "this DDL. No schema change was admitted.",
-                field: {"recovery_token": "private-token"},
             }
+            if field is None:
+                # A read failure alone does not prove non-admission of CREATE.
+                result["message"] = (
+                    "A consistent SQL statement read is temporarily unavailable. "
+                    "Retry the complete statement after a bounded delay."
+                )
+            else:
+                result["message"] = (
+                    "The relation catalog publication is not ready to authorize "
+                    "this DDL. No schema change was admitted."
+                )
+                result[field] = {"recovery_token": "private-token"}
+            return result
 
     calls = []
 
@@ -1669,6 +1685,8 @@ def test_encrypted_private_fk_owner_loss(
             != observed["sql_binding_pq_key_id"]
         ):
             return None
+        pin = observed["sql_binding_pq_key_id"]
+        assert len(pin) == 32 and any(pin)
         selection = _catalog_read(
             metadata, {"sql_relation_boot_read": {}}, grant="admin"
         )
@@ -1708,6 +1726,7 @@ def test_encrypted_private_fk_owner_loss(
         assert (
             other_image["version"] == 2
             and other_image["identity"]["node_id"] == other_node
+            and other_image["boot_generation"] == other_boot["record"]["generation"]
         )
         parent_owners[other_id] = (2, other_boot, other_image, "other_parent", 31)
         cluster.restart_crashed_node(metadata=False, index=parent_index)
@@ -1725,6 +1744,7 @@ def test_encrypted_private_fk_owner_loss(
     ]
     assert parent_image["version"] == 2
     assert parent_image["identity"]["node_id"] == parent_node
+    assert parent_image["boot_generation"] == parent_boot["record"]["generation"]
     parent_owners[parent_id] = (
         parent_index,
         parent_boot,
@@ -2122,7 +2142,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
 
     cluster.restart_crashed_node(metadata=False, index=1)
 
-    def replacement():
+    def replacement(*, require_fk=False):
         current = _boot_observation(metadata, node=parent_node)
         if not current or not current["registration_current"]:
             return None
@@ -2130,6 +2150,11 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
         if not boot or boot["generation"] <= old_boot["record"]["generation"]:
             return None
         assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
+        if require_fk:
+            pin = current.get("fk_generation_pq_key_id")
+            if not pin:
+                return None
+            assert pin == old_boot["fk_generation_pq_key_id"]
         assert (
             boot["unclean_restart"]
             and boot["instance"] != old_boot["record"]["instance"]
@@ -2175,12 +2200,18 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
         assert not settled["child_released"]
 
     def parent_ready():
-        state = replacement()
-        return (
-            state
-            and state["phase"] == "ready"
-            and state["generation"] == after["generation"]
-        )
+        state = replacement(require_fk=not published)
+        if not state or state["phase"] != "ready":
+            return False
+        assert state["generation"] == after["generation"]
+        if published:
+            return True
+        # A ready boot alone does not establish that the surviving gateway
+        # can reach the replacement's signed binding and enforced primary key.
+        try:
+            return _single_range_enforced(writer, "lost_parent")
+        except requests.Timeout:
+            return False
 
     assert wait_until(parent_ready, timeout_s=90), cluster.debug_logs()
     assert cluster.data_procs[0].pid == pid and cluster.data_procs[0].poll() is None
@@ -2189,6 +2220,8 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
     assert checked["sql_binding_pq_key_id"] == healthy["sql_binding_pq_key_id"]
     assert _sql(cluster, "SELECT id FROM lost_parent", api_url=parent_api)["rows"] == []
     if not published:
+        # Collect the remote read through the same gateway as the new FK plan.
+        assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == []
         result = _sql(cluster, statement, api_url=writer)
         assert int(result["ddl_receipt"]["table_id"]) != child_id
     assert wait_until(
