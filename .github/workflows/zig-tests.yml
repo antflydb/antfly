@@ -1991,7 +1991,7 @@ jobs:
         shell: bash
         run: |
           python3 tools/run_bounded_zig_build.py -- build antfly capi capi-smoke cli-smoke-test storage-boundary-bench \
-            -Dlocal-inference=false -Dstrip=true --summary all 2>&1 | tee "$RUNNER_TEMP/remote-only.log"
+            -Dlocal-inference=false -Dcpu=baseline -Doptimize=debug -Dstrip=true -j6 --summary all 2>&1 | tee "$RUNNER_TEMP/remote-only.log"
           if grep -E 'compile lib antfly-(runtime-inference|inference-core) ' "$RUNNER_TEMP/remote-only.log"; then
             echo "Unexpected local inference archive in the build graph" >&2
             exit 1

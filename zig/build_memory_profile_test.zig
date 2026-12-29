@@ -81,3 +81,62 @@ test {
     _ = embedded;
     _ = @import("lib/platform/strip.zig");
 }
+
+const Remote = @import("build_support/compile_memory.zig").StrippedRemote;
+
+test "stripped remote reservations require matching native profiles" {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
+    const mac = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .linux, .abi = .gnu });
+    var target = linux;
+    target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    try std.testing.expect(Remote.select(mac, mac, .debug, true, false, false) == .darwin_debug);
+    try std.testing.expect(Remote.select(mac, mac, .fast, true, false, false) == .darwin_fast);
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == .linux_debug);
+    try std.testing.expect(Remote.select(linux, target, .fast, true, false, false) == .linux_fast);
+    inline for (.{ .debug, .fast }) |mode| {
+        try std.testing.expect(Remote.select(linux, target, mode, false, false, false) == null);
+        try std.testing.expect(Remote.select(mac, mac, mode, true, true, false) == null);
+        try std.testing.expect(Remote.select(linux, target, mode, true, false, true) == null);
+        try std.testing.expect(Remote.select(mac, target, mode, true, false, false) == null);
+    }
+    try std.testing.expect(Remote.select(mac, mac, .safe, true, false, false) == null);
+    target.abi = .musl;
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == null);
+    target.abi = .gnu;
+    target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expect(Remote.select(linux, target, .debug, true, false, false) == null);
+}
+
+fn expectReservation(profile: Remote, name: []const u8, mode: std.lang.Optimize, peak: u64) !void {
+    const claim = profile.reservation(name, mode) orelse return error.MissingReservation;
+    try std.testing.expectEqual(0, claim % 256);
+    try std.testing.expect(claim * 5 >= peak * 6);
+    try std.testing.expect((claim - 256) * 5 < peak * 6);
+}
+
+test "stripped server compilers reserve twenty percent rounded to scheduler units" {
+    try expectReservation(.darwin_debug, "antfly-runtime-api_kernel", .debug, 11_895_603_200);
+    try expectReservation(.darwin_debug, "antfly-storage-engine", .debug, 11_000_000_000);
+    try expectReservation(.darwin_debug, "antfly-debug-entry", .debug, 442_000_000);
+    try expectReservation(.darwin_debug, "antfly-native-executable-runtime", .fast, 169_000_000);
+    try expectReservation(.darwin_fast, "antfly-runtime-api_kernel", .fast, 20_360_331_264);
+    try expectReservation(.darwin_fast, "antfly-storage-engine", .fast, 22_377_906_176);
+    try expectReservation(.darwin_fast, "antfly-runtime-distributed", .fast, 16_098_738_176);
+    try expectReservation(.darwin_fast, "antfly-runtime-serverless", .fast, 7_719_124_992);
+    try expectReservation(.darwin_fast, "antfly-storage-kernel", .fast, 18_000_000_000);
+    try expectReservation(.darwin_fast, "antfly-server-entry", .fast, 471_000_000);
+    try expectReservation(.darwin_fast, "antfly-native-executable-runtime", .fast, 168_000_000);
+    try expectReservation(.darwin_fast, "antfly-runtime-local_query", .fast, 145_000_000);
+    try expectReservation(.linux_debug, "antfly-runtime-local_query", .debug, 187_000_000);
+    try expectReservation(.linux_debug, "antfly-runtime-cli", .debug, 3_000_000_000);
+    try expectReservation(.linux_debug, "antfly-storage-kernel", .debug, 13_000_000_000);
+    try expectReservation(.linux_fast, "antfly-storage-engine", .fast, 8_000_000_000);
+    try expectReservation(.linux_fast, "antfly-pdf-font-assets", .fast, 157_000_000);
+    try expectReservation(.linux_fast, "antfly-storage-ordinals", .fast, 137_000_000);
+    try expectReservation(.linux_fast, "antfly-build-info", .fast, 123_000_000);
+    try expectReservation(.linux_fast, "antfly-runtime-enrichment_compute", .fast, 707_000_000);
+    try std.testing.expect(Remote.linux_fast.reservation("antfly-runtime-api_kernel", .fast) == null);
+    try std.testing.expect(Remote.darwin_debug.reservation("antfly-runtime-cli", .fast) == null);
+    try std.testing.expect(Remote.darwin_debug.reservation("antfly-inference-core", .debug) == null);
+}

@@ -128,13 +128,7 @@ test "staged Linux storage owners reserve headroom for bitcode and physical code
     try std.testing.expect(linux_engine_archive_rss < 19 * 1024 * 1024 * 1024);
 }
 
-pub fn linuxBaselineCx16(target: std.Target) bool {
-    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
-    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
-    var features = baseline.features;
-    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
-}
+pub const linuxBaselineCx16 = @import("../compile_memory.zig").linuxBaselineCx16;
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
     // The Linux to Darwin release with symbols peaked at 32,173,969,408 bytes.
@@ -592,12 +586,34 @@ pub fn addStorageProbe(b: *std.Build, module: *std.Build.Module, name: []const u
 pub const NativeExecutable = struct {
     link: *std.Build.Step.Run,
     binary: std.Build.LazyPath,
+    map: ?std.Build.LazyPath = null,
+    runtime: ?std.Build.LazyPath = null,
 };
 
 pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8) NativeExecutable {
-    const target = object.root_module.resolved_target.?.result;
+    return executableLink(b, object, name, false);
+}
+
+pub fn executableLink(b: *std.Build, object: *std.Build.Step.Compile, name: []const u8, emit_map: bool) NativeExecutable {
+    const resolved = object.root_module.resolved_target.?;
+    const target = resolved.result;
+    if (target.os.tag == .linux) {
+        const link = b.addSystemCommand(&.{"python3"});
+        link.addFileArg(b.path("tools/linux_executable_link.py"));
+        link.addFileInput(b.path("tools/server_link_map.py"));
+        link.addFileArg(.zig_exe);
+        link.addArg(resolved.query.zigTriple(b.allocator) catch @panic("OOM"));
+        link.addArg(@tagName(object.root_module.optimize.?));
+        const binary = link.addOutputFileArg(name);
+        const map = link.addOutputFileArg("antfly.map");
+        link.addFileArg(object.getEmittedBin());
+        link.step.max_rss = 7 * 1024 * 1024 * 1024;
+        return .{ .link = link, .binary = binary, .map = map };
+    }
+    std.debug.assert(target.os.tag == .macos);
     const link = b.addSystemCommand(&.{"python3"});
     link.addFileArg(b.path("tools/native_executable_link.py"));
+    link.addFileInput(b.path("tools/server_link_map.py"));
     link.addFileInput(b.path("tools/macho_merged_globals.py"));
     const deployment = target.os.version_range.semver.min;
     link.addArgs(&.{ "--arch", if (target.cpu.arch == .aarch64) "arm64" else "x86_64", "--deployment", b.fmt("{d}.{d}.{d}", .{ deployment.major, deployment.minor, deployment.patch }), "--sdk" });
@@ -606,6 +622,11 @@ pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name
     link.addFileArg(object.getEmittedBin());
     link.addArg("--output");
     const binary = link.addOutputFileArg(name);
+    const map = if (emit_map) blk: {
+        link.addArgs(&.{ "--linker", macosLinker(b), "--map" });
+        link.step.max_rss = 6 * 1024 * 1024 * 1024;
+        break :blk link.addOutputFileArg("antfly.map");
+    } else null;
     link.addArg("--");
     // Relocatable Mach-O entry objects localize bundled private runtime
     // symbols. Keep the toolchain's runtimes in a separate archive so Debug
@@ -622,6 +643,9 @@ pub fn nativeExecutableLink(b: *std.Build, object: *std.Build.Step.Compile, name
     });
     runtime.bundle_compiler_rt = true;
     runtime.bundle_ubsan_rt = false; // The root already defines the handlers.
+    // Providers may already supply UBSan. Search the fallback archive last
+    // so ld64.lld does not pull a second definition into the mapped server.
+    if (emit_map) return .{ .link = link, .binary = binary, .map = map, .runtime = runtime.getEmittedBin() };
     link.addFileArg(runtime.getEmittedBin());
     return .{ .link = link, .binary = binary };
 }
@@ -634,6 +658,7 @@ pub fn addNativeExecutableLinks(b: *std.Build, image: NativeExecutable, object: 
     libraries.put(object, {}) catch @panic("OOM");
     addLinks(b, image.link, object.root_module, &modules, &libraries, null);
     addLinks(b, image.link, module, &modules, &libraries, null);
+    if (image.runtime) |runtime| image.link.addFileArg(runtime);
 }
 
 const strip_policy = @import("antfly_platform").strip_policy;
