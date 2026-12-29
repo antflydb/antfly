@@ -2542,6 +2542,7 @@ pub const KernelModule = struct {
     linear_q6_k_q8_1_argmax_generated_k2560: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_generated_k3840: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_f32_tile8_e4b: driver_mod.CUfunction = null,
+    linear_q6_k_q8_1_f32_rows_staged_rb10: driver_mod.CUfunction = null,
     argmax_reduce_rows_pairs_f32: driver_mod.CUfunction = null,
     argmax_reduce_rows_pairs_f32_w16: driver_mod.CUfunction = null,
     gemma4_mtp_preproject_f32: driver_mod.CUfunction = null,
@@ -6117,8 +6118,7 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
-        const function = self.linear_q6_k_q8_1_f32_tile8_e4b orelse return error.CudaKernelUnavailable;
-        // The kernel body hardcodes 10 Q6_K blocks per column (in_dim 2560).
+        // The kernel bodies cover 10 Q6_K blocks per column (in_dim 2560).
         if (in_dim != 2560 or out_dim == 0 or out_dim % 8 != 0) return error.CudaKernelUnavailable;
         try checkBytes(dst, out_dim);
         try checkRawBytes(input_q8_1, (in_dim / 32) * 36);
@@ -6127,6 +6127,16 @@ pub const KernelModule = struct {
         var input_ptr = input_q8_1.ptr;
         var weight_ptr = weight_raw.ptr;
         var out_dim_u32 = try toU32(out_dim);
+        // The staged head copies each eight-column tile with 16-byte loads
+        // and gives the direct kernel's logits bit for bit (lib/tile
+        // q6_q8_head); the direct kernel serves only an unaligned weight.
+        if (self.linear_q6_k_q8_1_f32_rows_staged_rb10) |staged| if (weight_raw.ptr % 16 == 0) {
+            var rows_u32: u32 = 1;
+            var in_dim_u32 = try toU32(in_dim);
+            var staged_params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
+            return launchBlocks(staged, ctx, out_dim / 8, comptime @import("antfly_tile").q6_q8_head.find("antfly_linear_q6_k_q8_1_f32_rows_staged_rb10").threads(), &staged_params);
+        };
+        const function = self.linear_q6_k_q8_1_f32_tile8_e4b orelse return error.CudaKernelUnavailable;
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &out_dim_u32 });
         try launchBlocks(function, ctx, out_dim / 8, 160, &params);
     }

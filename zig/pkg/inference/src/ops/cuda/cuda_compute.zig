@@ -45557,6 +45557,48 @@ test "CUDA sampled Q6_K full logits pack fresh input into declared workspace" {
     }
 }
 
+test "CUDA staged 2560-wide Q6_K q8_1 F32 head equals the direct tile8 head bit for bit" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const k = &compute.kernels;
+    if (k.linear_q6_k_q8_1_f32_rows_staged_rb10 == null or k.linear_q6_k_q8_1_f32_tile8_e4b == null) return error.SkipZigTest;
+    const width = 2560;
+    const columns = 32768 + 8;
+    const blocks = width / 256;
+    const data = try a.alloc(u8, columns * blocks * 210);
+    defer a.free(data);
+    var prng = std.Random.DefaultPrng.init(0x2560f32);
+    prng.random().bytes(data);
+    for (0..columns * blocks) |i| std.mem.writeInt(u16, data[i * 210 + 208 ..][0..2], 0x1400 + prng.random().uintLessThan(u16, 0x0800), .little);
+    var bufs: [5]buffer_mod.DeviceBuffer = undefined;
+    for (&bufs, [_]usize{ data.len, width * 4, width / 32 * 36, columns * 4, columns * 4 }) |*buffer, len| buffer.* = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, len);
+    defer for (&bufs) |*buffer| buffer.free(&compute.ctx);
+    const weights, const input, const q8, const staged, const direct = bufs;
+    try weights.copyFromHost(&compute.ctx, data);
+    const got = try a.alloc(u32, columns);
+    defer a.free(got);
+    const want = try a.alloc(u32, columns);
+    defer a.free(want);
+    var hidden: [width]f32 = undefined;
+    for (0..8) |_| {
+        for (&hidden) |*value| value.* = prng.random().floatNorm(f32);
+        // Zero blocks give signed zeros the fold must keep.
+        @memset(hidden[0..256], 0);
+        try input.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&hidden));
+        try k.launchQuantizeF32Q8_1Rows(&compute.ctx, q8, input, 1, width);
+        try k.launchLinearQ6KQ8_1F32Tile8E4B(&compute.ctx, staged, q8, weights, width, columns);
+        const saved = k.linear_q6_k_q8_1_f32_rows_staged_rb10;
+        k.linear_q6_k_q8_1_f32_rows_staged_rb10 = null;
+        try k.launchLinearQ6KQ8_1F32Tile8E4B(&compute.ctx, direct, q8, weights, width, columns);
+        k.linear_q6_k_q8_1_f32_rows_staged_rb10 = saved;
+        try copyToHostTrackedAndSync(&compute, staged, std.mem.sliceAsBytes(got));
+        try copyToHostTrackedAndSync(&compute, direct, std.mem.sliceAsBytes(want));
+        try std.testing.expectEqualSlices(u32, want, got);
+    }
+}
+
 test "CUDA fused 2560-wide Q6_K q8_1 head argmax picks the unfused logits' token, ties and suppression included" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
