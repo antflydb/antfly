@@ -7894,8 +7894,9 @@ back. Raising the cache to 4,096 for Parakeet does not help (60 min
 requests in turn: encoder 14.9, 60.9 and 219 s, device memory flat at
 4.1 GB), so it is not kept. The fix belongs to the plan frame: a capture
 that misses a library plan fails its frame and the segment runs
-uncaptured, where the plan is found (the CUDA plan memory work). Parakeet's
-segments stay uncaptured by default until that lands and is measured.
+uncaptured, where the plan is found (the CUDA plan memory work, now on this
+branch). Parakeet's segments stay uncaptured by default until it is measured
+on these requests.
 
 **Cold first request (CUDA, 2026-12-28).** The tensor stores advise their
 mappings random, which is right for sparse reads, but a resident upload
@@ -7917,8 +7918,8 @@ request 8.6 s (warm load about 5 s).
 
 - CUDA trails PyTorch's batched encode with four and eight requests at once
   (F32 encoder against bfloat16 tensor cores).
-- Captured Parakeet segments wait on the plan frame failing a capture that
-  misses a cuBLASLt plan.
+- Captured Parakeet segments: the slowdown across 60 min requests is
+  unmeasured with the plan frame's library-plan-miss handling.
 
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
