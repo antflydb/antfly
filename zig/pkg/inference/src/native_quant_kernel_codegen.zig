@@ -66,6 +66,7 @@ const CompiledSourceData = struct {
 };
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) return printUsage();
     const options = try parseOptions(args);
     const mode = options.mode;
     switch (mode) {
