@@ -1922,14 +1922,32 @@ pub fn verifyRetainedRaftReceipts(store: *docstore.DocStore, snapshot: GroupStat
 }
 
 pub fn verifyRaftReceiptJournal(store: *docstore.DocStore, manifest: return_receipts.Manifest, through: u64) !void {
+    _ = try verifyRaftReceiptJournalAfter(store, manifest, manifest.cut, through);
+}
+
+pub const RaftJournalSummary = struct {
+    original_count: u64 = 0,
+    last_success_index: u64 = 0,
+};
+
+/// Verify the whole journal and count original commands in the replay
+/// interval. Matching this count to the ordered command stream detects
+/// orphaned receipts without indexing the journal a second time.
+/// Always include successes before the interval in the native requirement.
+pub fn verifyRaftReceiptJournalAfter(store: *docstore.DocStore, manifest: return_receipts.Manifest, after: u64, through: u64) !RaftJournalSummary {
     const Check = struct {
         txn: *docstore.DocStore.Txn,
         manifest: return_receipts.Manifest,
+        after: u64,
         through: u64,
+        summary: RaftJournalSummary = .{},
 
         fn append(self: *@This(), entry: AppliedDataKV) !void {
             if (self.manifest.native_floor == null) return error.ConflictingHandoff;
-            _ = try return_receipts.decodeRaftRecord(entry.key, entry.value, self.manifest.cut, self.through);
+            const record = try return_receipts.decodeRaftRecord(entry.key, entry.value, self.manifest.cut, self.through);
+            if (record.index > self.after) self.summary.original_count = try std.math.add(u64, self.summary.original_count, 1);
+            const rejection = @import("../../replication/return_outcome.zig").decode(&record.outcome) catch return error.InvalidGroupStateSnapshot;
+            if (rejection == null) self.summary.last_success_index = @max(self.summary.last_success_index, record.index);
             const id = std.mem.readInt(u128, entry.key[return_receipts.raft_receipt_prefix.len..][0..16], .big);
             _ = self.txn.get(&return_receipts.keyFor(id)) catch |err| switch (err) {
                 error.NotFound => return,
@@ -1940,8 +1958,9 @@ pub fn verifyRaftReceiptJournal(store: *docstore.DocStore, manifest: return_rece
     };
     var txn = try store.beginReadTxn();
     defer txn.abort();
-    var check: Check = .{ .txn = &txn, .manifest = manifest, .through = through };
+    var check: Check = .{ .txn = &txn, .manifest = manifest, .after = after, .through = through };
     try visitGroupControlPrefixTxn(&txn, return_receipts.raft_receipt_prefix, null, &check);
+    return check.summary;
 }
 
 pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !return_receipts.Manifest {

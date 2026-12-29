@@ -2041,14 +2041,21 @@ pub const RaftTableApplyStateMachine = struct {
         // Drain all volatile group preparation before waiting for publication;
         // uncovered committed entries reprepare against the replacement root.
         if (self.kernel_owner_source) |owner| owner.discardSchemaApplyForRootReplacement(group_id);
+        var installed = true;
         if (allow_missing_bounds) {
             try self.write_source.installNativeQuePaxaSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
         } else {
-            try self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
+            self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded) catch |err| switch (err) {
+                // The receiver verified the exact installed cut and the
+                // newer native effects retained by the projection. Replay
+                // the WAL suffix normally without republishing the old cut.
+                error.NativeSnapshotSuperseded => installed = false,
+                else => return err,
+            };
         }
         lockAtomic(&self.applied_mutex);
         self.retry_apply_checkpoints.getPtr(group_id).?.native_snapshot_installed = applied_index;
-        if (!allow_missing_bounds and @import("../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, true))
+        if (installed and !allow_missing_bounds and @import("../replication/native_snapshot_delegate.zig").Image.matchesProtection(encoded, true))
             _ = self.directory_checkpoint_installs.fetchAdd(1, .monotonic);
         self.applied_mutex.unlock();
     }

@@ -1167,6 +1167,7 @@ pub const Status = enum(u32) {
     invalid_protected_field_policy = 1212,
     invalid_replica_state = 1213,
     invalid_encrypted_backup = 1214,
+    native_snapshot_superseded = 1215,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

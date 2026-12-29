@@ -5935,8 +5935,17 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(null, returned[0].machine.test_faults.identified_result_interrupted_once_at_index);
         for (&returned) |*voter| try voter.expectRow("{\"count\":3}");
 
+        // A lagging completion watermark can requeue the original snapshot
+        // even after both stores made the identified increment durable.
+        try returned[0].retrySnapshotWithDurableSuffix(io, catalog, &draft, auth, "{\"count\":3}");
+
         // Cold-start only the other two disks and elect a new leader.
         for (&returned) |*voter| voter.close();
+        const primary = try app.metadata.groupDbPathFromReplicaRoot(a, returned[0].root.?, group);
+        defer a.free(primary);
+        const previous_primary = try std.fs.path.join(a, &.{ root, "previous-primary" });
+        defer a.free(previous_primary);
+        if (data_binary == null) try @import("antfly_local_sources").api_local_backups.copyDirectoryRecursiveUsingIo(a, io, primary, previous_primary);
         for (returned[1..]) |*voter| {
             try voter.open(io, catalog, draft.plan, auth.plan_digest, false);
             try voter.expectRow("{\"count\":3}");
@@ -5967,6 +5976,24 @@ const QuePaxaWorkHandoff = struct {
             try connectReturned(&returned);
             try electReturned(&returned, 1);
             try returned[1].expectReplay(command, draft.plan.cut - 1);
+        } else {
+            const deletion = try returned[1].proposeIdentified(io, fresh_id + 20, .{ .deletes = &.{"doc"}, .sync_level = .write });
+            try applyReturned(&returned, deletion.accepted.accepted_index);
+            try returned[0].retrySnapshotWithDurableSuffix(io, catalog, &draft, auth, null);
+
+            // Restore just the earlier primary from this very voter. Its
+            // origin matches, but the durable projection already acknowledges
+            // two writes that a completed WAL will not replay on startup.
+            const current_primary = try std.fs.path.join(a, &.{ root, "current-primary" });
+            defer a.free(current_primary);
+            const cwd = std.Io.Dir.cwd();
+            try cwd.rename(primary, cwd, current_primary, io);
+            try cwd.rename(previous_primary, cwd, primary, io);
+            try std.testing.expectError(error.IncompleteHandoff, returned[0].open(io, catalog, draft.plan, auth.plan_digest, false));
+            try cwd.rename(primary, cwd, previous_primary, io);
+            try cwd.rename(current_primary, cwd, primary, io);
+            try returned[0].open(io, catalog, draft.plan, auth.plan_digest, false);
+            try std.testing.expect((try returned[0].owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) == null);
         }
     }
 
@@ -6645,6 +6672,63 @@ const QuePaxaWorkHandoff = struct {
             var row = (try self.owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) orelse return error.MissingDocument;
             defer row.deinit(a);
             try std.testing.expectEqualStrings(expected, row.json);
+        }
+
+        fn retrySnapshotWithDurableSuffix(self: *@This(), io: std.Io, catalog: CatalogSource, draft: *const ReturnDraft, auth: Handoff.Authorization, expected: ?[]const u8) !void {
+            const cut = draft.plan.cut;
+            const through = self.durable().completedAppliedIndex();
+            const entries = try self.durable().storage().entries(a, cut + 1, through + 1, 0);
+            defer raft_engine.core.types.freeEntries(a, entries);
+            try std.testing.expectEqual(through - cut, entries.len);
+            self.close();
+            try self.initApply(io, catalog);
+            defer self.deinitApply();
+            var projection = try ApplyStore.init(a, .{ .root_dir = self.root.?, .native_source_delegate = true, .context = self.owner.context.handle });
+            defer projection.deinit();
+            projection.native_snapshot_delegate = self.machine.nativeSnapshotDelegate();
+            self.machine.topology_apply_store = &projection;
+            const prepared = try @import("data/native_raft_return.zig").derive(a, draft.plan, auth.plan_digest, draft.image(), draft.receipts);
+            defer prepared.deinit(a);
+            const bytes = prepared.image.bytes;
+            try std.testing.expectEqual(through, (try projection.latestBatch(group)).?.commit_index);
+            {
+                // A matching projection alone cannot prove the primary was
+                // installed. Keep the old generation and reject the retry.
+                const primary = try app.metadata.groupDbPathFromReplicaRoot(a, self.root.?, group);
+                defer a.free(primary);
+                const name = @import("antfly_local_sources").storage_db_native_backup_origin.Installation.file_name;
+                const dir = try std.Io.Dir.cwd().openDir(io, primary, .{});
+                defer dir.close(io);
+                try dir.rename(name, dir, "held-origin", io);
+                defer dir.rename("held-origin", dir, name, io) catch unreachable;
+                try std.testing.expectError(error.InvalidSnapshot, self.machine.write_source.installNativeRaftSnapshotGroupLocal(a, projection.handle.?, group, cut, bytes));
+            }
+            var machine: app.raft.state_machine.DataStateMachine = .{
+                .alloc = a,
+                .applied_sink = app.raft.state_machine.noopAppliedIndexSink(),
+                .snapshot_builder = @import("raft/managed_host.zig").dataApplySnapshotBuilder(&projection),
+                .delegate = self.machine.stateMachine(),
+            };
+            const state = machine.stateMachine();
+            try state.applyReady(group, .{ .metadata = .{ .index = cut, .term = prepared.term }, .data = @constCast(bytes) }, &.{}, &.{});
+            // The production apply lane retains a Ready while the writer
+            // reopens. Replay the identical durable suffix, including any
+            // entries admitted before the temporary deferral.
+            const started = std.Io.Clock.now(.awake, io);
+            while (true) {
+                state.applyReady(group, null, entries, &.{}) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        if (started.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() >= 5000) return err;
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
+            try std.testing.expectEqual(through, (try projection.latestBatch(group)).?.commit_index);
+            if (expected) |json| return self.expectRow(json);
+            try std.testing.expect((try self.owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) == null);
         }
 
         fn expectReplay(self: *@This(), canonical: []const u8, index: u64) !void {

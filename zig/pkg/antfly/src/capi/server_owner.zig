@@ -5571,11 +5571,11 @@ pub fn dataApplyStoreProjection(
             if (request.kind != .raft_return_receipt) {
                 if (request.after_sequence == 0) return .invalid_argument;
                 const plan = request.after_key.slice()[0..32].*;
-                const manifest = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, plan, request.through_sequence) catch |err|
+                const required = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, plan, request.through_sequence) catch |err|
                     return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 if (request.kind == .verify_native_raft_return) {
                     if (!handle.store.native_source_delegate) return encodeRaftReturnProjectionFailure(alloc, out_result, error.WrongHandoffApplication);
-                    const floor = manifest.native_floor orelse return encodeRaftReturnProjectionFailure(alloc, out_result, error.MissingHandoffOrigin);
+                    const floor = required orelse return encodeRaftReturnProjectionFailure(alloc, out_result, error.MissingHandoffOrigin);
                     verifyReturnedNativePrimary(alloc, &handle.store, request.group_id, floor) catch |err|
                         return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 }
@@ -5778,7 +5778,7 @@ fn checkNativeImportPrimary(alloc: std.mem.Allocator, store: *data_raft_apply.Ra
     try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
 }
 
-fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply.RaftApplyStore, group: u64, floor: @import("../data/storage/raft_return_receipts.zig").NativeFloor) !void {
+fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply.RaftApplyStore, group: u64, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
     const path = try backup_restore.groupDbPathFromReplicaRoot(alloc, store.root_dir, group);
     defer alloc.free(path);
     const io = if (store.backend_runtime) |runtime|
@@ -5810,7 +5810,7 @@ fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply
     var namespace: [24]u8 = undefined;
     identity.encodeNamespace(&namespace, stored);
     const receipt = try db.orderedApplyReceipt();
-    try floor.require(namespace, if (receipt) |value| value.index else 0, if (receipt) |value| value.term else 0);
+    try requirement.require(namespace, if (receipt) |value| value.index else 0, if (receipt) |value| value.term else 0);
 }
 
 fn encodeRaftReturnProjectionFailure(alloc: std.mem.Allocator, out: *kernel_owner_abi.OwnedBytes, err: anyerror) kernel_owner_abi.Status {
@@ -10483,7 +10483,12 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
 
 const NativePrimaryStage = struct {
     db: *db_mod.DB,
+    preparation: *db_mod.generation_lifecycle.PreparationTransition,
+    verification: *?db_mod.generation_lifecycle.ExclusiveTransition,
     staged: *db_mod.generation_lifecycle.StagedGeneration,
+    group_id: u64,
+    through_index: u64,
+    managed: ?snapshot_receiver.Managed,
     closed: bool = false,
 
     fn close(self: *NativePrimaryStage) void {
@@ -10495,6 +10500,50 @@ const NativePrimaryStage = struct {
         const self: *NativePrimaryStage = @ptrCast(@alignCast(raw));
         self.close();
         try self.staged.seal();
+    }
+
+    /// The incoming image and the installed primary must be the same cut.
+    /// Authenticate the full incoming stream first, then check both origin
+    /// records against their own physical roots. A newer ordered receipt
+    /// commits the row effects (including deletes) in that same live store.
+    fn verifyNewerReturn(raw: *anyopaque, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
+        const self: *NativePrimaryStage = @ptrCast(@alignCast(raw));
+        const native = @import("../raft/storage/native_snapshot.zig");
+        const alloc = std.heap.c_allocator;
+        const io = std.Options.debug_io;
+        const incoming = (try native.loadInstalledOrigin(alloc, io, self.staged.path(), self.group_id, requirement.floor.namespace, self.db.root_incarnation)) orelse return error.InvalidSnapshot;
+        if (incoming.through_index != self.through_index or incoming.replicated_leann) return error.InvalidSnapshot;
+        const at_cut = try self.db.orderedApplyReceipt();
+        self.close();
+
+        // The preparation already holds the live publication lock. Starting
+        // another reconciliation here can conflict with our own staged read.
+        // Keep this precise generation pinned through the comparison and
+        // discard of the superseded candidate. Never publish the candidate.
+        self.verification.* = try self.preparation.promote();
+        var options: db_mod.OpenOptions = .{
+            .exclusive_generation = &self.verification.*.?,
+            .open_mode = .query_readonly,
+            .primary_only_readonly = true,
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        };
+        if (self.managed) |keys| {
+            options.primary_backend.lsm.directory_key = keys.destination.primary;
+            options.frozen_directory_key = keys.destination.frozen;
+            options.change_journal_directory_key = keys.destination.change_journal;
+        }
+        const path = self.staged.livePath();
+        var live = try db_mod.DB.open(alloc, path, options);
+        defer live.close();
+        const installed = (try native.loadInstalledOrigin(alloc, io, path, self.group_id, requirement.floor.namespace, live.root_incarnation)) orelse return error.InvalidSnapshot;
+        if (installed.through_index != incoming.through_index or installed.replicated_leann or
+            !std.meta.eql(installed.source, incoming.source) or
+            !std.mem.eql(u8, &installed.stream_digest, &incoming.stream_digest)) return error.InvalidSnapshot;
+        const receipt = try live.orderedApplyReceipt();
+        try live.verifyTransferablePrimarySnapshot(requirement.floor.namespace, receipt);
+        if (at_cut) |position| if (!try live.orderedMutationAlreadyApplied(position)) return error.InvalidSnapshot;
+        try requirement.require(requirement.floor.namespace, if (receipt) |position| position.index else 0, if (receipt) |position| position.term else 0);
     }
 };
 
@@ -10538,6 +10587,8 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, request.path.slice(), managed);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
+    var verification: ?db_mod.generation_lifecycle.ExclusiveTransition = null;
+    defer if (verification) |*transition| transition.deinit();
     var staged = try preparation.beginStaging();
     var staged_owned = true;
     errdefer if (staged_owned) staged.deinit();
@@ -10559,10 +10610,14 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .ordinary => try snapshot_receiver.prepare(alloc, io, state.native_primary.?, receipt, &preparation, &staged, managed, .none),
             .streamed => |transfer| try snapshot_receiver.prepareStream(alloc, io, transfer.reader, receipt, &preparation, &staged, managed, .none),
         };
-        var primary: NativePrimaryStage = .{ .db = &db, .staged = &staged };
+        var primary: NativePrimaryStage = .{ .db = &db, .preparation = &preparation, .verification = &verification, .staged = &staged, .group_id = request.group_id, .through_index = request.expected_applied_index, .managed = managed };
         defer primary.close();
         if (origin) |approved| try persistNativeImportOrigin(alloc, io, &db, approved);
-        const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{ .context = &primary, .finish = NativePrimaryStage.seal };
+        const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{
+            .context = &primary,
+            .finish = NativePrimaryStage.seal,
+            .verify_newer_return = if (!replicated_leann and origin == null) NativePrimaryStage.verifyNewerReturn else null,
+        };
         switch (projection) {
             .ordinary => |input| try input.installStaged(alloc, db.core.store, origin, seal),
             .streamed => |transfer| try transfer.installStaged(alloc, db.core.store, seal),

@@ -103,6 +103,19 @@ pub const NativeFloor = struct {
     }
 };
 
+/// The origin manifest is immutable. A later snapshot may discard command
+/// terms but keeps the successful request receipts. In that case the last
+/// such index is still a lower bound on the installed primary.
+pub const NativeRequirement = struct {
+    floor: NativeFloor,
+    last_success_index: u64,
+
+    pub fn require(self: NativeRequirement, namespace: [24]u8, index: u64, term: u64) !void {
+        try self.floor.require(namespace, index, term);
+        if (index < self.last_success_index or (index != 0 and term == 0)) return error.IncompleteHandoff;
+    }
+};
+
 pub const Manifest = struct {
     plan: [32]u8,
     cut: u64,

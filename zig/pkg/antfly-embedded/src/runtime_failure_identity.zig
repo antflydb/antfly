@@ -1188,6 +1188,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_protected_field_policy, .err = error.InvalidProtectedFieldPolicy },
     .{ .status = .invalid_replica_state, .err = error.InvalidReplicaState },
     .{ .status = .invalid_encrypted_backup, .err = error.InvalidEncryptedBackup },
+    .{ .status = .native_snapshot_superseded, .err = error.NativeSnapshotSuperseded },
     .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
