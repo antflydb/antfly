@@ -182,8 +182,7 @@ versioned notes.
   on Metal and the 0.4B also runs on CPU; prompts and token ids match the Python
   reference byte for byte. On an M4, requests run 1.3–2× (0.4B), 2.1–4.8× (0.8B)
   and 1.4–2.4× (2B) faster than Python transformers. Decoder prompt length is
-  bounded by the scratch budget (`--scratch-budget-mb`). See the
-  [GLiDE guide](docs/guides/models/glide.mdx).
+  bounded by the scratch budget (`--scratch-budget-mb`).
 
 - **Cascade agreement guards** — later decider stages can require matching votes
   before acceptance. Disagreed or unverified checks abstain, preserve raw evidence
