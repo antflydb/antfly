@@ -3576,6 +3576,13 @@ const StatementRuntime = struct {
         return @import("reallocation_request.zig").membershipFingerprint(&ids);
     }
 
+    fn allowMerge(ptr: *anyopaque, queued: transition_state.MergeTransitionRecord) !bool {
+        const driver: *PublicApiLinearizableReadDriver = @ptrCast(@alignCast(ptr));
+        const cluster = driver.cluster orelse return false;
+        const store = cluster.node(driver.node_index).sim().runtime.svc.host.owned_metadata_store orelse return false;
+        return metadata_reconciler.allowOrdinaryMerge(cluster.alloc, store, cluster.metadata_group_id, queued);
+    }
+
     fn allowCopy(ptr: *anyopaque, queued: transition_state.SplitTransitionRecord, copying: bool) !bool {
         if (!copying or queued.transition_id == 0) return false;
         const driver: *PublicApiLinearizableReadDriver = @ptrCast(@alignCast(ptr));
@@ -3890,7 +3897,11 @@ pub const MetadataHttpNodeVopr = struct {
         self: MetadataHttpNodeVopr,
         ops: raft_shard_ops.ShardOperationAdapter,
     ) !raft_shard_ops.OwnedShardOperationAdapter.Registration {
-        return try self.sim().runtime.svc.replaceTransitionOps(ops);
+        const registration = try self.sim().runtime.svc.replaceTransitionOps(ops);
+        // Replacement seeds pending work from disk. The very first step
+        // can execute it before refreshOwnedMetadataRuntimes runs.
+        self.cluster.bindStatementDrivers(self.index);
+        return registration;
     }
 
     pub fn metadataStatus(self: MetadataHttpNodeVopr) !metadata_service.MetadataStatus {
@@ -5706,12 +5717,18 @@ pub const MetadataHttpClusterVopr = struct {
         try self.installPlacementIntents(index, selected);
     }
 
+    fn bindStatementDrivers(self: *MetadataHttpClusterVopr, index: usize) void {
+        if (self.statements == null) return;
+        const transitions = if (self.cluster.node(index).runtime.svc.transition_svc) |*svc| svc else return;
+        const driver = &self.linearizable_read_drivers[index];
+        transitions.split_driver_guard = .{ .ptr = driver, .allow = StatementRuntime.allowCopy };
+        transitions.merge_driver_guard = .{ .ptr = driver, .allow = StatementRuntime.allowMerge };
+    }
+
     fn refreshLocalTransitions(self: *MetadataHttpClusterVopr, index: usize) !void {
         const sim = self.cluster.node(index);
         const transition_svc = if (sim.runtime.svc.transition_svc) |*svc| svc else return;
-        if (self.statements != null) {
-            transition_svc.split_driver_guard = .{ .ptr = &self.linearizable_read_drivers[index], .allow = StatementRuntime.allowCopy };
-        }
+        self.bindStatementDrivers(index);
         const store = sim.runtime.svc.host.owned_metadata_store orelse return;
 
         const split_records = try store.listSplitTransitions(self.alloc, self.metadata_group_id);

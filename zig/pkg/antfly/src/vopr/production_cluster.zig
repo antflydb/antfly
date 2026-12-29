@@ -1882,6 +1882,7 @@ pub const Fixture = struct {
         fixture: *Fixture,
         inner: common_http.RequestExecutor,
         failures: u64 = 0,
+        internal_errors: u64 = 0,
 
         fn executor(self: *@This()) common_http.RequestExecutor {
             return .{
@@ -1908,7 +1909,8 @@ pub const Fixture = struct {
             const response = try self.inner.execute(alloc, request);
             if (response.status >= 400) {
                 self.failures +|= 1;
-                if (self.failures <= 6 or self.failures & (self.failures - 1) == 0) {
+                if (response.status == 500) self.internal_errors +|= 1;
+                if ((response.status == 500 and self.internal_errors == 1) or self.failures <= 6 or self.failures & (self.failures - 1) == 0) {
                     const code: []const u8 = for ([_][]const u8{
                         "group_leader_unavailable", "not_leader",                         "unsupported_operation",    "method_not_allowed",
                         "invalid_request",          "unauthorized",                       "forbidden",                "group_not_found",
@@ -3471,6 +3473,9 @@ pub const Fixture = struct {
         self.workload_done = true;
         self.finishDriversAndRuntime();
         if (self.failure) |err| return err;
+        // A later successful retry must not hide a private control error.
+        // Busy or unavailable owners have their own typed admission replies.
+        if (self.transition_probe.internal_errors != 0) return error.InternalTransitionFailure;
     }
 
     fn finishDriversAndRuntime(self: *Fixture) void {
