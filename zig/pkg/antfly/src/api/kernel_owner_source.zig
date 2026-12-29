@@ -19286,14 +19286,14 @@ test "committed owner apply queues one catalog refresh for a blocked statement p
     try std.testing.expect(source.deferForApplyCatalog(pending, chunk, lease.entry, descriptor, position) == null);
     try std.testing.expectEqual(@as(usize, 0), source.apply_control_pending.items.len);
     try std.testing.expect(lease.entry.apply_handoff_until_ns.load(.acquire) != 0);
-    try std.testing.expect(source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position) == stale);
+    try std.testing.expectEqual(@as(?anyerror, stale), source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position));
     direct.commit_requires = null;
     lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
-    try std.testing.expect(source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position) == stale);
+    try std.testing.expectEqual(@as(?anyerror, stale), source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position));
     try std.testing.expectEqual(@as(u64, 0), lease.entry.apply_handoff_until_ns.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), source.apply_control_pending.items.len);
     lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
-    for (0..2) |_| try std.testing.expect(source.deferForApplyCatalog(pending, census, lease.entry, descriptor, position) == retry);
+    for (0..2) |_| try std.testing.expectEqual(@as(?anyerror, retry), source.deferForApplyCatalog(pending, census, lease.entry, descriptor, position));
     try std.testing.expectEqual(@as(u64, 0), lease.entry.apply_handoff_until_ns.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), source.apply_control_pending.items.len);
     const queued = source.apply_control_pending.items[0];

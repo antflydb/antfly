@@ -2737,6 +2737,9 @@ pub const MetadataHttpServer = struct {
             try requestContext(ctx).ensureActive();
             try transfer.publish(bytes, request.token, platform_time.monotonicNs());
         }
+        // The capture is now owned by the cache. If copying the first page or
+        // constructing its response fails, the caller has no token to release.
+        errdefer if (parsed.value.token == 0) transfer.discardUnannounced(self.alloc, request.token);
         const page = transfer.read(self.alloc, ctx.allocator, request, platform_time.monotonicNs()) catch |err| {
             if (request.release and err == error.CatalogGenerationChanged) return ctx.status(204).text("");
             if (err == error.CatalogGenerationChanged) return ctx.status(409).text("snapshot transfer expired");
@@ -8136,6 +8139,87 @@ test "metadata linearizable head uses the fenced source operation" {
         resp.body.?,
     );
     try std.testing.expectEqual(@as(usize, 1), source.calls);
+}
+
+test "metadata snapshot first page allocation failure releases both transfer lanes" {
+    const Source = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.TestUnexpectedResult;
+        }
+
+        fn capture(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 77, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+
+        fn release(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
+            snapshot.* = undefined;
+            // The handler frees the source after publishing the frozen bytes.
+            // Fail the next request allocation, exactly at the first page copy.
+            const output: *std.testing.FailingAllocator = @ptrCast(@alignCast(ptr));
+            output.fail_index = output.alloc_index;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |control| {
+        var output = std.testing.FailingAllocator.init(alloc, .{});
+        var server = MetadataHttpServer.init(alloc, .{}, .{
+            .ptr = &output,
+            .vtable = &.{
+                .status = Source.status,
+                .control_snapshot = Source.capture,
+                .admin_snapshot = Source.capture,
+                .free_admin_snapshot = Source.release,
+            },
+        });
+        defer server.deinit();
+        const cache = server.transfers.lane(.{ .control = control });
+        const before = cache.next_token;
+        var request = try httpx.Request.init(alloc, .POST, snapshot_transfer.path);
+        defer request.deinit();
+        try request.setBody(if (control) "{}" else "{\"control\":false}");
+        var ctx = httpx.Context.init(output.allocator(), std.testing.io, &request);
+        defer ctx.deinit();
+        try std.testing.expectError(error.OutOfMemory, server.metadataSnapshotPageImpl(&ctx));
+        try std.testing.expect(cache.next_token != before);
+        try std.testing.expectEqual(@as(usize, 0), cache.reserved);
+        try std.testing.expectEqual(@as(usize, 0), cache.retained);
+        for (&cache.entries) |*entry| try std.testing.expect(entry.* == null);
+
+        // A malformed continuation belongs to an existing reader. Keep the
+        // same token usable, including when a diagnostic request omits control.
+        const token = try cache.install(alloc, try alloc.dupe(u8, "page"), platform_time.monotonicNs());
+        var buffer: [96]u8 = undefined;
+        const bad = try std.fmt.bufPrint(&buffer, "{{\"token\":{d},\"offset\":5}}", .{token});
+        try std.testing.expectError(error.InvalidRequest, server.executeTypedHandlerWithBodyForTest(
+            .POST,
+            snapshot_transfer.path,
+            &.{},
+            bad,
+            MetadataHttpServer.metadataSnapshotPageImpl,
+        ));
+        const next = try std.fmt.bufPrint(&buffer, "{{\"token\":{d},\"offset\":2}}", .{token});
+        var response = try server.executeTypedHandlerWithBodyForTest(
+            .POST,
+            snapshot_transfer.path,
+            &.{},
+            next,
+            MetadataHttpServer.metadataSnapshotPageImpl,
+        );
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("ge", response.body.?);
+        try std.testing.expectError(error.CatalogGenerationChanged, cache.read(alloc, alloc, .{ .token = token, .release = true }, platform_time.monotonicNs()));
+        try std.testing.expectEqual(@as(usize, 0), cache.retained);
+    }
 }
 
 test "metadata linearizable snapshot fences and frees one owned response" {

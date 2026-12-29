@@ -435,6 +435,33 @@ const SegmentFileStore = struct {
         };
     }
 
+    // Only the recovered native writer can prove that no builder owns a
+    // staging name. Never infer a published segment from uncommitted bytes.
+    fn discardInterruptedPublications(self: *SegmentFileStore, io: std.Io) !void {
+        if (comptime builtin.os.tag == .freestanding) return;
+        const owner = self.storage_owner orelse return;
+        var removed = false;
+        {
+            var permit = try owner.acquireFdPermit();
+            defer permit.release();
+            const dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true, .follow_symlinks = false });
+            defer dir.close(io);
+            var iter = dir.iterate();
+            while (try iter.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                const base = storage_io.atomicSiblingTarget(entry.name) orelse continue;
+                if (@import("generation_publication.zig").fileGeneration(base, "", ".seg", 1) == null) continue;
+                dir.deleteFile(io, entry.name) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                removed = true;
+            }
+        }
+        // Release the directory permit before acquiring one to persist it.
+        if (removed) try self.syncDeletes();
+    }
+
     fn syncDeletes(self: *SegmentFileStore) !void {
         // All segment files share one parent. Passing any child path asks the
         // storage implementation to persist that directory's namespace state.
@@ -2234,6 +2261,10 @@ pub const PersistentIndex = struct {
         if (pi.keepsDocMap()) try pi.ensureVersionedFormatLocked();
 
         if (pi.segment_files) |*store| {
+            // The catalog, active segments and WAL have all recovered. The
+            // native writer lock excludes a concurrent publication here.
+            if (!opts.read_only and pi.main_store_owner == .lsm and pi.main_store_owner.lsm.backend.root_writer_lock != null)
+                try store.discardInterruptedPublications(persistentStorageIo(opts.io));
             pi.retired_segment_file_deleter = try RetiredSegmentFileDeleter.init(alloc, store);
             pi.writer.setRetiredSegmentCleanup(pi.retired_segment_file_deleter.?.cleanup());
             if (!opts.read_only) pi.reconcileRetiredSegmentFilesLocked();
@@ -12121,6 +12152,53 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
     defer a.free(results.hits);
     try std.testing.expectEqual(@as(u32, 1), results.total_count);
+}
+
+test "protected directory text reclaims only interrupted segment publications after writable recovery" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const opts = PersistentIndexOptions{ .path = path, .io = io, .directory_text = .{ .parent = &parent, .index_name = "protected" } };
+    const marker = "committedsegment";
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        const seg = try buildSimpleSegment(a, "doc:one", marker);
+        defer a.free(seg);
+        try index.indexSegment(seg);
+    }
+    const directory = try std.fs.path.join(a, &.{ std.mem.span(path), "segments" });
+    defer a.free(directory);
+    const dir = try std.Io.Dir.cwd().openDir(io, directory, .{});
+    defer dir.close(io);
+    const abandoned = [_][]const u8{ "5.seg.tmp-535", "1.seg.tmp-0" };
+    const preserved = [_][]const u8{ "8.seg", "0.seg.tmp-0", "01.seg.tmp-9", "2.seg.tmp-01", "1.seg.tmp-18446744073709551616", "notes.tmp-1", "1.seg.tmp-1.tmp-2" };
+    for (abandoned ++ preserved) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "partial" });
+    try dir.createDir(io, "7.seg.tmp-1", .default_dir);
+
+    // Even a sibling of an active segment cannot replace a missing file.
+    try dir.rename("1.seg", dir, "saved", io);
+    try std.testing.expectError(error.FileNotFound, PersistentIndex.open(a, opts));
+    try dir.rename("saved", dir, "1.seg", io);
+    {
+        var observer = opts;
+        observer.read_only = true;
+        var reader = try PersistentIndex.open(a, observer);
+        defer reader.close();
+        for (abandoned ++ preserved) |name| try dir.access(io, name, .{});
+    }
+    var writer = try PersistentIndex.open(a, opts);
+    defer writer.close();
+    for (abandoned) |name| try std.testing.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    for (preserved) |name| try dir.access(io, name, .{});
+    try dir.access(io, "7.seg.tmp-1", .{});
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, writer.snapshot(), marker));
 }
 
 test "protected directory text sorted compaction retains encrypted remaps across publication" {

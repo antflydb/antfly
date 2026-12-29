@@ -998,6 +998,80 @@ fn expectDeletedDocument(client: *api_http_client.ApiHttpClient, client_base: []
     try std.testing.expectEqual(@as(u16, 404), response.status);
 }
 
+const PublicReadEndpoint = enum { lookup, query };
+
+// Only the observation loops may wait on these responses. A status by
+// itself cannot distinguish a topology change from a policy conflict.
+fn publicReadPending(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !bool {
+    if (endpoint == .lookup) {
+        if (status == 404) return std.mem.eql(u8, body, "not found");
+        if (status == 409) return std.mem.eql(u8, body, "read topology changed");
+        if (status == 503 and (std.mem.eql(u8, body, "group leader unavailable") or
+            std.mem.eql(u8, body, "standby read unavailable"))) return true;
+    } else if (status == 409 and std.mem.eql(u8, body, "identity read generation changed")) return true;
+
+    if (status != 503 and status != 409) return false;
+    // Reject unknown fields, including a partial success mixed into an error.
+    const Receipt = struct {
+        code: ?@import("../api/public_table_http.zig").QueryTemporarilyUnavailableReason = null,
+        status: ?u16 = null,
+        @"error": ?[]const u8 = null,
+        action: ?[]const u8 = null,
+        message: []const u8,
+        retryable: bool,
+    };
+    var parsed = std.json.parseFromSlice(Receipt, alloc, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    const receipt = parsed.value;
+    if (!receipt.retryable) return false;
+    if (status == 409) return receipt.status == 409 and receipt.code == null and
+        std.mem.eql(u8, receipt.@"error" orelse "", "topology_changed") and
+        std.mem.eql(u8, receipt.action orelse "", "retry_query");
+    if (receipt.status != null or receipt.@"error" != null or receipt.action != null) return false;
+    return switch (receipt.code orelse return false) {
+        .storage_read_temporarily_unavailable => true,
+        .decision_provider_unavailable, .distributed_query_unavailable, .doc_identity_unavailable, .index_rebuilding, .standby_read_unavailable => endpoint == .query,
+        else => false,
+    };
+}
+
+fn requirePublicRead(alloc: std.mem.Allocator, endpoint: PublicReadEndpoint, status: u16, body: []const u8) !void {
+    if (status == 200) return;
+    if (try publicReadPending(alloc, endpoint, status, body)) return error.PublicReadPending;
+    std.debug.print("public VOPR {s} status={d} body={s}\n", .{ @tagName(endpoint), status, body[0..@min(body.len, 256)] });
+    return error.UnexpectedHttpStatus;
+}
+
+test "metadata VOPR public read convergence distinguishes lookup and query errors" {
+    const a = std.testing.allocator;
+    const public_http = @import("../api/public_table_http.zig");
+    const conflict = try public_http.topologyChangedBody(a);
+    defer a.free(conflict);
+    var unavailable = try public_http.queryTemporarilyUnavailableOwnedResponse(a, .distributed_query_unavailable);
+    defer unavailable.deinit(a);
+    var storage = try public_http.storageReadTemporarilyUnavailableOwnedResponse(a);
+    defer storage.deinit(a);
+    try std.testing.expect(try publicReadPending(a, .lookup, 404, "not found"));
+    try std.testing.expect(try publicReadPending(a, .lookup, 409, "read topology changed"));
+    try std.testing.expect(try publicReadPending(a, .lookup, 503, "group leader unavailable"));
+    try std.testing.expect(try publicReadPending(a, .query, 409, conflict));
+    try std.testing.expect(try publicReadPending(a, .query, 503, unavailable.body));
+    try std.testing.expect(!try publicReadPending(a, .lookup, 503, unavailable.body));
+    try std.testing.expect(!try publicReadPending(a, .query, 404, "not found"));
+    for ([_]PublicReadEndpoint{ .lookup, .query }) |endpoint| {
+        try std.testing.expect(try publicReadPending(a, endpoint, 503, storage.body));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 409, "row policy publication changed"));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 503, "unclassified"));
+        try std.testing.expect(!try publicReadPending(a, endpoint, 503,
+            \\{"code":"storage_read_temporarily_unavailable","message":"failed","retryable":false}
+        ));
+        for ([_]u16{ 401, 403, 500, 504 }) |status| try std.testing.expect(!try publicReadPending(a, endpoint, status, storage.body));
+    }
+}
+
 fn expectCountProfile(
     client: *api_http_client.ApiHttpClient,
     client_base: []const u8,
@@ -1012,12 +1086,13 @@ fn expectCountProfile(
     , .{query_text});
     defer std.testing.allocator.free(query_json);
 
-    var count_profile_query = try client.fetchQuery(
+    var count_profile_query = try client.fetchQueryRaw(
         client_base,
         table_name,
         query_json,
     );
-    defer count_profile_query.deinit(std.heap.page_allocator);
+    defer count_profile_query.deinit(client.alloc);
+    try requirePublicRead(client.alloc, .query, count_profile_query.status, count_profile_query.body);
     var count_profile_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.heap.page_allocator, count_profile_query.body, .{});
     defer count_profile_responses.deinit();
     const count_profile_result = count_profile_responses.value.responses.?[0];
@@ -1053,7 +1128,7 @@ fn countProfileProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopa
     _ = cluster;
     const ctx: *CountProfileProgressContext = @ptrCast(@alignCast(ptr));
     expectCountProfile(ctx.client, ctx.client_base, ctx.table_name, ctx.query_text, ctx.expected_total_hits, ctx.expected_shards, ctx.expected_merged) catch |err| switch (err) {
-        error.TestExpectedEqual, error.TestUnexpectedResult, error.UnexpectedHttpStatus => return false,
+        error.TestExpectedEqual, error.TestUnexpectedResult, error.PublicReadPending => return false,
         else => return err,
     };
     return true;
@@ -1106,14 +1181,13 @@ const LookupContainsProgressContext = struct {
 fn lookupContainsProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *LookupContainsProgressContext = @ptrCast(@alignCast(ptr));
-    if (ctx.client.fetchLookup(ctx.client_base, ctx.table_name, ctx.key, null)) |lookup| {
-        var owned_lookup = lookup;
-        defer owned_lookup.deinit(std.heap.page_allocator);
-        return std.mem.indexOf(u8, owned_lookup.body, ctx.needle) != null;
-    } else |err| switch (err) {
-        error.UnexpectedHttpStatus => return false,
+    var lookup = try ctx.client.fetchLookupResponse(ctx.client_base, ctx.table_name, ctx.key, null);
+    defer lookup.deinit(ctx.client.alloc);
+    requirePublicRead(ctx.client.alloc, .lookup, lookup.status, lookup.body) catch |err| switch (err) {
+        error.PublicReadPending => return false,
         else => return err,
-    }
+    };
+    return std.mem.indexOf(u8, lookup.body, ctx.needle) != null;
 }
 
 fn waitForLookupContains(
@@ -1146,17 +1220,16 @@ const QueryContainsAllProgressContext = struct {
 fn queryContainsAllProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *QueryContainsAllProgressContext = @ptrCast(@alignCast(ptr));
-    if (ctx.client.fetchQuery(ctx.client_base, ctx.table_name, ctx.body)) |query| {
-        var owned_query = query;
-        defer owned_query.deinit(std.heap.page_allocator);
-        expectBodyContainsAll(owned_query.body, ctx.needles) catch |err| switch (err) {
-            error.TestUnexpectedResult => return false,
-        };
-        return true;
-    } else |err| switch (err) {
-        error.UnexpectedHttpStatus => return false,
+    var query = try ctx.client.fetchQueryRaw(ctx.client_base, ctx.table_name, ctx.body);
+    defer query.deinit(ctx.client.alloc);
+    requirePublicRead(ctx.client.alloc, .query, query.status, query.body) catch |err| switch (err) {
+        error.PublicReadPending => return false,
         else => return err,
-    }
+    };
+    expectBodyContainsAll(query.body, ctx.needles) catch |err| switch (err) {
+        error.TestUnexpectedResult => return false,
+    };
+    return true;
 }
 
 fn waitForQueryContainsAll(

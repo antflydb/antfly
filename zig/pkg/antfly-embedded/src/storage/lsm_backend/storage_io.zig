@@ -4600,11 +4600,10 @@ const NativeAtomicWriteSink = struct {
 
         const retained = try state.retain();
         errdefer retained.release();
-        const fd = try createAtomicWriteFdPosix(tmp_path);
-        errdefer closeFd(fd);
-
+        // Complete fallible allocations before creating the staging file.
         const self = try allocator.create(NativeAtomicWriteSink);
         errdefer allocator.destroy(self);
+        const fd = try createAtomicWriteFdPosix(tmp_path);
         self.* = .{
             .allocator = allocator,
             .state = retained,

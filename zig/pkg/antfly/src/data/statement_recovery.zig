@@ -205,7 +205,7 @@ pub fn retryStatementObservation(err: anyerror) bool {
 /// storage error after proposal is ambiguous and must never enter here.
 pub fn beforeMountedProposal(err: anyerror) anyerror {
     return switch (err) {
-        error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup => error.MountedOwnerPending,
+        error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup => error.MountedOwnerPending,
         else => err,
     };
 }
@@ -256,10 +256,21 @@ pub const ObservationBudget = struct {
             self.owner_pause = @min(25 * std.time.ns_per_ms, wait * 2);
             return wait;
         }
+        // A failed prefix comparison proves this proposal did not win
+        // the slot. Preserve that fact if the short retry budget expires.
+        const prefix_moved = err == error.PrefixChanged;
         const wait = self.pause;
-        if (!retryStatementObservation(err) or wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return err;
+        if (!prefix_moved and !retryStatementObservation(err)) return err;
+        if (wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return exhausted(err);
         self.pause *= 2;
         return wait;
+    }
+
+    pub fn exhausted(err: anyerror) anyerror {
+        return switch (err) {
+            error.PrefixChanged, error.MountedOwnerPending => error.StorageReadTemporarilyUnavailable,
+            else => err,
+        };
     }
 };
 
@@ -275,6 +286,16 @@ test "retained read client search cohort bounds coordinator recapture without re
     try std.testing.expectError(error.ReadUnavailable, b.delay(error.ReadUnavailable, 7 * ms));
     var short = ObservationBudget{ .deadline = ms };
     try std.testing.expectError(error.ReadUnavailable, short.delay(error.ReadUnavailable, 0));
+}
+
+test "retained read client search cohort distinguishes exhausted mounted prefix from an uncertain delivery" {
+    const ms = std.time.ns_per_ms;
+    var b = ObservationBudget{ .deadline = 100 * ms };
+    for ([_]u64{ 1, 2, 4 }) |pause| try std.testing.expectEqual(pause * ms, try b.delay(error.PrefixChanged, 0));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, b.delay(error.PrefixChanged, 0));
+    try std.testing.expectEqual(error.MountedOwnerPending, beforeMountedProposal(error.ReadUnavailable));
+    try std.testing.expectError(error.ReadUnavailable, mountedDelivery(error.ReadUnavailable));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, b.delay(error.RaftBatchWriteOutcomeUnknown, 0));
 }
 
 test "retained read client search cohort bounds cold admission without retrying ambiguous writes" {

@@ -186014,8 +186014,11 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
         }},
         .sync_level = .write,
     };
+    try std.testing.expectError(error.MissingTimelineClock, leader.batch(req));
     const packet = try leader.prepareSeedEnrichments(a, req);
     defer a.free(packet);
+    try std.testing.expectEqual(@as(u64, 2), (try leader.orderedApplyReceipt()).?.index);
+    try std.testing.expect(try leader.get(a, "doc") == null);
     req.prepared_enrichments_json = packet;
     const entry = OrderedApplyReceipt{ .term = 2, .index = 3 };
     const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };

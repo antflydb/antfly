@@ -1445,7 +1445,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // the owner clock after installation of the durable baseline.
                 var probe = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer probe.abort();
-                try @import("../statement_range.zig").requireLegacyMutation(&probe);
+                const visibility = @import("../statement_range.zig");
+                if (opts.seed_preparation != null or opts.seed_plan != null) {
+                    // Seed planning returns the captured effects before
+                    // publication. The later ordered entry assigns the clock.
+                    // Never exempt a mutation or maintenance command here.
+                    if (try visibility.hasInstalledTimeline(&probe)) {
+                        if (opts.transaction_resolution != null or opts.replication_applied_lsn_marker != null or
+                            opts.restore_staging != null) return error.InvalidTimelinePosition;
+                        try Receipt.requireEnvelope(&incoming_req);
+                    }
+                } else try visibility.requireLegacyMutation(&probe);
             }
 
             // The apply mutex is held across this check and primary commit;
@@ -3190,6 +3200,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (owned_child_range_outbox_values.items) |value| S.ownerField(self, "alloc").*.free(value);
                 owned_child_range_outbox_values.deinit(S.ownerField(self, "alloc").*);
             }
+            if (!prepare_generated and (opts.seed_preparation != null or opts.seed_plan != null)) return error.InvalidTimelinePosition;
             if (prepare_generated) {
                 const precompute_generated_start_ns = monotonicTimeNs();
                 if (use_preprepared_rows and preparation.generated != null) {

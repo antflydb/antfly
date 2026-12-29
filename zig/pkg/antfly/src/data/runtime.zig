@@ -14729,7 +14729,7 @@ pub const DataServer = struct {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         try self.sleepDataRaftRetry(pause);
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-        if (platform_time.monotonicNs() >= budget.deadline) return err;
+        if (platform_time.monotonicNs() >= budget.deadline) return ObservationBudget.exhausted(err);
     }
 
     // Release acquisition leases before waiting. A verified replay can
@@ -34781,7 +34781,7 @@ pub const DataServer = struct {
                 .proposal => |*write| write,
                 .replayed => |target| break target,
             };
-            const prefix = input.before.quepaxa orelse return error.ReadUnavailable;
+            const prefix = input.before.quepaxa orelse return error.StorageReadTemporarilyUnavailable;
             if (recovery) |operation| {
                 // Decision fanout can overlap a remount. Validate the original
                 // coordinator cursor after sampling on every proposal attempt.
@@ -34793,10 +34793,10 @@ pub const DataServer = struct {
                 }
                 try driver.checkOnce();
             }
-            const shards = self.quepaxa_shards orelse return error.ReadUnavailable;
+            const shards = self.quepaxa_shards orelse return error.StorageReadTemporarilyUnavailable;
             switch (shards.route(group)) {
-                .mounted => |current| if (current != mounted) return error.ReadUnavailable,
-                else => return error.ReadUnavailable,
+                .mounted => |current| if (current != mounted) return error.StorageReadTemporarilyUnavailable,
+                else => return error.StorageReadTemporarilyUnavailable,
             }
             const proposal_time = self.dataRaftRealtimeNs();
             _ = mounted.submitStatement(.{
@@ -34825,12 +34825,8 @@ pub const DataServer = struct {
                     retried_stale_vote = true;
                     continue;
                 },
-                error.MountedOwnerPending => {
+                error.MountedOwnerPending, error.PrefixChanged => {
                     try self.waitForStatementObservation(&budget, err);
-                    continue;
-                },
-                error.PrefixChanged => {
-                    try self.waitForStatementObservation(&budget, error.ReadUnavailable);
                     continue;
                 },
                 else => return err,

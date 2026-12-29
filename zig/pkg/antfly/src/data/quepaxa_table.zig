@@ -826,7 +826,7 @@ pub const TableHost = struct {
     // The caller has sampled peer votes against expected. No command can
     // inherit votes from another mount or be re-encoded on a later slot.
     pub fn submitStatement(self: *TableHost, read: StatementRead, expected: StatementCut, action: StatementAction) !u64 {
-        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.MountedOwnerPending;
         defer self.release(entry);
         const proof = expected.proof.quepaxa orelse return error.InvalidTimelineOwner;
         if (entry.generation != proof.mount_generation) return error.SqlRelationOwnerChanged;
@@ -2985,7 +2985,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                     const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical);
                     ordered = admitted;
-                    break :blk try commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision);
+                    break :blk commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision) catch |err|
+                        return @import("statement_recovery.zig").beforeMountedProposal(err);
                 },
                 .close => |goal| blk: {
                     if (read.participant != null) return error.InvalidTimelineVote;
