@@ -17066,7 +17066,7 @@ pub const DataServer = struct {
                 return state.status(a);
             },
             .advance => return .{ .advance = try (try state.mounted()).advanceMembership(1500) },
-            .capture => |*recipient| return .{ .cut = try LearnerTransfer.captureFor(try state.mounted(), recipient) },
+            .capture => |*recipient| return .{ .cut = try LearnerTransfer.captureControlled(try state.mounted(), recipient, context) },
             .listen => |*cut| {
                 if (state.mount != null) return error.CheckpointActivationChanged;
                 const request = try state.incoming();
@@ -17084,7 +17084,7 @@ pub const DataServer = struct {
                 return state.status(a);
             },
             .send => |*msg| {
-                try LearnerTransfer.sendTo(try state.mounted(), &msg.recipient, &msg.cut);
+                try LearnerTransfer.sendControlled(try state.mounted(), &msg.recipient, &msg.cut, context);
                 return .{ .done = true };
             },
             .import_learner => {
@@ -17213,7 +17213,7 @@ pub const DataServer = struct {
             .authority = .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation },
             .keys = keys,
             .reporter = try self.reporterIncarnation(),
-            .live = try observeManagedReplacement(self, self.alloc, ref),
+            .live = try observeManagedReplacement(self, self.alloc, ref, null),
         };
     }
 
@@ -17576,7 +17576,7 @@ pub const DataServer = struct {
     }
 
     fn requireReplacementLive(self: *DataServer, ref: ReplacementControl.Reference, prepared: *const @import("../metadata/managed_checkpoint_successor.zig").Prepared, node: u64, reporter: u64) !void {
-        const live = try observeManagedReplacement(self, self.alloc, ref);
+        const live = try observeManagedReplacement(self, self.alloc, ref, null);
         try live.validate();
         if (live.catalog_revision < prepared.catalog_revision or live.count != prepared.count) return error.CheckpointActivationChanged;
         for (prepared.after[0..prepared.count], live.reporters[0..live.count]) |member, stamp| {
@@ -17603,17 +17603,27 @@ pub const DataServer = struct {
 
     const ReplacementControl = @import("../metadata/managed_checkpoint_change.zig");
 
-    fn observeManagedReplacement(ptr: *anyopaque, a: std.mem.Allocator, ref: ReplacementControl.Reference) !ReplacementControl.Observation {
+    fn observeManagedReplacement(ptr: *anyopaque, a: std.mem.Allocator, ref: ReplacementControl.Reference, request: ?CheckpointContext) !ReplacementControl.Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.readManagedReplacement(a, ref, ManagedCohortMount.checkpointContext(self));
+        return self.readManagedReplacement(a, ref, request orelse .{
+            .setting_admin = true,
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        });
     }
 
-    fn readManagedReplacement(self: *DataServer, a: std.mem.Allocator, ref: ReplacementControl.Reference, context: CheckpointContext) !ReplacementControl.Observation {
+    fn readManagedReplacement(self: *DataServer, a: std.mem.Allocator, ref: ReplacementControl.Reference, caller: CheckpointContext) !ReplacementControl.Observation {
         if (!self.store_registration_confirmed or self.background_jobs_shutdown.load(.acquire))
             return error.ReadUnavailable;
+        // Inspection is an authenticated catalog read. A learner needs a
+        // fresh proof before capture and again after draining delivery.
+        // Neither probe is a background cohort heartbeat.
+        const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
+        const budget = LookupBudget.start(LookupBudget.catalog_timeout_ms);
+        const context = try budget.bind(caller);
         const current = try self.status_source.changeManagedCheckpoint(a, context, &.{
             .inspect = .{ .ref = ref },
         });
+        try context.ensureActive();
         return current.live orelse error.CheckpointActivationChanged;
     }
 
