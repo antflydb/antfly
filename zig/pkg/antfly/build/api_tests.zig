@@ -1309,6 +1309,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "remote scan fails closed without streaming and honors cancellation before transport",
             "remote scan prefers one snapshot-stable streaming request",
             "simple vector shard request lowers to vector worker envelope",
+            "simple vector shard keeps snapshot, index and scoring constraints on the full route",
+            "vector worker preflight annotation tracks eligibility and symbolic filters",
             "api http client forwards internal query controls and maps remote timeout",
             "api http client encodes lookup route and query components",
             "remote credential-filtered lookup requires owner acknowledgement",
