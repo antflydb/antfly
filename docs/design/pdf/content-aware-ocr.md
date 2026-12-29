@@ -699,6 +699,13 @@ Validate existing corrections against their sources and journal events.
 Keep the quality flags, provenance, review queue and human attribution
 unchanged across either migration path.
 
+A reviewer can verify or revoke a completed page in a partially failed
+window when every failed page was already terminal in v1 and still has
+identical, comparable native text with no review markers. Inspect the whole
+window before issuing the binding, including failures after the selected
+page. Keep edits restricted to failed pages until repair completes.
+Verifying one page never clears another failure or relaxes migration checks.
+
 ### Retiring a reader without rewriting accepted OCR
 
 Use [model replacement](../artifact-pipeline-migrations.md#replacing-a-model-in-place)

@@ -62,6 +62,9 @@ type failureReport struct {
 	pages   []int
 	add     func(page int, reason string, solidPanel bool, primaryIssue string)
 	preview *repairPreview
+	// Enabled only for a completed page in a window with inherited failures.
+	// Any unsafe failed unit, including one after the selected page, vetoes it.
+	canVerifySibling bool
 }
 
 func (r *failureReport) includes(page int) bool {
@@ -199,6 +202,9 @@ func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tabl
 	}
 	if name != "" {
 		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report, false)
+	}
+	if err == nil && report != nil && len(report.pages) != 0 && set.secondary != nil {
+		report.canVerifySibling = len(set.primary.newFailures) == 0
 	}
 	return set, err
 }

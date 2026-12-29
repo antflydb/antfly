@@ -405,7 +405,14 @@ function reviewControls(side, original, page, version, pipeline) {
           message.textContent = "Correction queued for indexing. Reload after the generation changes.";
           return;
         }
-        if (!data.verified) {
+        const inherited = data.comparison?.inherited_failed_pages;
+        if (inherited?.length) {
+          const note = document.createElement("p");
+          note.textContent = "OCR failed in both versions on original pages " + inherited.join(", ") +
+            ". You can verify this page independently. Transcript edits require repairing those pages first.";
+          verification.append(note);
+        }
+        if (!data.verified && !inherited?.length) {
           edit = document.createElement("textarea");
           edit.setAttribute("aria-label", "Complete literal page correction");
           edit.value = data.text;

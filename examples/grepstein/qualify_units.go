@@ -429,10 +429,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
-						if reason == "footer_only" && comparisons[0].report == nil && comparisons[0].previewPage == units+1 {
-							proof.Detection = p.reviewDetection()
-						}
-						if comparisons[0].report == nil && comparisons[0].previewPage == units+1 {
+						if comparisons[0].previewPage == units+1 && !comparisons[0].report.includes(units+1) {
+							if reason == "footer_only" {
+								proof.Detection = p.reviewDetection()
+							}
 							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
 							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
@@ -444,6 +444,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							return 0, err
 						}
 						report := comparisons[0].report
+						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
 							// A failure may authorize a repair only. It never passes
 							// through the verification callback or public export.
@@ -451,10 +452,17 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
 							report.preview.Suggestions = p.reviewCandidates()
-							units++
-							continue
+							if report.includes(units+1) || !report.canVerifySibling {
+								units++
+								continue
+							}
 						}
 						if report.includes(units + 1) {
+							// The normal failed-page checks above require retained, nonempty
+							// native text. Even additions to that text require separate review.
+							if report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
+								report.canVerifySibling = false
+							}
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
@@ -479,7 +487,6 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if comparisons[0].availableV1 {
 							primaryIssue = issue
 						}
-						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						if comparisons[0].availableV1 && reason == "" && human {
 							return 0, fmt.Errorf("%s: inconsistent review metadata on page %d", id, units+1)
 						}

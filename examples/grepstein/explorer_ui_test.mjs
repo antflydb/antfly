@@ -175,6 +175,9 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && failed === "inherited") return reply({version:"fixture:1",row_version:"49",
+      text:"Readable", comparison:{inherited_failed_pages:[7], v1:"Prior",v2:"Prior"},
+      verification:{generation:"7",change:"both_literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
       repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
       comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
@@ -272,6 +275,11 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
   assert.equal(reviewButton("Publish corrected transcript"), undefined);
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  failed = "inherited";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("I verified the entire transcript"));
+  assert.equal(reviewButton("Publish corrected transcript"), undefined);
+  assert.equal(reviewButton("Keep visible text · complete"), undefined);
   failed = "target";
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
