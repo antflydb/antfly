@@ -54,6 +54,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/kernels/block_scaled_weight_decode_bf16.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_header },
     .{ .path = "src/ops/cuda/prototypes/block_scaled_weight_decode_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/causal_relative_gqa_training.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_relative_gqa_training.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/dense_bf16_matvec.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_matvec.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/block_decoder_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_decoder_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/bf16_rows_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").bf16_rows_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/causal_depthwise4_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_conv.cuda_source },

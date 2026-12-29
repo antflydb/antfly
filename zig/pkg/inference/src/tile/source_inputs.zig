@@ -36,6 +36,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/cuda_kernel_fold.zig",
     "../../lib/tile/src/decode_attention.zig",
     "../../lib/tile/src/decode_attention_online.zig",
+    "../../lib/tile/src/dense_bf16_matvec.zig",
     "../../lib/tile/src/dense_bf16_projection.zig",
     "../../lib/tile/src/dense_q4_0_i8_projection.zig",
     "../../lib/tile/src/disentangled_attention_rows.zig",

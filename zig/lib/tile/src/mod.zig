@@ -112,3 +112,4 @@ pub const paged_attention_bf16 = @import("paged_attention_bf16.zig");
 pub const bf16_activation = @import("bf16_activation.zig");
 pub const block_scaled_weight_decode = @import("block_scaled_weight_decode.zig");
 pub const causal_relative_gqa_training = @import("causal_relative_gqa_training.zig");
+pub const dense_bf16_matvec = @import("dense_bf16_matvec.zig");
