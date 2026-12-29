@@ -4223,6 +4223,11 @@ fn decisionPlacementUnavailable(err: anyerror) bool {
         error.TopologyChanged,
         error.ConfigurationSealed,
         error.DecisionNotProposed,
+        // A follower's local admission barrier may decline phase two
+        // while its predecessor is sealed or before it has the new cut.
+        // This says nothing about the coordinator's durable decision.
+        error.PreDispatchDecisionAdmissionUnavailable,
+        error.PreDispatchCatalogGenerationChanged,
         error.GroupLeaderUnavailable,
         error.LeaderUnavailable,
         error.NotLeader,
@@ -8582,12 +8587,14 @@ fn consumerTests() type {
             fixture.failure = error.ConnectionResetByPeer;
             try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-            fixture.failure = error.TopologyChanged;
             fixture.recovery_failure = null;
-            for ([_]db_mod.types.TxnStatus{ .aborted, .committed }) |status| {
-                fixture.expected.status = status;
-                try fixture.deliver();
-                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            for ([_]anyerror{ error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged }) |refusal| {
+                fixture.failure = refusal;
+                for ([_]db_mod.types.TxnStatus{ .aborted, .committed }) |status| {
+                    fixture.expected.status = status;
+                    try fixture.deliver();
+                    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+                }
             }
             fixture.recovery_failure = error.DecisionConflict;
             try std.testing.expectError(error.DecisionConflict, fixture.deliver());
