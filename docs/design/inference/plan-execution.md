@@ -18271,7 +18271,7 @@ Whole-model = compiled whole-model route (non-plan). Plan = planned steps.
 tok/s (ms/token), peak MiB. Token ids are identical in every row
 (E2B 8eb885c1 / 26ba155c / c7083931 at 4k / 18k / 124k).
 
-| Model, depth | Whole-model (non-plan) | Plan before (bin13) | Plan after (9605a871c4) |
+| Model, depth | Whole-model (non-plan) | Plan before (bin13) | Plan, fusions only |
 |---|---|---|---|
 | E2B 4k | 135.9 (7.36), 1114 | 121.3 (8.24), 863 | 127.2 (7.86), 1069 |
 | E2B 18k | 126.5 (7.90), 1243 | 118.3 (8.45), 960 | 119.9 (8.34), 1175 |
@@ -18286,12 +18286,44 @@ holds. Long prompts hold the screen off on both routes, so 124k is unchanged.
 Qwen3-0.6B (226.7 → 226.5 tok/s), SmolLM2-135M (369.9 → 371.6) and
 LightOnOCR-3 0.8B kept their outputs and speed.
 
-**Where the E2B gap is now (measured):** the plan's GPU time equals the
-whole-model route's (gpu_ms 2382 against 2379 over the same request). The
-remaining ~0.5 ms per token at 4k is the GPU idling between planned steps.
-Committing the next frame before waiting for a deferred one (9605a871c4)
-did not change it. E4B still uses more GPU time on the plan (5168 against
-4878 ms), so it has a kernel gap of its own.
+**The inter-step idle (measured, then fixed):** after the fusions, the plan's
+E2B GPU time equalled the whole-model route's (gpu_ms 2382 against 2379 over
+the same request). The remaining ~0.5 ms per token was the GPU idling
+between planned steps. `PlanCompute.submitFrame` waited for the previous
+pipelined frame before handing over the next frame's commands; that
+hand-over existed behind `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD` and was off. It
+is now the only behaviour, and the switch is gone. Same binary, same ids,
+tok/s held → streamed ahead: E2B 127.0 → 133.3 (4k), 119.6 → 125.4 (18k),
+69.8 → 70.7 (124k); E4B 78.9 → 80.6 (4k); Qwen3-0.6B 225.8 → 243.8;
+SmolLM2-135M 365.2 → 426.0. Committing the next frame before the runtime's
+deferred wait did nothing, because the plan waits first; it was dropped.
+
+**After stream-ahead and the output scale in the norm-add kernel** (two
+rounds each in one session, 256 tokens, ids identical; the second round's
+whole-model numbers ran unusually high):
+
+| Model, depth | Whole-model (non-plan) | Plan |
+|---|---|---|
+| E2B 4k | 135.6 / 135.7; 142.5 / 148.1 | 132.9 / 132.5; 135.3 / 144.4 |
+| E2B 18k | 127.4 / 126.4; 137.7 / 138.2 | 124.6 / 126.3; 131.0 / 131.6 |
+| E2B 124k | 71.9 / 72.4; 74.1 / 71.4 | 70.9 / 71.7; 73.4 / 70.7 |
+| E4B 4k | 84.1; 82.5 | 82.9; 80.8 |
+| E4B 18k | 77.4; 77.6 | 76.2; 76.2 |
+
+Peak memory: plan 1069 / 1176 / 1401 MiB against whole-model 1114 / 1243 /
+1401 (E2B), plan 1687 / 1954 against 1731 / 2080 (E4B). Dispatches per E2B
+step: plan 557, whole-model 518. The difference is the per-layer input
+branch (the plan runs the gate projection, the activation multiply and the
+projection back, 3 launches; the whole-model route runs 2, with an F16
+intermediate). A plan entry that ran the whole-model route's fused
+per-layer-input kernels (`gatedProjectionNormResidual`, through
+`decoderRuntimeApplyPleResidualDevice`) used the same kernels but came out
+slower: 130.1 against 132.7 tok/s at 4k, E4B 78.9 against 82.9. That entry
+opens encoders of its own inside the frame. It was removed. Gemma's
+per-layer output scale (a lazily held weight) now goes through the norm-add
+kernel as a constant read on the host, or with a new device-scale variant
+of the same row kernel (`antfly_apply_rms_norm_add_device_scale_simd4`)
+when the scale lives on the device: 38 → 3 scale launches per step.
 
 Per-dispatch marginal costs (`ANTFLY_METAL_TRACE_DISPATCH_REPEAT=<kernel>=3`,
 E2B 4k, 96 tokens) gave the attribution: the Q6_K head as one exhaustive
@@ -18310,12 +18342,17 @@ tests skip on native.
 
 ### Not done
 
-- Close the inter-step GPU idle on planned steps (streamed submission like
-  the whole-model route's), then E4B's kernel gap. Until both are closed,
-  the whole-model route and the live executor stay.
-- A layer output scale held only on the device still costs one scale
-  dispatch per layer: the norm-add kernel takes its scale as a constant.
-- The PLE gate projection still runs as projection + activation multiply.
+- E2B is within about 1–3% of the whole-model route at 4k and 18k, and
+  within 1% at 124k. E4B is within 1.5–2%. Neither is at parity yet, so the
+  whole-model route and the live executor stay. What is left: the
+  per-layer input branch as two launches without leaving the planned
+  encoder, then E4B's extra GPU time (5164 against 4869 ms gpu_ms at 4k).
+- The greedy head's Q4_0 proxy of the Q6_K vocabulary (226 MB) is a second
+  weight copy on both routes. llama.cpp keeps none. Once parity is reached,
+  measure whether screening still pays against that memory.
+- The `antfly-quant-kernel-codegen` compile step exceeds its declared
+  memory bound on wolfspider (2.98 GB against 2.55 GB) in a filtered test
+  build. Not from this work.
 
 ## Not done
 
