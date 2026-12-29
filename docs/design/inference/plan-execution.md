@@ -4668,8 +4668,8 @@ Prefill was level or ahead everywhere. The time went elsewhere:
   (`chained_layer_scratch_limit`): 468 MiB for E2B's largest image, 645
   MiB for A4B's.
 - **Pipelined plan frames** wait the same way and can hand their
-  commands over before the wait (`ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`).
-  It is off: the server and the CLI decode Gemma 4 through the executor
+  commands over before the wait (always, since 2026-12-29; see Gemma 4
+  E2B and E4B decode on Metal plans). It was off then: the server and the CLI decode Gemma 4 through the executor
   whatever `ANTFLY_GPT_PLAIN_KV` and
   `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR` say on this build, and
   the host has none of the models whose planned step is the default, so
@@ -18669,8 +18669,9 @@ tests skip on native.
   the executor's frame), so the planned step was not re-timed. The
   executor's step has since gained 3% to 6% by committing its first layers
   ahead of the wait (see Whole requests for Gemma 4 against llama.cpp on
-  Metal); the planned step's equivalent is
-  `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured. E4B's short and
+  Metal); the planned step's equivalent, handing its commands over before the
+  wait, is always on since 2026-12-29 (measured in Gemma 4 E2B and E4B
+  decode on Metal plans). E4B's short and
   image requests were 3% and 1% behind llama.cpp there and are 2% ahead
   since the one-row norms left the halving tree (see An E4B decode step
   against llama.cpp's, kernel by kernel). What that comparison leaves
