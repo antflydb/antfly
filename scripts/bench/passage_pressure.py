@@ -28,6 +28,10 @@ PHASES = ("indexed", "settled", "reopened", "repeat")
 MIN_CAP_MS = 1000 * 839041 / (6000 * 408)
 MIN_MEDIAN_RATIO = 0.22746964820953283
 TABLES = (
+    "EXACT_CACHE",
+    "EXACT_LOCALITY",
+    "COORDINATE_EXACT",
+    "FLOAT16",
     "LSM_MERGE_READS",
     "COMPACT_METADATA_READS",
     "RETAIN_POSTING_PAGES",
@@ -62,7 +66,7 @@ if quota != 4 * period:
     sys.exit('incorrect CPU quota')
 if shutil.disk_usage('.').free < 8*1024**3 + 32768*int(os.environ['ANTFLY_BENCH_MEMORY_ROWS']):
     sys.exit('insufficient free space for synthetic load')
-if sorted(k for k in os.environ if k.startswith('ANTFLY_EXPERIMENT_')) != json.loads(os.environ['FLAGS']):
+if {k:v for k,v in os.environ.items() if k.startswith('ANTFLY_EXPERIMENT_') or k=='ANTFLY_HBC_VECTOR_BLOCK_ENCODING'} != json.loads(os.environ['FLAGS']):
     sys.exit('unexpected experiment overrides')
 with open('bench','xb') as out:
     shutil.copyfileobj(sys.stdin.buffer, out)
@@ -116,6 +120,31 @@ def summary(lines, setup):
     for p in phases:
         integer(p["work"]["hbc_leaves_explored"], 1)
         integer(p["work"]["hbc_approx_vectors_scored"], 1)
+        if setup.get("profile_exact"):
+            local = p["locality"]
+            for key in (
+                "windows",
+                "blocks",
+                "wal",
+                "cache_hits",
+                "payload_bytes",
+                "repeated_payloads",
+                "page_touches",
+                "distinct_pages",
+                "contiguous_ranges",
+                "backwards",
+                "hints",
+                "hints_avoided",
+            ):
+                integer(local[key])
+            if (
+                local["cache_hits"] > local["blocks"]
+                or local["repeated_payloads"] > local["blocks"] - local["cache_hits"]
+                or not local["contiguous_ranges"]
+                <= local["distinct_pages"]
+                <= local["page_touches"]
+            ):
+                raise ValueError("invalid locality counters")
     ordered = phases[0]["ordered"]
     if not re.fullmatch("[0-9a-f]{64}", ordered) or any(
         p["ordered"] != ordered for p in phases
@@ -156,6 +185,7 @@ def summary(lines, setup):
         "load": load,
         "phases": {p["phase"]: p["latency"] for p in phases},
         "work": {p["phase"]: p["work"] for p in phases},
+        "locality": {p["phase"]: p.get("locality", {}) for p in phases},
         "ordered": ordered,
         "io": io,
         "truth": truth,
@@ -245,6 +275,45 @@ def compare(control, data):
     }
 
 
+def settings_for(enable, guard, io_aware):
+    if guard and io_aware:
+        raise ValueError("choose one routing policy")
+    if "FLOAT16" in enable and len(set(enable)) > 1:
+        raise ValueError("test the residual representation independently")
+    flags = {"ANTFLY_EXPERIMENT_" + name: "1" for name in enable if name != "FLOAT16"}
+    if "FLOAT16" in enable:
+        flags["ANTFLY_HBC_VECTOR_BLOCK_ENCODING"] = "float16"
+    overrides = {**flags, "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": "1"}
+    if guard:
+        overrides["ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT"] = "1"
+    if io_aware:
+        overrides["ANTFLY_EXPERIMENT_IO_AWARE_EXACT"] = "1"
+    return sorted(flags), overrides
+
+
+def treatment_evidence(control, data):
+    """A cold posting or WAL fallback can silently bypass the treatment."""
+    missing = []
+    local = data["locality"]["indexed"]
+    flags = data["flags"]
+    if "ANTFLY_EXPERIMENT_EXACT_CACHE" in flags and not local["cache_hits"]:
+        missing.append("no_exact_cache_hits")
+    if "ANTFLY_EXPERIMENT_EXACT_LOCALITY" in flags and (
+        not local["windows"]
+        or not control["locality"]["indexed"]["backwards"]
+        or local["backwards"]
+    ):
+        missing.append("no_verified_reordering")
+    if "ANTFLY_EXPERIMENT_COORDINATE_EXACT" in flags and not local["hints_avoided"]:
+        missing.append("no_suppressed_hints")
+    if "ANTFLY_HBC_VECTOR_BLOCK_ENCODING" in flags and not (
+        data["work"]["indexed"]["hbc_rerank_vector_projection_reads"]
+        and data["work"]["indexed"]["hbc_rerank_vector_residual_reads"]
+    ):
+        missing.append("no_projection_and_completion")
+    return missing
+
+
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
@@ -258,7 +327,7 @@ def run(args):
         raise ValueError("invalid row or query count")
     if args.rate <= 0 or args.limit_mib <= 0:
         raise ValueError("invalid resource cap")
-    if args.guard_exact and args.route == "hbc":
+    if (args.guard_exact or args.io_aware) and args.route == "hbc":
         raise ValueError("exact-scan guard requires automatic routing")
     if args.output.exists() or args.output.suffix != ".json":
         raise ValueError("provide a fresh .json receipt path")
@@ -276,8 +345,10 @@ def run(args):
         "device": args.device_id,
         "limit_mib": args.limit_mib,
         "guard_exact": args.guard_exact,
+        "io_aware": args.io_aware,
+        "profile_exact": True,
     }
-    flags = sorted({"ANTFLY_EXPERIMENT_" + name for name in args.enable})
+    flags, overrides = settings_for(args.enable, args.guard_exact, args.io_aware)
     control = None
     if bool(flags) != bool(args.control):
         raise ValueError("treatment flags and a verified control are required together")
@@ -286,9 +357,6 @@ def run(args):
         validate_control(control, setup)
     # Keep the route experiment separate from storage treatments. It can
     # alter recall and must match between both sides of a comparison.
-    overrides = flags.copy()
-    if args.guard_exact:
-        overrides.append("ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT")
     limit = f"{args.limit_mib}m"
     cmd = [
         "docker",
@@ -319,8 +387,8 @@ def run(args):
         "LIMIT_MIB": args.limit_mib,
         "RATE": args.rate,
         "EXPECTED": setup["sha256"],
-        "FLAGS": json.dumps(sorted(overrides)),
-        **dict.fromkeys(overrides, 1),
+        "FLAGS": json.dumps(overrides, sort_keys=True),
+        **overrides,
     }
     for key, value in settings.items():
         cmd.extend(["--env", f"{key}={value}"])
@@ -339,6 +407,7 @@ def run(args):
     }
     if control:
         data["comparison"] = compare(control, data)
+        data["comparison"]["unverified"] = treatment_evidence(control, data)
     else:
         data["pressure"] = pressure(data)
     with args.output.open("x") as receipt:
@@ -353,6 +422,8 @@ def run(args):
         )
     ):
         return "controlled replay mismatch"
+    if control and data["comparison"]["unverified"]:
+        return "unverified treatment"
     if data["load"]["skipped"]:
         return "skipped serving arrivals"
     return None
@@ -383,6 +454,11 @@ if __name__ == "__main__":
         "--guard-exact",
         action="store_true",
         help="Use the experimental speculative exact-scan guard in both arms",
+    )
+    parser.add_argument(
+        "--io-aware",
+        action="store_true",
+        help="Price large external scans using measured HBC artifact miss costs",
     )
     parser.add_argument("--enable", action="append", choices=TABLES, default=[])
     reason = run(parser.parse_args())
