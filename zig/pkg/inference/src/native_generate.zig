@@ -1074,12 +1074,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         null;
     defer if (draft_cb) |*backend| backend.deinit();
 
-    var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+    var kv_pool_config = decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
     if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
-    // As the server's resident Metal pools: the device KV is the only copy.
-    // A host mirror would read rows a planned frame has not run yet, and
-    // a pipelined step writes one row past the host's block table.
-    if (backend_kind == .metal and @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype)) kv_pool_config.store_cpu_bytes = false;
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();

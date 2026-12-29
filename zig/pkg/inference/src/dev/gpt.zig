@@ -21,6 +21,7 @@ const direct = @import("direct.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const generation = @import("../pipelines/generation.zig");
 const runtime = @import("../runtime/root.zig");
+const decoder_storage = @import("../execution/decoder_storage.zig");
 
 pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
     var common = try direct.Common.parse(args.rest);
@@ -45,25 +46,30 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) any
         null;
     defer if (template) |*value| value.deinit();
 
-    var cb = try session_factory.getComputeBackend(model.session, allocator);
+    // The run budget `antfly inference generate` admits a request under
+    // (the automatic limits for the backend class, resolved for the session):
+    // a backend made without one sizes its scratch with no bound.
+    const budget_class: runtime.tier.memory.BackendClass = if (kind == .native) .cpu else .gpu;
+    const limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, runtime.tier.memory.defaultLimitsForBackend(budget_class), .{});
+    var run_budget = runtime.tier.memory.RunBudget.init(limits);
+    var cb = try session_factory.getComputeBackendWithBudget(model.session, allocator, &run_budget);
     defer cb.deinit();
     cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
     var kv = runtime.kv.manager.KvManager.init(allocator);
     defer kv.deinit();
     const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, kind);
-    const pool = try kv.addPool(.{
-        .backend = kind,
-        .dtype = kv_dtype,
-        .page_size_tokens = 16,
-        .num_layers_packed = @intCast(config.num_hidden_layers),
-        .num_kv_heads = config.maxKvHeads(),
-        .head_dim = config.maxHeadDim(),
-        .sliding_window_size = config.kvPoolSlidingWindowSize(false),
-    });
+    // The pool and KV storage `antfly inference generate` decodes with
+    // (`native_generate`): planned decode steps read the sequence's paged KV
+    // through the storage.
+    const pool_config = decoder_storage.generationPoolPlan(kind, kv_dtype, &config);
+    const pool = try kv.addPool(pool_config);
+    var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
+    defer kv_storage.deinit();
     std.debug.print("gpt: backend={s} load_ms={d:.1}\n", .{ @tagName(model.session.backend()), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms });
     const messages = [_]generation.Message{.{ .role = "user", .content = positional[0] }};
     for (0..common.repeat) |pass| {
         var state = generation.NativeDecodeState.initPaged(allocator, &kv, pool, null);
+        state.kv_storage = &kv_storage;
         defer state.deinit();
         var pipeline = generation.NativeGenerationPipeline{
             .allocator = allocator,
