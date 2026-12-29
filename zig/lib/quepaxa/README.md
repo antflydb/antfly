@@ -1884,6 +1884,28 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC worker handoff during TTL deletion
+
+All four [ownership handoff cases](../../e2e/antfly/test_relational_integrity_recovery.py)
+passed on the same macOS arm64 server with Raft and QuePaxa. They paused
+a TTL worker after it captured authority, transferred ownership, then
+resumed it. In the two return cases the original node held the group
+again under a newer assignment when it resumed the old work.
+
+The [transaction coordinator](../../pkg/antfly/src/api/distributed_txn.zig)
+uses an ordinary group route at BEGIN and PREPARE. The decision route is
+reserved for resolving an existing decision. This distinction lets a
+forwarded request reach the worker fence. The stale PREPARE returned
+`GroupLeaderUnavailable` on Raft and `ShardWorkChanged` on QuePaxa.
+Both expired rows were still readable at that point. After the current
+worker ran, all three voters reported both rows absent and both live
+controls present.
+
+This [test](../../e2e/antfly/README.md#live-ownership-transfer-during-relational-ttl)
+used a Debug server built with `-Dtest-ttl-handoff=true -Dstrip=true`
+and `-Dlocal-inference=false`. The server SHA-256 was
+`a908cdbc034fe4163fd33e0746dd335b13b5eb9f81fcc4baf01de1cf2602ddf9`.
+
 ### December 29 UTC partition recovery across gateways
 
 The [paired partition tests](../../e2e/antfly/test_relational_integrity_recovery.py)
