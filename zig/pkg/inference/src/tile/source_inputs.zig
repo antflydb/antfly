@@ -24,6 +24,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/boundary_operators.zig",
     "../../lib/tile/src/causal_conv.zig",
     "../../lib/tile/src/cluster_screened_argmax.zig",
+    "../../lib/tile/src/compact_rows.zig",
     "../../lib/tile/src/conformance.zig",
     "../../lib/tile/src/cpu.zig",
     "../../lib/tile/src/cross_entropy.zig",

@@ -3116,6 +3116,9 @@ pub const KernelModule = struct {
     /// (`unmasked_gqa_flash.zig`): causal prefill chunks of 512 rows and up
     /// on F16 pages (`groupedFlashPrefillEligible`), and unmasked callers.
     grouped_flash: @import("unmasked_gqa_flash.zig").Module = .{},
+    /// Compact token rows (`compact_rows.zig`): head preparation at
+    /// explicit positions, segment and masked means, prefix L2.
+    compact_rows: @import("compact_rows.zig").Module = .{},
     grouped_flash_prefill_enabled: bool = false,
     /// Visible spans (`setPrefillVisibleSpans`): a count, then disjoint
     /// (first, end) prompt positions whose rows see each other on
@@ -4544,6 +4547,7 @@ pub const KernelModule = struct {
     pub fn unload(self: *KernelModule, ctx: *context_mod.CudaContext) void {
         self.memorilla_program.deinit(ctx);
         self.grouped_flash.deinit(ctx);
+        self.compact_rows.deinit(ctx);
         if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans.free(ctx);
         self.prefill_visible_spans = .{};
         self.memorilla_tiled_prefill_unavailable = false;

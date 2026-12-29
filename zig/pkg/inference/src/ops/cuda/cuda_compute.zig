@@ -41,6 +41,8 @@ const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
     _ = @import("attention_bit_identity.zig");
+    _ = @import("compact_rows.zig");
+    _ = @import("compact_rows_ops.zig");
     _ = deberta_family;
     _ = embedding_gemma2_family;
     _ = florence_family;
@@ -15061,6 +15063,33 @@ pub const EncoderOperations = struct {
 
 /// Audio projections retain F32 outputs. Only immutable BF16 weights pack;
 /// use the existing F32-output linear dispatch, not the backbone's BF16 GEMM.
+/// The packed Q/K/V and gate/up projections of one EmbeddingGemma 2 layer
+/// by kind, for forwards that cannot pass weight names (a plan): the
+/// same packed weights and GEMM as `linearPackedNamed`. Null for single
+/// projections and when packing is off.
+fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    var buffers: [3][128]u8 = undefined;
+    const suffixes: []const []const u8 = switch (kind) {
+        .packed_qkv => &.{ "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight" },
+        .packed_ffn => &.{ "mlp.gate_proj.weight", "mlp.up_proj.weight" },
+        else => return null,
+    };
+    var names: [3][]const u8 = undefined;
+    var widths: [3]usize = undefined;
+    var total: usize = 0;
+    for (suffixes, 0..) |suffix, i| {
+        names[i] = try std.fmt.bufPrint(&buffers[i], "language_model.layers.{d}.{s}", .{ layer, suffix });
+        const weight = try self.embeddingGemma2Weight(names[i]);
+        if (weight.shape.len != 2 or weight.shape[1] != @as(i64, @intCast(in_dim))) return error.InvalidTensorShape;
+        widths[i] = @intCast(weight.shape[0]);
+        total += widths[i];
+    }
+    if (total != out_dim) return error.InvalidTensorShape;
+    return embeddingGemma2PackedNamed(ctx, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
+}
+
 fn embeddingGemma2PackedNamed(ctx: *anyopaque, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
@@ -40330,6 +40359,10 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .boundaryKernel = &resident_structured.boundaryKernel,
     .relativeBoundaryAttention = &resident_structured.relativeBoundaryAttention,
     .embeddingLookup = &embeddingLookup,
+    .embeddingHeadPrepare = &@import("compact_rows_ops.zig").embeddingHeadPrepareOp,
+    .embeddingModelLinear = &embeddingModelLinearOp,
+    .maskedMeanSegments = &@import("compact_rows_ops.zig").maskedMeanSegmentsOp,
+    .maskedMeanBatch = &@import("compact_rows_ops.zig").maskedMeanBatchOp,
     .embeddingLookupScaled = &embeddingLookupScaled,
     .embeddingLookupTensor = &embeddingLookupTensor,
     .transducerJointInput = &@import("transducer_core.zig").jointInputOp,
