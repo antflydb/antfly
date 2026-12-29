@@ -137,6 +137,9 @@ pub const SearchRequest = struct {
     /// Complete estimated scores in the ranked prefix returned to the caller.
     /// Candidate admission and the explicit never-rerank policy are unchanged.
     exact_result_scores: bool = false,
+    /// Internal ANN experiment. Changes the order in which statistical
+    /// bounds are tested, so it must never affect exhaustive requests.
+    adaptive_rerank: bool = false,
     /// Normalized public search effort. The storage layer may still provide a
     /// tuned search_width, but HBC owns topology-sensitive semantics such as
     /// effort 1.0 exhausting the published search snapshot.

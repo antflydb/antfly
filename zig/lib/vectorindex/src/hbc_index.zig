@@ -5735,11 +5735,13 @@ fn rerankResultsWithCachePolicy(
             // so the boundary proof can still stop before loading a long tail.
             const max_external_rerank_batch = externalRerankBatchSize(self.config.dims, rerank_positions.len);
             try scratch.ensureVectorDecodeCapacity(self.alloc, max_external_rerank_batch);
-            const adapt = builtin.is_test and passage_rerank_probe != null and passage_rerank_probe.?.adaptive and score_count != 0;
+            const adapt = score_count != 0 and adaptiveExternalRerank(req, self.config);
             if (adapt) {
                 // Collect likely witnesses first, then test the most competitive
                 // lower bounds. Restore physical loader order within each batch.
-                passage_rerank_probe.?.reordered += rerank_positions.len;
+                if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                    probe.reordered += rerank_positions.len;
+                };
                 std.mem.sort(usize, rerank_positions, ranked_items, lowerBoundFirst);
             }
             var offset: usize = 0;
@@ -6011,6 +6013,33 @@ fn lowerBoundFirst(items: []const search_results.ApproxSearchResult, a: usize, b
     if (lhs < rhs) return true;
     if (rhs < lhs) return false;
     return items[a].vector_id < items[b].vector_id;
+}
+
+fn adaptiveExternalRerank(req: search_types.SearchRequest, config: anytype) bool {
+    const enabled = req.adaptive_rerank or (builtin.is_test and passage_rerank_probe != null and passage_rerank_probe.?.adaptive);
+    return enabled and config.metric == .cosine and config.use_quantization and config.quantization_bits == 4 and
+        config.rerank_policy == .boundary and !search_types.requiresExhaustiveCoverage(req) and
+        req.distance_over == null and req.distance_under == null;
+}
+
+test "adaptive external batches preserve exhaustive and threshold requests" {
+    const Config = @import("types.zig").HBCConfig;
+    var cfg: Config = .{ .dims = 768, .metric = .cosine, .use_quantization = true, .quantization_bits = 4, .rerank_policy = .boundary };
+    var req: search_types.SearchRequest = .{ .query = &.{}, .k = 100, .search_effort = 0.5 };
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.adaptive_rerank = true;
+    try std.testing.expect(adaptiveExternalRerank(req, cfg));
+    req.search_effort = 1;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.search_effort = 0.5;
+    req.distance_under = 0.7;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    req.distance_under = null;
+    cfg.rerank_policy = .always;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
+    cfg.rerank_policy = .boundary;
+    cfg.quantization_bits = 1;
+    try std.testing.expect(!adaptiveExternalRerank(req, cfg));
 }
 
 fn adaptiveBatchSize(cap: usize, k: usize, scored: usize, remaining: usize) usize {

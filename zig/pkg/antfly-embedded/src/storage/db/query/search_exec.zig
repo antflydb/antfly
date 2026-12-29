@@ -20416,6 +20416,7 @@ fn searchDenseInternalScoped(
             .search_width = resolved_search_width,
             .epsilon = resolved_epsilon,
             .rerank_factor = resolveRerankFactor(effort),
+            .adaptive_rerank = if (entry.index.resource_manager) |m| m.adaptive_rerank and entry.index.leann == null else false,
             .filter_prefix = req.filter_prefix,
             .key_predicate = candidate_scope.predicate(),
             .distance_over = dense.min_distance orelse req.distance_over,
@@ -20473,6 +20474,14 @@ fn searchDenseInternalScoped(
             hbc_cache_residency_permille,
         );
         if (entry.index.resource_manager) |manager| {
+            if (manager.small_filter_exact and native_constraints.positive_filter and
+                entry.index.leann == null and !entry.leann_transient and entry.index.hasExternalVectorLoader() and
+                entry.index.config.metric == .cosine and entry.index.config.use_quantization and entry.index.config.quantization_bits == 4 and
+                !(builtin.is_test and passage_verify_hbc) and effort < 1 and
+                hbc_req.distance_over == null and hbc_req.distance_under == null)
+            {
+                preferSmallExact(&route, route_costs, effective_native_filter_candidate_count, hbc_effective_k, entry.dims);
+            }
             if (manager.conservative_exact and entry.index.leann == null and entry.index.hasExternalVectorLoader())
                 guardSpeculativeExact(&route, route_costs, effective_native_filter_candidate_count);
         }
@@ -20929,6 +20938,38 @@ const DenseSearchRoute = struct {
     estimated_exact_work_ns: u64 = 0,
     estimated_hbc_work_ns: u64 = 0,
 };
+
+// Probe a small native candidate set when only HBC cost has been observed.
+// Compare the scan with a few pages of reranks and cap the raw payload.
+// After an exact observation at comparable scale, use the normal cost model.
+fn preferSmallExact(route: *DenseSearchRoute, costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot, count: usize, k: u32, dims: u32) void {
+    if (route.exact_native_filter or count == 0 or k == 0 or dims == 0 or
+        count > @min(512, @as(usize, k) *| 6, selectiveExactCandidateWorkBudget(dims)) or
+        count > (2 * 1024 * 1024) / (@as(usize, dims) *| @sizeOf(f32))) return;
+    if (costs.exact_observations != 0 and costs.last_exact_candidates *| 2 >= count and
+        costs.last_exact_candidates <= count *| 2) return;
+    route.exact_native_filter = true;
+    route.name = "exact_native_filter";
+    route.reason = "exact_small_filter_probe";
+}
+
+test "dense search route small exact probes respect payload, work and observed costs" {
+    const initial = DenseSearchRoute{ .exact_native_filter = false, .name = "hbc", .reason = "prior" };
+    for ([_]usize{ 0, 256, 512, 513, 4096 }) |n| {
+        var choice = initial;
+        preferSmallExact(&choice, .{}, n, 100, 768);
+        try std.testing.expectEqual(n == 256 or n == 512, choice.exact_native_filter);
+    }
+    var choice = initial;
+    preferSmallExact(&choice, .{}, 512, 100, 1536);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{}, 256, 10, 768);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{ .exact_observations = 1, .last_exact_candidates = 270 }, 256, 100, 768);
+    try std.testing.expect(!choice.exact_native_filter);
+    preferSmallExact(&choice, .{ .exact_observations = 1, .last_exact_candidates = 10 }, 256, 100, 768);
+    try std.testing.expect(choice.exact_native_filter);
+}
 
 // A cold HBC wave can inflate the moving average before any of the
 // concurrent callers completes an exact scan. Avoid multiplying the I/O
