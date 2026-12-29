@@ -9321,6 +9321,19 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_guarded(first, second):
+            # The managed lookup can use both public keys. The protected
+            # comparisons still need a live grant even for public output.
+            return reads.execute(
+                "SELECT n.score FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "WHERE (n.id = %s AND l.notes = %s) "
+                "OR (l.notes = %s AND %s = n.id) ORDER BY n.score",
+                (first, rows[0][2], label_marker, second),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def native_interval(low, high):
             return reads.execute(
                 "SELECT n.score, l.notes FROM range_native n "
@@ -10931,6 +10944,7 @@ def test_clustered_managed_relational_range_reads(
             label_interval,
             native_interval,
             native_prefix,
+            native_guarded,
             *digest_reads,
         )
         for window in protected_windows:
@@ -10954,6 +10968,12 @@ def test_clustered_managed_relational_range_reads(
         assert native_prefix("", "z-!%") == [(9, None), (11, None)]
         assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
         assert native_prefix("missing", "%") == []
+        assert native_guarded(rows[-1][0], rows[0][0]) == [(9,), (11,)]
+        # Reversing the keys leaves the span unchanged but rejects both rows.
+        assert native_guarded(rows[0][0], rows[-1][0]) == []
+        assert native_guarded(rows[-1][0], rows[-1][0]) == [(11,)]
+        assert native_guarded(None, rows[0][0]) == [(9,)]
+        assert native_guarded("!", "zz") == []
         expected_digests = [
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),

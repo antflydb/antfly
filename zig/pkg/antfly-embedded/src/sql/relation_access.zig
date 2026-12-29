@@ -912,8 +912,16 @@ test "SQL relation access filters managed joins before decryption and preserves 
         \\ON s.item=m._id WHERE s.item=$1 OR $2=s.item OR s.item=$3
     , .{});
     defer either.deinit();
+    // Private guards can appear on either side of the equality. Keep
+    // their grants and the complete predicate, including nullable rows.
+    var guarded = try @import("compiler.zig").compile(a,
+        \\SELECT s.item FROM scores s LEFT JOIN records m ON s.item=m._id
+        \\WHERE (s.item=$1 AND m.notes IS NOT NULL) OR (m.visits=7 AND $2=s.item)
+        \\OR ((m.notes IS NULL OR m.visits>0) AND s.item=$3)
+    , .{});
+    defer guarded.deinit();
     const ListCase = struct { keys: [3]?[]const u8, point: ?[]const u8 = null, span: ?[2][]const u8 = null };
-    for ([_]*const @TypeOf(listed){ &listed, &either }) |statement| for ([_]ListCase{
+    for ([_]*const @TypeOf(listed){ &listed, &either, &guarded }) |statement| for ([_]ListCase{
         .{ .keys = .{ "z", "Z", "a" }, .span = .{ "Z", "z" } },
         .{ .keys = .{ "c", null, "a" }, .span = .{ "a", "c" } },
         .{ .keys = .{ "other", "other", null }, .point = "other" },
@@ -1030,6 +1038,12 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND (s.item='a' OR s.item='z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=lower('Z')", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR s.item=7::text", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.notes IS NOT NULL) OR m.visits=5", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.visits=5) OR (s.other_item='z' AND m.visits=6)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE (s.item='a' AND m.visits=5) OR (s.item=lower('Z') AND m.visits=6)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item='a' OR ((s.item='z' OR m.visits=5) AND m.notes IS NOT NULL)", .lower = .{ null, null } },
+        .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE (l.private_tag='a' AND l.visits=1) OR (l.private_tag='z' AND l.visits=2)", .lower = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND ((s.item='a' AND m.visits=1) OR (s.item='z' AND m.visits=2))", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s LEFT JOIN records m ON s.item=m._id AND s.item LIKE 'a%'", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%'", .lower = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item ILIKE 'A%' ESCAPE '!'", .lower = .{ null, null } },
@@ -1063,6 +1077,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND r._id LIKE 'b'", .expected = .{ null, "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON r._id=l._id WHERE l._id='a' OR 'a'::text=l._id", .expected = .{ "a", "a" } },
         .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND (r._id='b' OR 'b'=r._id)", .expected = .{ null, "b" } },
+        .{ .sql = "SELECT r.notes FROM records l LEFT JOIN records r ON l._id=r._id AND ((r._id='b' AND r.visits=1) OR (r.notes IS NULL AND 'b'=r._id))", .expected = .{ null, "b" } },
         .{ .sql = "SELECT r.notes FROM records l FULL JOIN records r ON l._id=r._id AND l._id='a'", .expected = .{ null, null } },
         .{ .sql = "SELECT r.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' AND r._id='b'", .expected = .{ "a", "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON lower(l._id)=r._id WHERE l._id='A'", .expected = .{ "A", null } },

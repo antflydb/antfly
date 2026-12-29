@@ -297,8 +297,49 @@ const Preparation = struct {
 
     const max_join_alternatives = 256;
 
-    // An OR can use the IN span only if *every* branch is an equality
-    // on the same bound ordinal. Equal names on two aliases do not count.
+    const JoinEquality = struct { operand: u32, value: u32 };
+
+    // A true conjunction requires both operands. Look only through AND
+    // nodes for a necessary public equality, never through NOT or another
+    // disjunction. Leave all guards (including protected ones) in SQL.
+    fn requiredEquality(self: *@This(), branch: u32, operand: ?u32, scratch: []u32, budget: *usize) !?JoinEquality {
+        const instructions = self.program.instructions;
+        scratch[0] = branch;
+        var remaining: usize = 1;
+        while (remaining != 0) {
+            remaining -= 1;
+            const current = scratch[remaining];
+            const operation = instructions[current].operation;
+            if (operation != .binary) continue;
+            const part = operation.binary;
+            if (part.left >= current or part.right >= current) return error.InvalidSqlProgram;
+            if (part.op == .@"and") {
+                if (budget.* == 0 or remaining + 2 > scratch.len) return null;
+                budget.* -= 1;
+                try State.poll(&self.state);
+                scratch[remaining] = part.right;
+                scratch[remaining + 1] = part.left;
+                remaining += 2;
+                continue;
+            }
+            if (part.op != .eq) continue;
+            const key_root = if (instructions[part.left].operation == .column) part.left else part.right;
+            if (instructions[key_root].operation != .column) continue;
+            const value = if (key_root == part.left) part.right else part.left;
+            if (!self.explicitOperand(value)) continue;
+            if (operand) |first| {
+                if (instructions[first].operation.column != instructions[key_root].operation.column) continue;
+            } else {
+                const column = self.directColumn(key_root) orelse continue;
+                if (column.type != .string or column.domain_view != null or column.enum_view != null) continue;
+            }
+            return .{ .operand = key_root, .value = value };
+        }
+        return null;
+    }
+
+    // Every OR branch must imply an equality on the same bound ordinal.
+    // Equal names on two aliases do not count.
     fn joinDisjunction(self: *@This(), root: u32) !void {
         const terms = self.state.control.join_terms orelse return;
         if (terms.items.len > 254) return;
@@ -306,6 +347,7 @@ const Preparation = struct {
         var pending: [max_join_alternatives]u32 = undefined;
         var values: [max_join_alternatives]u32 = undefined;
         var operand: ?u32 = null;
+        var guard_budget: usize = max_join_alternatives;
         var count: usize = 0;
         var remaining: usize = 1;
         pending[0] = root;
@@ -325,13 +367,11 @@ const Preparation = struct {
                 remaining += 2;
                 continue;
             }
-            if (part.op != .eq) return;
-            const key_root = if (instructions[part.left].operation == .column) part.left else part.right;
-            if (instructions[key_root].operation != .column) return;
-            if (operand) |first| {
-                if (instructions[first].operation.column != instructions[key_root].operation.column) return;
-            } else operand = key_root;
-            values[count] = if (key_root == part.left) part.right else part.left;
+            // Reuse the just-popped slot and free tail of the pending
+            // stack. Exhaustion discards the whole span before publication.
+            const term = try self.requiredEquality(current, operand, pending[remaining..], &guard_budget) orelse return;
+            operand = term.operand;
+            values[count] = term.value;
             count += 1;
         }
         try self.joinSpan(root, operand orelse return, values[0..count], .alternatives);
@@ -620,7 +660,10 @@ test "SQL relation access bounds equality alternatives and cancels before publis
     var balanced: []const u8 = "item='a'";
     for (0..8) |_| balanced = try std.fmt.allocPrint(owned, "({s} OR {s})", .{ balanced, balanced });
     const oversized = try std.fmt.allocPrint(owned, "{s} OR item='z'", .{balanced});
-    for ([_][]const u8{ balanced, oversized, "item='a' OR other='z'", "item='a' OR item=other" }, 0..) |source, i| {
+    var guards: []const u8 = "other>'a'";
+    for (0..8) |_| guards = try std.fmt.allocPrint(owned, "({s} AND {s})", .{ guards, guards });
+    const over_budget = try std.fmt.allocPrint(owned, "item='a' OR ({s} AND other>'b' AND item='z')", .{guards});
+    for ([_][]const u8{ balanced, oversized, over_budget, "item='a' OR other='z'", "item='a' OR item=other" }, 0..) |source, i| {
         var parsed = try compiler.compileScalar(a, source, .{});
         defer parsed.deinit();
         var program = try scalar.bindExpected(a, parsed.expression, &columns, &.{}, .boolean, .{});
