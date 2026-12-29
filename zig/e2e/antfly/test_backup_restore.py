@@ -7874,6 +7874,7 @@ def _wait_for_active_leann(cluster, group, node, name):
         ring,
         name,
         replicated=cluster.backend == "quepaxa",
+        poll=True,
     )
     assert wait_until(probe, timeout_s=30), (primary, name, cluster.debug_logs())
 
@@ -10873,6 +10874,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             )
             assert result is not None and result["inserted"] == len(page)
             if generated:
+                # A successful profile ranking alone leaves generated skips
+                # unaccounted for. Settle both projections at each batch cut
+                # before adding more work to the replacement history.
                 _check_vector_probes(
                     cluster,
                     session,
@@ -10880,9 +10884,7 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
                     [("profiles", _leann_vector(offset), page[0])],
                     apis=[writer],
                     timeout_s=120,
-                    loaded_profiles=offset + len(page)
-                    if cluster.backend == "quepaxa"
-                    else None,
+                    loaded_profiles=offset + len(page),
                 )
         profile_probes = [
             ("profiles", _leann_vector(i), profile_keys[i])

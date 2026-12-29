@@ -847,8 +847,8 @@ def _leann_selected(primary, name, filename, control):
     return selected / filename
 
 
-def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
-    """Authenticate the serving graph without freezing unrelated live files."""
+def verify_active_leann(binary, primary, owner, ring, name, *, replicated, poll=False):
+    """Authenticate one serving graph. A live poll can discard a superseded probe."""
     filename = "leann.replica" if replicated else "leann.store"
     pins = [*pin_file(binary), *pin_file(ring)]
 
@@ -868,11 +868,42 @@ def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
         return None
     if path.parent == primary / "indexes" / name:
         pins.append((path.with_name(ROOT_POINTER), None))
+    # A live index sync atomically replaces its graph. The native receipt and
+    # the independent digest must refer to the same inode. Never retry a
+    # change to the verifier, key material, or authenticated selection.
+    controls = tuple(pins)
     pin(path)
-    _leann_probe(
-        binary, primary, owner, ring, name, path, "leann_graph", LEANN_FILES[filename]
-    )
+    observed = pins[-1][1]
+
+    def republished():
+        if not poll:
+            return False
+        current = path.lstat()
+        return (
+            stat.S_ISREG(current.st_mode)
+            and current.st_dev == observed[0]
+            and current.st_ino != observed[1]
+            and current_generations(controls)
+        )
+
+    try:
+        _leann_probe(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            path,
+            "leann_graph",
+            LEANN_FILES[filename],
+        )
+    except ValueError:
+        if republished():
+            return None
+        raise
     if not current_generations(pins):
+        if republished():
+            return None
         raise ValueError("active LEANN generation changed during verification")
     return path
 
