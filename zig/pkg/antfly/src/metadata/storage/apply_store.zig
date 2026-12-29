@@ -47158,7 +47158,7 @@ pub const ApplyStore = struct {
             try self.statementQuorumEnrolledTxn(txn, group, plan.prior.incarnation, right);
     }
 
-    fn mergedStatementRange(receiver: metadata.RangeRecord, donor: metadata.RangeRecord, donor_left: bool) metadata.RangeRecord {
+    pub fn mergedStatementRange(receiver: metadata.RangeRecord, donor: metadata.RangeRecord, donor_left: bool) metadata.RangeRecord {
         var merged = receiver;
         if (donor_left) merged.start_key = donor.start_key else merged.end_key = donor.end_key;
         if (!std.meta.eql(donor.completed_restore_fingerprint, receiver.completed_restore_fingerprint)) merged.completed_restore_fingerprint = @splat(0);

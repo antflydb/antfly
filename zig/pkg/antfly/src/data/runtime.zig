@@ -2447,7 +2447,7 @@ pub const RaftTableApplyStateMachine = struct {
         const signal = self.completion_groups.get(group_id) orelse return;
         const epoch = if (writes) &signal.writes else &signal.reads;
         _ = epoch.fetchAdd(1, .release);
-        std.Io.futexWake(if (writes) self.apply_outcome_io else std.Options.debug_io, u32, &epoch.raw, std.math.maxInt(u32));
+        std.Io.futexWake(self.apply_outcome_io, u32, &epoch.raw, std.math.maxInt(u32));
     }
 
     /// A borrowed reference to the existing group apply epoch. Ordered
@@ -2507,6 +2507,7 @@ pub const RaftTableApplyStateMachine = struct {
         signal.references += 1;
         self.applied_mutex.unlock();
         defer self.releaseCompletionGroup(registered.group_id);
+        var local_deadline_ns: ?u64 = null;
         while (true) {
             try cancellation.check();
             switch (self.readBarrierState(request_id)) {
@@ -2521,15 +2522,19 @@ pub const RaftTableApplyStateMachine = struct {
                 .missing => return error.RaftReadBarrierMissing,
                 .pending => {},
             }
-            const now_ns = platform_time.monotonicNs();
-            if (now_ns >= deadline_ns) {
+            // ReadIndex progress and its waiter share the apply owner's Io.
+            // Translate the platform deadline once, only if we have to park.
+            const now_ns = ProgressWatch.now(self.apply_outcome_io);
+            if (local_deadline_ns == null) local_deadline_ns = now_ns +| (deadline_ns -| platform_time.monotonicNs());
+            const remaining = local_deadline_ns.? -| now_ns;
+            if (remaining == 0) {
                 _ = self.read_barriers_timed_out_total.fetchAdd(1, .monotonic);
                 return error.Timeout;
             }
             const observed = signal.reads.load(.acquire);
             if (self.readBarrierState(request_id) != .pending) continue;
-            std.Io.futexWaitTimeout(
-                std.Options.debug_io,
+            try std.Io.futexWaitTimeout(
+                self.apply_outcome_io,
                 u32,
                 &signal.reads.raw,
                 observed,
@@ -2538,10 +2543,10 @@ pub const RaftTableApplyStateMachine = struct {
                         .clock = .awake,
                         // A borrowed token has no futex signal of its own.
                         // Only cancellable callers need a bounded recheck.
-                        .raw = .fromNanoseconds(@intCast(if (cancellation.ptr == null) deadline_ns - now_ns else @min(deadline_ns - now_ns, 10 * std.time.ns_per_ms))),
+                        .raw = .fromNanoseconds(@intCast(if (cancellation.ptr == null) remaining else @min(remaining, 10 * std.time.ns_per_ms))),
                     },
                 },
-            ) catch {};
+            );
         }
     }
 
@@ -71673,8 +71678,8 @@ fn consumerTests() type {
         test "data raft apply completion notifications fence reuse deadlines and bounded ownership" {
             const vopr = @import("vopr");
             const alloc = std.testing.allocator;
-            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation, owner_close };
-            for ([_]Mode{ .before_wait, .completion, .unrelated_wake, .retirement, .reuse, .deadline, .cancellation, .owner_close }) |mode| {
+            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation, owner_close, read_index_first, apply_first, cancel_read };
+            for (std.enums.values(Mode)) |mode| {
                 var sim = try vopr.vopr_io.VoprIo.init(.{ .required = .of(&.{ .clock_read, .sleep, .task_scheduling, .synchronization }) });
                 defer sim.deinit();
                 var sm: RaftTableApplyStateMachine = .{
@@ -71693,12 +71698,20 @@ fn consumerTests() type {
                     sm: *RaftTableApplyStateMachine,
                     token: RaftTableApplyStateMachine.ApplyOutcomeToken,
                     mode: Mode,
+                    read_id: ?u64 = null,
                     failure: ?anyerror = null,
                     completed_ns: i96 = -1,
                     replacement: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null,
                     future: ?*std.Io.Future(void) = null,
                     closing: std.atomic.Value(bool) = .init(false),
                     fn wait(self: *@This()) void {
+                        defer self.completed_ns = std.Io.Clock.now(.awake, self.sm.apply_outcome_io).nanoseconds;
+                        if (self.read_id) |id| {
+                            self.sm.waitReadBarrier(id, platform_time.monotonicNs() + std.time.ns_per_s, .none) catch |err| {
+                                self.failure = err;
+                            };
+                            return;
+                        }
                         const cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(antfly.db.types.CancellationToken.fromAtomic(&self.closing));
                         const route: DataRaftBatchRoute = .{
                             .discovery = .catalog,
@@ -71708,9 +71721,25 @@ fn consumerTests() type {
                         self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms, route.applyWaitSignal(false)) catch |err| {
                             self.failure = err;
                         };
-                        self.completed_ns = std.Io.Clock.now(.awake, self.sm.apply_outcome_io).nanoseconds;
                     }
                     fn publish(self: *@This()) !void {
+                        if (self.mode == .read_index_first or self.mode == .apply_first) {
+                            // Either half of the barrier can arrive last. Both
+                            // wakeups must use the same Io as the parked task.
+                            var buf: [96]u8 = undefined;
+                            const ctx = try std.fmt.bufPrint(&buf, "{s}{x:0>32}:{d}", .{
+                                RaftTableApplyStateMachine.read_barrier_context_prefix, self.sm.read_barriers.incarnation, self.read_id.?,
+                            });
+                            for ([_]bool{ self.mode == .read_index_first, self.mode == .apply_first }, 0..) |read, i| {
+                                try self.sm.apply_outcome_io.sleep(.fromMilliseconds(if (i == 0) 3 else 4), .awake);
+                                if (read) {
+                                    self.sm.publishReadStates(7, &.{.{ .index = 1, .request_ctx = ctx }});
+                                } else {
+                                    try self.sm.publishAppliedReady(7, 0, &.{.{ .term = 2, .index = 1, .entry_type = .normal, .data = &.{} }}, 1);
+                                }
+                            }
+                            return;
+                        }
                         if (self.mode == .unrelated_wake) {
                             try self.sm.apply_outcome_io.sleep(.fromMilliseconds(3), .awake);
                             const unrelated = try self.sm.registerApplyOutcomeToken(8, 1, 2);
@@ -71725,7 +71754,7 @@ fn consumerTests() type {
                             self.closing.store(true, .release);
                             return;
                         }
-                        if (self.mode == .cancellation) {
+                        if (self.mode == .cancellation or self.mode == .cancel_read) {
                             self.future.?.cancel(self.sm.apply_outcome_io);
                             return;
                         }
@@ -71737,6 +71766,8 @@ fn consumerTests() type {
                     }
                 };
                 var worker = Worker{ .sm = &sm, .token = token, .mode = mode };
+                if (mode == .read_index_first or mode == .apply_first or mode == .cancel_read)
+                    worker.read_id = try sm.registerReadBarrier(7);
                 if (mode == .before_wait) try sm.publishAppliedReady(7, 0, &.{.{ .term = 2, .index = 1, .entry_type = .normal, .data = &.{} }}, 1);
                 var waiter = sim.io().async(Worker.wait, .{&worker});
                 worker.future = &waiter;
@@ -71765,7 +71796,7 @@ fn consumerTests() type {
                 const expected: ?anyerror = switch (mode) {
                     .retirement, .reuse => error.UnknownGroup,
                     .deadline => error.Timeout,
-                    .cancellation, .owner_close => error.Canceled,
+                    .cancellation, .owner_close, .cancel_read => error.Canceled,
                     else => null,
                 };
                 try std.testing.expectEqual(expected, worker.failure);
@@ -71775,6 +71806,7 @@ fn consumerTests() type {
                     .owner_close => 10 * std.time.ns_per_ms,
                     else => 7 * std.time.ns_per_ms,
                 }), worker.completed_ns);
+                if (worker.read_id) |id| sm.finishReadBarrier(id);
                 sm.cancelRegisteredApplyOutcome(token);
                 if (mode == .owner_close) {
                     // Abandoning the worker's observation cannot roll back a

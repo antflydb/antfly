@@ -1792,7 +1792,7 @@ pub fn appendStatementSuccessor(store: *docstore.DocStore, a: std.mem.Allocator,
     }
     if (cut.plan.kind == .merge) {
         if (group == cut.plan.destination) {
-            const range = install.record.descriptor.initial_range orelse .{};
+            const range: AppliedDataRange = install.record.descriptor.initial_range orelse .{ .start = "", .end = "" };
             try appendGroupRangeWrite(a, group, .{ .start = range.start, .end = range.end }, writes, deletes);
         }
         return;
@@ -1851,7 +1851,7 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
             const interval_key = try groupRangeKeyAlloc(a, group);
             defer a.free(interval_key);
             const old = try range_state.decodeRangeBorrowed(try txn.get(interval_key));
-            const enlarged: AppliedDataRange = next.descriptor.initial_range orelse .{};
+            const enlarged: AppliedDataRange = next.descriptor.initial_range orelse .{ .start = "", .end = "" };
             if (!std.meta.eql(digest(old.start, old.end), before.value.bounds) or
                 !std.meta.eql(digest(enlarged.start, enlarged.end), next.bounds)) return error.InvalidTimelineOwner;
             expected.descriptor.initial_range = next.descriptor.initial_range;

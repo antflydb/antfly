@@ -3661,6 +3661,7 @@ const StatementRuntime = struct {
     split_after: u64 = 0,
     worker: std.atomic.Value(bool) = .init(false),
     owners: std.Io.RwLock = .init,
+    catalog_mutation: std.Io.Mutex = .init,
     canceled: std.atomic.Value(bool) = .init(false),
 
     fn roster(cluster: *MetadataHttpClusterVopr, status: raft_engine.core.Status) !@import("reallocation_request.zig").MembershipFingerprint {
@@ -3723,6 +3724,7 @@ const StatementOwner = struct {
     metadata_group_id: u64,
     internal_service_secret: []const u8 = vopr_internal_service_secret,
     internal_service_issuer: []const u8 = "metadata-vopr",
+    catalog_request: ?StatementRequest = null,
 
     fn open(cluster: *MetadataHttpClusterVopr) !StatementOwner {
         const state = if (cluster.statements) |*runtime| runtime else return error.TableTopologyProtocolUpgradeRequired;
@@ -3804,6 +3806,55 @@ const StatementOwner = struct {
         try self.requireDecoder(request);
         try self.node.proposeInTerm(&.{command}, self.term, request);
         _ = try self.statementLeaderTerm(request);
+    }
+
+    // Adapt the production catalog workflow to the simulated Raft owner.
+    // The same decoder roster, term and request must hold through admission.
+    const projection = @import("table_topology_projection.zig");
+
+    pub fn ensureTableTopologyProtocolReadyWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !u16 {
+        try self.requireDecoder(request);
+        if (self.state.activation.version < version) return error.TableTopologyProtocolUpgradeRequired;
+        return version;
+    }
+
+    pub fn validateTableTopologyProtocolReadinessWithContext(self: *StatementOwner, request: StatementRequest, version: u16) !void {
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(request, version);
+    }
+
+    pub fn lockCatalogMutation(self: *StatementOwner) void {
+        self.state.catalog_mutation.lockUncancelable(self.state.io);
+    }
+
+    pub fn unlockCatalogMutation(self: *StatementOwner) void {
+        self.state.catalog_mutation.unlock(self.state.io);
+    }
+
+    pub fn captureTableCreateGeneration(self: *StatementOwner, alloc: std.mem.Allocator, id: u64) !u64 {
+        return projection.captureCreateGeneration(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, id);
+    }
+
+    pub fn captureTableDropAdmission(self: *StatementOwner, alloc: std.mem.Allocator, name: []const u8) !metadata_service.TableDropAdmission {
+        return projection.captureDrop(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, name);
+    }
+
+    pub fn verifyTableCreateProjection(self: *StatementOwner, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, ranges: []const metadata_table_manager.RangeRecord) !void {
+        return projection.verifyCreate(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, table, ranges);
+    }
+
+    pub fn verifyTableDropProjection(self: *StatementOwner, alloc: std.mem.Allocator, id: u64) !void {
+        return projection.verifyDrop(self.projectedStore() orelse return error.MissingMetadataStore, alloc, self.metadata_group_id, id);
+    }
+
+    // proposeInTerm already waits for the exact proposed index to commit and
+    // apply. Recheck the owner before the workflow verifies the command hash.
+    pub fn proposeTransitionCommandWithReceipt(self: *StatementOwner, command: metadata_storage.TransitionCommand) anyerror!void {
+        if (command != .apply_system_catalog) return error.UnsupportedOperation;
+        return self.submitStatement(self.term, command, self.catalog_request orelse return error.UnsupportedOperation);
+    }
+
+    pub fn waitForTransitionAppliedWithContext(self: *StatementOwner, _: void, request: StatementRequest) anyerror!void {
+        try self.requireDecoder(request);
     }
 
     fn deliver(ptr: *anyopaque, intent: StatementActivation.Intent, digest: [32]u8, route: StatementActivation.Range, request: StatementRequest) anyerror!StatementActivation.Ack {
@@ -7254,7 +7305,16 @@ pub const MetadataAdminVoprSource = struct {
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (input == .mutate) return error.UnsupportedOperation;
+        if (input == .mutate) {
+            const mutation = input.mutate.mutation;
+            if (mutation.kind != .table or (mutation.action != .create and mutation.action != .drop) or
+                mutation.sql_owner != null or mutation.sql_temporary_owner != null or mutation.native_service != null)
+                return error.UnsupportedOperation;
+            var owner = try statementOwner(ptr, context);
+            defer owner.close();
+            owner.catalog_request = context;
+            return @import("../system_catalog/operations.zig").mutate(&owner, alloc, context, input.mutate);
+        }
         const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, null);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
@@ -12190,22 +12250,9 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
     const cluster = scenario.cluster();
     const fixture = scenario.fixture;
     var client = scenario.publicClient();
-    const api_base_uris = &fixture.data_api_uris;
-    const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "clustered public docs");
-    defer std.heap.page_allocator.free(create_body);
-    var created = try client.createTable(api_base_uris[0], "docs", create_body);
-    defer created.deinit(std.heap.page_allocator);
-    var created_table = try std.json.parseFromSlice(struct { name: []const u8 }, std.heap.page_allocator, created.body, .{ .ignore_unknown_fields = true });
-    defer created_table.deinit();
-    try std.testing.expectEqualStrings("docs", created_table.value.name);
-
-    const created_range = try waitForFirstProjectedRange(cluster, (try scenario.leader()).index, 1, 0, false, 96);
-    const table_id = created_range.table_id;
-    const group_id = created_range.group_id;
-    try std.testing.expect(table_id != 0);
-    try std.testing.expect(group_id != 0);
-    _ = try scenario.awaitActivation(table_id, group_id, 3);
-    try scenario.maintainAll();
+    const created = try scenario.createPublicRange("clustered public docs");
+    defer fixture.alloc.free(created.physical_name);
+    const group_id = created.group_id;
     const gateway = try scenario.addNonHost();
     try gateway.expectAbsent(group_id);
     const client_index = gateway.follower;
@@ -12224,13 +12271,13 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
     var eventual_routing = try routing.eventualSnapshot(null);
     defer eventual_routing.deinit();
     try std.testing.expectEqual(@as(usize, 1), eventual_routing.value.tables.len);
-    try std.testing.expectEqualStrings("docs", eventual_routing.value.tables[0].name);
+    try std.testing.expectEqualStrings(created.physical_name, eventual_routing.value.tables[0].name);
     var authoritative_routing = try routing.linearizableSnapshot(
         local_catalog.budget(null).nowNs() +| (5 * std.time.ns_per_s),
     );
     defer authoritative_routing.deinit();
     try std.testing.expectEqual(@as(usize, 1), authoritative_routing.value.tables.len);
-    try std.testing.expectEqualStrings("docs", authoritative_routing.value.tables[0].name);
+    try std.testing.expectEqualStrings(created.physical_name, authoritative_routing.value.tables[0].name);
     try std.testing.expectEqual(cluster.metadata_group_id, authoritative_routing.value.metadata_group_id);
     try std.testing.expect(authoritative_routing.value.catalog_revision >= eventual_routing.value.catalog_revision);
 
@@ -12254,14 +12301,14 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
     );
     defer updated_schema.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null);
-    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, "docs", .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
-    try std.testing.expect(try waitForNodeProjectedTableFieldContains(cluster, client_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, 96));
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
+    try std.testing.expect(try waitForNodeProjectedTableFieldContains(cluster, client_index, created.physical_name, .indexes_json, "\"full_text_index_v0\"", true, 96));
 
     const create_index_body = try test_contract_helpers.encodeCreateIndexRequest(std.heap.page_allocator, "embed_idx");
     defer std.heap.page_allocator.free(create_index_body);
     var created_index = try client.createTableIndex(client_base, "docs", "embed_idx", create_index_body);
     defer created_index.deinit(std.heap.page_allocator);
-    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, "docs", .indexes_json, "\"embed_idx\"", true, 40));
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .indexes_json, "\"embed_idx\"", true, 40));
 
     try scenario.maintainAll();
     var listed_indexes = try client.fetchTableIndexes(client_base, "docs");
@@ -12418,22 +12465,9 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     const cluster = scenario.cluster();
     const fixture = scenario.fixture;
     var client = scenario.publicClient();
-    const api_base_uris = &fixture.data_api_uris;
-    const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "split public docs");
-    defer std.heap.page_allocator.free(create_body);
-    var created = try client.createTable(api_base_uris[0], "docs", create_body);
-    defer created.deinit(std.heap.page_allocator);
-    var created_table = try std.json.parseFromSlice(struct { name: []const u8 }, std.heap.page_allocator, created.body, .{ .ignore_unknown_fields = true });
-    defer created_table.deinit();
-    try std.testing.expectEqualStrings("docs", created_table.value.name);
-
-    const created_range = try waitForFirstProjectedRange(cluster, (try scenario.leader()).index, 1, 0, false, 96);
-    const table_id = created_range.table_id;
-    const group_id = created_range.group_id;
-    try std.testing.expect(table_id != 0);
-    try std.testing.expect(group_id != 0);
-    _ = try scenario.awaitActivation(table_id, group_id, 3);
-    try scenario.maintainAll();
+    const created = try scenario.createPublicRange("split public docs");
+    defer fixture.alloc.free(created.physical_name);
+    const group_id = created.group_id;
     for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
     var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, fixture.executor.executor());
     _ = metadata_client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
@@ -12444,13 +12478,13 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     defer std.testing.allocator.free(split_body);
     try metadata_client.requestTableSplit(
         fixture.metadata_base_uris[(try scenario.leader()).index],
-        "docs",
+        created.physical_name,
         split_body,
     );
 
-    try scenario.finishSplit(table_id, 486101);
+    try scenario.finishSplit(created.table_id, 486101);
     const gateway = try scenario.addNonHost();
-    const route = try waitForSplitResolvedGroups(cluster, gateway.server.?.read_source.catalog, "docs", 48);
+    const route = try waitForSplitResolvedGroups(cluster, gateway.server.?.read_source.catalog, created.physical_name, 48);
     const left_group = route.left_group;
     const right_group = route.right_group;
     try std.testing.expect(left_group != 0);
@@ -15915,6 +15949,63 @@ const PublicDocumentScenario = struct {
         return client;
     }
 
+    const CreatedRange = struct { table_id: u64, group_id: u64, physical_name: []u8 };
+
+    fn submitPublicCreate(self: *PublicDocumentScenario, description: []const u8) anyerror!void {
+        const alloc = std.heap.page_allocator;
+        var client = self.publicClient();
+        const body = try test_contract_helpers.encodeCreateTableRequest(alloc, description);
+        defer alloc.free(body);
+        var created = try client.createTable(self.fixture.data_api_uris[0], "docs", body);
+        defer created.deinit(alloc);
+        var table = try std.json.parseFromSlice(struct { name: []const u8 }, alloc, created.body, .{ .ignore_unknown_fields = true });
+        defer table.deinit();
+        try std.testing.expectEqualStrings("docs", table.value.name);
+    }
+
+    // Public CREATE waits for the timeline. Drive placement and activation
+    // while the request is outstanding, as the production controllers do.
+    fn createPublicRange(self: *PublicDocumentScenario, description: []const u8) !CreatedRange {
+        const io = self.fixture.sim.io();
+        var task = try io.concurrent(submitPublicCreate, .{ self, description });
+        defer if (task.any_future != null) task.cancel(io) catch {};
+        var range = FirstProjectedRangeProgressContext{
+            .fallback_index = (try self.leader()).index,
+            .expected_range_count = 1,
+            .expected_active_count = 0,
+        };
+        for (0..128) |_| {
+            if (try firstProjectedRangeProgressPredicate(self.cluster(), &range)) break;
+            if (task.any_future) |future| {
+                const state = self.fixture.sim.futureTaskSnapshot(future) orelse return error.PublicScenarioTaskMissing;
+                if (state.status != .finished) {
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    continue;
+                }
+            }
+            try task.await(io);
+            return error.PublicCreateMissingProjection;
+        } else return error.PublicCreateProjectionTimeout;
+        try std.testing.expect(range.table_id != 0 and range.group_id != 0);
+        const node = try self.leader();
+        const alloc = self.fixture.alloc;
+        const tables = try node.listProjectedTables(alloc);
+        defer node.freeProjectedTables(alloc, tables);
+        try std.testing.expectEqual(@as(usize, 1), tables.len);
+        try std.testing.expectEqual(range.table_id, tables[0].table_id);
+        const physical = tables[0].name;
+        try std.testing.expect(std.mem.startsWith(u8, physical, "table:"));
+
+        var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
+        defer workflow.deinit();
+        try workflow.bootstrapDesiredFromCommitted(&node);
+        _ = try node.reconcileOnceEnsuringLease(workflow.controlLoop());
+        _ = try self.awaitActivation(physical, range.table_id, range.group_id, 3);
+        try task.await(io);
+        try self.maintainAll();
+        return .{ .table_id = range.table_id, .group_id = range.group_id, .physical_name = try alloc.dupe(u8, physical) };
+    }
+
     fn createRange(self: *PublicDocumentScenario, workflow: *metadata_table_workflow.TableWorkflow, id: u64, group: u64, description: []const u8, replicas: u16) !usize {
         const node = try self.leader();
         const summary = try workflow.createTable(&node, .{
@@ -15928,10 +16019,10 @@ const PublicDocumentScenario = struct {
             .requires_statement_timeline = true,
         }, .{ .group_id = group, .table_id = id, .start_key = "", .end_key = null });
         try std.testing.expectEqual(@as(usize, replicas), summary.placement_upserts);
-        return self.awaitActivation(id, group, replicas);
+        return self.awaitActivation("docs", id, group, replicas);
     }
 
-    fn awaitActivation(self: *PublicDocumentScenario, id: u64, group: u64, replicas: usize) !usize {
+    fn awaitActivation(self: *PublicDocumentScenario, name: []const u8, id: u64, group: u64, replicas: usize) !usize {
         // The first activation needs a live voter. Run placement and data
         // Raft before polling the same recovery driver used by the workload.
         for (0..128) |_| {
@@ -15946,7 +16037,7 @@ const PublicDocumentScenario = struct {
             const current = try self.leader();
             var snapshot = try current.adminSnapshot();
             defer current.freeAdminSnapshot(&snapshot);
-            const table = api_tables.findTableByName(&snapshot, "docs") orelse return error.TableNotFound;
+            const table = api_tables.findTableByName(&snapshot, name) orelse return error.TableNotFound;
             try std.testing.expectEqual(id, table.table_id);
             try std.testing.expect(table.requires_statement_timeline);
             if (table.statement_timeline == null) continue;
