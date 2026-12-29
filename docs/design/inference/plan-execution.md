@@ -17820,12 +17820,27 @@ resident encoder's image rows" (Debug), hash of the image rows:
 |---|---|---|---|---|
 | Metal (laptop) | 57x62 | ad765e86a02300bb | ad765e86a02300bb | 0 of 9,216 values differ |
 | Metal (laptop) | 201x123 | 60aa5ce2ea049b53 | 60aa5ce2ea049b53 | 0 of 55,296 values differ |
-| CUDA (GB10) | 57x62, 201x123 | pending | pending | |
+| CUDA (GB10) | 57x62 | 53f87bb19d4cc326 | 53f87bb19d4cc326 | 7,218 of 9,216 differ (other kernels than the resident encoder) |
+| CUDA (GB10) | 201x123 | 814cf4fc0969f7d4 | 814cf4fc0969f7d4 | mean 0.0027, largest 0.0195 |
 
-Planned replays give the same rows. LightOnOCR-3: the GPU tower hash test
-("LightOnOCR3 GPU tower rows print a hash per page size", 16, 1,024 and
-16,384 tokens) on CUDA and a byte comparison of greedy page reads on Metal
-are pending.
+The CUDA arms are plan-2106 ff86a9ba9a against the series on it (Debug).
+On a tree whose CUDA image lacks the BF16 d64 tiles (298e02493f) the two
+arms ran different kernels (the old cuDNN route against the patch
+transformer's own stage) and their hashes differed; with the cuDNN route off
+the old tree gives the series' hashes. Planned replays give the same rows.
+
+LightOnOCR-3, CUDA, "LightOnOCR3 GPU tower rows print a hash per page size"
+(the invoice fixture through the mmproj GGUF), base against the series:
+
+| Token limit | Tokens | Base sha256 | Series sha256 |
+|---|---|---|---|
+| 16 | 14 | 3b0f005f… | 3b0f005f… |
+| 1,024 | 418 | cd3920c5… | cd3920c5… |
+
+The rest of the lightonocr3 suite passes on both (263 passed, 25 skipped).
+The fixture reaches 418 tokens at most, so Metal's row-chunked path above
+16,384 patches is not exercised by this hash; a byte comparison of Metal
+page reads on wolfspider is pending.
 
 Inkling 2 against the F32 restatement of vLLM's tower, test "Inkling 2 ops
 vision tower layers follow the F32 reference", Metal (laptop, the tower without a plan, through its capture):
@@ -17850,9 +17865,19 @@ reference (`scripts/inkling2/vision_reference_vllm.py`):
 | 2048x1536 | 0.0276 | 0.96182 | 0.141 | 0.0344 |
 | 4096x4096 | 0.0138 | 0.99097 | 0.093 | 0.0169 |
 
-Ours matches vLLM's drift at the two sizes measured on Metal (0.0084 and
-0.0128 against 0.0084 and 0.0128). Ours at 2048x1536 and 4096x4096 on CUDA
-is pending.
+Ours on CUDA (GB10, ff86a9ba9a plus the series) against the same reference:
+
+| Image | Rows rel. L2 | Rows worst cosine | Rows max diff | Worst layer rel. L2 |
+|---|---|---|---|---|
+| 57x62 | 0.0087 | 0.99980 | 0.059 | 0.0117 |
+| 201x123 | 0.0129 | 0.99938 | 0.024 | 0.0142 |
+| 2048x1536 | 0.0269 | 0.97135 | 0.122 | 0.0333 |
+| 4096x4096 | 0.0137 | 0.99261 | 0.079 | 0.0169 |
+
+Ours matches vLLM's drift at every size, on Metal (0.0084 and 0.0128) and
+on CUDA up to 4096x4096 (42,437 rows). The test bounds each size by vLLM's
+figures there: relative L2 at most 10% above vLLM's and at most 1.5 times
+its cosine deficit.
 
 ### Not done
 
