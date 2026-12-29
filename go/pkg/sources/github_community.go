@@ -69,14 +69,16 @@ func NormalizeCommunity(repository, kind, endpoint string, raw map[string]any) (
 	} else if user, ok := raw["author"].(map[string]any); ok {
 		metadata["author"] = user["login"]
 	}
-	if labels, ok := raw["labels"].([]any); ok {
-		names := []string{}
-		for _, v := range labels {
-			if label, ok := v.(map[string]any); ok {
-				names = append(names, stringValue(label["name"]))
+	for key, field := range map[string]string{"labels": "name", "assignees": "login"} {
+		if values, ok := raw[key].([]any); ok {
+			names := []string{}
+			for _, v := range values {
+				if value, ok := v.(map[string]any); ok {
+					names = append(names, stringValue(value[field]))
+				}
 			}
+			metadata[key] = names
 		}
-		metadata["labels"] = names
 	}
 	for _, key := range []string{"parent_id", "discussion_id", "reply_to_id"} {
 		if v, ok := raw[key]; ok {
