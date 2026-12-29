@@ -34,30 +34,7 @@ pub const EpilogueKind = quant_kernel_op.Epilogue;
 pub const KernelKind = enum {
     q4_k_small_batch_bias_gelu,
     q4_k_mmv,
-    q4_0_mmv,
-    q4_0_mm,
-    q4_0_pair_mmv,
-    q4_0_pair_activation_q8_1,
-    q4_0_pair_activation_q8_1_e2b_6144,
-    q4_0_pair_activation_q8_1_e2b_12288,
-    // llama.cpp CUDA block_q8_1 activation layout: half2(d, raw f32 sum)
-    // plus 32 int8 values. This is an operational CUDA matmul boundary, not
-    // the serialized CPU-reference invariant d * sum(qs).
-    // These remain SM89 diagnostic candidates and are intentionally distinct
-    // from the historical zero-sum 36-byte activation layout above.
-    q4_0_pair_activation_ggml_q8_1_e2b_6144,
-    q4_0_pair_activation_ggml_q8_1_e2b_12288,
     q4_0_down_q8_1,
-    q4_0_down_q8_1_e2b_6144,
-    q4_0_down_q8_1_e2b_12288,
-    q4_0_down_ggml_q8_1_e2b_6144,
-    q4_0_down_ggml_q8_1_e2b_12288,
-    // Exact F32 E2B FFN candidates. These deliberately retain the
-    // handwritten F32 activation boundary and warp reduction order.
-    q4_0_pair_activation_f32_e2b_6144_exact,
-    q4_0_pair_activation_f32_e2b_12288_exact,
-    q4_0_down_f32_e2b_6144_exact,
-    q4_0_down_f32_e2b_12288_exact,
     q4_0_q8_1_argmax_e2b_tile8,
     q6_k_q8_1_argmax_k2560_tile8,
     q6_k_q8_1_argmax_k3840_tile8,
@@ -139,12 +116,9 @@ pub const Route = struct {
 
 pub const QuantDecodePrimitive = enum {
     q4_k_scale_min,
-    q4_0_f16_nibbles,
     /// Historical Antfly 36-byte activation block. Bytes 2..3 are zero and
     /// Q4 nibbles are centered before DP4A.
     q4_0_q8_zp_dp4a,
-    /// GGML block_q8_1: half2(d, sum) followed by 32 signed int8 values.
-    q4_0_q8_1_dp4a,
     q6_k_q8_1_dp4a,
 };
 
@@ -161,63 +135,11 @@ pub const Q4KSmallBatchLowering = struct {
     block_values: u16 = 256,
 };
 
-/// Parameterized lowering shared by q4_0 MMV, 8-row MM, and paired MMV.
-/// `row_tile` and `projection_count` drive every accumulator/shared-memory
-/// dimension and output write in the generated body.
-pub const Q4ProjectionLowering = struct {
-    decode: QuantDecodePrimitive = .q4_0_f16_nibbles,
-    reduction: ReductionPrimitive = .warp_then_shared,
-    row_tile: u8,
-    projection_count: u8,
-    columns_per_block: u8 = 4,
-    warps_per_block: u8 = 8,
-
-    pub fn validate(self: Q4ProjectionLowering) !void {
-        if (self.decode != .q4_0_f16_nibbles) return error.InvalidQ4ProjectionDecode;
-        if (self.reduction != .warp_then_shared) return error.InvalidQ4ProjectionReduction;
-        if (self.row_tile != 1 and self.row_tile != 8) return error.InvalidQ4ProjectionRowTile;
-        if (self.projection_count != 1 and self.projection_count != 2) return error.InvalidQ4ProjectionCount;
-        if (self.row_tile > 1 and self.projection_count != 1) return error.UnsupportedQ4ProjectionShape;
-        if (self.columns_per_block != 4 or self.warps_per_block != 8) return error.InvalidQ4ProjectionTopology;
-    }
-};
-
-pub const PairActivationQ8Lowering = struct {
-    decode: QuantDecodePrimitive = .q4_0_q8_zp_dp4a,
-    reduction: ReductionPrimitive = .warp_sum_and_max,
-    input_blocks: u16,
-    output_blocks: u16,
-    output_values_per_block: u8,
-    warps_per_projection_group: u8,
-};
-
 pub const DownQ8Lowering = struct {
     decode: QuantDecodePrimitive = .q4_0_q8_zp_dp4a,
     reduction: ReductionPrimitive = .warp_then_shared,
     input_blocks: u16,
     columns_per_block: u8,
-};
-
-/// F32 pair-activation lowering that intentionally mirrors
-/// `antfly_linear_q4_0_pair_activation_f32_tile4_w4`. The generated route
-/// must not move the activation boundary into a Q8_1 buffer.
-pub const ExactFfnPairF32Lowering = struct {
-    decode: QuantDecodePrimitive = .q4_0_f16_nibbles,
-    reduction: ReductionPrimitive = .warp_then_shared,
-    input_blocks: u16,
-    columns_per_block: u8 = 4,
-    warps_per_block: u8 = 4,
-};
-
-/// F32 down-projection lowering that intentionally mirrors
-/// `antfly_linear_q4_0_f32_tile4` after the normal activation-multiply
-/// buffer has been materialized.
-pub const ExactFfnDownF32Lowering = struct {
-    decode: QuantDecodePrimitive = .q4_0_f16_nibbles,
-    reduction: ReductionPrimitive = .warp_then_shared,
-    input_blocks: u16,
-    columns_per_block: u8 = 4,
-    warps_per_block: u8 = 8,
 };
 
 pub const Q4Q8ArgmaxLowering = struct {
@@ -239,11 +161,7 @@ pub const Q6KQ8ArgmaxLowering = struct {
 pub const KernelLowering = union(enum) {
     q4_k_small_batch: Q4KSmallBatchLowering,
     q4_k_projection: Q4KSmallBatchLowering,
-    q4_0_projection: Q4ProjectionLowering,
-    q4_0_pair_activation_q8_1: PairActivationQ8Lowering,
     q4_0_down_q8_1: DownQ8Lowering,
-    q4_0_pair_activation_f32_exact: ExactFfnPairF32Lowering,
-    q4_0_down_f32_exact: ExactFfnDownF32Lowering,
     q4_0_q8_1_argmax: Q4Q8ArgmaxLowering,
     q6_k_q8_1_argmax: Q6KQ8ArgmaxLowering,
 
@@ -259,37 +177,12 @@ pub const KernelLowering = union(enum) {
                     return error.InvalidQ4KLowering;
                 }
             },
-            .q4_0_projection => |lowering| try lowering.validate(),
-            .q4_0_pair_activation_q8_1 => |lowering| {
-                if ((lowering.decode != .q4_0_q8_zp_dp4a and lowering.decode != .q4_0_q8_1_dp4a) or
-                    lowering.reduction != .warp_sum_and_max or
-                    lowering.input_blocks == 0 or lowering.output_blocks == 0 or
-                    lowering.output_values_per_block != 32 or lowering.warps_per_projection_group == 0)
-                {
-                    return error.InvalidPairActivationQ8Lowering;
-                }
-            },
             .q4_0_down_q8_1 => |lowering| {
-                if ((lowering.decode != .q4_0_q8_zp_dp4a and lowering.decode != .q4_0_q8_1_dp4a) or
+                if (lowering.decode != .q4_0_q8_zp_dp4a or
                     lowering.reduction != .warp_then_shared or
-                    lowering.input_blocks == 0 or
-                    (lowering.columns_per_block != 1 and lowering.columns_per_block != 4))
+                    lowering.input_blocks == 0 or lowering.columns_per_block != 4)
                 {
                     return error.InvalidDownQ8Lowering;
-                }
-            },
-            .q4_0_pair_activation_f32_exact => |lowering| {
-                if (lowering.decode != .q4_0_f16_nibbles or lowering.reduction != .warp_then_shared or
-                    lowering.input_blocks == 0 or lowering.columns_per_block != 4 or lowering.warps_per_block != 4)
-                {
-                    return error.InvalidExactFfnPairF32Lowering;
-                }
-            },
-            .q4_0_down_f32_exact => |lowering| {
-                if (lowering.decode != .q4_0_f16_nibbles or lowering.reduction != .warp_then_shared or
-                    lowering.input_blocks == 0 or lowering.columns_per_block != 4 or lowering.warps_per_block != 8)
-                {
-                    return error.InvalidExactFfnDownF32Lowering;
                 }
             },
             .q4_0_q8_1_argmax => |lowering| {
@@ -339,26 +232,6 @@ pub const RenderPlan = struct {
 
 fn validatePlanOwnedLowering(launch: LaunchMetadata, lowering: KernelLowering) !void {
     switch (lowering) {
-        .q4_0_pair_activation_q8_1 => |pair| {
-            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
-                (launch.rows.max != 0 and launch.rows.max != 1) or
-                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
-                launch.input_dim.fixed % 32 != 0 or launch.output_dim.fixed % 32 != 0 or
-                launch.input_dim.fixed / 32 != pair.input_blocks or
-                launch.output_dim.fixed / 32 != pair.output_blocks or
-                launch.output_cols_per_block != pair.output_values_per_block)
-            {
-                return error.PairActivationQ8ShapeDoesNotMatchLowering;
-            }
-            const expected_threads = @as(u32, pair.warps_per_projection_group) * 4 * 32;
-            const expected_shared = @as(u32, pair.warps_per_projection_group) * 4 * 4 * 2 * @sizeOf(f32) +
-                @as(u32, pair.output_values_per_block) * @sizeOf(f32);
-            if (launch.threads_per_block != expected_threads or
-                launch.static_shared_memory_bytes != expected_shared)
-            {
-                return error.PairActivationQ8TopologyDoesNotMatchLowering;
-            }
-        },
         .q4_0_down_q8_1 => |down| {
             if (launch.rows.fixed != 1 or launch.rows.min > 1 or
                 (launch.rows.max != 0 and launch.rows.max != 1) or
@@ -375,43 +248,6 @@ fn validatePlanOwnedLowering(launch: LaunchMetadata, lowering: KernelLowering) !
                 launch.static_shared_memory_bytes != expected_shared)
             {
                 return error.DownQ8TopologyDoesNotMatchLowering;
-            }
-        },
-        .q4_0_pair_activation_f32_exact => |pair| {
-            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
-                (launch.rows.max != 0 and launch.rows.max != 1) or
-                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
-                launch.input_dim.fixed % 32 != 0 or
-                launch.input_dim.fixed / 32 != pair.input_blocks or
-                launch.output_cols_per_block != pair.columns_per_block)
-            {
-                return error.ExactFfnPairF32ShapeDoesNotMatchLowering;
-            }
-            const expected_threads = @as(u32, pair.warps_per_block) * 32;
-            const expected_shared = @as(u32, 2) *
-                @as(u32, pair.columns_per_block) *
-                @as(u32, pair.warps_per_block) *
-                @sizeOf(f32);
-            if (launch.threads_per_block != expected_threads or launch.static_shared_memory_bytes != expected_shared) {
-                return error.ExactFfnPairF32TopologyDoesNotMatchLowering;
-            }
-        },
-        .q4_0_down_f32_exact => |down| {
-            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
-                (launch.rows.max != 0 and launch.rows.max != 1) or
-                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
-                launch.input_dim.fixed % 32 != 0 or
-                launch.input_dim.fixed / 32 != down.input_blocks or
-                launch.output_cols_per_block != down.columns_per_block)
-            {
-                return error.ExactFfnDownF32ShapeDoesNotMatchLowering;
-            }
-            const expected_threads = @as(u32, down.warps_per_block) * 32;
-            const expected_shared = @as(u32, down.columns_per_block) *
-                @as(u32, down.warps_per_block) *
-                @sizeOf(f32);
-            if (launch.threads_per_block != expected_threads or launch.static_shared_memory_bytes != expected_shared) {
-                return error.ExactFfnDownF32TopologyDoesNotMatchLowering;
             }
         },
         .q4_0_q8_1_argmax => |argmax| {
@@ -1092,7 +928,7 @@ fn projectionVariantPlan(kind: KernelKind, v: ProjectionVariant) RenderPlan {
         .route = .{ .format = v.format, .row_bucket = v.bucket, .epilogue = if (small) .bias_gelu else if (v.pair) .pair else .none, .dispatch = if (small) .small_batch else if (v.row_tile > 1) .mm else .mmv },
         .kernel_id = v.id,
         .production_baseline = v.baseline,
-        .production_enabled = v.format == .q4_0,
+        .production_enabled = false,
         .launch = .{
             .grid = if (small or v.row_tile > 1) .output_cols_by_rows else .output_cols,
             .threads_per_block = if (small) 128 else 256,
@@ -1103,7 +939,7 @@ fn projectionVariantPlan(kind: KernelKind, v: ProjectionVariant) RenderPlan {
             .input_dim = .{ .multiple_of = if (v.format == .q4_k) 256 else 32 },
             .output_dim = .{},
         },
-        .lowering = if (small) .{ .q4_k_small_batch = .{} } else if (v.format == .q4_k) .{ .q4_k_projection = .{} } else .{ .q4_0_projection = .{ .row_tile = @intCast(v.row_tile), .projection_count = if (v.pair) 2 else 1 } },
+        .lowering = if (small) .{ .q4_k_small_batch = .{} } else .{ .q4_k_projection = .{} },
     };
 }
 
@@ -1111,54 +947,6 @@ pub fn planFor(kind: KernelKind) RenderPlan {
     return switch (kind) {
         .q4_k_small_batch_bias_gelu => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_small_batch_bias_gelu_f32_v1", .baseline = "antfly_linear_q4_k_bias_gelu_f32_tile4_r2", .format = .q4_k, .bucket = .rows_2_8, .rows = .{ .min = 2, .max = 8 }, .shared = 512, .columns = 1 }),
         .q4_k_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_mmv_f32_v1", .baseline = "antfly_linear_q4_k_f32_tile4", .format = .q4_k, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 1024, .columns = 1 }),
-        .q4_0_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mmv_f32_v1", .baseline = "antfly_linear_q4_0_f32_tile4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 128 }),
-        .q4_0_mm => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mm_f32_v1", .baseline = "antfly_linear_q4_0_f32", .format = .q4_0, .bucket = .rows_9_64, .rows = .{ .min = 9, .max = 64 }, .shared = 1024, .row_tile = 8 }),
-        .q4_0_pair_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_pair_mmv_f32_v1", .baseline = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 256, .pair = true }),
-        .q4_0_pair_activation_q8_1 => pairActivationQ8Plan(
-            kind,
-            "antfly_q4_0_pair_activation_q8_1_mmv_v1",
-            2560,
-            10240,
-            5,
-            .q4_0_q8_zp_dp4a,
-            true,
-        ),
-        .q4_0_pair_activation_q8_1_e2b_6144 => pairActivationQ8Plan(
-            kind,
-            "antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1",
-            1536,
-            6144,
-            3,
-            .q4_0_q8_zp_dp4a,
-            false,
-        ),
-        .q4_0_pair_activation_q8_1_e2b_12288 => pairActivationQ8Plan(
-            kind,
-            "antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1",
-            1536,
-            12288,
-            3,
-            .q4_0_q8_zp_dp4a,
-            false,
-        ),
-        .q4_0_pair_activation_ggml_q8_1_e2b_6144 => pairActivationQ8Plan(
-            kind,
-            "antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1",
-            1536,
-            6144,
-            3,
-            .q4_0_q8_1_dp4a,
-            false,
-        ),
-        .q4_0_pair_activation_ggml_q8_1_e2b_12288 => pairActivationQ8Plan(
-            kind,
-            "antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1",
-            1536,
-            12288,
-            3,
-            .q4_0_q8_1_dp4a,
-            false,
-        ),
         .q4_0_down_q8_1 => downQ8Plan(
             kind,
             "antfly_q4_0_down_q8_1_mmv_v1",
@@ -1167,60 +955,6 @@ pub fn planFor(kind: KernelKind) RenderPlan {
             256,
             .q4_0_q8_zp_dp4a,
             true,
-        ),
-        .q4_0_down_q8_1_e2b_6144 => downQ8Plan(
-            kind,
-            "antfly_q4_0_down_q8_1_e2b_6144_mmv_v1",
-            6144,
-            1536,
-            128,
-            .q4_0_q8_zp_dp4a,
-            false,
-        ),
-        .q4_0_down_q8_1_e2b_12288 => downQ8Plan(
-            kind,
-            "antfly_q4_0_down_q8_1_e2b_12288_mmv_v1",
-            12288,
-            1536,
-            256,
-            .q4_0_q8_zp_dp4a,
-            false,
-        ),
-        .q4_0_down_ggml_q8_1_e2b_6144 => downGgmlQ8Plan(
-            kind,
-            "antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1",
-            6144,
-            1536,
-        ),
-        .q4_0_down_ggml_q8_1_e2b_12288 => downGgmlQ8Plan(
-            kind,
-            "antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1",
-            12288,
-            1536,
-        ),
-        .q4_0_pair_activation_f32_e2b_6144_exact => exactFfnPairF32Plan(
-            kind,
-            "antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1",
-            1536,
-            6144,
-        ),
-        .q4_0_pair_activation_f32_e2b_12288_exact => exactFfnPairF32Plan(
-            kind,
-            "antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1",
-            1536,
-            12288,
-        ),
-        .q4_0_down_f32_e2b_6144_exact => exactFfnDownF32Plan(
-            kind,
-            "antfly_q4_0_down_f32_e2b_6144_exact_v1",
-            6144,
-            1536,
-        ),
-        .q4_0_down_f32_e2b_12288_exact => exactFfnDownF32Plan(
-            kind,
-            "antfly_q4_0_down_f32_e2b_12288_exact_v1",
-            12288,
-            1536,
         ),
         .q4_0_q8_1_argmax_e2b_tile8 => .{
             .kind = kind,
@@ -1291,45 +1025,6 @@ pub fn planFor(kind: KernelKind) RenderPlan {
     };
 }
 
-fn pairActivationQ8Plan(
-    kind: KernelKind,
-    kernel_id: []const u8,
-    input_dim: u16,
-    output_dim: u16,
-    warps_per_projection_group: u8,
-    decode: QuantDecodePrimitive,
-    production_enabled: bool,
-) RenderPlan {
-    const input_blocks = input_dim / 32;
-    const output_blocks = output_dim / 32;
-    const threads = @as(u16, warps_per_projection_group) * 4 * 32;
-    const shared_bytes = @as(u32, warps_per_projection_group) * 4 * 4 * 2 * @sizeOf(f32) + 32 * @sizeOf(f32);
-    return .{
-        .kind = kind,
-        .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .pair_activation, .dispatch = .mmv },
-        .kernel_id = kernel_id,
-        .production_baseline = "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-        .production_enabled = production_enabled,
-        .launch = .{
-            .grid = .flattened_rows_by_output_blocks,
-            .threads_per_block = threads,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = 32,
-            .static_shared_memory_bytes = shared_bytes,
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .multiple_of = 32, .fixed = input_dim },
-            .output_dim = .{ .multiple_of = 32, .fixed = output_dim },
-        },
-        .lowering = .{ .q4_0_pair_activation_q8_1 = .{
-            .decode = decode,
-            .input_blocks = input_blocks,
-            .output_blocks = output_blocks,
-            .output_values_per_block = 32,
-            .warps_per_projection_group = warps_per_projection_group,
-        } },
-    };
-}
-
 fn downQ8Plan(
     kind: KernelKind,
     kernel_id: []const u8,
@@ -1361,103 +1056,6 @@ fn downQ8Plan(
             .decode = decode,
             .input_blocks = input_blocks,
             .columns_per_block = 4,
-        } },
-    };
-}
-
-/// Llama.cpp-style MMVQ topology for one output row per CTA on Ada: four
-/// warps (128 threads), grid.x = rows * out_dim. Pair activation keeps its
-/// 32-output CTA because the destination Q8_1 scale/sum requires a complete
-/// 32-value block; the down projection can use the canonical one-row MMVQ.
-fn downGgmlQ8Plan(
-    kind: KernelKind,
-    kernel_id: []const u8,
-    input_dim: u16,
-    output_dim: u16,
-) RenderPlan {
-    const threads_per_block: u16 = 128;
-    return .{
-        .kind = kind,
-        .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
-        .kernel_id = kernel_id,
-        .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
-        .production_enabled = false,
-        .launch = .{
-            .grid = .output_cols,
-            .threads_per_block = threads_per_block,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = 1,
-            .static_shared_memory_bytes = 4 * @sizeOf(f32),
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .multiple_of = 32, .fixed = input_dim },
-            .output_dim = .{ .fixed = output_dim },
-        },
-        .lowering = .{ .q4_0_down_q8_1 = .{
-            .decode = .q4_0_q8_1_dp4a,
-            .input_blocks = input_dim / 32,
-            .columns_per_block = 1,
-        } },
-    };
-}
-
-fn exactFfnPairF32Plan(
-    kind: KernelKind,
-    kernel_id: []const u8,
-    input_dim: u16,
-    output_dim: u16,
-) RenderPlan {
-    const input_blocks = input_dim / 32;
-    const warps: u8 = 4;
-    return .{
-        .kind = kind,
-        .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .pair_activation, .dispatch = .mmv },
-        .kernel_id = kernel_id,
-        .production_baseline = "antfly_linear_q4_0_pair_activation_f32_tile4_w4",
-        .production_enabled = false,
-        .launch = .{
-            .grid = .output_cols,
-            .threads_per_block = @as(u16, warps) * 32,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = 4,
-            .static_shared_memory_bytes = @as(u32, 2) * 4 * @as(u32, warps) * @sizeOf(f32),
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .multiple_of = 32, .fixed = input_dim },
-            .output_dim = .{ .fixed = output_dim },
-        },
-        .lowering = .{ .q4_0_pair_activation_f32_exact = .{
-            .input_blocks = input_blocks,
-            .warps_per_block = warps,
-        } },
-    };
-}
-
-fn exactFfnDownF32Plan(
-    kind: KernelKind,
-    kernel_id: []const u8,
-    input_dim: u16,
-    output_dim: u16,
-) RenderPlan {
-    const input_blocks = input_dim / 32;
-    const warps: u8 = 8;
-    return .{
-        .kind = kind,
-        .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
-        .kernel_id = kernel_id,
-        .production_baseline = "antfly_linear_q4_0_f32_tile4",
-        .production_enabled = false,
-        .launch = .{
-            .grid = .output_cols,
-            .threads_per_block = @as(u16, warps) * 32,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = 4,
-            .static_shared_memory_bytes = @as(u32, 4) * @as(u32, warps) * @sizeOf(f32),
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .multiple_of = 32, .fixed = input_dim },
-            .output_dim = .{ .fixed = output_dim },
-        },
-        .lowering = .{ .q4_0_down_f32_exact = .{
-            .input_blocks = input_blocks,
-            .warps_per_block = warps,
         } },
     };
 }
@@ -1889,49 +1487,6 @@ fn promotionComment(kind: KernelKind) []const u8 {
         .q4_k_mmv =>
         \\// Decode candidate for Q4_K-backed Gemma 4 projections. It remains dev-only
         \\// until target-specific microbench and full-model promotion gates pass.
-        ,
-        .q4_0_mmv =>
-        \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
-        \\// runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV=1.
-        ,
-        .q4_0_mm =>
-        \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
-        \\// runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM=1.
-        ,
-        .q4_0_pair_mmv =>
-        \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
-        \\// runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR=1.
-        ,
-        .q4_0_pair_activation_q8_1 =>
-        \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
-        \\// runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8=1.
-        ,
-        .q4_0_pair_activation_q8_1_e2b_6144,
-        .q4_0_pair_activation_q8_1_e2b_12288,
-        .q4_0_down_q8_1_e2b_6144,
-        .q4_0_down_q8_1_e2b_12288,
-        =>
-        \\// Shape-specific E2B candidate; not bundled or wired until correctness and
-        \\// sequential benchmark evidence clear the promotion gate.
-        ,
-        .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-        .q4_0_pair_activation_ggml_q8_1_e2b_12288,
-        .q4_0_down_ggml_q8_1_e2b_6144,
-        .q4_0_down_ggml_q8_1_e2b_12288,
-        =>
-        \\// SM89-only diagnostic candidates using llama.cpp CUDA's
-        \\// block_q8_1 half2(d,raw_sum) activation contract.
-        \\// Q8_1 contract. Production is default-off pending differential parity
-        \\// and rotating-buffer end-to-end throughput evidence.
-        ,
-        .q4_0_pair_activation_f32_e2b_6144_exact,
-        .q4_0_pair_activation_f32_e2b_12288_exact,
-        .q4_0_down_f32_e2b_6144_exact,
-        .q4_0_down_f32_e2b_12288_exact,
-        =>
-        \\// Runtime-wired exact F32 E2B FFN candidate. It preserves the handwritten
-        \\// activation buffer and reduction order; promotion still requires GPU parity
-        \\// and full-model speed evidence.
         ,
         .q4_0_q8_1_argmax_e2b_tile8 =>
         \\// Runtime-wired E2B candidate behind ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX;
@@ -2387,8 +1942,6 @@ const helper_q4_k_dequant_lane = SourceFragment{
 const q4_k_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_gelu, helper_q4_k_dequant_lane };
 const q4_k_projection_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_q4_k_dequant_lane };
 
-const q4_0_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_warp_reduce_sum };
-
 // Preserve stable helper names and arithmetic in standalone artifacts and
 // in the shared runtime helper region. Both copies are generated here.
 const helper_antfly_half_to_float = SourceFragment{
@@ -2425,13 +1978,6 @@ const helper_antfly_q4_0_value_nibble = SourceFragment{
 const helper_antfly_decoder_activation_f32 = SourceFragment{
     .name = "antfly_decoder_activation_precise_f32",
     .source = kernel_math.decoderActivationSource(kernel_math.cuda, "__device__ __forceinline__", "antfly_decoder_activation_precise_f32"),
-};
-
-const q4_0_exact_ffn_f32_helpers = [_]SourceFragment{
-    helper_antfly_half_to_float,
-    helper_antfly_warp_reduce_sum,
-    helper_antfly_q4_0_value_nibble,
-    helper_antfly_decoder_activation_f32,
 };
 
 const helper_half_bits_to_float = SourceFragment{
@@ -2593,10 +2139,8 @@ const helper_q4_0_word_u16 = SourceFragment{
 // One four-DP4A traversal. Acquisition and scale correction are static
 // profiles: aligned centered words, aligned GGML words, or legacy byte pairs.
 const helper_q4_0_q8_dot16 = SourceFragment{ .name = "antfly_q4_0_q8_dot16", .source = @import("antfly_tile").q4_0_q8_1_dot.source(.centered_words) };
-pub const helper_q4_0_ggml_q8_1_dot16 = SourceFragment{ .name = "antfly_q4_0_ggml_q8_1_dot16", .source = @import("antfly_tile").q4_0_q8_1_dot.source(.ggml_words) };
 
 const q8_legacy_policy = SourceFragment{ .name = "antfly_q8_legacy", .source = q4_0_projection_rows.legacy_policy };
-const q8_ggml_policy = SourceFragment{ .name = "antfly_q8_ggml", .source = q4_0_projection_rows.ggml_policy };
 const q4_q8_projection_native = SourceFragment{ .name = "antfly_q4_q8_projection_native", .source = q4_0_projection_rows.ffn_schedules };
 const q4_0_q8_helpers = [_]SourceFragment{
     helper_half_bits_to_float,
@@ -2608,18 +2152,7 @@ const q4_0_q8_helpers = [_]SourceFragment{
     q8_legacy_policy,
     q4_q8_projection_native,
 };
-const q4_0_ggml_q8_1_helpers = [_]SourceFragment{
-    helper_half_bits_to_float,
-    helper_warp_reduce_sum_f32,
-    helper_warp_reduce_max_f32,
-    helper_decoder_activation_f32,
-    helper_q4_0_word_u16,
-    helper_q4_0_ggml_q8_1_dot16,
-    q8_ggml_policy,
-    q4_q8_projection_native,
-};
 const q4_0_down_q8_helpers = q4_0_q8_helpers;
-const q4_0_down_ggml_q8_1_helpers = q4_0_ggml_q8_1_helpers;
 
 const q6_recipe = quant_recipe.forFormat(.q6_k);
 const helper_q6_k_sub_scale_f32 = SourceFragment{
@@ -2910,18 +2443,7 @@ pub fn supportFor(lowering: KernelLowering) KernelSupport {
     return switch (lowering) {
         .q4_k_small_batch => .{ .includes = &includes_cuda_fp16_math_stdint, .helpers = &q4_k_helpers },
         .q4_k_projection => .{ .includes = &includes_cuda_fp16_stdint, .helpers = &q4_k_projection_helpers },
-        .q4_0_projection => .{ .includes = &includes_cuda_fp16_stdint, .helpers = &q4_0_helpers },
-        .q4_0_pair_activation_q8_1 => |pair| if (pair.decode == .q4_0_q8_1_dp4a)
-            .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_ggml_q8_1_helpers }
-        else
-            .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_q8_helpers },
-        .q4_0_down_q8_1 => |down| if (down.decode == .q4_0_q8_1_dp4a)
-            .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_ggml_q8_1_helpers }
-        else
-            .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
-        .q4_0_pair_activation_f32_exact,
-        .q4_0_down_f32_exact,
-        => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_exact_ffn_f32_helpers },
+        .q4_0_down_q8_1 => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
         .q4_0_q8_1_argmax => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
         .q6_k_q8_1_argmax => .{ .includes = &includes_cuda_fp16, .helpers = &q6_k_q8_helpers },
     };
@@ -2935,52 +2457,14 @@ pub fn renderBodyAlloc(allocator: std.mem.Allocator, plan: RenderPlan) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-pub const ggml_q8_1_quantize_rows_kernel_id = q4_0_projection_rows.ggml_q8_1_quantize_rows_kernel_id;
-
-/// Common activation-boundary kernel for llama.cpp CUDA's block_q8_1 layout
-/// (lib/tile q4_0_projection_rows).
-pub fn renderGgmlQ8_1QuantizeRowsBodyAlloc(allocator: std.mem.Allocator) ![]u8 {
-    return allocator.dupe(u8, q4_0_projection_rows.ggml_q8_1_quantize_rows);
-}
-
 fn renderBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
     switch (plan.lowering) {
         .q4_k_small_batch => try out.appendSlice(allocator, body_q4_k_small_batch_bias_gelu.source),
         .q4_k_projection => try out.appendSlice(allocator, body_q4_k_mmv.source),
-        .q4_0_projection => |lowering| try renderQ4ProjectionBody(allocator, out, plan.kernel_id, lowering),
-        .q4_0_pair_activation_q8_1 => try renderPairActivationQ8Body(allocator, out, plan),
         .q4_0_down_q8_1 => try renderDownQ8Body(allocator, out, plan),
-        .q4_0_pair_activation_f32_exact, .q4_0_down_f32_exact, .q4_0_q8_1_argmax => try renderTileCandidateBody(allocator, out, plan),
+        .q4_0_q8_1_argmax => try renderTileCandidateBody(allocator, out, plan),
         .q6_k_q8_1_argmax => try renderQ6KQ8ArgmaxBody(allocator, out, plan),
     }
-}
-
-fn renderQ4ProjectionBody(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    kernel_id: []const u8,
-    lowering: Q4ProjectionLowering,
-) !void {
-    try lowering.validate();
-    try appendFmt(allocator, out, "extern \"C\" __global__ void {s}(\n", .{kernel_id});
-    inline for (comptime std.enums.values(q4_0_projection_rows.Shape)) |shape| {
-        if (shape.rowTile() == lowering.row_tile and shape.projections() == lowering.projection_count) {
-            return out.appendSlice(allocator, comptime q4_0_projection_rows.projectionTail(shape, "uint8_t"));
-        }
-    }
-    return error.UnsupportedQ4ProjectionShape;
-}
-
-fn q8Decode(decode: QuantDecodePrimitive) q4_0_projection_rows.Decode {
-    return if (decode == .q4_0_q8_1_dp4a) .ggml else .legacy;
-}
-
-fn renderPairActivationQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
-    const lowering = switch (plan.lowering) {
-        .q4_0_pair_activation_q8_1 => |value| value,
-        else => return error.InvalidPairActivationQ8Lowering,
-    };
-    try appendFmt(allocator, out, q4_0_projection_rows.pair_shell_format, .{ plan.kernel_id, lowering.warps_per_projection_group, q8Decode(lowering.decode).policy() });
 }
 
 fn renderDownQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
@@ -2988,27 +2472,15 @@ fn renderDownQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
         .q4_0_down_q8_1 => |value| value,
         else => return error.InvalidDownQ8Lowering,
     };
-    try appendFmt(allocator, out, q4_0_projection_rows.down_shell_format, .{ plan.kernel_id, plan.launch.threads_per_block, lowering.columns_per_block, q8Decode(lowering.decode).policy() });
+    try appendFmt(allocator, out, q4_0_projection_rows.down_shell_format, .{ plan.kernel_id, plan.launch.threads_per_block, lowering.columns_per_block, q4_0_projection_rows.Decode.legacy.policy() });
 }
 
-/// The exact F32 FFN and Q4_0 argmax candidates are lib/tile
-/// q4_0_projection_rows sources, found by kernel id; the plan must keep the
-/// widths, threads and warps the source was written for.
+/// The Q4_0 argmax candidate is a lib/tile q4_0_projection_rows source, found
+/// by kernel id.
 fn renderTileCandidateBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
     inline for (q4_0_projection_rows.candidates) |entry| {
         if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
-            switch (entry.kernel) {
-                .exact => |e| {
-                    const matches = switch (plan.lowering) {
-                        .q4_0_pair_activation_f32_exact => |lowering| e.ffn == .pair and lowering.warps_per_block == e.warps,
-                        .q4_0_down_f32_exact => |lowering| e.ffn == .down and lowering.warps_per_block == e.warps,
-                        else => false,
-                    };
-                    if (!matches or plan.launch.input_dim.fixed != e.in_dim or plan.launch.output_dim.fixed != e.out_dim or plan.launch.threads_per_block != e.threads) return error.TileCandidatePlanDrift;
-                },
-                .argmax => if (plan.lowering != .q4_0_q8_1_argmax) return error.TileCandidatePlanDrift,
-                .shell => return error.TileCandidatePlanDrift,
-            }
+            if (std.meta.activeTag(entry.kernel) != .argmax or plan.lowering != .q4_0_q8_1_argmax) return error.TileCandidatePlanDrift;
             return out.appendSlice(allocator, comptime q4_0_projection_rows.candidateSource(entry));
         }
     }
@@ -3191,19 +2663,7 @@ test "cuda renderer exposes exact launch metadata for every kernel family" {
     }{
         .{ .kind = .q4_k_small_batch_bias_gelu, .threads = 128, .rows = 1, .cols = 1, .shared = 512 },
         .{ .kind = .q4_k_mmv, .threads = 256, .rows = 1, .cols = 1, .shared = 1024 },
-        .{ .kind = .q4_0_mmv, .threads = 256, .rows = 1, .cols = 4, .shared = 128 },
-        .{ .kind = .q4_0_mm, .threads = 256, .rows = 8, .cols = 4, .shared = 1024 },
-        .{ .kind = .q4_0_pair_mmv, .threads = 256, .rows = 1, .cols = 4, .shared = 256 },
-        .{ .kind = .q4_0_pair_activation_q8_1, .threads = 640, .rows = 1, .cols = 32, .shared = 768 },
-        .{ .kind = .q4_0_pair_activation_q8_1_e2b_6144, .threads = 384, .rows = 1, .cols = 32, .shared = 512 },
-        .{ .kind = .q4_0_pair_activation_q8_1_e2b_12288, .threads = 384, .rows = 1, .cols = 32, .shared = 512 },
-        .{ .kind = .q4_0_pair_activation_ggml_q8_1_e2b_6144, .threads = 384, .rows = 1, .cols = 32, .shared = 512 },
-        .{ .kind = .q4_0_pair_activation_ggml_q8_1_e2b_12288, .threads = 384, .rows = 1, .cols = 32, .shared = 512 },
         .{ .kind = .q4_0_down_q8_1, .threads = 256, .rows = 1, .cols = 4, .shared = 128 },
-        .{ .kind = .q4_0_down_q8_1_e2b_6144, .threads = 128, .rows = 1, .cols = 4, .shared = 64 },
-        .{ .kind = .q4_0_down_q8_1_e2b_12288, .threads = 256, .rows = 1, .cols = 4, .shared = 128 },
-        .{ .kind = .q4_0_down_ggml_q8_1_e2b_6144, .threads = 128, .rows = 1, .cols = 1, .shared = 16 },
-        .{ .kind = .q4_0_down_ggml_q8_1_e2b_12288, .threads = 128, .rows = 1, .cols = 1, .shared = 16 },
         .{ .kind = .q4_0_q8_1_argmax_e2b_tile8, .threads = 96, .rows = 1, .cols = 8, .shared = 96 },
         .{ .kind = .q6_k_q8_1_argmax_k2560_tile8, .threads = 160, .rows = 1, .cols = 8, .shared = 160 },
         .{ .kind = .q6_k_q8_1_argmax_k3840_tile8, .threads = 256, .rows = 1, .cols = 8, .shared = 256 },
@@ -3216,42 +2676,6 @@ test "cuda renderer exposes exact launch metadata for every kernel family" {
         try std.testing.expectEqual(item.cols, plan.launch.output_cols_per_block);
         try std.testing.expectEqual(item.shared, plan.launch.static_shared_memory_bytes);
     }
-}
-
-test "cuda renderer keeps legacy zero-point Q8 and llama CUDA Q8_1 contracts separate" {
-    const allocator = std.testing.allocator;
-    const legacy_pair = planFor(.q4_0_pair_activation_q8_1_e2b_6144);
-    const ggml_pair = planFor(.q4_0_pair_activation_ggml_q8_1_e2b_6144);
-    const ggml_down = planFor(.q4_0_down_ggml_q8_1_e2b_6144);
-    try legacy_pair.validate();
-    try ggml_pair.validate();
-    try ggml_down.validate();
-    try std.testing.expectEqual(
-        QuantDecodePrimitive.q4_0_q8_zp_dp4a,
-        legacy_pair.lowering.q4_0_pair_activation_q8_1.decode,
-    );
-    try std.testing.expectEqual(
-        QuantDecodePrimitive.q4_0_q8_1_dp4a,
-        ggml_pair.lowering.q4_0_pair_activation_q8_1.decode,
-    );
-    try std.testing.expectEqual(@as(u16, 128), ggml_down.launch.threads_per_block);
-    try std.testing.expectEqual(@as(u16, 1), ggml_down.launch.output_cols_per_block);
-
-    const pair_body = try renderBodyAlloc(allocator, ggml_pair);
-    defer allocator.free(pair_body);
-    try std.testing.expect(std.mem.containsAtLeast(u8, pair_body, 1, "antfly_q4_q8_pair<3u, antfly_q8_ggml>"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, q4_q8_projection_native.source, 1, "const float q8_sum"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, q8_ggml_policy.source, 1, "bp[2] = (unsigned char)(bits & 0xffu)"));
-
-    const full_source = try renderKernel(allocator, ggml_down);
-    defer allocator.free(full_source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, full_source, 1, "- 4.0f * q8_sum"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, full_source, 1, "__vadd4"));
-
-    const quantizer = try renderGgmlQ8_1QuantizeRowsBodyAlloc(allocator);
-    defer allocator.free(quantizer);
-    try std.testing.expect(std.mem.containsAtLeast(u8, quantizer, 1, "const float sum = antfly_warp_reduce_sum_f32(x)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, quantizer, 1, "bp[2] = (unsigned char)(sum_bits & 0xffu)"));
 }
 
 test "cuda renderer emits model-neutral Q4_K decode MMV" {
@@ -3267,90 +2691,24 @@ test "cuda renderer emits model-neutral Q4_K decode MMV" {
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "gemma"));
 }
 
-test "cuda renderer parameterizes the common q4_0 projection lowering" {
-    const allocator = std.testing.allocator;
-    const mmv = try renderBodyAlloc(allocator, planFor(.q4_0_mmv));
-    defer allocator.free(mmv);
-    const mm = try renderBodyAlloc(allocator, planFor(.q4_0_mm));
-    defer allocator.free(mm);
-    const pair = try renderBodyAlloc(allocator, planFor(.q4_0_pair_mmv));
-    defer allocator.free(pair);
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, mmv, 1, "float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, mm, 1, "float acc[4][8];"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, mm, 1, "const int row0 = blockIdx.y << 3;"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, pair, 1, "float acc[2][4];"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, pair, 1, "const uint8_t *weight = w == 0 ? weight_a_q4_0 : weight_b_q4_0;"));
-}
-
 test "cuda renderer rejects launch and lowering drift" {
-    var bad_launch = planFor(.q4_0_pair_activation_q8_1);
-    bad_launch.launch.threads_per_block = 256;
-    try std.testing.expectError(error.PairActivationQ8TopologyDoesNotMatchLowering, bad_launch.validate());
+    var bad_launch = planFor(.q4_0_down_q8_1);
+    bad_launch.launch.threads_per_block = 128;
+    try std.testing.expectError(error.DownQ8TopologyDoesNotMatchLowering, bad_launch.validate());
 
-    var bad_lowering = planFor(.q4_0_mmv);
-    bad_lowering.lowering.q4_0_projection.row_tile = 8;
-    try std.testing.expectError(error.CudaLoweringDoesNotMatchKind, bad_lowering.validate());
+    var bad_lowering = planFor(.q4_0_down_q8_1);
+    bad_lowering.lowering.q4_0_down_q8_1.input_blocks = 192;
+    try std.testing.expectError(error.DownQ8ShapeDoesNotMatchLowering, bad_lowering.validate());
 }
 
-test "cuda renderer owns exact E2B Q8 FFN shape contracts" {
-    const pair_6144 = planFor(.q4_0_pair_activation_q8_1_e2b_6144);
-    const pair_12288 = planFor(.q4_0_pair_activation_q8_1_e2b_12288);
-    const down_6144 = planFor(.q4_0_down_q8_1_e2b_6144);
-    const down_12288 = planFor(.q4_0_down_q8_1_e2b_12288);
-    try pair_6144.validate();
-    try pair_12288.validate();
-    try down_6144.validate();
-    try down_12288.validate();
-
-    try std.testing.expectEqual(@as(u32, 1536), pair_6144.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 6144), pair_6144.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 48), pair_6144.lowering.q4_0_pair_activation_q8_1.input_blocks);
-    try std.testing.expectEqual(@as(u16, 192), pair_6144.lowering.q4_0_pair_activation_q8_1.output_blocks);
-    try std.testing.expectEqual(@as(u8, 3), pair_6144.lowering.q4_0_pair_activation_q8_1.warps_per_projection_group);
-
-    try std.testing.expectEqual(@as(u32, 1536), pair_12288.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 12288), pair_12288.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 384), pair_12288.lowering.q4_0_pair_activation_q8_1.output_blocks);
-
-    try std.testing.expectEqual(@as(u32, 6144), down_6144.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 1536), down_6144.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 192), down_6144.lowering.q4_0_down_q8_1.input_blocks);
-    try std.testing.expectEqual(@as(u16, 128), down_6144.launch.threads_per_block);
-
-    try std.testing.expectEqual(@as(u32, 12288), down_12288.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 1536), down_12288.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 384), down_12288.lowering.q4_0_down_q8_1.input_blocks);
-    try std.testing.expectEqual(@as(u16, 256), down_12288.launch.threads_per_block);
-
-    var bad_pair = pair_6144;
-    bad_pair.launch.output_dim.fixed = 12288;
-    try std.testing.expectError(error.PairActivationQ8ShapeDoesNotMatchLowering, bad_pair.validate());
-    var bad_down = down_6144;
-    bad_down.launch.input_dim.fixed = 12288;
-    try std.testing.expectError(error.DownQ8ShapeDoesNotMatchLowering, bad_down.validate());
-}
-
-test "cuda renderer specializes one native Q8 FFN owner for every profile" {
+test "cuda renderer specializes the native Q8 FFN down owner" {
     const allocator = std.testing.allocator;
-    inline for (.{
-        KernelKind.q4_0_pair_activation_q8_1,
-        KernelKind.q4_0_pair_activation_q8_1_e2b_6144,
-        KernelKind.q4_0_pair_activation_q8_1_e2b_12288,
-        KernelKind.q4_0_pair_activation_ggml_q8_1_e2b_6144,
-        KernelKind.q4_0_pair_activation_ggml_q8_1_e2b_12288,
-        KernelKind.q4_0_down_q8_1,
-        KernelKind.q4_0_down_q8_1_e2b_6144,
-        KernelKind.q4_0_down_q8_1_e2b_12288,
-        KernelKind.q4_0_down_ggml_q8_1_e2b_6144,
-        KernelKind.q4_0_down_ggml_q8_1_e2b_12288,
-    }) |kind| {
+    inline for (.{KernelKind.q4_0_down_q8_1}) |kind| {
         const plan = planFor(kind);
         const body = try renderBodyAlloc(allocator, plan);
         defer allocator.free(body);
         const call = switch (plan.lowering) {
-            .q4_0_pair_activation_q8_1 => |lowering| try std.fmt.allocPrint(allocator, "antfly_q4_q8_pair<{d}u, {s}>(ANTFLY_Q4_Q8_PAIR_ARGS)", .{ lowering.warps_per_projection_group, if (lowering.decode == .q4_0_q8_1_dp4a) "antfly_q8_ggml" else "antfly_q8_legacy" }),
-            .q4_0_down_q8_1 => |lowering| try std.fmt.allocPrint(allocator, "antfly_q4_q8_down<{d}u, {d}u, {s}>(ANTFLY_Q4_Q8_DOWN_ARGS)", .{ plan.launch.threads_per_block, lowering.columns_per_block, if (lowering.decode == .q4_0_q8_1_dp4a) "antfly_q8_ggml" else "antfly_q8_legacy" }),
+            .q4_0_down_q8_1 => |lowering| try std.fmt.allocPrint(allocator, "antfly_q4_q8_down<{d}u, {d}u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS)", .{ plan.launch.threads_per_block, lowering.columns_per_block }),
             else => unreachable,
         };
         defer allocator.free(call);
@@ -3466,7 +2824,7 @@ test "cuda renderer keeps inactive K3840 argmax lanes in bounds and zeroed" {
 
 test "cuda renderer emits each helper once" {
     const allocator = std.testing.allocator;
-    const source = try renderKernel(allocator, planFor(.q4_0_pair_activation_q8_1));
+    const source = try renderKernel(allocator, planFor(.q4_0_down_q8_1));
     defer allocator.free(source);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "float antfly_warp_reduce_sum_f32("));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "float antfly_q4_0_q8_dot16("));
@@ -3940,7 +3298,7 @@ pub const CudaExecutionContract = @import("cuda_execution_contract.zig").CudaExe
 
 pub fn kernelExecutionContract(kind: KernelKind) CudaExecutionContract {
     return switch (kind) {
-        .q4_k_small_batch_bias_gelu, .q4_k_mmv, .q4_0_mmv, .q4_0_mm, .q4_0_pair_mmv, .q4_0_pair_activation_q8_1, .q4_0_pair_activation_q8_1_e2b_6144, .q4_0_pair_activation_q8_1_e2b_12288, .q4_0_pair_activation_ggml_q8_1_e2b_6144, .q4_0_pair_activation_ggml_q8_1_e2b_12288, .q4_0_down_q8_1, .q4_0_down_q8_1_e2b_6144, .q4_0_down_q8_1_e2b_12288, .q4_0_down_ggml_q8_1_e2b_6144, .q4_0_down_ggml_q8_1_e2b_12288, .q4_0_pair_activation_f32_e2b_6144_exact, .q4_0_pair_activation_f32_e2b_12288_exact, .q4_0_down_f32_e2b_6144_exact, .q4_0_down_f32_e2b_12288_exact, .q4_0_q8_1_argmax_e2b_tile8, .q6_k_q8_1_argmax_k2560_tile8, .q6_k_q8_1_argmax_k3840_tile8 => .portable_simt_sm75,
+        .q4_k_small_batch_bias_gelu, .q4_k_mmv, .q4_0_down_q8_1, .q4_0_q8_1_argmax_e2b_tile8, .q6_k_q8_1_argmax_k2560_tile8, .q6_k_q8_1_argmax_k3840_tile8 => .portable_simt_sm75,
     };
 }
 

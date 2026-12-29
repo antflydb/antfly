@@ -523,11 +523,7 @@ test "LightOnOCR3 CUDA profile rejects devices without BF16 tensor cores" {
 }
 
 fn kernelJitRouteCount(routes: kernels_mod.JitProductionRoutes) usize {
-    return @as(usize, @intFromBool(routes.mmv)) +
-        @as(usize, @intFromBool(routes.mm)) +
-        @as(usize, @intFromBool(routes.pair)) +
-        @as(usize, @intFromBool(routes.pair_q8)) +
-        @as(usize, @intFromBool(routes.down_q8));
+    return @intFromBool(routes.down_q8);
 }
 
 fn logKernelJitCompletion(
@@ -543,7 +539,7 @@ fn logKernelJitCompletion(
     const outcome: []const u8 = if (stats.skipped_dynamic) "skipped_dynamic" else "ready";
     const reason: []const u8 = if (stats.skipped_dynamic) "dynamic_load" else "none";
     std.log.info(
-        "cuda_jit_complete backend=cuda outcome={s} reason={s} mode={s} profile={s} load_context={s} scoped_routes={d} conformance_complete={} routes_mmv={} routes_mm={} routes_pair={} routes_pair_q8={} routes_down_q8={} qualified_mmv_shapes={d} qualified_mm_shapes={d} qualified_pair_shapes={d} qualification_cache_hits={d} qualification_cache_misses={d} compiled={d} qualified={d} active={d} pending={d} rejected={d} quarantined={d} sync_elapsed_ms={d} sync_budget_ms={d} budget_reached={} skipped_dynamic={} background_queued=false postpublication_work=false",
+        "cuda_jit_complete backend=cuda outcome={s} reason={s} mode={s} profile={s} load_context={s} scoped_routes={d} conformance_complete={} routes_down_q8={} qualification_cache_hits={d} qualification_cache_misses={d} compiled={d} qualified={d} active={d} pending={d} rejected={d} quarantined={d} sync_elapsed_ms={d} sync_budget_ms={d} budget_reached={} skipped_dynamic={} background_queued=false postpublication_work=false",
         .{
             outcome,
             reason,
@@ -552,14 +548,7 @@ fn logKernelJitCompletion(
             @tagName(load_context),
             kernelJitRouteCount(scope.production),
             scope.conformance_complete,
-            scope.production.mmv,
-            scope.production.mm,
-            scope.production.pair,
-            scope.production.pair_q8,
             scope.production.down_q8,
-            kernels.runtime_jit_qualified_scope.observed_shape_count,
-            kernels.runtime_jit_qualified_scope.prefill_shape_count,
-            kernels.runtime_jit_qualified_scope.pair_shape_count,
             stats.qualification_cache_hits,
             stats.qualification_cache_misses,
             stats.compiled,
@@ -1597,35 +1586,6 @@ pub const RuntimeStats = struct {
     qkv_kernel_unavailable: usize = 0,
     q4k_decode_fast_hits: usize = 0,
     q4k_decode_fast_fallbacks: usize = 0,
-    q4_0_generated_mmv_hits: usize = 0,
-    q4_0_generated_mmv_fallbacks: usize = 0,
-    q4_0_generated_mm_hits: usize = 0,
-    q4_0_generated_mm_fallbacks: usize = 0,
-    q4_0_generated_pair_hits: usize = 0,
-    q4_0_generated_pair_fallbacks: usize = 0,
-    q4_0_generated_pair_q8_hits: usize = 0,
-    q4_0_generated_pair_q8_fallbacks: usize = 0,
-    q4_0_generated_down_q8_hits: usize = 0,
-    q4_0_generated_down_q8_fallbacks: usize = 0,
-    q4_0_generated_e2b_pair_q8_hits: usize = 0,
-    q4_0_generated_e2b_pair_q8_fallbacks: usize = 0,
-    q4_0_generated_e2b_down_q8_hits: usize = 0,
-    q4_0_generated_e2b_down_q8_fallbacks: usize = 0,
-    q4_0_generated_e2b_pair_only_hits: usize = 0,
-    q4_0_generated_e2b_pair_only_fallbacks: usize = 0,
-    q4_0_generated_e2b_exact_pair_f32_hits: usize = 0,
-    q4_0_generated_e2b_exact_pair_f32_fallbacks: usize = 0,
-    q4_0_generated_e2b_exact_down_f32_hits: usize = 0,
-    q4_0_generated_e2b_exact_down_f32_fallbacks: usize = 0,
-    q4_0_ggml_q8_1_e2b_ffn_hits: usize = 0,
-    q4_0_ggml_q8_1_e2b_ffn_fallbacks: usize = 0,
-    q4_0_ggml_q8_1_quantize_fallbacks: usize = 0,
-    q4_0_ggml_q8_1_pair_fallbacks: usize = 0,
-    q4_0_ggml_q8_1_down_fallbacks: usize = 0,
-    generated_kernel_catalog_resolve_attempts: usize = 0,
-    generated_kernel_catalog_resolve_misses: usize = 0,
-    generated_kernel_catalog_hits: usize = 0,
-    generated_kernel_catalog_fallbacks: usize = 0,
     head_norm_rope_fused_hits: usize = 0,
     head_norm_rope_fused_fallbacks: usize = 0,
     decoder_runtime_linear_slot_prepares: usize = 0,
@@ -1974,42 +1934,6 @@ fn isGemma4E2bPleRuntimeState(state: CudaDecoderRuntimeFamilyState) bool {
         state.sliding_window_pattern == 5 and state.ple_hidden_size == 256;
 }
 
-const Sm89Q4_0GgmlQ8_1Gate = enum {
-    off,
-    ggml_ffn_v1,
-
-    fn parse(raw: []const u8) !Sm89Q4_0GgmlQ8_1Gate {
-        if (std.ascii.eqlIgnoreCase(raw, "off") or std.mem.eql(u8, raw, "0")) return .off;
-        if (std.ascii.eqlIgnoreCase(raw, "ggml-ffn-v1") or
-            std.ascii.eqlIgnoreCase(raw, "ggml_ffn_v1")) return .ggml_ffn_v1;
-        return error.InvalidCudaSm89Q4_0GgmlQ8_1Gate;
-    }
-
-    fn resolve() !Sm89Q4_0GgmlQ8_1Gate {
-        const raw = platform.env.getenv("ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1") orelse return .off;
-        return parse(raw) catch |err| {
-            std.log.err(
-                "invalid ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1={s}; expected off or ggml-ffn-v1",
-                .{raw},
-            );
-            return err;
-        };
-    }
-
-    fn enabledFor(
-        self: Sm89Q4_0GgmlQ8_1Gate,
-        compute_major: i32,
-        compute_minor: i32,
-        rows: usize,
-        hidden_size: usize,
-        intermediate_size: usize,
-    ) bool {
-        return self == .ggml_ffn_v1 and compute_major == 8 and compute_minor == 9 and
-            rows == 1 and hidden_size == 1536 and
-            (intermediate_size == 6144 or intermediate_size == 12288);
-    }
-};
-
 const CublasLtBf16TuningProfile = enum {
     off,
     sm89_prefill,
@@ -2117,20 +2041,6 @@ test "CUDA PLE gate E2B runtime identity requires the complete locked contract" 
     state.num_key_value_heads = 1;
     state.ple_hidden_size = 2560;
     try std.testing.expect(!isGemma4E2bPleRuntimeState(state));
-}
-
-test "CUDA llama Q8_1 gate is typed narrow and default off" {
-    try std.testing.expectEqual(Sm89Q4_0GgmlQ8_1Gate.off, try Sm89Q4_0GgmlQ8_1Gate.parse("off"));
-    try std.testing.expectEqual(Sm89Q4_0GgmlQ8_1Gate.off, try Sm89Q4_0GgmlQ8_1Gate.parse("0"));
-    try std.testing.expectEqual(Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1, try Sm89Q4_0GgmlQ8_1Gate.parse("ggml-ffn-v1"));
-    try std.testing.expectEqual(Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1, try Sm89Q4_0GgmlQ8_1Gate.parse("GGML_FFN_V1"));
-    try std.testing.expectError(error.InvalidCudaSm89Q4_0GgmlQ8_1Gate, Sm89Q4_0GgmlQ8_1Gate.parse("true"));
-    try std.testing.expect(!Sm89Q4_0GgmlQ8_1Gate.off.enabledFor(8, 9, 1, 1536, 6144));
-    try std.testing.expect(Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1.enabledFor(8, 9, 1, 1536, 6144));
-    try std.testing.expect(Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1.enabledFor(8, 9, 1, 1536, 12288));
-    try std.testing.expect(!Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1.enabledFor(8, 6, 1, 1536, 6144));
-    try std.testing.expect(!Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1.enabledFor(8, 9, 2, 1536, 6144));
-    try std.testing.expect(!Sm89Q4_0GgmlQ8_1Gate.ggml_ffn_v1.enabledFor(8, 9, 1, 2560, 10240));
 }
 
 test "CUDA cuBLASLt BF16 tuning profile is typed bounded and tail-safe" {
@@ -5354,8 +5264,6 @@ pub const CudaCompute = struct {
     q4_route_op_override: ?CudaQ4RouteOp = null,
     bf16_mirror_row_selector: Bf16MirrorRowSelector = .production,
     cublaslt_bf16_tuning_profile: CublasLtBf16TuningProfile = .off,
-    sm89_q4_0_ggml_q8_1_gate: Sm89Q4_0GgmlQ8_1Gate = .off,
-    generated_q4_0_gates: GeneratedQ4_0Gates = .{},
     tuned_route_gates: CudaTunedRouteGates = .{},
     // Lazily-built concatenated [2*ffn, hidden] BF16 gate|up mirrors for the
     // fused gate/up prefill GEMM, keyed by the gate weight's mirror pointer.
@@ -5363,7 +5271,6 @@ pub const CudaCompute = struct {
     bf16_pair_mirror_cache: std.AutoHashMapUnmanaged(Bf16PairMirrorKey, buffer_mod.DeviceBuffer) = .{},
     capture_gates: CudaCaptureGateConfig = .{},
     temp_slot_config: CudaTempSlotConfig = .{},
-    runtime_jit_shape_gating: bool = false,
     owned_by_backend: bool = false,
 
     /// Test-only hardware availability boundary. Missing hardware skips a test;
@@ -7244,7 +7151,6 @@ pub const CudaCompute = struct {
             ctx.info.compute_major,
             ctx.info.compute_minor,
         );
-        const sm89_q4_0_ggml_q8_1_gate = try Sm89Q4_0GgmlQ8_1Gate.resolve();
         var cublaslt = initCublasLtIfAvailable(allocator, &ctx);
         errdefer if (cublaslt) |*blas| blas.deinit();
         if (profile == .lightonocr3) if (cublaslt) |*blas| try blas.setPlanCacheCapacity(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES") orelse 1024);
@@ -7290,20 +7196,6 @@ pub const CudaCompute = struct {
         {
             warmupCublasLtBf16(&cublaslt.?, &ctx);
         }
-        const generated_q4_0_gates = if (jit_config.mode.activates()) blk: {
-            var gates = GeneratedQ4_0Gates.fromJitRoutes(kernels.runtime_jit_routes);
-            // The pair-only E2B route uses checked-in, shape-specific AOT
-            // artifacts rather than a production JIT route. Keep its explicit
-            // candidate gate available in JIT mode, but retain the same target
-            // execution-capability and master-disable contract as bundled dispatch.
-            gates.e2b_pair_only = (GeneratedQ4_0Gates{
-                .e2b_pair_only = cudaQ4_0GeneratedE2BFfnPairOnlyEnabled(),
-            }).restrictToExecutionSupport(
-                ctx.info.compute_major,
-                ctx.info.compute_minor,
-            ).e2b_pair_only;
-            break :blk gates.withExplicitDisables();
-        } else GeneratedQ4_0Gates.resolveForTarget(ctx.info.compute_major, ctx.info.compute_minor);
         const tuned_route_gates = CudaTunedRouteGates.resolveForTarget(
             ctx.info.compute_major,
             ctx.info.compute_minor,
@@ -7398,19 +7290,15 @@ pub const CudaCompute = struct {
             .q4_0_i8_tiles_a4b_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS") orelse 128),
             .ple_gate_tensor_core_min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PLE_GATE_TENSOR_CORE_MIN_ROWS") orelse 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
-            .sm89_q4_0_ggml_q8_1_gate = sm89_q4_0_ggml_q8_1_gate,
-            .generated_q4_0_gates = generated_q4_0_gates,
             .tuned_route_gates = tuned_route_gates,
             .row_selection_stats_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ROW_SELECTION_STATS", true),
             .capture_gates = capture_gates,
             .temp_slot_config = CudaTempSlotConfig.resolve(capture_gates),
             .runtime_policy = @import("runtime_policy.zig").Policy.resolve(),
             .dispatch_stats = .{ .enabled = cudaDispatchStatsEnabled() },
-            .runtime_jit_shape_gating = jit_config.mode.activates(),
         };
         if (profile == .embedding_gemma2 or self.lighton.norm_weight_cache_enabled)
             try self.embedding_gemma2.constants.ensureTotalCapacity(allocator, @import("../../models/embedding_gemma2_weight_cache.zig").prepared_max_entries);
-        std.log.info("cuda_generated_q4_policy compute={d}.{d} portable_matmul_capable={} evidence_target=sm_89 mmv={} mm={} pair={}", .{ ctx.info.compute_major, ctx.info.compute_minor, quant_kernel_catalog.portableCudaDeviceSupported(ctx.info.compute_major, ctx.info.compute_minor), generated_q4_0_gates.mmv, generated_q4_0_gates.mm, generated_q4_0_gates.pair });
         if (profile == .lightonocr3) std.log.info("lighton_cuda_policy compute={d}.{d} driver={d} automatic={} graph={s} specialized_kernels={}", .{ ctx.info.compute_major, ctx.info.compute_minor, ctx.info.driver_version, lighton_auto, @tagName(self.lightOnGraphDecision()), lighton_device.specializedKernels() });
     }
 
@@ -8151,16 +8039,14 @@ pub const CudaCompute = struct {
         var actual = self.tuned_route_gates;
         // Transport policy does not change the projection arithmetic.
         actual.async_i32_download_staging = defaults.async_i32_download_staging;
-        if (!defaults.linear_q8_1_dp4a or !std.meta.eql(actual, defaults) or
-            !std.meta.eql(self.generated_q4_0_gates, GeneratedQ4_0Gates.allDisabled())) return false;
+        if (!defaults.linear_q8_1_dp4a or !std.meta.eql(actual, defaults)) return false;
 
         // These switches are read at launch, outside the cached route gates.
         const env = platform.env;
         return !cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled() and !cudaDisableFusedQkv() and
             !cudaQ4_0LinearQ8_1Tile8Enabled() and !cudaQ4_0QkvQ8_1Tile8W8Enabled(2048) and
             !cudaQ4_0PairQ8_1Tile8Enabled() and !cudaQ4_0PairActivationQ8_1Tile8Enabled() and
-            cudaQ4_0PairActivationQ8_1Tile4W8Enabled(2048) and !cudaQ4_0GateUpActivationQ8_1PrecomputeEnabled() and
-            env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_ROW", true) and
+            cudaQ4_0PairActivationQ8_1Tile4W8Enabled(2048) and
             env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", true) and
             !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4") and
             !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1") and
@@ -13618,473 +13504,6 @@ fn cudaQ4_0LinearQ8_1Dp4aEnabled(self: *const CudaCompute) bool {
     return self.tuned_route_gates.linear_q8_1_dp4a;
 }
 
-fn generatedQ4_0RouteDefaultEnabled(comptime kernel_id: []const u8) bool {
-    const artifact = quant_kernel_compiler.generatedArtifactForKernel(.cuda, kernel_id) orelse
-        @compileError("missing generated Q4_0 artifact: " ++ kernel_id);
-    return artifact.runtime_default_enabled;
-}
-
-const generated_q4_0_mmv_default_enabled = generatedQ4_0RouteDefaultEnabled(quant_kernel_compiler.first_general_cuda_q4_0_mmv_kernel_id);
-const generated_q4_0_mm_default_enabled = generatedQ4_0RouteDefaultEnabled(quant_kernel_compiler.first_general_cuda_q4_0_mm_kernel_id);
-const generated_q4_0_pair_default_enabled = generatedQ4_0RouteDefaultEnabled(quant_kernel_compiler.first_general_cuda_q4_0_pair_kernel_id);
-const generated_q4_0_pair_q8_default_enabled = generatedQ4_0RouteDefaultEnabled(quant_kernel_compiler.first_general_cuda_q4_0_pair_q8_kernel_id);
-const generated_q4_0_down_q8_default_enabled = generatedQ4_0RouteDefaultEnabled(quant_kernel_compiler.first_general_cuda_q4_0_down_q8_kernel_id);
-
-fn cudaQ4_0GeneratedMmvEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV", generated_q4_0_mmv_default_enabled);
-}
-
-fn cudaQ4_0GeneratedMmEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MM", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM", generated_q4_0_mm_default_enabled);
-}
-
-fn cudaQ4_0GeneratedPairEnabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR", generated_q4_0_pair_default_enabled);
-}
-
-fn cudaQ4_0GeneratedPairQ8Enabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR_Q8", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8", generated_q4_0_pair_q8_default_enabled);
-}
-
-fn cudaQ4_0GeneratedDownQ8Enabled() bool {
-    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_DOWN_Q8", false)) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8", generated_q4_0_down_q8_default_enabled);
-}
-
-fn cudaQ4_0GeneratedCatalogFfnCandidatesEnabled() bool {
-    const legacy = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", false);
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", legacy);
-}
-
-fn cudaQ4_0GeneratedExactFfnCandidatesEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", false);
-}
-
-fn cudaQ4_0GeneratedE2BFfnPairOnlyEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", false);
-}
-
-// Resolved once at CudaCompute.init: these gates sit on the per-op linear
-// dispatch path and getenv is a linear scan of environ.
-pub const GeneratedQ4_0Gates = struct {
-    mmv: bool = generated_q4_0_mmv_default_enabled,
-    mm: bool = generated_q4_0_mm_default_enabled,
-    pair: bool = generated_q4_0_pair_default_enabled,
-    pair_q8: bool = generated_q4_0_pair_q8_default_enabled,
-    down_q8: bool = generated_q4_0_down_q8_default_enabled,
-    catalog_ffn_candidates: bool = false,
-    exact_ffn_candidates: bool = false,
-    e2b_pair_only: bool = false,
-
-    fn resolveForTarget(compute_major: i32, compute_minor: i32) GeneratedQ4_0Gates {
-        const requested = GeneratedQ4_0Gates{
-            .mmv = cudaQ4_0GeneratedMmvEnabled(),
-            .mm = cudaQ4_0GeneratedMmEnabled(),
-            .pair = cudaQ4_0GeneratedPairEnabled(),
-            .pair_q8 = cudaQ4_0GeneratedPairQ8Enabled(),
-            .down_q8 = cudaQ4_0GeneratedDownQ8Enabled(),
-            .catalog_ffn_candidates = cudaQ4_0GeneratedCatalogFfnCandidatesEnabled(),
-            .exact_ffn_candidates = cudaQ4_0GeneratedExactFfnCandidatesEnabled(),
-            .e2b_pair_only = cudaQ4_0GeneratedE2BFfnPairOnlyEnabled(),
-        };
-        return requested.restrictToExecutionSupport(
-            compute_major,
-            compute_minor,
-        ).withMasterDisable(platform.env.getenvBoolDefault(
-            "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0",
-            false,
-        ));
-    }
-
-    fn fromJitRoutes(routes: kernels_mod.JitProductionRoutes) GeneratedQ4_0Gates {
-        return .{
-            .mmv = routes.mmv,
-            .mm = routes.mm,
-            .pair = routes.pair,
-            .pair_q8 = routes.pair_q8,
-            .down_q8 = routes.down_q8,
-        };
-    }
-
-    fn withExplicitDisables(self: GeneratedQ4_0Gates) GeneratedQ4_0Gates {
-        var result = self;
-        result.mmv = result.mmv and
-            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV", false);
-        result.mm = result.mm and
-            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MM", false);
-        result.pair = result.pair and
-            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR", false);
-        result.pair_q8 = result.pair_q8 and
-            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR_Q8", false);
-        result.down_q8 = result.down_q8 and
-            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_DOWN_Q8", false);
-        return result.withMasterDisable(platform.env.getenvBoolDefault(
-            "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0",
-            false,
-        ));
-    }
-
-    fn withMasterDisable(self: GeneratedQ4_0Gates, disabled: bool) GeneratedQ4_0Gates {
-        return if (disabled) allDisabled() else self;
-    }
-
-    fn allDisabled() GeneratedQ4_0Gates {
-        return .{
-            .mmv = false,
-            .mm = false,
-            .pair = false,
-            .pair_q8 = false,
-            .down_q8 = false,
-            .catalog_ffn_candidates = false,
-            .exact_ffn_candidates = false,
-            .e2b_pair_only = false,
-        };
-    }
-
-    fn restrictToExecutionSupport(
-        self: GeneratedQ4_0Gates,
-        compute_major: i32,
-        compute_minor: i32,
-    ) GeneratedQ4_0Gates {
-        if (quant_kernel_catalog.portableCudaDeviceSupported(compute_major, compute_minor)) {
-            return self;
-        }
-        return allDisabled();
-    }
-};
-
-const RuntimeJitShapeRoute = enum { mmv, mm, pair, pair_q8, down_q8 };
-
-fn runtimeJitShapeAllows(
-    enabled: bool,
-    scope: kernels_mod.JitRouteScope,
-    route: RuntimeJitShapeRoute,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-) bool {
-    if (!enabled) return true;
-    return switch (route) {
-        .mmv => rows == 1 and scope.production.mmv and scope.containsMmvShape(out_dim, in_dim),
-        .mm => rows >= 9 and rows <= 64 and scope.production.mm and scope.containsMmShape(out_dim, in_dim),
-        .pair => rows == 1 and scope.production.pair and scope.containsPairShape(out_dim, in_dim),
-        .pair_q8 => scope.production.pair_q8 and
-            kernels_mod.generatedQ4_0PairQ8E4BShapeEligible(rows, in_dim, out_dim),
-        .down_q8 => scope.production.down_q8 and
-            kernels_mod.generatedQ4_0DownQ8E4BShapeEligible(rows, in_dim, out_dim),
-    };
-}
-
-fn runtimeJitShapeAllowsForCompute(
-    self: *const CudaCompute,
-    route: RuntimeJitShapeRoute,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-) bool {
-    return runtimeJitShapeAllows(
-        self.runtime_jit_shape_gating,
-        self.kernels.runtime_jit_qualified_scope,
-        route,
-        rows,
-        in_dim,
-        out_dim,
-    );
-}
-
-test "generated CUDA Q4 routes follow execution capability without a benchmark target bypass" {
-    const requested = GeneratedQ4_0Gates{
-        .mmv = true,
-        .mm = true,
-        .pair = true,
-        .pair_q8 = true,
-        .down_q8 = true,
-        .catalog_ffn_candidates = true,
-        .exact_ffn_candidates = true,
-        .e2b_pair_only = true,
-    };
-    for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 1 } }) |cc| try std.testing.expect(std.meta.eql(requested, requested.restrictToExecutionSupport(cc[0], cc[1])));
-
-    const blocked = requested.restrictToExecutionSupport(7, 0);
-    try std.testing.expect(!blocked.mmv);
-    try std.testing.expect(!blocked.mm);
-    try std.testing.expect(!blocked.pair);
-    try std.testing.expect(!blocked.pair_q8);
-    try std.testing.expect(!blocked.down_q8);
-    try std.testing.expect(!blocked.catalog_ffn_candidates);
-    try std.testing.expect(!blocked.exact_ffn_candidates);
-    try std.testing.expect(!blocked.e2b_pair_only);
-
-    try std.testing.expect(std.meta.eql(requested, requested.restrictToExecutionSupport(9, 0)));
-}
-
-test "generated Q4 routes are opt in and master disable wins" {
-    try std.testing.expect(!generated_q4_0_mmv_default_enabled);
-    try std.testing.expect(!generated_q4_0_mm_default_enabled);
-    try std.testing.expect(!generated_q4_0_pair_default_enabled);
-    try std.testing.expect(!generated_q4_0_pair_q8_default_enabled);
-    try std.testing.expect(!generated_q4_0_down_q8_default_enabled);
-    const defaults = GeneratedQ4_0Gates{};
-    try std.testing.expect(!defaults.mmv);
-    try std.testing.expect(!defaults.mm);
-    try std.testing.expect(!defaults.pair);
-    try std.testing.expect(!defaults.pair_q8);
-    try std.testing.expect(!defaults.down_q8);
-    try std.testing.expect(!defaults.e2b_pair_only);
-
-    const enabled = GeneratedQ4_0Gates{
-        .mmv = true,
-        .mm = true,
-        .pair = true,
-        .pair_q8 = true,
-        .down_q8 = true,
-        .catalog_ffn_candidates = true,
-        .exact_ffn_candidates = true,
-        .e2b_pair_only = true,
-    };
-    try std.testing.expect(std.meta.eql(enabled, enabled.withMasterDisable(false)));
-    try std.testing.expect(std.meta.eql(GeneratedQ4_0Gates.allDisabled(), enabled.withMasterDisable(true)));
-}
-
-test "runtime JIT gates mirror only installed production routes" {
-    const gates = GeneratedQ4_0Gates.fromJitRoutes(.{
-        .mmv = true,
-        .pair_q8 = true,
-        .down_q8 = true,
-    });
-    try std.testing.expect(gates.mmv);
-    try std.testing.expect(!gates.mm);
-    try std.testing.expect(!gates.pair);
-    try std.testing.expect(gates.pair_q8);
-    try std.testing.expect(gates.down_q8);
-    try std.testing.expect(!gates.catalog_ffn_candidates);
-    try std.testing.expect(!gates.exact_ffn_candidates);
-    try std.testing.expect(!gates.e2b_pair_only);
-}
-
-test "CUDA runtime JIT dispatch shape gate keeps oversized head on bundled kernels" {
-    var qualified = kernels_mod.JitRouteScope{ .production = .{
-        .mmv = true,
-        .mm = true,
-        .pair = true,
-    } };
-    qualified.observed_shapes[0] = .{ 10_240, 2_560 };
-    qualified.observed_shape_count = 1;
-    qualified.prefill_shapes[0] = .{ 10_240, 2_560 };
-    qualified.prefill_shape_count = 1;
-    qualified.pair_shapes[0] = .{ 10_240, 2_560 };
-    qualified.pair_shape_count = 1;
-    qualified.production.pair_q8 = true;
-    qualified.production.down_q8 = true;
-
-    try std.testing.expect(runtimeJitShapeAllows(true, qualified, .mmv, 1, 2_560, 10_240));
-    try std.testing.expect(runtimeJitShapeAllows(true, qualified, .mm, 22, 2_560, 10_240));
-    try std.testing.expect(runtimeJitShapeAllows(true, qualified, .pair, 1, 2_560, 10_240));
-    try std.testing.expect(runtimeJitShapeAllows(true, qualified, .pair_q8, 1, 2_560, 10_240));
-    try std.testing.expect(runtimeJitShapeAllows(true, qualified, .down_q8, 1, 10_240, 2_560));
-    try std.testing.expect(!runtimeJitShapeAllows(true, qualified, .mmv, 1, 2_560, 262_144));
-    try std.testing.expect(!runtimeJitShapeAllows(true, qualified, .mm, 22, 2_560, 262_144));
-    try std.testing.expect(!runtimeJitShapeAllows(true, qualified, .pair_q8, 1, 1_536, 8_960));
-    // Legacy explicitly-enabled generated kernels retain their pre-JIT behavior.
-    try std.testing.expect(runtimeJitShapeAllows(false, .{}, .mm, 22, 2_560, 262_144));
-}
-
-fn generatedQ4_0E2BFfnPairOnlyEligible(
-    enabled: bool,
-    rows: usize,
-    hidden_dim: usize,
-    intermediate_dim: usize,
-    activation: ops.DecoderRuntimeActivationKind,
-) bool {
-    return enabled and kernels_mod.generatedQ4_0PairQ8E2BShapeEligible(
-        rows,
-        hidden_dim,
-        intermediate_dim,
-        @backingInt(activation),
-    );
-}
-
-test "generated CUDA E2B FFN pair-only route is narrow and opt-in" {
-    try std.testing.expect(!(GeneratedQ4_0Gates{}).e2b_pair_only);
-    try std.testing.expect(generatedQ4_0E2BFfnPairOnlyEligible(true, 1, 1536, 6144, .gelu_new));
-    try std.testing.expect(generatedQ4_0E2BFfnPairOnlyEligible(true, 1, 1536, 12288, .gelu_new));
-    try std.testing.expect(!generatedQ4_0E2BFfnPairOnlyEligible(false, 1, 1536, 6144, .gelu_new));
-    try std.testing.expect(!generatedQ4_0E2BFfnPairOnlyEligible(true, 2, 1536, 6144, .gelu_new));
-    try std.testing.expect(!generatedQ4_0E2BFfnPairOnlyEligible(true, 1, 2560, 10240, .gelu_new));
-}
-
-const GeneratedQ4_0CatalogFfnRoute = struct {
-    pair_kernel_id: []const u8,
-    down_kernel_id: []const u8,
-};
-
-const GeneratedQ4_0CatalogFfnResolution = struct {
-    route: ?GeneratedQ4_0CatalogFfnRoute = null,
-    attempts: usize = 0,
-    misses: usize = 0,
-};
-
-fn catalogActivationFunction(activation: ops.DecoderRuntimeActivationKind) ?quant_kernel_op.ActivationFunction {
-    return switch (activation) {
-        .gelu => .gelu,
-        .gelu_new => .gelu_new,
-        .silu => .silu,
-        .relu => .relu,
-        .quick_gelu => .quick_gelu,
-        .relu_squared => .relu_squared,
-        .gelu_exact => null,
-    };
-}
-
-fn generatedQ4_0CatalogFfnRoute(
-    candidate_gate_enabled: bool,
-    pair_q8_enabled: bool,
-    down_q8_enabled: bool,
-    rows: usize,
-    hidden_dim: usize,
-    intermediate_dim: usize,
-    activation: ops.DecoderRuntimeActivationKind,
-    compute_major: i32,
-    compute_minor: i32,
-) GeneratedQ4_0CatalogFfnResolution {
-    var resolution = GeneratedQ4_0CatalogFfnResolution{};
-    if (!pair_q8_enabled or !down_q8_enabled) return resolution;
-    const runtime = quant_kernel_op.RuntimeShape{
-        .rows = std.math.cast(u32, rows) orelse return resolution,
-        .input_dim = std.math.cast(u32, hidden_dim) orelse return resolution,
-        .output_dim = std.math.cast(u32, intermediate_dim) orelse return resolution,
-    };
-    const activation_function = catalogActivationFunction(activation) orelse return resolution;
-    const pair_signature = quant_kernel_op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .pair_activation,
-        .activation = .q8_1,
-        .function = activation_function,
-        .output = .q8_1,
-    } };
-    resolution.attempts += 1;
-    const pair = (quant_kernel_catalog.resolve(pair_signature, runtime, compute_major, compute_minor) catch {
-        resolution.misses += 1;
-        return resolution;
-    }) orelse {
-        resolution.misses += 1;
-        return resolution;
-    };
-    const down_signature = quant_kernel_op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .gated_down,
-        .activation = .q8_1,
-    } };
-    resolution.attempts += 1;
-    const down = (quant_kernel_catalog.resolve(down_signature, .{
-        .rows = runtime.rows,
-        .input_dim = runtime.output_dim,
-        .output_dim = runtime.input_dim,
-    }, compute_major, compute_minor) catch {
-        resolution.misses += 1;
-        return resolution;
-    }) orelse {
-        resolution.misses += 1;
-        return resolution;
-    };
-    if ((!pair.production_enabled or !down.production_enabled) and !candidate_gate_enabled) return resolution;
-    resolution.route = .{ .pair_kernel_id = pair.kernel_id, .down_kernel_id = down.kernel_id };
-    return resolution;
-}
-
-const GeneratedQ4_0CatalogFfnStage = enum { pair_q8, down_q8 };
-
-fn noteGeneratedQ4_0CatalogFfnResolution(stats: *RuntimeStats, resolution: GeneratedQ4_0CatalogFfnResolution) void {
-    stats.generated_kernel_catalog_resolve_attempts += resolution.attempts;
-    stats.generated_kernel_catalog_resolve_misses += resolution.misses;
-}
-
-fn noteGeneratedQ4_0CatalogFfnResult(stats: *RuntimeStats, stage: GeneratedQ4_0CatalogFfnStage, hit: bool) void {
-    if (hit) {
-        stats.generated_kernel_catalog_hits += 1;
-    } else {
-        stats.generated_kernel_catalog_fallbacks += 1;
-    }
-    switch (stage) {
-        .pair_q8 => if (hit) {
-            stats.q4_0_generated_e2b_pair_q8_hits += 1;
-        } else {
-            stats.q4_0_generated_e2b_pair_q8_fallbacks += 1;
-        },
-        .down_q8 => if (hit) {
-            stats.q4_0_generated_e2b_down_q8_hits += 1;
-        } else {
-            stats.q4_0_generated_e2b_down_q8_fallbacks += 1;
-        },
-    }
-}
-
-test "generated CUDA FFN catalog resolves by shape and target" {
-    try std.testing.expect(!(GeneratedQ4_0Gates{}).catalog_ffn_candidates);
-    try std.testing.expect(!(GeneratedQ4_0Gates{}).exact_ffn_candidates);
-    const gated_candidate = generatedQ4_0CatalogFfnRoute(false, true, true, 1, 1536, 6144, .gelu_new, 8, 9);
-    try std.testing.expect(gated_candidate.route == null);
-    try std.testing.expectEqual(@as(usize, 2), gated_candidate.attempts);
-    try std.testing.expectEqual(@as(usize, 0), gated_candidate.misses);
-    try std.testing.expect(generatedQ4_0CatalogFfnRoute(true, true, true, 1, 1536, 6144, .gelu_new, 8, 9).route != null);
-    try std.testing.expect(generatedQ4_0CatalogFfnRoute(true, true, true, 1, 1536, 12288, .gelu_new, 8, 9).route != null);
-    const wrong_rows = generatedQ4_0CatalogFfnRoute(true, true, true, 2, 1536, 6144, .gelu_new, 8, 9);
-    try std.testing.expect(wrong_rows.route == null);
-    try std.testing.expectEqual(@as(usize, 1), wrong_rows.attempts);
-    try std.testing.expectEqual(@as(usize, 1), wrong_rows.misses);
-    try std.testing.expect(generatedQ4_0CatalogFfnRoute(true, true, true, 1, 1536, 6144, .gelu_new, 8, 0).route != null);
-    try std.testing.expect(generatedQ4_0CatalogFfnRoute(false, true, true, 1, 2560, 10240, .gelu_new, 8, 9).route != null);
-    const disabled_pair = generatedQ4_0CatalogFfnRoute(true, false, true, 1, 1536, 6144, .gelu_new, 8, 9);
-    try std.testing.expect(disabled_pair.route == null);
-    try std.testing.expectEqual(@as(usize, 0), disabled_pair.attempts);
-    try std.testing.expectEqual(@as(usize, 0), disabled_pair.misses);
-    try std.testing.expect(generatedQ4_0CatalogFfnRoute(true, true, false, 1, 1536, 6144, .gelu_new, 8, 9).route == null);
-    const exact_gelu = generatedQ4_0CatalogFfnRoute(true, true, true, 1, 1536, 6144, .gelu_exact, 8, 9);
-    try std.testing.expect(exact_gelu.route == null);
-    try std.testing.expectEqual(@as(usize, 0), exact_gelu.attempts);
-    if (@bitSizeOf(usize) > @bitSizeOf(u32)) {
-        const oversized = generatedQ4_0CatalogFfnRoute(true, true, true, @as(usize, std.math.maxInt(u32)) + 1, 1536, 6144, .gelu_new, 8, 9);
-        try std.testing.expect(oversized.route == null);
-        try std.testing.expectEqual(@as(usize, 0), oversized.attempts);
-    }
-
-    var stats = RuntimeStats{};
-    noteGeneratedQ4_0CatalogFfnResolution(&stats, .{ .attempts = 2 });
-    noteGeneratedQ4_0CatalogFfnResolution(&stats, .{ .attempts = 1, .misses = 1 });
-    noteGeneratedQ4_0CatalogFfnResult(&stats, .pair_q8, true);
-    noteGeneratedQ4_0CatalogFfnResult(&stats, .pair_q8, false);
-    noteGeneratedQ4_0CatalogFfnResult(&stats, .down_q8, true);
-    noteGeneratedQ4_0CatalogFfnResult(&stats, .down_q8, false);
-    try std.testing.expectEqual(@as(usize, 1), stats.q4_0_generated_e2b_pair_q8_hits);
-    try std.testing.expectEqual(@as(usize, 1), stats.q4_0_generated_e2b_pair_q8_fallbacks);
-    try std.testing.expectEqual(@as(usize, 1), stats.q4_0_generated_e2b_down_q8_hits);
-    try std.testing.expectEqual(@as(usize, 1), stats.q4_0_generated_e2b_down_q8_fallbacks);
-    try std.testing.expectEqual(@as(usize, 0), stats.q4_0_generated_pair_q8_hits);
-    try std.testing.expectEqual(@as(usize, 0), stats.q4_0_generated_down_q8_hits);
-    try std.testing.expectEqual(@as(usize, 3), stats.generated_kernel_catalog_resolve_attempts);
-    try std.testing.expectEqual(@as(usize, 1), stats.generated_kernel_catalog_resolve_misses);
-    try std.testing.expectEqual(@as(usize, 2), stats.generated_kernel_catalog_hits);
-    try std.testing.expectEqual(@as(usize, 2), stats.generated_kernel_catalog_fallbacks);
-}
-
-test "generated CUDA exact F32 E2B FFN route is narrow and opt-in" {
-    try std.testing.expect(!(GeneratedQ4_0Gates{}).exact_ffn_candidates);
-    try std.testing.expect(kernels_mod.generatedQ4_0ExactFfnPairE2BShapeEligible(1, 1536, 6144));
-    try std.testing.expect(kernels_mod.generatedQ4_0ExactFfnPairE2BShapeEligible(1, 1536, 12288));
-    try std.testing.expect(kernels_mod.generatedQ4_0ExactFfnDownE2BShapeEligible(1, 6144, 1536));
-    try std.testing.expect(kernels_mod.generatedQ4_0ExactFfnDownE2BShapeEligible(1, 12288, 1536));
-    try std.testing.expect(!kernels_mod.generatedQ4_0ExactFfnPairE2BShapeEligible(2, 1536, 6144));
-    try std.testing.expect(!kernels_mod.generatedQ4_0ExactFfnDownE2BShapeEligible(1, 6144, 2560));
-}
-
 fn launchLinearQ4_0Tile4ThenBaseF32(
     self: *CudaCompute,
     dst: buffer_mod.DeviceBuffer,
@@ -14332,15 +13751,6 @@ fn cudaQ4_0GatedDownPrecomputeEnabled() bool {
 
 fn cudaQ4_0GateUpActivationPrecomputeEnabled(self: *const CudaCompute) bool {
     return self.tuned_route_gates.gate_up_activation_precompute;
-}
-
-fn cudaQ4_0GateUpActivationQ8_1PrecomputeDisabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE", false);
-}
-
-fn cudaQ4_0GateUpActivationQ8_1PrecomputeEnabled() bool {
-    if (cudaQ4_0GateUpActivationQ8_1PrecomputeDisabled()) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE", false);
 }
 
 fn cudaQ4_0PleGateFusionEnabled() bool {
@@ -27908,56 +27318,8 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                             .grid = .{ (out_dim + 3) / 4, rows, 1 },
                             .block = .{ 128, 1, 1 },
                         };
-                    } else if (rows == 1 and self.generated_q4_0_gates.mmv and
-                        runtimeJitShapeAllowsForCompute(self, .mmv, rows, in_dim, out_dim) and
-                        quant_kernel_compiler.generatedArtifactSupportsPlan(
-                            .cuda,
-                            quant_matmul.plan(.{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .format = .q4_0 }),
-                            .none,
-                        ))
-                    {
-                        if (self.kernels.launchLinearQ4_0GeneratedMmvF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
-                            self.stats.q4_0_generated_mmv_hits += 1;
-                            route = .{
-                                .provider = .generated,
-                                .kernel_id = quant_kernel_compiler.first_general_cuda_q4_0_mmv_kernel_id,
-                                .grid = .{ (out_dim + 3) / 4, 1, 1 },
-                                .block = .{ 256, 1, 1 },
-                            };
-                        } else |generated_err| switch (generated_err) {
-                            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                                self.stats.q4_0_generated_mmv_fallbacks += 1;
-                                route = try launchLinearQ4_0Tile4ThenBaseF32(self, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
-                                route.provider = .fallback;
-                            },
-                            else => return generated_err,
-                        }
                     } else if (rows == 1) {
                         route = try launchLinearQ4_0Tile4ThenBaseF32(self, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
-                    } else if (rows >= 9 and rows <= 64 and self.generated_q4_0_gates.mm and
-                        runtimeJitShapeAllowsForCompute(self, .mm, rows, in_dim, out_dim) and
-                        quant_kernel_compiler.generatedArtifactSupportsPlan(
-                            .cuda,
-                            quant_matmul.plan(.{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .format = .q4_0 }),
-                            .none,
-                        ))
-                    {
-                        if (self.kernels.launchLinearQ4_0GeneratedMmF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
-                            self.stats.q4_0_generated_mm_hits += 1;
-                            route = .{
-                                .provider = .generated,
-                                .kernel_id = quant_kernel_compiler.first_general_cuda_q4_0_mm_kernel_id,
-                                .grid = .{ (out_dim + 3) / 4, (rows + 7) / 8, 1 },
-                                .block = .{ 256, 1, 1 },
-                            };
-                        } else |generated_err| switch (generated_err) {
-                            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                                self.stats.q4_0_generated_mm_fallbacks += 1;
-                                try self.kernels.launchLinearQ4_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
-                                route.provider = .fallback;
-                            },
-                            else => return generated_err,
-                        }
                     } else {
                         try self.kernels.launchLinearQ4_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
                     }
@@ -29998,8 +29360,6 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
             .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
             .block = .{ 256, 1, 1 },
         };
-        const generated_pair_candidate = rows == 1 and self.generated_q4_0_gates.pair and
-            runtimeJitShapeAllowsForCompute(self, .pair, rows, in_dim, out_dim);
         const used_q4_0_q8_1_dp4a = try tryLaunchLinearQ4_0PairQ8_1Dp4a(
             self,
             device_a,
@@ -30052,38 +29412,8 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
             break :blk false;
         };
         if (!used_q4_0_q8_1_dp4a and !used_q4_0_tile8) {
-            const used_q4_0_generated_pair = blk: {
-                if (generated_pair_candidate) {
-                    self.kernels.launchLinearQ4_0GeneratedPairF32(
-                        &self.ctx,
-                        device_a,
-                        device_b,
-                        input_tensor.buffer,
-                        weight_a_tensor.buffer,
-                        weight_b_tensor.buffer,
-                        rows,
-                        in_dim,
-                        out_dim,
-                    ) catch |err| switch (err) {
-                        error.CudaKernelUnavailable, error.InvalidCudaState => {
-                            self.stats.q4_0_generated_pair_fallbacks += 1;
-                            break :blk false;
-                        },
-                        else => return err,
-                    };
-                    self.stats.q4_0_generated_pair_hits += 1;
-                    route = .{
-                        .provider = .generated,
-                        .kernel_id = quant_kernel_compiler.first_general_cuda_q4_0_pair_kernel_id,
-                        .grid = .{ (out_dim + 3) / 4, 1, 1 },
-                        .block = .{ 256, 1, 1 },
-                    };
-                    break :blk true;
-                }
-                break :blk false;
-            };
             const used_q4_0_tile4_w4 = blk: {
-                if (!used_q4_0_generated_pair and rows == 1 and cudaQ4_0PairTile4W4Enabled()) {
+                if (rows == 1 and cudaQ4_0PairTile4W4Enabled()) {
                     self.kernels.launchLinearQ4_0PairNoBiasTile4W4F32(
                         &self.ctx,
                         device_a,
@@ -30099,7 +29429,6 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                         else => return err,
                     };
                     route = .{
-                        .provider = if (generated_pair_candidate) .fallback else .handwritten,
                         .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4",
                         .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                         .block = .{ 128, 1, 1 },
@@ -30108,7 +29437,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                 }
                 break :blk false;
             };
-            if (!used_q4_0_generated_pair and !used_q4_0_tile4_w4) {
+            if (!used_q4_0_tile4_w4) {
                 self.kernels.launchLinearQ4_0PairNoBiasTile4F32(
                     &self.ctx,
                     device_a,
@@ -30134,7 +29463,6 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                     else => return err,
                 };
                 route = .{
-                    .provider = if (generated_pair_candidate) .fallback else .handwritten,
                     .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile4",
                     .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                     .block = .{ 256, 1, 1 },
@@ -38489,745 +37817,12 @@ fn q4LinearRouteOp(out_dim: usize) CudaQ4RouteOp {
     return if (out_dim >= 100_000) .lm_head else .linear;
 }
 
-fn generatedExactE2BPairKernelId(intermediate_size: usize) []const u8 {
-    return switch (intermediate_size) {
-        6144 => "antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1",
-        12288 => "antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1",
-        else => "antfly_q4_0_pair_activation_f32_e2b_unknown_exact_v1",
-    };
-}
-
-fn generatedExactE2BDownKernelId(intermediate_size: usize) []const u8 {
-    return switch (intermediate_size) {
-        6144 => "antfly_q4_0_down_f32_e2b_6144_exact_v1",
-        12288 => "antfly_q4_0_down_f32_e2b_12288_exact_v1",
-        else => "antfly_q4_0_down_f32_e2b_unknown_exact_v1",
-    };
-}
-
-fn generatedE2BPairQ8ZpKernelId(intermediate_size: usize) []const u8 {
-    return switch (intermediate_size) {
-        6144 => "antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1",
-        12288 => "antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1",
-        else => "antfly_q4_0_pair_activation_q8_1_mmv_v1",
-    };
-}
-
-fn generatedE2BDownQ8BlockSize(intermediate_size: usize) usize {
-    return if (intermediate_size == 6144) 128 else 256;
-}
-
-fn generatedE2BPairGgmlQ8_1KernelId(intermediate_size: usize) []const u8 {
-    return switch (intermediate_size) {
-        6144 => quant_kernel_compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id,
-        12288 => quant_kernel_compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id,
-        else => "antfly_q4_0_pair_activation_ggml_q8_1_e2b_unknown_mmv_v1",
-    };
-}
-
-fn generatedE2BDownGgmlQ8_1KernelId(intermediate_size: usize) []const u8 {
-    return switch (intermediate_size) {
-        6144 => quant_kernel_compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id,
-        12288 => quant_kernel_compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id,
-        else => "antfly_q4_0_down_ggml_q8_1_e2b_unknown_mmv_v1",
-    };
-}
-
 fn quantizedFfnScratchLayout(rows: usize, hidden: usize, intermediate: usize) !buffer_mod.WorkspaceLayout(2) {
     if (rows == 0 or hidden == 0 or intermediate == 0 or hidden % 32 != 0 or intermediate % 32 != 0) return error.InvalidShape;
     return buffer_mod.WorkspaceLayout(2).init(.{
         try checkedMul(try checkedMul(rows, hidden / 32), 36),
         try checkedMul(try checkedMul(rows, intermediate / 32), 36),
     });
-}
-
-fn tryRunQ4_0Sm89GgmlQ8_1E2BFfn(
-    ctx: *anyopaque,
-    request: *const ops.RunGatedFfnResidualRequest,
-    rows: usize,
-) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!self.sm89_q4_0_ggml_q8_1_gate.enabledFor(
-        self.ctx.info.compute_major,
-        self.ctx.info.compute_minor,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-    )) return null;
-    if (request.post_gate_rms_norm_slot != null or
-        !kernels_mod.generatedQ4_0PairQ8E2BShapeEligible(
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            @backingInt(request.activation),
-        ) or
-        !kernels_mod.generatedQ4_0DownQ8E2BShapeEligible(
-            rows,
-            request.intermediate_size,
-            request.hidden_size,
-        ))
-    {
-        return null;
-    }
-
-    const gate_slot = self.decoder_runtime_linear_slots.getPtr(request.gate_linear_slot) orelse return null;
-    const up_slot = self.decoder_runtime_linear_slots.getPtr(request.up_linear_slot) orelse return null;
-    const down_slot = self.decoder_runtime_linear_slots.getPtr(request.down_linear_slot) orelse return null;
-    if (gate_slot.in_dim != request.hidden_size or up_slot.in_dim != request.hidden_size or
-        gate_slot.out_dim != request.intermediate_size or up_slot.out_dim != request.intermediate_size or
-        down_slot.in_dim != request.intermediate_size or down_slot.out_dim != request.hidden_size)
-    {
-        return error.UnexpectedOutputShape;
-    }
-    if (gate_slot.bias != null or up_slot.bias != null or down_slot.bias != null) return null;
-    if (!isKnownQuant(&gate_slot.weight, .Q4_0) or !isKnownQuant(&up_slot.weight, .Q4_0) or
-        !isKnownQuant(&down_slot.weight, .Q4_0)) return null;
-    if (weightBf16MirrorForRows(self, &gate_slot.weight, rows) != null or
-        weightBf16MirrorForRows(self, &up_slot.weight, rows) != null or
-        weightBf16MirrorForRows(self, &down_slot.weight, rows) != null) return null;
-
-    const input_tensor = tensorFromCt(request.input);
-    try ensureF32(input_tensor);
-    if (input_tensor.elem_count != rows * request.hidden_size) return error.InvalidShape;
-
-    const layout = try quantizedFfnScratchLayout(rows, request.hidden_size, request.intermediate_size);
-    const output_count = try checkedMul(rows, request.hidden_size);
-    const shape = try allocShape2(self.allocator, rows, request.hidden_size);
-    var shape_transferred = false;
-    defer if (!shape_transferred) self.allocator.free(shape);
-    var projected = allocDeviceBuffer(self, output_count * @sizeOf(f32)) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    var projected_transferred = false;
-    defer if (!projected_transferred) releaseDeviceBuffer(self, &projected);
-    var scratch = allocDecoderOperationScratch(self, rows, layout.bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    defer releaseDeviceBuffer(self, &scratch);
-    const hidden_storage, const activated_storage = try layout.bind(scratch);
-    const hidden_q8 = kernels_mod.GgmlQ8_1Buffer.init(hidden_storage);
-    const activated_q8 = kernels_mod.GgmlQ8_1Buffer.init(activated_storage);
-
-    self.kernels.launchQuantizeF32GgmlQ8_1Rows(
-        &self.ctx,
-        hidden_q8,
-        input_tensor.buffer,
-        rows,
-        request.hidden_size,
-    ) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            self.stats.q4_0_ggml_q8_1_quantize_fallbacks += 1;
-            self.stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks += 1;
-            return null;
-        },
-        else => return err,
-    };
-
-    var pair_profile_scope = beginDecodeProfile(self, .ffn_gate_up, rows);
-    self.kernels.launchLinearQ4_0GeneratedPairGgmlQ8_1E2B(
-        &self.ctx,
-        activated_q8,
-        hidden_q8,
-        gate_slot.weight.buffer,
-        up_slot.weight.buffer,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-        @backingInt(request.activation),
-    ) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            if (pair_profile_scope) |*scope| scope.end();
-            self.stats.q4_0_ggml_q8_1_pair_fallbacks += 1;
-            self.stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks += 1;
-            return null;
-        },
-        else => {
-            if (pair_profile_scope) |*scope| scope.end();
-            return err;
-        },
-    };
-    if (pair_profile_scope) |*scope| scope.end();
-    noteQ4FfnRoute(
-        self,
-        .ffn_pair,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-        .pair,
-        .activation_ggml_q8_1,
-        .generated,
-        generatedE2BPairGgmlQ8_1KernelId(request.intermediate_size),
-        rows * (request.intermediate_size / 32),
-        384,
-    );
-
-    var down_profile_scope = beginDecodeProfile(self, .ffn_gated_down, rows);
-    self.kernels.launchLinearQ4_0GeneratedDownGgmlQ8_1E2B(
-        &self.ctx,
-        projected,
-        activated_q8,
-        down_slot.weight.buffer,
-        rows,
-        request.intermediate_size,
-        request.hidden_size,
-    ) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            if (down_profile_scope) |*scope| scope.end();
-            self.stats.q4_0_ggml_q8_1_down_fallbacks += 1;
-            self.stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks += 1;
-            return null;
-        },
-        else => {
-            if (down_profile_scope) |*scope| scope.end();
-            return err;
-        },
-    };
-    if (down_profile_scope) |*scope| scope.end();
-    noteQ4FfnRoute(
-        self,
-        .ffn_down,
-        rows,
-        request.intermediate_size,
-        request.hidden_size,
-        .single,
-        .none,
-        .generated,
-        generatedE2BDownGgmlQ8_1KernelId(request.intermediate_size),
-        rows * request.hidden_size,
-        128,
-    );
-
-    self.stats.q4_0_ggml_q8_1_e2b_ffn_hits += 1;
-    self.stats.launch_linear += 2;
-    self.stats.linear_pair_fused_q4_0 += 1;
-    self.stats.linear_pair_fused_q4_0_activation += 1;
-    self.stats.decoder_runtime_linear_apply_hits += 3;
-    self.stats.decoder_runtime_linear_pair_apply_hits += 1;
-    self.stats.gated_down_fused_q4_0 += 1;
-    self.stats.gated_down_fused_q4_0_precompute += 1;
-    const result = try createTensor(self, projected, shape, output_count);
-    projected_transferred = true;
-    shape_transferred = true;
-    return result;
-}
-
-fn tryRunQ4_0GeneratedExactE2BFfn(
-    ctx: *anyopaque,
-    request: *const ops.RunGatedFfnResidualRequest,
-    rows: usize,
-) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!self.generated_q4_0_gates.exact_ffn_candidates) return null;
-    if (request.post_gate_rms_norm_slot != null or
-        !kernels_mod.generatedQ4_0ExactFfnPairE2BShapeEligible(rows, request.hidden_size, request.intermediate_size) or
-        !kernels_mod.generatedQ4_0ExactFfnDownE2BShapeEligible(rows, request.intermediate_size, request.hidden_size))
-    {
-        return null;
-    }
-
-    const gate_slot = self.decoder_runtime_linear_slots.getPtr(request.gate_linear_slot) orelse return null;
-    const up_slot = self.decoder_runtime_linear_slots.getPtr(request.up_linear_slot) orelse return null;
-    const down_slot = self.decoder_runtime_linear_slots.getPtr(request.down_linear_slot) orelse return null;
-    if (gate_slot.in_dim != request.hidden_size or up_slot.in_dim != request.hidden_size or
-        gate_slot.out_dim != request.intermediate_size or up_slot.out_dim != request.intermediate_size or
-        down_slot.in_dim != request.intermediate_size or down_slot.out_dim != request.hidden_size)
-    {
-        return error.UnexpectedOutputShape;
-    }
-    if (gate_slot.bias != null or up_slot.bias != null or down_slot.bias != null) return null;
-    if (!isKnownQuant(&gate_slot.weight, .Q4_0) or !isKnownQuant(&up_slot.weight, .Q4_0) or !isKnownQuant(&down_slot.weight, .Q4_0)) return null;
-    if (weightBf16MirrorForRows(self, &gate_slot.weight, rows) != null or
-        weightBf16MirrorForRows(self, &up_slot.weight, rows) != null or
-        weightBf16MirrorForRows(self, &down_slot.weight, rows) != null)
-    {
-        return null;
-    }
-    const input_tensor = tensorFromCt(request.input);
-    try ensureF32(input_tensor);
-    if (input_tensor.elem_count != rows * request.hidden_size) return error.InvalidShape;
-
-    const activated_count = try checkedMul(rows, request.intermediate_size);
-    const output_count = try checkedMul(rows, request.hidden_size);
-    const shape = try allocShape2(self.allocator, rows, request.hidden_size);
-    var shape_owned = false;
-    defer if (!shape_owned) self.allocator.free(shape);
-    var projected_device = allocDeviceBuffer(self, output_count * @sizeOf(f32)) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    var projected_owned = false;
-    defer if (!projected_owned) releaseDeviceBuffer(self, &projected_device);
-    var activated_device = allocDecoderOperationScratch(self, rows, try checkedMul(activated_count, @sizeOf(f32))) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    defer releaseDeviceBuffer(self, &activated_device);
-
-    var pair_profile_scope = beginDecodeProfile(self, .ffn_gate_up, rows);
-    self.kernels.launchLinearQ4_0GeneratedExactFfnPairF32(
-        &self.ctx,
-        activated_device,
-        input_tensor.buffer,
-        gate_slot.weight.buffer,
-        up_slot.weight.buffer,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-        @backingInt(request.activation),
-    ) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            if (pair_profile_scope) |*scope| scope.end();
-            self.stats.q4_0_generated_e2b_exact_pair_f32_fallbacks += 1;
-            return null;
-        },
-        else => {
-            if (pair_profile_scope) |*scope| scope.end();
-            return err;
-        },
-    };
-    if (pair_profile_scope) |*scope| scope.end();
-    self.stats.q4_0_generated_e2b_exact_pair_f32_hits += 1;
-    noteQ4FfnRoute(
-        self,
-        .ffn_pair,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-        .pair,
-        .activation_f32,
-        .generated,
-        generatedExactE2BPairKernelId(request.intermediate_size),
-        (request.intermediate_size + 3) / 4,
-        128,
-    );
-
-    var down_profile_scope = beginDecodeProfile(self, .ffn_gated_down, rows);
-    self.kernels.launchLinearQ4_0GeneratedExactFfnDownF32(
-        &self.ctx,
-        projected_device,
-        activated_device,
-        down_slot.weight.buffer,
-        rows,
-        request.intermediate_size,
-        request.hidden_size,
-    ) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            if (down_profile_scope) |*scope| scope.end();
-            self.stats.q4_0_generated_e2b_exact_down_f32_fallbacks += 1;
-            return null;
-        },
-        else => {
-            if (down_profile_scope) |*scope| scope.end();
-            return err;
-        },
-    };
-    if (down_profile_scope) |*scope| scope.end();
-    self.stats.q4_0_generated_e2b_exact_down_f32_hits += 1;
-    noteQ4FfnRoute(
-        self,
-        .ffn_down,
-        rows,
-        request.intermediate_size,
-        request.hidden_size,
-        .single,
-        .none,
-        .generated,
-        generatedExactE2BDownKernelId(request.intermediate_size),
-        (request.hidden_size + 3) / 4,
-        256,
-    );
-
-    self.stats.launch_linear += 2;
-    self.stats.linear_pair_fused_q4_0 += 1;
-    self.stats.linear_pair_fused_q4_0_activation += 1;
-    self.stats.linear_pair_fused_q4_0_tile4 += 1;
-    self.stats.decoder_runtime_linear_apply_hits += 3;
-    self.stats.decoder_runtime_linear_pair_apply_hits += 1;
-    self.stats.gated_down_fused_q4_0 += 1;
-    self.stats.gated_down_fused_q4_0_precompute += 1;
-    const result = try createTensor(self, projected_device, shape, output_count);
-    shape_owned = true;
-    projected_owned = true;
-    return result;
-}
-
-fn tryRunQ4_0GateUpActivationQ8_1Precompute(
-    ctx: *anyopaque,
-    request: *const ops.RunGatedFfnResidualRequest,
-    rows: usize,
-) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (cudaQ4_0GateUpActivationQ8_1PrecomputeDisabled()) return null;
-    if (rows == 0 or request.post_gate_rms_norm_slot != null) return null;
-    if (request.hidden_size == 0 or request.intermediate_size == 0 or
-        request.hidden_size % 32 != 0 or request.intermediate_size % 32 != 0)
-    {
-        return null;
-    }
-
-    const generated_e2b_pair_only = generatedQ4_0E2BFfnPairOnlyEligible(
-        self.generated_q4_0_gates.e2b_pair_only,
-        rows,
-        request.hidden_size,
-        request.intermediate_size,
-        request.activation,
-    );
-    // Pair-only is deliberately distinct from the catalog's coupled pair/down
-    // candidate. The generated pair produces the same Q8_1 bytes as the
-    // existing F32-pair + quantize boundary; retaining the handwritten down
-    // projection therefore avoids changing its reduction order.
-    const generated_catalog_ffn_resolution: GeneratedQ4_0CatalogFfnResolution = if (generated_e2b_pair_only)
-        .{}
-    else
-        generatedQ4_0CatalogFfnRoute(
-            self.generated_q4_0_gates.catalog_ffn_candidates,
-            self.generated_q4_0_gates.pair_q8 and runtimeJitShapeAllowsForCompute(
-                self,
-                .pair_q8,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-            ),
-            self.generated_q4_0_gates.down_q8 and runtimeJitShapeAllowsForCompute(
-                self,
-                .down_q8,
-                rows,
-                request.intermediate_size,
-                request.hidden_size,
-            ),
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            request.activation,
-            self.ctx.info.compute_major,
-            self.ctx.info.compute_minor,
-        );
-    noteGeneratedQ4_0CatalogFfnResolution(&self.stats, generated_catalog_ffn_resolution);
-    const generated_catalog_ffn = generated_catalog_ffn_resolution.route;
-    if (!generated_e2b_pair_only and generated_catalog_ffn == null and !cudaQ4_0GateUpActivationQ8_1PrecomputeEnabled()) return null;
-
-    const gate_slot = self.decoder_runtime_linear_slots.getPtr(request.gate_linear_slot) orelse return null;
-    const up_slot = self.decoder_runtime_linear_slots.getPtr(request.up_linear_slot) orelse return null;
-    const down_slot = self.decoder_runtime_linear_slots.getPtr(request.down_linear_slot) orelse return null;
-    if (gate_slot.in_dim != request.hidden_size or up_slot.in_dim != request.hidden_size or
-        gate_slot.out_dim != request.intermediate_size or up_slot.out_dim != request.intermediate_size or
-        down_slot.in_dim != request.intermediate_size or down_slot.out_dim != request.hidden_size)
-    {
-        return error.UnexpectedOutputShape;
-    }
-    if (gate_slot.bias != null or up_slot.bias != null or down_slot.bias != null) return null;
-    const input_tensor = tensorFromCt(request.input);
-    try ensureF32(input_tensor);
-    if (input_tensor.elem_count != rows * request.hidden_size) return error.InvalidShape;
-    if (!isKnownQuant(&gate_slot.weight, .Q4_0) or !isKnownQuant(&up_slot.weight, .Q4_0) or !isKnownQuant(&down_slot.weight, .Q4_0)) return null;
-    // Hybrid residency: prefill-shaped FFN runs go through the BF16 mirror
-    // pair+linear path instead of the Q8_1 fused kernels.
-    if (weightBf16MirrorForRows(self, &gate_slot.weight, rows) != null and
-        weightBf16MirrorForRows(self, &up_slot.weight, rows) != null and
-        weightBf16MirrorForRows(self, &down_slot.weight, rows) != null) return null;
-
-    const layout = try quantizedFfnScratchLayout(rows, request.hidden_size, request.intermediate_size);
-    const out_count = try checkedMul(rows, request.hidden_size);
-    const shape = try allocShape2(self.allocator, rows, request.hidden_size);
-    var shape_owned = false;
-    defer if (!shape_owned) self.allocator.free(shape);
-    var projected_device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    var projected_owned = false;
-    defer if (!projected_owned) discardUnpublishedDeviceBuffer(self, &projected_device);
-
-    var scratch = allocDecoderOperationScratch(self, rows, layout.bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    defer releaseDeviceBuffer(self, &scratch);
-    const q8_scratch, const q8_activated = try layout.bind(scratch);
-    // A fused RMS producer already wrote this row's exact q8_1 form.
-    const q8_mirror = borrowRmsQ8Mirror(self, input_tensor, rows, request.hidden_size);
-    const q8_hidden = q8_mirror orelse q8_scratch;
-    if (q8_mirror != null) {
-        self.stats.rms_norm_q8_1_mirror_hits += 1;
-    } else {
-        self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, q8_hidden, input_tensor.buffer, rows, request.hidden_size) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                return null;
-            },
-            else => return err,
-        };
-    }
-    const pair_prefill_variant = self.kernels.q4_0PairActivationQ8_1Tile32W5E4BPrefillRowsVariant(rows);
-    var pair_profile_scope = beginPrefillProfile(self, .q4_pair, rows);
-    const used_generated_pair_q8 = blk: {
-        if (generated_e2b_pair_only) {
-            self.kernels.launchLinearQ4_0GeneratedPairQ8E2B(
-                &self.ctx,
-                q8_activated,
-                q8_hidden,
-                gate_slot.weight.buffer,
-                up_slot.weight.buffer,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-                @backingInt(request.activation),
-            ) catch |err| switch (err) {
-                error.CudaKernelUnavailable, error.InvalidCudaState => {
-                    if (pair_profile_scope) |*scope| scope.end();
-                    self.stats.q4_0_generated_e2b_pair_only_fallbacks += 1;
-                    return null;
-                },
-                else => {
-                    if (pair_profile_scope) |*scope| scope.end();
-                    return err;
-                },
-            };
-            self.stats.q4_0_generated_e2b_pair_only_hits += 1;
-            noteQ4FfnRoute(
-                self,
-                .ffn_pair,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-                .pair,
-                .activation_q8_zp,
-                .generated,
-                generatedE2BPairQ8ZpKernelId(request.intermediate_size),
-                rows * (request.intermediate_size / 32),
-                384,
-            );
-            break :blk true;
-        }
-        if (generated_catalog_ffn) |route| {
-            self.kernels.launchLinearQ4_0GeneratedPairQ8Catalog(
-                &self.ctx,
-                route.pair_kernel_id,
-                q8_activated,
-                q8_hidden,
-                gate_slot.weight.buffer,
-                up_slot.weight.buffer,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-                @backingInt(request.activation),
-            ) catch |err| switch (err) {
-                error.CudaKernelUnavailable, error.InvalidCudaState => {
-                    noteGeneratedQ4_0CatalogFfnResult(&self.stats, .pair_q8, false);
-                    break :blk false;
-                },
-                else => return err,
-            };
-            noteGeneratedQ4_0CatalogFfnResult(&self.stats, .pair_q8, true);
-            noteQ4FfnRoute(
-                self,
-                .ffn_pair,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-                .pair,
-                .activation_q8_zp,
-                .generated,
-                route.pair_kernel_id,
-                rows * (request.intermediate_size / 32),
-                if (request.hidden_size == 1536) 384 else 640,
-            );
-            break :blk true;
-        }
-        if (rows != 1 or !self.generated_q4_0_gates.pair_q8 or
-            !runtimeJitShapeAllowsForCompute(
-                self,
-                .pair_q8,
-                rows,
-                request.hidden_size,
-                request.intermediate_size,
-            )) break :blk false;
-        self.kernels.launchLinearQ4_0GeneratedPairQ8(
-            &self.ctx,
-            q8_activated,
-            q8_hidden,
-            gate_slot.weight.buffer,
-            up_slot.weight.buffer,
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            @backingInt(request.activation),
-        ) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                self.stats.q4_0_generated_pair_q8_fallbacks += 1;
-                break :blk false;
-            },
-            else => return err,
-        };
-        self.stats.q4_0_generated_pair_q8_hits += 1;
-        noteQ4FfnRoute(
-            self,
-            .ffn_pair,
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            .pair,
-            .activation_q8_zp,
-            .generated,
-            "antfly_q4_0_pair_activation_q8_1_mmv_v1",
-            rows * (request.intermediate_size / 32),
-            640,
-        );
-        break :blk true;
-    };
-    if (!used_generated_pair_q8) {
-        self.kernels.launchLinearQ4_0PairActivationQ8_1Tile32W5E4BFfnQ8_1(
-            &self.ctx,
-            q8_activated,
-            q8_hidden,
-            gate_slot.weight.buffer,
-            up_slot.weight.buffer,
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            @backingInt(request.activation),
-        ) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                if (pair_profile_scope) |*scope| scope.end();
-                return null;
-            },
-            else => {
-                if (pair_profile_scope) |*scope| scope.end();
-                return err;
-            },
-        };
-        noteQ4FfnRoute(
-            self,
-            .ffn_pair,
-            rows,
-            request.hidden_size,
-            request.intermediate_size,
-            .pair,
-            .activation_q8_zp,
-            .handwritten,
-            "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-            rows * (request.intermediate_size / 32),
-            640,
-        );
-    }
-    if (pair_profile_scope) |*scope| scope.end();
-    const down_prefill_variant = self.kernels.q4_0Q8_1Tile4W8PrefillRowsVariant(rows, request.intermediate_size, request.hidden_size);
-    var down_profile_scope = beginPrefillProfile(self, .q4_gated_down, rows);
-    const used_generated_down_q8 = blk: {
-        // The pair-only candidate's numerical contract ends at its exact Q8_1
-        // boundary. Always preserve the existing handwritten down reduction.
-        if (generated_e2b_pair_only) break :blk false;
-        if (generated_catalog_ffn) |route| {
-            self.kernels.launchLinearQ4_0GeneratedDownQ8Catalog(
-                &self.ctx,
-                route.down_kernel_id,
-                projected_device,
-                q8_activated,
-                down_slot.weight.buffer,
-                rows,
-                request.intermediate_size,
-                request.hidden_size,
-            ) catch |err| switch (err) {
-                error.CudaKernelUnavailable, error.InvalidCudaState => {
-                    noteGeneratedQ4_0CatalogFfnResult(&self.stats, .down_q8, false);
-                    break :blk false;
-                },
-                else => return err,
-            };
-            noteGeneratedQ4_0CatalogFfnResult(&self.stats, .down_q8, true);
-            noteQ4FfnRoute(
-                self,
-                .ffn_down,
-                rows,
-                request.intermediate_size,
-                request.hidden_size,
-                .single,
-                .none,
-                .generated,
-                route.down_kernel_id,
-                rows * ((request.hidden_size + 3) / 4),
-                generatedE2BDownQ8BlockSize(request.intermediate_size),
-            );
-            break :blk true;
-        }
-        if (rows != 1 or !self.generated_q4_0_gates.down_q8 or
-            !runtimeJitShapeAllowsForCompute(
-                self,
-                .down_q8,
-                rows,
-                request.intermediate_size,
-                request.hidden_size,
-            )) break :blk false;
-        self.kernels.launchLinearQ4_0GeneratedDownQ8(
-            &self.ctx,
-            projected_device,
-            q8_activated,
-            down_slot.weight.buffer,
-            rows,
-            request.intermediate_size,
-            request.hidden_size,
-        ) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                self.stats.q4_0_generated_down_q8_fallbacks += 1;
-                break :blk false;
-            },
-            else => return err,
-        };
-        self.stats.q4_0_generated_down_q8_hits += 1;
-        noteQ4FfnRoute(
-            self,
-            .ffn_down,
-            rows,
-            request.intermediate_size,
-            request.hidden_size,
-            .single,
-            .none,
-            .generated,
-            "antfly_q4_0_down_q8_1_mmv_v1",
-            rows * ((request.hidden_size + 3) / 4),
-            256,
-        );
-        break :blk true;
-    };
-    if (!used_generated_down_q8) {
-        self.kernels.launchLinearQ4_0Q8_1Tile4W8F32(&self.ctx, projected_device, q8_activated, down_slot.weight.buffer, rows, request.intermediate_size, request.hidden_size) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                if (down_profile_scope) |*scope| scope.end();
-                return null;
-            },
-            else => {
-                if (down_profile_scope) |*scope| scope.end();
-                return err;
-            },
-        };
-        noteQ4FfnRoute(
-            self,
-            .ffn_down,
-            rows,
-            request.intermediate_size,
-            request.hidden_size,
-            .single,
-            .none,
-            .handwritten,
-            "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
-            rows * ((request.hidden_size + 3) / 4),
-            256,
-        );
-    }
-    if (down_profile_scope) |*scope| scope.end();
-
-    self.stats.launch_linear += 2;
-    self.stats.linear_pair_fused_q4_0 += 1;
-    self.stats.linear_pair_fused_q4_0_activation += 1;
-    self.stats.linear_pair_fused_q4_0_tile4 += 1;
-    self.stats.decoder_runtime_linear_apply_hits += 3;
-    self.stats.decoder_runtime_linear_pair_apply_hits += 1;
-    self.stats.gated_down_fused_q4_0 += 1;
-    self.stats.gated_down_fused_q4_0_precompute += 1;
-    noteQ4_0Q8_1PrefillPair(&self.stats, pair_prefill_variant);
-    noteQ4_0Q8_1PrefillGatedDown(&self.stats, down_prefill_variant);
-    const result = try createTensor(self, projected_device, shape, out_count);
-    shape_owned = true;
-    projected_owned = true;
-    return result;
 }
 
 fn runGatedFfnResidualOp(ctx: *anyopaque, request: *const ops.RunGatedFfnResidualRequest) anyerror!?CT {
@@ -39269,27 +37864,6 @@ fn runGatedFfnResidualOp(ctx: *anyopaque, request: *const ops.RunGatedFfnResidua
         self.stats.decoder_runtime_linear_apply_hits += 3;
         self.stats.decoder_runtime_linear_pair_apply_hits += 1;
         current_is_down_projection = true;
-    }
-
-    if (!current_is_down_projection) {
-        if (try tryRunQ4_0Sm89GgmlQ8_1E2BFfn(ctx, request, rows)) |projected| {
-            current = projected;
-            current_is_down_projection = true;
-        }
-    }
-
-    if (!current_is_down_projection) {
-        if (try tryRunQ4_0GeneratedExactE2BFfn(ctx, request, rows)) |projected| {
-            current = projected;
-            current_is_down_projection = true;
-        }
-    }
-
-    if (!current_is_down_projection) {
-        if (try tryRunQ4_0GateUpActivationQ8_1Precompute(ctx, request, rows)) |projected| {
-            current = projected;
-            current_is_down_projection = true;
-        }
     }
 
     if (request.post_gate_rms_norm_slot == null and cudaQ4_0GateUpActivationPrecomputeEnabled(self)) pair_activation_blk: {
@@ -62615,9 +61189,6 @@ test "CUDA prompt lookup batch retains decode projection math and restores prefi
         try std.testing.expectEqual(@as(usize, 0), compute.causal_decode_rows);
         compute.tuned_route_gates = defaults;
     }
-    compute.generated_q4_0_gates.pair_q8 = true;
-    try std.testing.expect(batch.begin(&cb, 5, &head) == null);
-    compute.generated_q4_0_gates = .{};
     try compute.resident_weights.put(a, "projection", .{ .buffer = .{}, .dtype = .u8, .shape = &shape, .elem_count = 256, .quant_type = .{ .known = .Q4_0 }, .bf16_mirror = .{ .ptr = 128, .len = 512 } });
     const projection = compute.resident_weights.getPtr("projection").?;
     try std.testing.expect(batch.begin(&cb, 5, projection) == null);

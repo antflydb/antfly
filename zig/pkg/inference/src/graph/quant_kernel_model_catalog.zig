@@ -826,21 +826,6 @@ fn appendDerivedFfnOperations(
             false,
             aot_targets,
         );
-        try appendDerivedMatmulOperation(
-            allocator,
-            operations,
-            gate,
-            "ffn_gate_up_pair_activation_f32_exact",
-            .pair_activation,
-            activationFunction(config.activation),
-            .f32,
-            .f32,
-            pair_count,
-            pair_active_count,
-            false,
-            aot_targets,
-        );
-
         for (0..raw_operation_count) |down_index| {
             const down = operations.items[down_index];
             if (!std.mem.eql(u8, down.operation, "ffn_down_projection") or
@@ -859,20 +844,6 @@ fn appendDerivedFfnOperations(
                 .gated_down,
                 .none,
                 .q8_1,
-                .f32,
-                down_count,
-                down_active_count,
-                false,
-                aot_targets,
-            );
-            try appendDerivedMatmulOperation(
-                allocator,
-                operations,
-                down,
-                "ffn_gated_down_f32_exact",
-                .gated_down,
-                .none,
-                .f32,
                 .f32,
                 down_count,
                 down_active_count,
@@ -1404,11 +1375,11 @@ test "quant kernel model catalog rejects unknown quantized formats from coverage
     try std.testing.expect(!inventory.operations[0].compiler_catalog_covered);
 }
 
-test "quant kernel model catalog reports exact AOT and derived E2B FFN signatures" {
+test "quant kernel model catalog reports exact AOT and derived E4B FFN signatures" {
     const allocator = std.testing.allocator;
-    var output_dims = [_]u64{ 2048, 1536 };
-    var ffn_dims = [_]u64{ 1536, 6144 };
-    var down_dims = [_]u64{ 6144, 1536 };
+    var output_dims = [_]u64{ 2048, 2560 };
+    var ffn_dims = [_]u64{ 2560, 10240 };
+    var down_dims = [_]u64{ 10240, 2560 };
     var tensors = [_]gguf_format.TensorInfo{
         .{ .name = "blk.0.attn_output.weight", .dimensions = &output_dims, .tensor_type = .{ .known = .Q4_0 }, .offset = 0, .data_offset = 0 },
         .{ .name = "blk.0.ffn_gate.weight", .dimensions = &ffn_dims, .tensor_type = .{ .known = .Q4_0 }, .offset = 0, .data_offset = 0 },
@@ -1424,12 +1395,12 @@ test "quant kernel model catalog reports exact AOT and derived E2B FFN signature
     };
     const config = gpt.Config{
         .family = .gemma,
-        .hidden_size = 1536,
+        .hidden_size = 2560,
         .num_hidden_layers = 1,
         .num_attention_heads = 8,
         .num_key_value_heads = 1,
         .attention_head_dim = 256,
-        .intermediate_size = 6144,
+        .intermediate_size = 10240,
         .max_position_embeddings = 4096,
         .activation = .gelu_new,
     };
@@ -1443,11 +1414,9 @@ test "quant kernel model catalog reports exact AOT and derived E2B FFN signature
     try std.testing.expectEqualStrings("cuda", inventory.aot_targets[0].backend);
     try std.testing.expectEqualStrings("sm_89", inventory.aot_targets[0].architecture);
 
-    var saw_production_projection = false;
+    var saw_projection = false;
     var saw_pair = false;
     var saw_down = false;
-    var saw_exact_pair = false;
-    var saw_exact_down = false;
     for (inventory.operations) |operation| {
         try expectFingerprintHex(operation.semantic_fingerprint, operation.semantic_fingerprint_hex);
         if (operation.aot_resolutions.len != 0) {
@@ -1456,47 +1425,28 @@ test "quant kernel model catalog reports exact AOT and derived E2B FFN signature
             try expectFingerprintHex(resolution.entry_fingerprint, resolution.entry_fingerprint_hex);
             try expectFingerprintHex(resolution.source_fingerprint, resolution.source_fingerprint_hex);
         }
+        try std.testing.expect(std.mem.indexOf(u8, operation.operation, "f32_exact") == null);
         if (std.mem.eql(u8, operation.operation, "attention_output_projection")) {
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expect(operation.aot_resolutions[0].production_enabled);
-            saw_production_projection = true;
+            try std.testing.expectEqual(AotResolutionStatus.aot_missing, operation.aot_resolutions[0].status);
+            saw_projection = true;
         } else if (std.mem.eql(u8, operation.operation, "ffn_gate_up_pair_activation")) {
             try std.testing.expect(operation.derived);
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expect(!operation.aot_resolutions[0].production_enabled);
+            try std.testing.expectEqual(AotResolutionStatus.aot_missing, operation.aot_resolutions[0].status);
             saw_pair = true;
         } else if (std.mem.eql(u8, operation.operation, "ffn_gated_down")) {
             try std.testing.expect(operation.derived);
             try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expect(!operation.aot_resolutions[0].production_enabled);
+            try std.testing.expect(operation.aot_resolutions[0].production_enabled);
+            try std.testing.expectEqualStrings(
+                compiler.first_general_cuda_q4_0_down_q8_kernel_id,
+                operation.aot_resolutions[0].kernel_id,
+            );
             saw_down = true;
-        } else if (std.mem.eql(u8, operation.operation, "ffn_gate_up_pair_activation_f32_exact")) {
-            try std.testing.expect(operation.derived);
-            try std.testing.expect(!operation.catalog_required);
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expect(!operation.aot_resolutions[0].production_enabled);
-            try std.testing.expectEqualStrings(
-                compiler.first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-                operation.aot_resolutions[0].kernel_id,
-            );
-            saw_exact_pair = true;
-        } else if (std.mem.eql(u8, operation.operation, "ffn_gated_down_f32_exact")) {
-            try std.testing.expect(operation.derived);
-            try std.testing.expect(!operation.catalog_required);
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expect(!operation.aot_resolutions[0].production_enabled);
-            try std.testing.expectEqualStrings(
-                compiler.first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-                operation.aot_resolutions[0].kernel_id,
-            );
-            saw_exact_down = true;
         }
     }
-    try std.testing.expect(saw_production_projection);
+    try std.testing.expect(saw_projection);
     try std.testing.expect(saw_pair);
     try std.testing.expect(saw_down);
-    try std.testing.expect(saw_exact_pair);
-    try std.testing.expect(saw_exact_down);
     try std.testing.expectEqual(AotResolutionStatus.aot_resolved, inventory.attention_topologies[0].aot_resolutions[0].status);
     try expectFingerprintHex(
         inventory.attention_topologies[0].aot_resolutions[0].source_fingerprint,

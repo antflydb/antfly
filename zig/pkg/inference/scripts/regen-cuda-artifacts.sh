@@ -519,15 +519,6 @@ required_symbols=(
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows4
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4
   antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
-  antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1
-  antfly_q4_0_down_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_down_q8_1_e2b_12288_mmv_v1
-  antfly_quantize_f32_ggml_q8_1_rows_v1
-  antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1
-  antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1
   antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1
   antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1
   antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1
@@ -573,10 +564,6 @@ required_symbols=(
   antfly_embedding_lookup_q6_k_f32
   antfly_embedding_lookup_i32_q6_k_f32
   antfly_embedding_add_weighted_i32_q6_k_f32
-  antfly_q4_0_mmv_f32_v1
-  antfly_q4_0_mm_f32_v1
-  antfly_q4_0_pair_mmv_f32_v1
-  antfly_q4_0_pair_activation_q8_1_mmv_v1
   antfly_q4_0_down_q8_1_mmv_v1
 )
 

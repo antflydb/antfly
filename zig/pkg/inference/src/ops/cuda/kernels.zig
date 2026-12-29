@@ -67,25 +67,6 @@ test "CUDA register attention tiles decline portable PTX stubs and other devices
     }
 }
 
-pub const Q8ActivationEncoding = enum {
-    /// Historical Antfly layout: half d, zero half, 32 signed values.
-    q8_zp_legacy,
-    /// llama.cpp CUDA block_q8_1: half2(d, raw f32 sum), 32 signed values.
-    /// This runtime activation contract differs from the CPU serialization
-    /// invariant that derives the second half from the quantized payload.
-    ggml_q8_1,
-};
-
-/// Prevents accidental cross-wiring of the byte-compatible but semantically
-/// different 36-byte activation layouts at new call sites.
-pub const GgmlQ8_1Buffer = struct {
-    buffer: buffer_mod.DeviceBuffer,
-
-    pub fn init(buffer: buffer_mod.DeviceBuffer) GgmlQ8_1Buffer {
-        return .{ .buffer = buffer };
-    }
-};
-
 fn captureParamTraceIndex(ctx: *context_mod.CudaContext) ?usize {
     if (!ctx.debug_graph_capture_active) return null;
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_PARAM_TRACE", false)) return null;
@@ -2059,70 +2040,37 @@ pub const Q4_0Q8_1PrefillRowsVariant = enum {
 };
 
 pub const JitProductionRoutes = struct {
-    mmv: bool = false,
-    mm: bool = false,
-    pair: bool = false,
-    pair_q8: bool = false,
     down_q8: bool = false,
 
     fn enableArtifact(self: *JitProductionRoutes, artifact: quant_kernel_compiler.GeneratedArtifact) bool {
         const kind = artifact.cuda_kernel orelse return false;
-        switch (kind) {
-            .q4_0_mmv => self.mmv = true,
-            .q4_0_mm => self.mm = true,
-            .q4_0_pair_mmv => self.pair = true,
-            .q4_0_pair_activation_q8_1 => self.pair_q8 = true,
-            .q4_0_down_q8_1 => self.down_q8 = true,
-            else => return false,
-        }
+        if (kind != .q4_0_down_q8_1) return false;
+        self.down_q8 = true;
         return true;
     }
 
     fn disableArtifact(self: *JitProductionRoutes, artifact: quant_kernel_compiler.GeneratedArtifact) bool {
         const kind = artifact.cuda_kernel orelse return false;
-        switch (kind) {
-            .q4_0_mmv => self.mmv = false,
-            .q4_0_mm => self.mm = false,
-            .q4_0_pair_mmv => self.pair = false,
-            .q4_0_pair_activation_q8_1 => self.pair_q8 = false,
-            .q4_0_down_q8_1 => self.down_q8 = false,
-            else => return false,
-        }
+        if (kind != .q4_0_down_q8_1) return false;
+        self.down_q8 = false;
         return true;
     }
 
     pub fn includesArtifact(self: JitProductionRoutes, artifact: quant_kernel_compiler.GeneratedArtifact) bool {
         const kind = artifact.cuda_kernel orelse return false;
-        return switch (kind) {
-            .q4_0_mmv => self.mmv,
-            .q4_0_mm => self.mm,
-            .q4_0_pair_mmv => self.pair,
-            .q4_0_pair_activation_q8_1 => self.pair_q8,
-            .q4_0_down_q8_1 => self.down_q8,
-            else => false,
-        };
+        return kind == .q4_0_down_q8_1 and self.down_q8;
     }
 
     pub fn any(self: JitProductionRoutes) bool {
-        return self.mmv or self.mm or self.pair or self.pair_q8 or self.down_q8;
+        return self.down_q8;
     }
 
     fn intersect(self: JitProductionRoutes, allowed: JitProductionRoutes) JitProductionRoutes {
-        return .{
-            .mmv = self.mmv and allowed.mmv,
-            .mm = self.mm and allowed.mm,
-            .pair = self.pair and allowed.pair,
-            .pair_q8 = self.pair_q8 and allowed.pair_q8,
-            .down_q8 = self.down_q8 and allowed.down_q8,
-        };
+        return .{ .down_q8 = self.down_q8 and allowed.down_q8 };
     }
 
     fn eql(self: JitProductionRoutes, other: JitProductionRoutes) bool {
-        return self.mmv == other.mmv and
-            self.mm == other.mm and
-            self.pair == other.pair and
-            self.pair_q8 == other.pair_q8 and
-            self.down_q8 == other.down_q8;
+        return self.down_q8 == other.down_q8;
     }
 };
 
@@ -2139,24 +2087,13 @@ pub const JitModelProfile = enum {
 };
 
 pub const JitRouteScope = struct {
-    pub const max_observed_shapes = 16;
-
     production: JitProductionRoutes = .{},
-    // Deterministically sorted distinct [out_dim, in_dim] Q4_0 shapes that can
-    // reach generated dispatch for this model. They define the live
-    // conformance domain and are part of the exact qualification cache key.
-    observed_shapes: [max_observed_shapes][2]usize = @as([max_observed_shapes][2]usize, @splat(.{ 0, 0 })),
-    observed_shape_count: usize = 0,
-    prefill_shapes: [max_observed_shapes][2]usize = @as([max_observed_shapes][2]usize, @splat(.{ 0, 0 })),
-    prefill_shape_count: usize = 0,
-    pair_shapes: [max_observed_shapes][2]usize = @as([max_observed_shapes][2]usize, @splat(.{ 0, 0 })),
-    pair_shape_count: usize = 0,
     conformance_complete: bool = true,
 
     pub fn maximumForProfile(profile: JitModelProfile) JitRouteScope {
         return switch (profile) {
-            // Current production CUDA JIT evidence is exclusively Gemma4
-            // E2B/E4B Q4_0. Encoder models keep the bundled runtime.
+            // Current production CUDA JIT evidence is exclusively the Gemma4
+            // E4B Q4_0 FFN down projection. Encoder models keep the bundled runtime.
             .clipclap,
             .bert_encoder,
             .laya,
@@ -2166,13 +2103,7 @@ pub const JitRouteScope = struct {
             .qwen3_embedding,
             .qwen3_vl_generation,
             => .{},
-            .gemma4 => .{ .production = .{
-                .mmv = true,
-                .mm = true,
-                .pair = true,
-                .pair_q8 = true,
-                .down_q8 = true,
-            } },
+            .gemma4 => .{ .production = .{ .down_q8 = true } },
         };
     }
 
@@ -2190,91 +2121,13 @@ pub const JitRouteScope = struct {
         return self.production.any();
     }
 
-    pub fn containsMmvShape(self: JitRouteScope, out_dim: usize, in_dim: usize) bool {
-        return containsJitShape(self.observed_shapes[0..self.observed_shape_count], out_dim, in_dim);
-    }
-
-    pub fn containsMmShape(self: JitRouteScope, out_dim: usize, in_dim: usize) bool {
-        return containsJitShape(self.prefill_shapes[0..self.prefill_shape_count], out_dim, in_dim);
-    }
-
-    pub fn containsPairShape(self: JitRouteScope, out_dim: usize, in_dim: usize) bool {
-        return containsJitShape(self.pair_shapes[0..self.pair_shape_count], out_dim, in_dim);
-    }
-
     fn mergeQualified(self: *JitRouteScope, other: JitRouteScope) void {
-        self.production.mmv = self.production.mmv or other.production.mmv;
-        self.production.mm = self.production.mm or other.production.mm;
-        self.production.pair = self.production.pair or other.production.pair;
-        self.production.pair_q8 = self.production.pair_q8 or other.production.pair_q8;
         self.production.down_q8 = self.production.down_q8 or other.production.down_q8;
-        for (other.observed_shapes[0..other.observed_shape_count]) |shape| {
-            self.conformance_complete = mergeQualifiedJitShape(
-                &self.observed_shapes,
-                &self.observed_shape_count,
-                shape,
-            ) and self.conformance_complete;
-        }
-        for (other.prefill_shapes[0..other.prefill_shape_count]) |shape| {
-            self.conformance_complete = mergeQualifiedJitShape(
-                &self.prefill_shapes,
-                &self.prefill_shape_count,
-                shape,
-            ) and self.conformance_complete;
-        }
-        for (other.pair_shapes[0..other.pair_shape_count]) |shape| {
-            self.conformance_complete = mergeQualifiedJitShape(
-                &self.pair_shapes,
-                &self.pair_shape_count,
-                shape,
-            ) and self.conformance_complete;
-        }
     }
 };
 
-fn containsJitShape(shapes: []const [2]usize, out_dim: usize, in_dim: usize) bool {
-    for (shapes) |shape| {
-        if (shape[0] == out_dim and shape[1] == in_dim) return true;
-    }
-    return false;
-}
-
-fn mergeQualifiedJitShape(
-    shapes: *[JitRouteScope.max_observed_shapes][2]usize,
-    count: *usize,
-    shape: [2]usize,
-) bool {
-    if (containsJitShape(shapes[0..count.*], shape[0], shape[1])) return true;
-    if (count.* == shapes.len) return false;
-    var insert_at = count.*;
-    for (shapes[0..count.*], 0..) |existing, index| {
-        if (shape[0] < existing[0] or (shape[0] == existing[0] and shape[1] < existing[1])) {
-            insert_at = index;
-            break;
-        }
-    }
-    var index = count.*;
-    while (index > insert_at) : (index -= 1) shapes[index] = shapes[index - 1];
-    shapes[insert_at] = shape;
-    count.* += 1;
-    return true;
-}
-
 pub const JitRouteScopeBuilder = struct {
     profile: JitModelProfile,
-    routes: JitProductionRoutes = .{},
-    observed_shapes: [JitRouteScope.max_observed_shapes][2]usize = undefined,
-    observed_shape_count: usize = 0,
-    prefill_shapes: [JitRouteScope.max_observed_shapes][2]usize = undefined,
-    prefill_shape_count: usize = 0,
-    gate_shapes: [JitRouteScope.max_observed_shapes][2]usize = undefined,
-    gate_shape_count: usize = 0,
-    up_shapes: [JitRouteScope.max_observed_shapes][2]usize = undefined,
-    up_shape_count: usize = 0,
-    pair_shapes: [JitRouteScope.max_observed_shapes][2]usize = undefined,
-    pair_shape_count: usize = 0,
-    conformance_complete: bool = true,
-    pair_shape_observed: bool = false,
     e4b_gate_observed: bool = false,
     e4b_up_observed: bool = false,
     e4b_down_observed: bool = false,
@@ -2293,84 +2146,12 @@ pub const JitRouteScopeBuilder = struct {
         in_dim: usize,
         multi_row_quant_reachable: bool,
     ) void {
+        _ = multi_row_quant_reachable;
         if (self.profile != .gemma4 or in_dim == 0 or out_dim == 0) return;
-        const decode_plan = quant_matmul.plan(.{
-            .rows = 1,
-            .in_dim = in_dim,
-            .out_dim = out_dim,
-            .format = .q4_0,
-        });
-        const decode_supported = quant_kernel_compiler.generatedArtifactSupportsPlan(.cuda, decode_plan, .none);
-        if (decode_supported) {
-            self.routes.mmv = true;
-            self.conformance_complete = appendDistinctJitShape(
-                &self.observed_shapes,
-                &self.observed_shape_count,
-                .{ out_dim, in_dim },
-            ) and self.conformance_complete;
-        }
-        if (multi_row_quant_reachable) {
-            const prefill_plan = quant_matmul.plan(.{
-                .rows = 22,
-                .in_dim = in_dim,
-                .out_dim = out_dim,
-                .format = .q4_0,
-            });
-            if (quant_kernel_compiler.generatedArtifactSupportsPlan(.cuda, prefill_plan, .none)) {
-                self.routes.mm = true;
-                self.conformance_complete = appendDistinctJitShape(
-                    &self.prefill_shapes,
-                    &self.prefill_shape_count,
-                    .{ out_dim, in_dim },
-                ) and self.conformance_complete;
-            }
-        }
-
-        const shape = [2]usize{ out_dim, in_dim };
-        if (std.mem.endsWith(u8, name, ".mlp.gate_proj.weight")) {
-            for (self.up_shapes[0..self.up_shape_count]) |up| {
-                if (up[0] == shape[0] and up[1] == shape[1] and jitPairShapeSupported(shape)) {
-                    self.pair_shape_observed = true;
-                    self.conformance_complete = appendDistinctJitShape(
-                        &self.pair_shapes,
-                        &self.pair_shape_count,
-                        shape,
-                    ) and self.conformance_complete;
-                }
-            }
-            self.conformance_complete = appendDistinctJitShape(
-                &self.gate_shapes,
-                &self.gate_shape_count,
-                shape,
-            ) and self.conformance_complete;
-            if (out_dim == generated_q4_0_q8_e4b_intermediate_dim and
-                in_dim == generated_q4_0_q8_e4b_hidden_dim)
-            {
-                self.e4b_gate_observed = true;
-            }
-        }
-        if (std.mem.endsWith(u8, name, ".mlp.up_proj.weight")) {
-            for (self.gate_shapes[0..self.gate_shape_count]) |gate| {
-                if (gate[0] == shape[0] and gate[1] == shape[1] and jitPairShapeSupported(shape)) {
-                    self.pair_shape_observed = true;
-                    self.conformance_complete = appendDistinctJitShape(
-                        &self.pair_shapes,
-                        &self.pair_shape_count,
-                        shape,
-                    ) and self.conformance_complete;
-                }
-            }
-            self.conformance_complete = appendDistinctJitShape(
-                &self.up_shapes,
-                &self.up_shape_count,
-                shape,
-            ) and self.conformance_complete;
-            if (out_dim == generated_q4_0_q8_e4b_intermediate_dim and
-                in_dim == generated_q4_0_q8_e4b_hidden_dim)
-            {
-                self.e4b_up_observed = true;
-            }
-        }
+        const e4b_projection = out_dim == generated_q4_0_q8_e4b_intermediate_dim and
+            in_dim == generated_q4_0_q8_e4b_hidden_dim;
+        if (std.mem.endsWith(u8, name, ".mlp.gate_proj.weight") and e4b_projection) self.e4b_gate_observed = true;
+        if (std.mem.endsWith(u8, name, ".mlp.up_proj.weight") and e4b_projection) self.e4b_up_observed = true;
         if (std.mem.endsWith(u8, name, ".mlp.down_proj.weight") and
             out_dim == generated_q4_0_q8_e4b_hidden_dim and
             in_dim == generated_q4_0_q8_e4b_intermediate_dim)
@@ -2380,69 +2161,12 @@ pub const JitRouteScopeBuilder = struct {
     }
 
     pub fn finish(self: JitRouteScopeBuilder) JitRouteScope {
-        var observed = self.routes;
-        if (self.pair_shape_observed) {
-            // The general pair artifact has the same runtime-shape contract as
-            // the observed standalone Q4_0 decode projections.
-            observed.pair = true;
-        }
-        observed.pair_q8 = self.e4b_gate_observed and self.e4b_up_observed;
-        observed.down_q8 = observed.pair_q8 and self.e4b_down_observed;
+        const observed = JitProductionRoutes{
+            .down_q8 = self.e4b_gate_observed and self.e4b_up_observed and self.e4b_down_observed,
+        };
         var result = JitRouteScope.forObservedRoutes(self.profile, observed);
-        result.observed_shape_count = self.observed_shape_count;
-        @memcpy(
-            result.observed_shapes[0..self.observed_shape_count],
-            self.observed_shapes[0..self.observed_shape_count],
-        );
-        result.prefill_shape_count = self.prefill_shape_count;
-        @memcpy(
-            result.prefill_shapes[0..self.prefill_shape_count],
-            self.prefill_shapes[0..self.prefill_shape_count],
-        );
-        result.pair_shape_count = self.pair_shape_count;
-        @memcpy(
-            result.pair_shapes[0..self.pair_shape_count],
-            self.pair_shapes[0..self.pair_shape_count],
-        );
-        result.conformance_complete = self.conformance_complete and
-            liveRuntimeJitScopeWithinFixtureBudget(result);
+        result.conformance_complete = liveRuntimeJitScopeWithinFixtureBudget(result);
         return result;
-    }
-
-    fn appendDistinctJitShape(
-        shapes: *[JitRouteScope.max_observed_shapes][2]usize,
-        count: *usize,
-        shape: [2]usize,
-    ) bool {
-        for (shapes[0..count.*]) |existing| {
-            if (existing[0] == shape[0] and existing[1] == shape[1]) return true;
-        }
-        if (count.* == shapes.len) return false;
-        var insert_at = count.*;
-        for (shapes[0..count.*], 0..) |existing, index| {
-            if (shape[0] < existing[0] or (shape[0] == existing[0] and shape[1] < existing[1])) {
-                insert_at = index;
-                break;
-            }
-        }
-        var index = count.*;
-        while (index > insert_at) : (index -= 1) shapes[index] = shapes[index - 1];
-        shapes[insert_at] = shape;
-        count.* += 1;
-        return true;
-    }
-
-    fn jitPairShapeSupported(shape: [2]usize) bool {
-        return quant_kernel_compiler.generatedArtifactSupportsPlan(
-            .cuda,
-            quant_matmul.plan(.{
-                .rows = 1,
-                .in_dim = shape[1],
-                .out_dim = shape[0],
-                .format = .q4_0,
-            }),
-            .pair,
-        );
     }
 };
 
@@ -3248,27 +2972,10 @@ pub const KernelModule = struct {
     linear_q8_0_gated_down_f32_tile4: driver_mod.CUfunction = null,
     quantize_f32_q8_1_rows: driver_mod.CUfunction = null,
     quantize_gated_f32_q8_1_rows: driver_mod.CUfunction = null,
-    quantize_f32_ggml_q8_1_rows: driver_mod.CUfunction = null,
     linear_q4_k_generated_bias_gelu: driver_mod.CUfunction = null,
     linear_q4_k_generated_mmv: driver_mod.CUfunction = null,
     linear_q4_0_f32: driver_mod.CUfunction = null,
-    linear_q4_0_generated_mmv: driver_mod.CUfunction = null,
-    linear_q4_0_generated_mm: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_q8: driver_mod.CUfunction = null,
     linear_q4_0_generated_down_q8: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_q8_e2b_6144: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_q8_e2b_12288: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_q8_e2b_6144: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_q8_e2b_12288: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_ggml_q8_1_e2b_6144: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_ggml_q8_1_e2b_12288: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_ggml_q8_1_e2b_6144: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_ggml_q8_1_e2b_12288: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_f32_e2b_6144_exact: driver_mod.CUfunction = null,
-    linear_q4_0_generated_pair_f32_e2b_12288_exact: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_f32_e2b_6144_exact: driver_mod.CUfunction = null,
-    linear_q4_0_generated_down_f32_e2b_12288_exact: driver_mod.CUfunction = null,
     linear_q4_0_f32_tile4: driver_mod.CUfunction = null,
     linear_q4_0_f32_tile4_w4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4: driver_mod.CUfunction = null,
@@ -3494,24 +3201,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_decode_splitk_online_sm89_hd256_f32")) return cuda_kernel_renderer.generated_splitk_online_decode_hd256_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_decode_splitk_online_sm89_hd512_f32")) return cuda_kernel_renderer.generated_splitk_online_decode_hd512_kernel_id;
-        if (std.mem.eql(u8, field, "quantize_f32_ggml_q8_1_rows")) return cuda_kernel_renderer.ggml_q8_1_quantize_rows_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_mmv")) return quant_kernel_compiler.first_general_cuda_q4_0_mmv_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_mm")) return quant_kernel_compiler.first_general_cuda_q4_0_mm_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair")) return quant_kernel_compiler.first_general_cuda_q4_0_pair_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_q8")) return quant_kernel_compiler.first_general_cuda_q4_0_pair_q8_kernel_id;
         if (std.mem.eql(u8, field, "linear_q4_0_generated_down_q8")) return quant_kernel_compiler.first_general_cuda_q4_0_down_q8_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_q8_e2b_6144")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_q8_6144_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_q8_e2b_12288")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_q8_12288_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_q8_e2b_6144")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_q8_6144_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_q8_e2b_12288")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_q8_12288_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_ggml_q8_1_e2b_6144")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_ggml_q8_1_e2b_12288")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_ggml_q8_1_e2b_6144")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_ggml_q8_1_e2b_12288")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_f32_e2b_6144_exact")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_pair_f32_e2b_12288_exact")) return quant_kernel_compiler.first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_f32_e2b_6144_exact")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q4_0_generated_down_f32_e2b_12288_exact")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id;
         if (std.mem.eql(u8, field, "linear_q4_k_generated_mmv")) return null;
         if (std.mem.eql(u8, field, "linear_q4_k_generated_bias_gelu")) return null;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd256_kernel_id;
@@ -3670,23 +3360,7 @@ pub const KernelModule = struct {
             const slot = switch (kind) {
                 .q4_k_small_batch_bias_gelu => &self.linear_q4_k_generated_bias_gelu,
                 .q4_k_mmv => &self.linear_q4_k_generated_mmv,
-                .q4_0_mmv => &self.linear_q4_0_generated_mmv,
-                .q4_0_mm => &self.linear_q4_0_generated_mm,
-                .q4_0_pair_mmv => &self.linear_q4_0_generated_pair,
-                .q4_0_pair_activation_q8_1 => &self.linear_q4_0_generated_pair_q8,
-                .q4_0_pair_activation_q8_1_e2b_6144 => &self.linear_q4_0_generated_pair_q8_e2b_6144,
-                .q4_0_pair_activation_q8_1_e2b_12288 => &self.linear_q4_0_generated_pair_q8_e2b_12288,
-                .q4_0_pair_activation_ggml_q8_1_e2b_6144 => &self.linear_q4_0_generated_pair_ggml_q8_1_e2b_6144,
-                .q4_0_pair_activation_ggml_q8_1_e2b_12288 => &self.linear_q4_0_generated_pair_ggml_q8_1_e2b_12288,
                 .q4_0_down_q8_1 => &self.linear_q4_0_generated_down_q8,
-                .q4_0_down_q8_1_e2b_6144 => &self.linear_q4_0_generated_down_q8_e2b_6144,
-                .q4_0_down_q8_1_e2b_12288 => &self.linear_q4_0_generated_down_q8_e2b_12288,
-                .q4_0_down_ggml_q8_1_e2b_6144 => &self.linear_q4_0_generated_down_ggml_q8_1_e2b_6144,
-                .q4_0_down_ggml_q8_1_e2b_12288 => &self.linear_q4_0_generated_down_ggml_q8_1_e2b_12288,
-                .q4_0_pair_activation_f32_e2b_6144_exact => &self.linear_q4_0_generated_pair_f32_e2b_6144_exact,
-                .q4_0_pair_activation_f32_e2b_12288_exact => &self.linear_q4_0_generated_pair_f32_e2b_12288_exact,
-                .q4_0_down_f32_e2b_6144_exact => &self.linear_q4_0_generated_down_f32_e2b_6144_exact,
-                .q4_0_down_f32_e2b_12288_exact => &self.linear_q4_0_generated_down_f32_e2b_12288_exact,
                 .q4_0_q8_1_argmax_e2b_tile8 => &self.linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b,
                 .q6_k_q8_1_argmax_k2560_tile8 => &self.linear_q6_k_q8_1_argmax_generated_k2560,
                 .q6_k_q8_1_argmax_k3840_tile8 => &self.linear_q6_k_q8_1_argmax_generated_k3840,
@@ -3901,11 +3575,7 @@ pub const KernelModule = struct {
             );
         }
         const allowed = JitRouteScope.forObservedRoutes(profile, scope.production);
-        if (!scope.production.eql(allowed.production) or
-            scope.observed_shape_count > scope.observed_shapes.len or
-            scope.prefill_shape_count > scope.prefill_shapes.len or
-            scope.pair_shape_count > scope.pair_shapes.len)
-        {
+        if (!scope.production.eql(allowed.production)) {
             return error.InvalidCudaJitRouteScope;
         }
         return loadWithKernelJitScopedAndLoadContext(
@@ -14606,93 +14276,6 @@ pub const KernelModule = struct {
         try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, rows, q4_0_tiled_threads, &params);
     }
 
-    pub fn launchLinearQ4_0GeneratedMmvF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        const function = self.linear_q4_0_generated_mmv orelse return error.CudaKernelUnavailable;
-        if (rows != 1) return error.InvalidCudaState;
-        const out_count = try checkedQuantLinearOutput(q4_0_values_per_block, q4_0_block_bytes, dst, input, weight_raw, rows, in_dim, out_dim);
-        if (out_count == 0) return;
-
-        var dst_ptr = dst.ptr;
-        var input_ptr = input.ptr;
-        var weight_ptr = weight_raw.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, 1, q4_0_tiled_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedPairF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst_a: buffer_mod.DeviceBuffer,
-        dst_b: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_a_raw: buffer_mod.DeviceBuffer,
-        weight_b_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        const function = self.linear_q4_0_generated_pair orelse return error.CudaKernelUnavailable;
-        if (rows != 1) return error.InvalidCudaState;
-        if (in_dim == 0 or in_dim % q4_0_values_per_block != 0) return error.InvalidCudaState;
-        const row_blocks = in_dim / q4_0_values_per_block;
-        const out_count = try checkedTensorElements(rows, out_dim);
-        try checkBytes(dst_a, out_count);
-        try checkBytes(dst_b, out_count);
-        try checkBytes(input, try checkedTensorElements(rows, in_dim));
-        const weight_bytes = try checkedTensorElements(try checkedTensorElements(out_dim, row_blocks), q4_0_block_bytes);
-        try checkRawBytes(weight_a_raw, weight_bytes);
-        try checkRawBytes(weight_b_raw, weight_bytes);
-        if (out_count == 0) return;
-
-        var input_ptr = input.ptr;
-        var weight_a_ptr = weight_a_raw.ptr;
-        var weight_b_ptr = weight_b_raw.ptr;
-        var dst_a_ptr = dst_a.ptr;
-        var dst_b_ptr = dst_b.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &input_ptr, &weight_a_ptr, &weight_b_ptr, &dst_a_ptr, &dst_b_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, 1, q4_0_tiled_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedMmF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        const function = self.linear_q4_0_generated_mm orelse return error.CudaKernelUnavailable;
-        if (rows < 9 or rows > 64) return error.InvalidCudaState;
-        const out_count = try checkedQuantLinearOutput(q4_0_values_per_block, q4_0_block_bytes, dst, input, weight_raw, rows, in_dim, out_dim);
-        if (out_count == 0) return;
-
-        var dst_ptr = dst.ptr;
-        var input_ptr = input.ptr;
-        var weight_ptr = weight_raw.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &input_ptr, &weight_ptr, &dst_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, (rows + 7) / 8, q4_0_tiled_threads, &params);
-    }
-
     pub fn launchLinearQ4_0Tile4W4F32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -14734,29 +14317,6 @@ pub const KernelModule = struct {
         var in_dim_u32 = try toU32(in_dim);
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &rows_u32, &in_dim_u32 });
         try launchBlocks(function, ctx, (total_blocks + q8_1_quantize_warps - 1) / q8_1_quantize_warps, q8_1_quantize_threads, &params);
-    }
-
-    pub fn launchQuantizeF32GgmlQ8_1Rows(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: GgmlQ8_1Buffer,
-        input: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-    ) driver_mod.Error!void {
-        const function = self.quantize_f32_ggml_q8_1_rows orelse return error.CudaKernelUnavailable;
-        if (in_dim == 0 or in_dim % q8_1_values_per_block != 0) return error.InvalidCudaState;
-        const total_blocks = try checkedTensorElements(rows, in_dim / q8_1_values_per_block);
-        try checkRawBytes(dst.buffer, try checkedTensorElements(total_blocks, q8_1_block_bytes));
-        try checkBytes(input, try checkedTensorElements(rows, in_dim));
-        if (total_blocks == 0) return;
-
-        var dst_ptr = dst.buffer.ptr;
-        var input_ptr = input.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &rows_u32, &in_dim_u32 });
-        try launchBlocks(function, ctx, total_blocks, 32, &params);
     }
 
     pub fn launchQuantizeGatedF32Q8_1Rows(
@@ -16179,280 +15739,6 @@ pub const KernelModule = struct {
         try launchBlocks(function, ctx, total_tiles, q4_0_tiled_threads, &params);
     }
 
-    pub fn launchLinearQ4_0GeneratedPairQ8E2B(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst_q8_1: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_gate: buffer_mod.DeviceBuffer,
-        weight_up: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        activation: u8,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0PairQ8E2BShapeEligible(rows, in_dim, out_dim, activation)) return error.InvalidCudaState;
-        const function = switch (out_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => self.linear_q4_0_generated_pair_q8_e2b_6144,
-            generated_q4_0_q8_e2b_intermediate_large => self.linear_q4_0_generated_pair_q8_e2b_12288,
-            else => unreachable,
-        } orelse return error.CudaKernelUnavailable;
-        const input_row_blocks = in_dim / q8_1_values_per_block;
-        const out_row_blocks = out_dim / q8_1_values_per_block;
-        const weight_bytes = try checkedTensorElements(try checkedTensorElements(out_dim, input_row_blocks), q4_0_block_bytes);
-        try checkRawBytes(dst_q8_1, try checkedTensorElements(try checkedTensorElements(rows, out_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(input_q8_1, try checkedTensorElements(try checkedTensorElements(rows, input_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_gate, weight_bytes);
-        try checkRawBytes(weight_up, weight_bytes);
-
-        var dst_ptr = dst_q8_1.ptr;
-        var input_ptr = input_q8_1.ptr;
-        var weight_gate_ptr = weight_gate.ptr;
-        var weight_up_ptr = weight_up.ptr;
-        var activation_u32: u32 = activation;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launchBlocks(function, ctx, try checkedTensorElements(rows, out_row_blocks), generated_q4_0_q8_e2b_pair_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedPairGgmlQ8_1E2B(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: GgmlQ8_1Buffer,
-        input: GgmlQ8_1Buffer,
-        weight_gate: buffer_mod.DeviceBuffer,
-        weight_up: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        activation: u8,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0PairQ8E2BShapeEligible(rows, in_dim, out_dim, activation)) return error.InvalidCudaState;
-        const function = switch (out_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => self.linear_q4_0_generated_pair_ggml_q8_1_e2b_6144,
-            generated_q4_0_q8_e2b_intermediate_large => self.linear_q4_0_generated_pair_ggml_q8_1_e2b_12288,
-            else => unreachable,
-        } orelse return error.CudaKernelUnavailable;
-        const input_row_blocks = in_dim / q8_1_values_per_block;
-        const out_row_blocks = out_dim / q8_1_values_per_block;
-        const weight_bytes = try checkedTensorElements(try checkedTensorElements(out_dim, input_row_blocks), q4_0_block_bytes);
-        try checkRawBytes(dst.buffer, try checkedTensorElements(try checkedTensorElements(rows, out_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(input.buffer, try checkedTensorElements(try checkedTensorElements(rows, input_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_gate, weight_bytes);
-        try checkRawBytes(weight_up, weight_bytes);
-
-        var dst_ptr = dst.buffer.ptr;
-        var input_ptr = input.buffer.ptr;
-        var weight_gate_ptr = weight_gate.ptr;
-        var weight_up_ptr = weight_up.ptr;
-        var activation_u32: u32 = activation;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launchBlocks(function, ctx, try checkedTensorElements(rows, out_row_blocks), generated_q4_0_q8_e2b_pair_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedPairQ8Catalog(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        kernel_id: []const u8,
-        dst_q8_1: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_gate: buffer_mod.DeviceBuffer,
-        weight_up: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        activation: u8,
-    ) driver_mod.Error!void {
-        if (std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_pair_activation_q8_1).kernel_id)) {
-            return self.launchLinearQ4_0GeneratedPairQ8(
-                ctx,
-                dst_q8_1,
-                input_q8_1,
-                weight_gate,
-                weight_up,
-                rows,
-                in_dim,
-                out_dim,
-                activation,
-            );
-        }
-        if (!std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_pair_activation_q8_1_e2b_6144).kernel_id) and
-            !std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_pair_activation_q8_1_e2b_12288).kernel_id))
-        {
-            return error.CudaKernelUnavailable;
-        }
-        return self.launchLinearQ4_0GeneratedPairQ8E2B(
-            ctx,
-            dst_q8_1,
-            input_q8_1,
-            weight_gate,
-            weight_up,
-            rows,
-            in_dim,
-            out_dim,
-            activation,
-        );
-    }
-
-    pub fn launchLinearQ4_0GeneratedDownQ8E2B(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0DownQ8E2BShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const function, const threads = switch (in_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => .{ self.linear_q4_0_generated_down_q8_e2b_6144, generated_q4_0_q8_e2b_down_small_threads },
-            generated_q4_0_q8_e2b_intermediate_large => .{ self.linear_q4_0_generated_down_q8_e2b_12288, generated_q4_0_q8_e2b_down_large_threads },
-            else => unreachable,
-        };
-        const kernel = function orelse return error.CudaKernelUnavailable;
-        const input_row_blocks = in_dim / q8_1_values_per_block;
-        try checkBytes(dst, try checkedTensorElements(rows, out_dim));
-        try checkRawBytes(input_q8_1, try checkedTensorElements(try checkedTensorElements(rows, input_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_raw, try checkedTensorElements(try checkedTensorElements(out_dim, input_row_blocks), q4_0_block_bytes));
-
-        var dst_ptr = dst.ptr;
-        var input_ptr = input_q8_1.ptr;
-        var weight_ptr = weight_raw.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launchBlocks(kernel, ctx, try checkedTensorElements(rows, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile), threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedDownGgmlQ8_1E2B(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: GgmlQ8_1Buffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0DownQ8E2BShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const function = switch (in_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => self.linear_q4_0_generated_down_ggml_q8_1_e2b_6144,
-            generated_q4_0_q8_e2b_intermediate_large => self.linear_q4_0_generated_down_ggml_q8_1_e2b_12288,
-            else => unreachable,
-        } orelse return error.CudaKernelUnavailable;
-        const input_row_blocks = in_dim / q8_1_values_per_block;
-        try checkBytes(dst, try checkedTensorElements(rows, out_dim));
-        try checkRawBytes(input.buffer, try checkedTensorElements(try checkedTensorElements(rows, input_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_raw, try checkedTensorElements(try checkedTensorElements(out_dim, input_row_blocks), q4_0_block_bytes));
-
-        var dst_ptr = dst.ptr;
-        var input_ptr = input.buffer.ptr;
-        var weight_ptr = weight_raw.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        // Mirrors llama.cpp's Ada MMVQ launch: four warps and one output row
-        // per CTA, so grid.x is exactly rows*out_dim.
-        try launchBlocks(function, ctx, try checkedTensorElements(rows, out_dim), generated_q4_0_ggml_q8_1_down_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedDownQ8Catalog(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        kernel_id: []const u8,
-        dst: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        if (std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_down_q8_1).kernel_id)) {
-            return self.launchLinearQ4_0GeneratedDownQ8(ctx, dst, input_q8_1, weight_raw, rows, in_dim, out_dim);
-        }
-        if (!std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_down_q8_1_e2b_6144).kernel_id) and
-            !std.mem.eql(u8, kernel_id, cuda_kernel_renderer.planFor(.q4_0_down_q8_1_e2b_12288).kernel_id))
-        {
-            return error.CudaKernelUnavailable;
-        }
-        return self.launchLinearQ4_0GeneratedDownQ8E2B(ctx, dst, input_q8_1, weight_raw, rows, in_dim, out_dim);
-    }
-
-    /// Exact F32 E2B gate/up kernel. This route intentionally writes the same
-    /// F32 activated intermediate as the handwritten tile4-w4 kernel.
-    pub fn launchLinearQ4_0GeneratedExactFfnPairF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_gate: buffer_mod.DeviceBuffer,
-        weight_up: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        activation: u8,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0ExactFfnPairE2BShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const function = switch (out_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => self.linear_q4_0_generated_pair_f32_e2b_6144_exact,
-            generated_q4_0_q8_e2b_intermediate_large => self.linear_q4_0_generated_pair_f32_e2b_12288_exact,
-            else => unreachable,
-        } orelse return error.CudaKernelUnavailable;
-        const row_blocks = in_dim / q4_0_values_per_block;
-        const out_count = try checkedTensorElements(rows, out_dim);
-        const weight_bytes = try checkedTensorElements(try checkedTensorElements(out_dim, row_blocks), q4_0_block_bytes);
-        try checkBytes(dst, out_count);
-        try checkBytes(input, try checkedTensorElements(rows, in_dim));
-        try checkRawBytes(weight_gate, weight_bytes);
-        try checkRawBytes(weight_up, weight_bytes);
-
-        var dst_ptr = dst.ptr;
-        var input_ptr = input.ptr;
-        var weight_gate_ptr = weight_gate.ptr;
-        var weight_up_ptr = weight_up.ptr;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var activation_u32: u32 = activation;
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &rows_u32, &in_dim_u32, &out_dim_u32, &activation_u32 });
-        try launchBlocks(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, generated_q4_0_exact_ffn_pair_threads, &params);
-    }
-
-    /// Exact F32 E2B down projection after the normal activated F32 buffer.
-    pub fn launchLinearQ4_0GeneratedExactFfnDownF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0ExactFfnDownE2BShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const function = switch (in_dim) {
-            generated_q4_0_q8_e2b_intermediate_small => self.linear_q4_0_generated_down_f32_e2b_6144_exact,
-            generated_q4_0_q8_e2b_intermediate_large => self.linear_q4_0_generated_down_f32_e2b_12288_exact,
-            else => unreachable,
-        } orelse return error.CudaKernelUnavailable;
-        const row_blocks = in_dim / q4_0_values_per_block;
-        try checkBytes(dst, try checkedTensorElements(rows, out_dim));
-        try checkBytes(input, try checkedTensorElements(rows, in_dim));
-        try checkRawBytes(weight_raw, try checkedTensorElements(try checkedTensorElements(out_dim, row_blocks), q4_0_block_bytes));
-
-        var arguments = try quantLinearArguments(dst, input, weight_raw, rows, in_dim, out_dim);
-        var params = launch_abi.fieldsFor("QUANT_LINEAR", &arguments);
-        try launchBlocks(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, generated_q4_0_exact_ffn_down_threads, &params);
-    }
-
     // Generated Q8_1 gated-down projection for decode and small batches.
     pub fn launchLinearQ4_0GeneratedDownQ8(
         self: *KernelModule,
@@ -16479,40 +15765,6 @@ pub const KernelModule = struct {
         var out_dim_u32 = try toU32(out_dim);
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
         try launchBlocks(function, ctx, try checkedTensorElements(rows, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile), q4_0_tiled_threads, &params);
-    }
-
-    pub fn launchLinearQ4_0GeneratedPairQ8(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst_q8_1: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_gate: buffer_mod.DeviceBuffer,
-        weight_up: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        activation: u8,
-    ) driver_mod.Error!void {
-        if (!generatedQ4_0PairQ8E4BShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const function = self.linear_q4_0_generated_pair_q8 orelse return error.CudaKernelUnavailable;
-        const input_row_blocks = in_dim / q8_1_values_per_block;
-        const out_row_blocks = out_dim / q8_1_values_per_block;
-        const weight_bytes = try checkedTensorElements(try checkedTensorElements(out_dim, input_row_blocks), q4_0_block_bytes);
-        try checkRawBytes(dst_q8_1, try checkedTensorElements(try checkedTensorElements(rows, out_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(input_q8_1, try checkedTensorElements(try checkedTensorElements(rows, input_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_gate, weight_bytes);
-        try checkRawBytes(weight_up, weight_bytes);
-
-        var dst_ptr = dst_q8_1.ptr;
-        var input_ptr = input_q8_1.ptr;
-        var weight_gate_ptr = weight_gate.ptr;
-        var weight_up_ptr = weight_up.ptr;
-        var activation_u32: u32 = activation;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32, &rows_u32, &in_dim_u32, &out_dim_u32 });
-        try launchBlocks(function, ctx, try checkedTensorElements(rows, out_row_blocks), q4_0_pair_activation_q8_1_tile32_w5_threads, &params);
     }
 
     pub fn launchLinearQ4_0PairActivationQ8_1Tile32W5E4BFfnQ8_1(
@@ -17204,18 +16456,6 @@ const generated_q4_0_q8_e4b_rows: usize = 1;
 const generated_q4_0_q8_e4b_hidden_dim: usize = 2560;
 const generated_q4_0_q8_e4b_intermediate_dim: usize = 10240;
 
-const generated_q4_0_q8_e2b_rows: usize = 1;
-const generated_q4_0_q8_e2b_hidden_dim: usize = 1536;
-const generated_q4_0_q8_e2b_intermediate_small: usize = 6144;
-const generated_q4_0_q8_e2b_intermediate_large: usize = 12288;
-const generated_q4_0_q8_e2b_pair_threads: usize = 384;
-const generated_q4_0_q8_e2b_down_small_threads: usize = 128;
-const generated_q4_0_q8_e2b_down_large_threads: usize = 256;
-const generated_q4_0_ggml_q8_1_down_threads: usize = 128;
-const generated_q4_0_q8_e2b_max_activation: u8 = @backingInt(@import("../../graph/backend_contracts.zig").DecoderRuntimeActivationKind.relu_squared);
-const generated_q4_0_exact_ffn_pair_threads: usize = 128;
-const generated_q4_0_exact_ffn_down_threads: usize = 256;
-
 const generated_q4_0_q8_1_argmax_e2b_rows: usize = 1;
 const generated_q4_0_q8_1_argmax_e2b_in_dim: usize = 1536;
 const generated_q4_0_q8_1_argmax_e2b_out_dim: usize = 262144;
@@ -17278,41 +16518,10 @@ pub fn generatedQ4_0Q8_1ArgmaxLaunchBounds(rows: usize, in_dim: usize, out_dim: 
     };
 }
 
-pub fn generatedQ4_0PairQ8E4BShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows == generated_q4_0_q8_e4b_rows and
-        in_dim == generated_q4_0_q8_e4b_hidden_dim and
-        out_dim == generated_q4_0_q8_e4b_intermediate_dim;
-}
-
 pub fn generatedQ4_0DownQ8E4BShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
     return rows == generated_q4_0_q8_e4b_rows and
         in_dim == generated_q4_0_q8_e4b_intermediate_dim and
         out_dim == generated_q4_0_q8_e4b_hidden_dim;
-}
-
-pub fn generatedQ4_0PairQ8E2BShapeEligible(rows: usize, in_dim: usize, out_dim: usize, activation: u8) bool {
-    return rows == generated_q4_0_q8_e2b_rows and
-        in_dim == generated_q4_0_q8_e2b_hidden_dim and
-        (out_dim == generated_q4_0_q8_e2b_intermediate_small or out_dim == generated_q4_0_q8_e2b_intermediate_large) and
-        activation <= generated_q4_0_q8_e2b_max_activation;
-}
-
-pub fn generatedQ4_0DownQ8E2BShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows == generated_q4_0_q8_e2b_rows and
-        (in_dim == generated_q4_0_q8_e2b_intermediate_small or in_dim == generated_q4_0_q8_e2b_intermediate_large) and
-        out_dim == generated_q4_0_q8_e2b_hidden_dim;
-}
-
-pub fn generatedQ4_0ExactFfnPairE2BShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows == generated_q4_0_q8_e2b_rows and
-        in_dim == generated_q4_0_q8_e2b_hidden_dim and
-        (out_dim == generated_q4_0_q8_e2b_intermediate_small or out_dim == generated_q4_0_q8_e2b_intermediate_large);
-}
-
-pub fn generatedQ4_0ExactFfnDownE2BShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows == generated_q4_0_q8_e2b_rows and
-        (in_dim == generated_q4_0_q8_e2b_intermediate_small or in_dim == generated_q4_0_q8_e2b_intermediate_large) and
-        out_dim == generated_q4_0_q8_e2b_hidden_dim;
 }
 
 const q4_k_values_per_block: usize = 256;
@@ -17676,10 +16885,6 @@ fn loadOptionalFunction(ctx: *context_mod.CudaContext, module: driver_mod.CUmodu
 }
 
 const LiveRuntimeJitRoute = enum {
-    mmv,
-    mm,
-    pair,
-    pair_q8,
     down_q8,
 };
 
@@ -17695,84 +16900,32 @@ const LiveRuntimeJitFixture = struct {
 };
 
 // Qualification allocates deterministic host and device fixtures. Keep the
-// peak allocation bounded even if a model contains an unexpected giant 2-D
-// table that otherwise resembles a quantized linear weight.
+// peak allocation bounded.
 const live_runtime_jit_max_fixture_bytes: usize = 128 * 1024 * 1024;
-const live_runtime_jit_sampled_output_count: usize = 8;
 const live_runtime_jit_weight_pattern_count: usize = 29;
 const live_runtime_jit_conformance_policy_identity =
-    "cuda-runtime-jit-conformance/v4:sampled-output8-all-input-rows;weight-pattern-bank29-row-strided;input-row-strided;fixture-heap-accounted";
+    "cuda-runtime-jit-conformance/v5:down-q8-sampled-output8;weight-pattern-bank29-row-strided;input-row-strided;fixture-heap-accounted";
 
 const LiveRuntimeJitConformance = struct {
-    const max_fixtures = JitRouteScope.max_observed_shapes * 3 + 3;
+    const max_fixtures = 1;
 
     fixtures: [max_fixtures]LiveRuntimeJitFixture = undefined,
     count: usize = 0,
 
-    fn append(self: *LiveRuntimeJitConformance, shape: LiveRuntimeJitShape, measure: bool) void {
-        for (self.fixtures[0..self.count]) |*fixture| {
-            if (fixture.shape.rows == shape.rows and
-                fixture.shape.in_dim == shape.in_dim and
-                fixture.shape.out_dim == shape.out_dim)
-            {
-                fixture.measure = fixture.measure or measure;
-                return;
-            }
-        }
-        if (self.count == self.fixtures.len) return;
-        self.fixtures[self.count] = .{ .shape = shape, .measure = measure };
-        self.count += 1;
-    }
-
     fn forRoute(route: LiveRuntimeJitRoute, scope: JitRouteScope) LiveRuntimeJitConformance {
+        _ = scope;
         var result = LiveRuntimeJitConformance{};
         switch (route) {
-            .mmv => {
-                // Minimum reduction domain plus output/reduction tile tails.
-                result.append(.{ .rows = 1, .in_dim = 512, .out_dim = 33 }, false);
-                result.append(.{ .rows = 1, .in_dim = 544, .out_dim = 64 }, false);
-                for (scope.observed_shapes[0..scope.observed_shape_count]) |shape| {
-                    result.append(.{ .rows = 1, .in_dim = shape[1], .out_dim = shape[0] }, true);
-                }
-                if (!hasMeasuredFixture(result)) {
-                    result.append(.{ .rows = 1, .in_dim = 1536, .out_dim = 8960 }, true);
-                }
+            .down_q8 => {
+                result.fixtures[0] = .{ .shape = .{
+                    .rows = generated_q4_0_q8_e4b_rows,
+                    .in_dim = generated_q4_0_q8_e4b_intermediate_dim,
+                    .out_dim = generated_q4_0_q8_e4b_hidden_dim,
+                }, .measure = true };
+                result.count = 1;
             },
-            .mm => {
-                // The dispatch bucket is rows 9...64. Exercise both boundaries,
-                // row/output tails, and each model-observed prefill shape.
-                result.append(.{ .rows = 9, .in_dim = 512, .out_dim = 33 }, false);
-                result.append(.{ .rows = 64, .in_dim = 544, .out_dim = 64 }, false);
-                for (scope.prefill_shapes[0..scope.prefill_shape_count]) |shape| {
-                    result.append(.{ .rows = 9, .in_dim = shape[1], .out_dim = shape[0] }, true);
-                    result.append(.{ .rows = 22, .in_dim = shape[1], .out_dim = shape[0] }, true);
-                    result.append(.{ .rows = 64, .in_dim = shape[1], .out_dim = shape[0] }, true);
-                }
-                if (!hasMeasuredFixture(result)) {
-                    result.append(.{ .rows = 9, .in_dim = 1536, .out_dim = 8960 }, true);
-                    result.append(.{ .rows = 22, .in_dim = 1536, .out_dim = 8960 }, true);
-                    result.append(.{ .rows = 64, .in_dim = 1536, .out_dim = 8960 }, true);
-                }
-            },
-            .pair => {
-                result.append(.{ .rows = 1, .in_dim = 512, .out_dim = 33 }, false);
-                result.append(.{ .rows = 1, .in_dim = 544, .out_dim = 64 }, false);
-                for (scope.pair_shapes[0..scope.pair_shape_count]) |shape| {
-                    result.append(.{ .rows = 1, .in_dim = shape[1], .out_dim = shape[0] }, true);
-                }
-                if (!hasMeasuredFixture(result)) {
-                    result.append(.{ .rows = 1, .in_dim = 1536, .out_dim = 8960 }, true);
-                }
-            },
-            .pair_q8 => result.append(.{ .rows = 1, .in_dim = 2560, .out_dim = 10240 }, true),
-            .down_q8 => result.append(.{ .rows = 1, .in_dim = 10240, .out_dim = 2560 }, true),
         }
         return result;
-    }
-
-    fn hasMeasuredFixture(self: LiveRuntimeJitConformance) bool {
-        for (self.fixtures[0..self.count]) |fixture| if (fixture.measure) return true;
-        return false;
     }
 
     fn identity(self: LiveRuntimeJitConformance, route: LiveRuntimeJitRoute) kernel_jit.ArtifactKey {
@@ -17800,6 +16953,9 @@ fn liveRuntimeJitFixtureAllocationBytes(
     route: LiveRuntimeJitRoute,
     fixture: LiveRuntimeJitFixture,
 ) ?usize {
+    switch (route) {
+        .down_q8 => {},
+    }
     const shape = fixture.shape;
     if (shape.rows == 0 or shape.in_dim == 0 or shape.out_dim == 0 or
         shape.in_dim % q4_0_values_per_block != 0)
@@ -17816,110 +16972,37 @@ fn liveRuntimeJitFixtureAllocationBytes(
         std.math.mul(usize, shape.out_dim, row_blocks) catch return null,
         q4_0_block_bytes,
     ) catch return null;
-    const q8_input = route == .pair_q8 or route == .down_q8;
-    const q8_output = route == .pair_q8;
-    const paired = route == .pair or route == .pair_q8;
-
-    var total: usize = 0;
-    total = std.math.add(usize, total, input_f32_bytes) catch return null;
-    if (q8_input) {
-        if (input_count % q8_1_values_per_block != 0) return null;
-        const input_q8_bytes = std.math.mul(
-            usize,
-            input_count / q8_1_values_per_block,
-            q8_1_block_bytes,
-        ) catch return null;
-        // Quantized input remains resident in host and device memory while the
-        // original f32 host input is retained for deterministic generation.
-        total = std.math.add(
-            usize,
-            total,
-            std.math.mul(usize, input_q8_bytes, 2) catch return null,
-        ) catch return null;
-    } else {
-        total = std.math.add(usize, total, input_f32_bytes) catch return null;
-    }
-    // One host and one device copy per weight; pair routes hold two weights.
-    total = std.math.add(
+    const input_q8_bytes = std.math.mul(
         usize,
-        total,
-        std.math.mul(usize, weight_bytes, if (paired) 4 else 2) catch return null,
+        input_count / q8_1_values_per_block,
+        q8_1_block_bytes,
     ) catch return null;
 
-    const output_bytes = if (q8_output) blk: {
-        if (output_count % q8_1_values_per_block != 0) return null;
-        break :blk std.math.mul(
-            usize,
-            output_count / q8_1_values_per_block,
-            q8_1_block_bytes,
-        ) catch return null;
-    } else output_f32_bytes;
-    total = std.math.add(
-        usize,
-        total,
-        std.math.mul(usize, output_bytes, if (route == .pair) 4 else 2) catch return null,
-    ) catch return null;
-    if (q8_output) {
-        total = std.math.add(
-            usize,
-            total,
-            std.math.mul(usize, output_bytes, 2) catch return null,
-        ) catch return null;
-        total = std.math.add(
-            usize,
-            total,
-            std.math.mul(usize, output_f32_bytes, 2) catch return null,
-        ) catch return null;
-    } else {
-        total = std.math.add(
-            usize,
-            total,
-            std.math.mul(usize, output_f32_bytes, if (route == .pair) 4 else 2) catch return null,
-        ) catch return null;
-    }
-    const cpu_oracle_bytes = if (q8_input)
-        // Sparse Q8 oracles hold a dequantized input and one Q4 weight row.
-        std.math.mul(usize, shape.in_dim, 2 * @sizeOf(f32)) catch return null
-    else if (fixture.measure)
-        // Observed-shape oracles dequantize one sampled Q4 output row at a time.
-        std.math.mul(usize, shape.in_dim, @sizeOf(f32)) catch return null
-    else blk: {
-        // Boundary fixtures use the full independent oracle. Its dense f32
-        // weight and returned f32 output coexist at the helper's peak.
-        const dense_weight_bytes = std.math.mul(
-            usize,
-            std.math.mul(usize, shape.out_dim, shape.in_dim) catch return null,
-            @sizeOf(f32),
-        ) catch return null;
-        break :blk std.math.add(usize, dense_weight_bytes, output_f32_bytes) catch return null;
-    };
-    total = std.math.add(usize, total, cpu_oracle_bytes) catch return null;
+    var total: usize = input_f32_bytes;
+    // Quantized input stays resident in host and device memory beside the
+    // original f32 host input.
+    total = std.math.add(usize, total, std.math.mul(usize, input_q8_bytes, 2) catch return null) catch return null;
+    // One host and one device copy of the weight.
+    total = std.math.add(usize, total, std.math.mul(usize, weight_bytes, 2) catch return null) catch return null;
+    // Baseline and candidate device outputs plus their host copies.
+    total = std.math.add(usize, total, std.math.mul(usize, output_f32_bytes, 4) catch return null) catch return null;
+    // The sparse oracle holds a dequantized input and one Q4 weight row.
+    total = std.math.add(usize, total, std.math.mul(usize, shape.in_dim, 2 * @sizeOf(f32)) catch return null) catch return null;
     return total;
 }
 
 fn liveRuntimeJitScopeWithinFixtureBudget(scope: JitRouteScope) bool {
-    const routes = [_]struct { enabled: bool, route: LiveRuntimeJitRoute }{
-        .{ .enabled = scope.production.mmv, .route = .mmv },
-        .{ .enabled = scope.production.mm, .route = .mm },
-        .{ .enabled = scope.production.pair, .route = .pair },
-        .{ .enabled = scope.production.pair_q8, .route = .pair_q8 },
-        .{ .enabled = scope.production.down_q8, .route = .down_q8 },
-    };
-    for (routes) |entry| {
-        if (!entry.enabled) continue;
-        const conformance = LiveRuntimeJitConformance.forRoute(entry.route, scope);
-        for (conformance.fixtures[0..conformance.count]) |fixture| {
-            const bytes = liveRuntimeJitFixtureAllocationBytes(entry.route, fixture) orelse
-                return false;
-            if (bytes > live_runtime_jit_max_fixture_bytes) return false;
-        }
+    if (!scope.production.down_q8) return true;
+    const conformance = LiveRuntimeJitConformance.forRoute(.down_q8, scope);
+    for (conformance.fixtures[0..conformance.count]) |fixture| {
+        const bytes = liveRuntimeJitFixtureAllocationBytes(.down_q8, fixture) orelse return false;
+        if (bytes > live_runtime_jit_max_fixture_bytes) return false;
     }
     return true;
 }
 
 const RuntimeJitQualificationScopes = struct {
-    scopes: [JitRouteScope.max_observed_shapes]JitRouteScope =
-        @as([JitRouteScope.max_observed_shapes]JitRouteScope, @splat(.{})),
+    scopes: [1]JitRouteScope = .{.{}},
     count: usize = 0,
     complete: bool = true,
 
@@ -17930,25 +17013,6 @@ const RuntimeJitQualificationScopes = struct {
         var result = RuntimeJitQualificationScopes{ .complete = scope.conformance_complete };
         const route = liveRuntimeJitRoute(artifact) orelse return result;
         switch (route) {
-            .mmv => for (scope.observed_shapes[0..scope.observed_shape_count]) |shape| {
-                var candidate = JitRouteScope{ .production = .{ .mmv = true } };
-                candidate.observed_shapes[0] = shape;
-                candidate.observed_shape_count = 1;
-                result.appendIfBounded(candidate);
-            },
-            .mm => for (scope.prefill_shapes[0..scope.prefill_shape_count]) |shape| {
-                var candidate = JitRouteScope{ .production = .{ .mm = true } };
-                candidate.prefill_shapes[0] = shape;
-                candidate.prefill_shape_count = 1;
-                result.appendIfBounded(candidate);
-            },
-            .pair => for (scope.pair_shapes[0..scope.pair_shape_count]) |shape| {
-                var candidate = JitRouteScope{ .production = .{ .pair = true } };
-                candidate.pair_shapes[0] = shape;
-                candidate.pair_shape_count = 1;
-                result.appendIfBounded(candidate);
-            },
-            .pair_q8 => result.appendIfBounded(.{ .production = .{ .pair_q8 = true } }),
             .down_q8 => result.appendIfBounded(.{ .production = .{ .down_q8 = true } }),
         }
         return result;
@@ -17970,102 +17034,12 @@ const LiveRuntimeJitStep = struct {
     module: *KernelModule,
     ctx: *context_mod.CudaContext,
     output: buffer_mod.DeviceBuffer,
-    output_b: buffer_mod.DeviceBuffer = .{},
     input: buffer_mod.DeviceBuffer,
     weight: buffer_mod.DeviceBuffer,
-    weight_b: buffer_mod.DeviceBuffer = .{},
     shape: LiveRuntimeJitShape,
 
     fn run(self: LiveRuntimeJitStep) !void {
         switch (self.route) {
-            .mmv => if (self.generated)
-                try self.module.launchLinearQ4_0GeneratedMmvF32(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                )
-            else
-                try self.module.launchLinearQ4_0Tile4F32(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                ),
-            .mm => if (self.generated)
-                try self.module.launchLinearQ4_0GeneratedMmF32(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                )
-            else
-                try self.module.launchLinearQ4_0F32(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                ),
-            .pair => if (self.generated)
-                try self.module.launchLinearQ4_0GeneratedPairF32(
-                    self.ctx,
-                    self.output,
-                    self.output_b,
-                    self.input,
-                    self.weight,
-                    self.weight_b,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                )
-            else
-                try self.module.launchLinearQ4_0PairNoBiasTile4W4F32(
-                    self.ctx,
-                    self.output,
-                    self.output_b,
-                    self.input,
-                    self.weight,
-                    self.weight_b,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                ),
-            .pair_q8 => if (self.generated)
-                try self.module.launchLinearQ4_0GeneratedPairQ8(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.weight_b,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                    0,
-                )
-            else
-                try self.module.launchLinearQ4_0PairActivationQ8_1Tile32W5E4BFfnQ8_1(
-                    self.ctx,
-                    self.output,
-                    self.input,
-                    self.weight,
-                    self.weight_b,
-                    self.shape.rows,
-                    self.shape.in_dim,
-                    self.shape.out_dim,
-                    0,
-                ),
             .down_q8 => if (self.generated)
                 try self.module.launchLinearQ4_0GeneratedDownQ8(
                     self.ctx,
@@ -18103,10 +17077,6 @@ const LiveRuntimeJitErrors = struct {
 fn liveRuntimeJitRoute(artifact: quant_kernel_compiler.GeneratedArtifact) ?LiveRuntimeJitRoute {
     const kind = artifact.cuda_kernel orelse return null;
     return switch (kind) {
-        .q4_0_mmv => .mmv,
-        .q4_0_mm => .mm,
-        .q4_0_pair_mmv => .pair,
-        .q4_0_pair_activation_q8_1 => .pair_q8,
         .q4_0_down_q8_1 => .down_q8,
         else => null,
     };
@@ -18117,10 +17087,6 @@ fn liveRuntimeJitCandidateModule(request: RuntimeJitQualificationRequest) !Kerne
     if (function == null) return error.CudaJitCandidateSymbolMissing;
     var candidate = request.module.*;
     switch (liveRuntimeJitRoute(request.artifact) orelse return error.CudaJitQualificationUnsupported) {
-        .mmv => candidate.linear_q4_0_generated_mmv = function,
-        .mm => candidate.linear_q4_0_generated_mm = function,
-        .pair => candidate.linear_q4_0_generated_pair = function,
-        .pair_q8 => candidate.linear_q4_0_generated_pair_q8 = function,
         .down_q8 => candidate.linear_q4_0_generated_down_q8 = function,
     }
     return candidate;
@@ -18184,176 +17150,11 @@ fn compareLiveRuntimeJitF32(expected: []const f32, actual: []const f32) !LiveRun
     return result;
 }
 
-fn liveRuntimeJitCpuQ4Reference(
-    allocator: std.mem.Allocator,
-    input: []const f32,
-    weight_bytes: []const u8,
-    shape: LiveRuntimeJitShape,
-) ![]f32 {
-    const weight_count = try liveRuntimeJitMul(shape.out_dim, shape.in_dim);
-    const weights = try allocator.alloc(f32, weight_count);
-    defer allocator.free(weights);
-    try quant_codec.dequantizeToFloat32(.{ .known = .Q4_0 }, weight_bytes, weights);
-    const output_count = try liveRuntimeJitMul(shape.rows, shape.out_dim);
-    const output = try allocator.alloc(f32, output_count);
-    errdefer allocator.free(output);
-    for (0..shape.rows) |row| {
-        const input_row = input[row * shape.in_dim ..][0..shape.in_dim];
-        for (0..shape.out_dim) |out| {
-            const weight_row = weights[out * shape.in_dim ..][0..shape.in_dim];
-            var sum: f32 = 0;
-            for (input_row, weight_row) |lhs, rhs| sum += lhs * rhs;
-            output[row * shape.out_dim + out] = sum;
-        }
-    }
-    return output;
-}
-
 fn liveRuntimeJitCpuDot(input: []const f32, weight: []const f32) f32 {
     std.debug.assert(input.len == weight.len);
     var sum: f32 = 0;
     for (input, weight) |lhs, rhs| sum += lhs * rhs;
     return sum;
-}
-
-// Validate observed model strides without materializing a dense f32 weight.
-// Eight evenly spaced output rows are dequantized independently and checked
-// against both CUDA implementations for every input row.
-fn liveRuntimeJitCpuSampledQ4ReferenceErrors(
-    allocator: std.mem.Allocator,
-    input: []const f32,
-    weight_bytes: []const u8,
-    shape: LiveRuntimeJitShape,
-    baseline: []const f32,
-    candidate: []const f32,
-) !LiveRuntimeJitErrors {
-    const input_count = try liveRuntimeJitMul(shape.rows, shape.in_dim);
-    const output_count = try liveRuntimeJitMul(shape.rows, shape.out_dim);
-    if (shape.rows == 0 or shape.in_dim == 0 or shape.out_dim == 0 or
-        shape.in_dim % q4_0_values_per_block != 0 or
-        input.len != input_count or baseline.len != output_count or
-        candidate.len != output_count)
-    {
-        return error.CudaJitQualificationInvalidReferenceShape;
-    }
-    const weight_row_bytes = try liveRuntimeJitMul(
-        shape.in_dim / q4_0_values_per_block,
-        q4_0_block_bytes,
-    );
-    if (weight_bytes.len != try liveRuntimeJitMul(shape.out_dim, weight_row_bytes)) {
-        return error.CudaJitQualificationInvalidReferenceShape;
-    }
-
-    const weight_row = try allocator.alloc(f32, shape.in_dim);
-    defer allocator.free(weight_row);
-    const sample_count = @min(shape.out_dim, live_runtime_jit_sampled_output_count);
-    var result = LiveRuntimeJitErrors{};
-    for (0..sample_count) |sample_index| {
-        const output_row = if (sample_count == 1)
-            0
-        else
-            @as(usize, @intCast(
-                (@as(u128, sample_index) * @as(u128, shape.out_dim - 1)) /
-                    @as(u128, sample_count - 1),
-            ));
-        try quant_codec.dequantizeRow(
-            .{ .known = .Q4_0 },
-            weight_bytes,
-            shape.in_dim,
-            output_row,
-            weight_row,
-        );
-        for (0..shape.rows) |input_row_index| {
-            const input_row = input[input_row_index * shape.in_dim ..][0..shape.in_dim];
-            const expected = [_]f32{liveRuntimeJitCpuDot(input_row, weight_row)};
-            const output_index = input_row_index * shape.out_dim + output_row;
-            result.merge(try compareLiveRuntimeJitF32(
-                &expected,
-                baseline[output_index..][0..1],
-            ));
-            result.merge(try compareLiveRuntimeJitF32(
-                &expected,
-                candidate[output_index..][0..1],
-            ));
-        }
-    }
-    return result;
-}
-
-fn liveRuntimeJitCpuGelu(value: f32) f32 {
-    const inner = 0.7978845608028654 *
-        (value + 0.044715 * value * value * value);
-    return 0.5 * value * (1.0 + std.math.tanh(inner));
-}
-
-// The production pair-Q8 kernel is only eligible for the full E4B shape, so a
-// reduced-shape fixture cannot reach it. Instead, independently reconstruct a
-// sparse set of complete output quantization blocks. The samples span the
-// first two blocks, an interior block, and the final block, which covers both
-// weight-row indexing and output-block boundary behavior without materializing
-// either 100 MiB dense weight matrix.
-fn liveRuntimeJitCpuPairQ8ReferenceErrors(
-    allocator: std.mem.Allocator,
-    input_q8: []const u8,
-    weight_gate: []const u8,
-    weight_up: []const u8,
-    shape: LiveRuntimeJitShape,
-    baseline: []const f32,
-    candidate: []const f32,
-) !LiveRuntimeJitErrors {
-    if (shape.rows != 1 or shape.in_dim % q4_0_values_per_block != 0 or
-        shape.out_dim < q8_1_values_per_block or
-        shape.out_dim % q8_1_values_per_block != 0 or
-        baseline.len != shape.out_dim or candidate.len != shape.out_dim)
-    {
-        return error.CudaJitQualificationInvalidReferenceShape;
-    }
-
-    const input = try allocator.alloc(f32, shape.in_dim);
-    defer allocator.free(input);
-    try quant_codec.dequantizeToFloat32(.{ .known = .Q8_1 }, input_q8, input);
-    const weight_row = try allocator.alloc(f32, shape.in_dim);
-    defer allocator.free(weight_row);
-    const weight_row_bytes = try liveRuntimeJitMul(
-        shape.in_dim / q4_0_values_per_block,
-        q4_0_block_bytes,
-    );
-    const expected_weight_bytes = try liveRuntimeJitMul(shape.out_dim, weight_row_bytes);
-    if (weight_gate.len != expected_weight_bytes or weight_up.len != expected_weight_bytes) {
-        return error.CudaJitQualificationInvalidReferenceShape;
-    }
-    const output_blocks = shape.out_dim / q8_1_values_per_block;
-    const sample_blocks = [_]usize{ 0, 1, output_blocks / 2, output_blocks - 1 };
-    var result = LiveRuntimeJitErrors{};
-
-    for (sample_blocks) |block_index| {
-        var activated: [q8_1_values_per_block]f32 = undefined;
-        for (&activated, 0..) |*value, lane| {
-            const output_index = block_index * q8_1_values_per_block + lane;
-            const gate_row = weight_gate[output_index * weight_row_bytes ..][0..weight_row_bytes];
-            try quant_codec.dequantizeToFloat32(.{ .known = .Q4_0 }, gate_row, weight_row);
-            const gate = liveRuntimeJitCpuDot(input, weight_row);
-            const up_row = weight_up[output_index * weight_row_bytes ..][0..weight_row_bytes];
-            try quant_codec.dequantizeToFloat32(.{ .known = .Q4_0 }, up_row, weight_row);
-            const up = liveRuntimeJitCpuDot(input, weight_row);
-            value.* = liveRuntimeJitCpuGelu(gate) * up;
-        }
-
-        var expected_q8: [q8_1_block_bytes]u8 = undefined;
-        quant_codec.quantizeQ8_1Block(&activated, &expected_q8);
-        var expected: [q8_1_values_per_block]f32 = undefined;
-        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_1 }, &expected_q8, &expected);
-        const output_offset = block_index * q8_1_values_per_block;
-        result.merge(try compareLiveRuntimeJitF32(
-            &expected,
-            baseline[output_offset..][0..q8_1_values_per_block],
-        ));
-        result.merge(try compareLiveRuntimeJitF32(
-            &expected,
-            candidate[output_offset..][0..q8_1_values_per_block],
-        ));
-    }
-    return result;
 }
 
 // The down-Q8 route also has one exact E4B shape. Sample both sides of its
@@ -18482,63 +17283,30 @@ fn qualifyLiveRuntimeJitFixture(
         try liveRuntimeJitMul(shape.out_dim, row_blocks),
         q4_0_block_bytes,
     );
-    const q8_input = route == .pair_q8 or route == .down_q8;
-    const q8_output = route == .pair_q8;
-    const paired = route == .pair or route == .pair_q8;
 
     const input_host = try request.allocator.alloc(f32, input_count);
     defer request.allocator.free(input_host);
     try fillLiveRuntimeJitInput(input_host, shape);
-    const input_q8_host = if (q8_input)
-        try quant_codec.quantizeQ8_1FromF32(request.allocator, input_host)
-    else
-        null;
-    defer if (input_q8_host) |bytes| request.allocator.free(bytes);
-    const input_bytes: []const u8 = if (input_q8_host) |bytes|
-        bytes
-    else
-        std.mem.sliceAsBytes(input_host);
+    const input_q8_host = try quant_codec.quantizeQ8_1FromF32(request.allocator, input_host);
+    defer request.allocator.free(input_q8_host);
 
     const weight_host = try request.allocator.alloc(u8, weight_bytes);
     defer request.allocator.free(weight_host);
     try fillLiveRuntimeJitQ4_0(weight_host, row_blocks, false);
-    const weight_b_host = if (paired) try request.allocator.alloc(u8, weight_bytes) else null;
-    defer if (weight_b_host) |bytes| request.allocator.free(bytes);
-    if (weight_b_host) |bytes| try fillLiveRuntimeJitQ4_0(bytes, row_blocks, true);
     try request.checkCanceled();
 
-    const output_bytes = if (q8_output)
-        try liveRuntimeJitMul(output_count / q8_1_values_per_block, q8_1_block_bytes)
-    else
-        try liveRuntimeJitMul(output_count, @sizeOf(f32));
-
-    var input = try buffer_mod.DeviceBuffer.alloc(request.ctx, input_bytes.len);
+    const output_bytes = try liveRuntimeJitMul(output_count, @sizeOf(f32));
+    var input = try buffer_mod.DeviceBuffer.alloc(request.ctx, input_q8_host.len);
     defer input.free(request.ctx);
     var weight = try buffer_mod.DeviceBuffer.alloc(request.ctx, weight_bytes);
     defer weight.free(request.ctx);
-    var weight_b = if (paired)
-        try buffer_mod.DeviceBuffer.alloc(request.ctx, weight_bytes)
-    else
-        buffer_mod.DeviceBuffer{};
-    defer weight_b.free(request.ctx);
     var baseline_output = try buffer_mod.DeviceBuffer.alloc(request.ctx, output_bytes);
     defer baseline_output.free(request.ctx);
     var candidate_output = try buffer_mod.DeviceBuffer.alloc(request.ctx, output_bytes);
     defer candidate_output.free(request.ctx);
-    var baseline_output_b = if (route == .pair)
-        try buffer_mod.DeviceBuffer.alloc(request.ctx, output_bytes)
-    else
-        buffer_mod.DeviceBuffer{};
-    defer baseline_output_b.free(request.ctx);
-    var candidate_output_b = if (route == .pair)
-        try buffer_mod.DeviceBuffer.alloc(request.ctx, output_bytes)
-    else
-        buffer_mod.DeviceBuffer{};
-    defer candidate_output_b.free(request.ctx);
 
-    try input.copyFromHost(request.ctx, input_bytes);
+    try input.copyFromHost(request.ctx, input_q8_host);
     try weight.copyFromHost(request.ctx, weight_host);
-    if (weight_b_host) |bytes| try weight_b.copyFromHost(request.ctx, bytes);
     try request.ctx.synchronize();
     try request.checkCanceled();
 
@@ -18549,10 +17317,8 @@ fn qualifyLiveRuntimeJitFixture(
         .module = request.module,
         .ctx = request.ctx,
         .output = baseline_output,
-        .output_b = baseline_output_b,
         .input = input,
         .weight = weight,
-        .weight_b = weight_b,
         .shape = shape,
     };
     const candidate_step = LiveRuntimeJitStep{
@@ -18561,123 +17327,31 @@ fn qualifyLiveRuntimeJitFixture(
         .module = &candidate_module,
         .ctx = request.ctx,
         .output = candidate_output,
-        .output_b = candidate_output_b,
         .input = input,
         .weight = weight,
-        .weight_b = weight_b,
         .shape = shape,
     };
 
     try baseline_step.run();
-    var errors = LiveRuntimeJitErrors{};
-    if (q8_output) {
-        const baseline_raw = try request.allocator.alloc(u8, output_bytes);
-        defer request.allocator.free(baseline_raw);
-        const candidate_raw = try request.allocator.alloc(u8, output_bytes);
-        defer request.allocator.free(candidate_raw);
-        @memset(candidate_raw, 0x7f);
-        try candidate_output.copyFromHost(request.ctx, candidate_raw);
-        try candidate_step.run();
-        try baseline_output.copyToHost(request.ctx, baseline_raw);
-        try candidate_output.copyToHost(request.ctx, candidate_raw);
-        try request.ctx.synchronize();
-        const baseline_f32 = try request.allocator.alloc(f32, output_count);
-        defer request.allocator.free(baseline_f32);
-        const candidate_f32 = try request.allocator.alloc(f32, output_count);
-        defer request.allocator.free(candidate_f32);
-        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_1 }, baseline_raw, baseline_f32);
-        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_1 }, candidate_raw, candidate_f32);
-        errors = try compareLiveRuntimeJitF32(baseline_f32, candidate_f32);
-        errors.merge(try liveRuntimeJitCpuPairQ8ReferenceErrors(
-            request.allocator,
-            input_q8_host.?,
-            weight_host,
-            weight_b_host.?,
-            shape,
-            baseline_f32,
-            candidate_f32,
-        ));
-    } else {
-        const baseline_f32 = try request.allocator.alloc(f32, output_count);
-        defer request.allocator.free(baseline_f32);
-        const candidate_f32 = try request.allocator.alloc(f32, output_count);
-        defer request.allocator.free(candidate_f32);
-        @memset(candidate_f32, std.math.nan(f32));
-        try candidate_output.copyFromHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
-        try candidate_step.run();
-        try baseline_output.copyToHost(request.ctx, std.mem.sliceAsBytes(baseline_f32));
-        try candidate_output.copyToHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
-        if (route == .pair) {
-            const baseline_b = try request.allocator.alloc(f32, output_count);
-            defer request.allocator.free(baseline_b);
-            const candidate_b = try request.allocator.alloc(f32, output_count);
-            defer request.allocator.free(candidate_b);
-            @memset(candidate_b, std.math.nan(f32));
-            try candidate_output_b.copyFromHost(request.ctx, std.mem.sliceAsBytes(candidate_b));
-            // Re-run after poisoning both candidate outputs: a fused kernel must
-            // prove that it writes the complete output bundle in one launch.
-            @memset(candidate_f32, std.math.nan(f32));
-            try candidate_output.copyFromHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
-            try candidate_step.run();
-            try candidate_output.copyToHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
-            try baseline_output_b.copyToHost(request.ctx, std.mem.sliceAsBytes(baseline_b));
-            try candidate_output_b.copyToHost(request.ctx, std.mem.sliceAsBytes(candidate_b));
-            try request.ctx.synchronize();
-            errors.merge(try compareLiveRuntimeJitF32(baseline_b, candidate_b));
-            if (fixture.measure) {
-                errors.merge(try liveRuntimeJitCpuSampledQ4ReferenceErrors(
-                    request.allocator,
-                    input_host,
-                    weight_b_host.?,
-                    shape,
-                    baseline_b,
-                    candidate_b,
-                ));
-            } else {
-                const reference_b = try liveRuntimeJitCpuQ4Reference(
-                    request.allocator,
-                    input_host,
-                    weight_b_host.?,
-                    shape,
-                );
-                defer request.allocator.free(reference_b);
-                errors.merge(try compareLiveRuntimeJitF32(reference_b, baseline_b));
-                errors.merge(try compareLiveRuntimeJitF32(reference_b, candidate_b));
-            }
-        } else {
-            try request.ctx.synchronize();
-        }
-        errors.merge(try compareLiveRuntimeJitF32(baseline_f32, candidate_f32));
-        if (route == .down_q8) {
-            errors.merge(try liveRuntimeJitCpuDownQ8ReferenceErrors(
-                request.allocator,
-                input_q8_host.?,
-                weight_host,
-                shape,
-                baseline_f32,
-                candidate_f32,
-            ));
-        } else if (fixture.measure) {
-            errors.merge(try liveRuntimeJitCpuSampledQ4ReferenceErrors(
-                request.allocator,
-                input_host,
-                weight_host,
-                shape,
-                baseline_f32,
-                candidate_f32,
-            ));
-        } else {
-            const reference = try liveRuntimeJitCpuQ4Reference(
-                request.allocator,
-                input_host,
-                weight_host,
-                shape,
-            );
-            defer request.allocator.free(reference);
-            errors.merge(try compareLiveRuntimeJitF32(reference, baseline_f32));
-            errors.merge(try compareLiveRuntimeJitF32(reference, candidate_f32));
-        }
-    }
+    const baseline_f32 = try request.allocator.alloc(f32, output_count);
+    defer request.allocator.free(baseline_f32);
+    const candidate_f32 = try request.allocator.alloc(f32, output_count);
+    defer request.allocator.free(candidate_f32);
+    @memset(candidate_f32, std.math.nan(f32));
+    try candidate_output.copyFromHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
+    try candidate_step.run();
+    try baseline_output.copyToHost(request.ctx, std.mem.sliceAsBytes(baseline_f32));
+    try candidate_output.copyToHost(request.ctx, std.mem.sliceAsBytes(candidate_f32));
+    try request.ctx.synchronize();
+    var errors = try compareLiveRuntimeJitF32(baseline_f32, candidate_f32);
+    errors.merge(try liveRuntimeJitCpuDownQ8ReferenceErrors(
+        request.allocator,
+        input_q8_host,
+        weight_host,
+        shape,
+        baseline_f32,
+        candidate_f32,
+    ));
     try request.checkCanceled();
 
     const tolerance: f64 = 0.01;
@@ -19107,10 +17781,6 @@ test "CUDA runtime JIT profile scope covers only Gemma4 production routes" {
 
     const scope = JitRouteScope.maximumForProfile(.gemma4);
     try std.testing.expect(scope.enabled());
-    try std.testing.expect(scope.production.mmv);
-    try std.testing.expect(scope.production.mm);
-    try std.testing.expect(scope.production.pair);
-    try std.testing.expect(scope.production.pair_q8);
     try std.testing.expect(scope.production.down_q8);
     var selected: usize = 0;
     var production: usize = 0;
@@ -19126,12 +17796,11 @@ test "CUDA runtime JIT profile scope covers only Gemma4 production routes" {
         try std.testing.expect(artifact.production_enabled);
         try std.testing.expect(liveRuntimeJitRoute(artifact) != null);
     }
-    // The runtime JIT owns the five promoted Q4_0 matmul routes. The four
-    // promoted attention composites (two score-prework decode, two SM89
-    // flash-prefill) ship in the prebuilt runtime module and deliberately
-    // stay outside JIT scope.
-    try std.testing.expectEqual(@as(usize, 9), production);
-    try std.testing.expectEqual(@as(usize, 5), production_matmul);
+    // The runtime JIT owns the promoted Q4_0 down route. The four promoted
+    // attention composites (two score-prework decode, two SM89 flash-prefill)
+    // ship in the prebuilt runtime module and deliberately stay outside JIT scope.
+    try std.testing.expectEqual(@as(usize, 5), production);
+    try std.testing.expectEqual(@as(usize, 1), production_matmul);
     try std.testing.expectEqual(production_matmul, selected);
 }
 
@@ -19185,27 +17854,13 @@ test "CUDA runtime JIT route builder derives required scope from observed Q4_0 s
 
     var generic = JitRouteScopeBuilder.init(.gemma4);
     generic.observeQ4_0Matrix("model.layers.0.self_attn.q_proj.weight", 2048, 1536, true);
-    const generic_scope = generic.finish();
-    try std.testing.expect(generic_scope.production.mmv);
-    try std.testing.expect(generic_scope.production.mm);
-    try std.testing.expect(!generic_scope.production.pair);
-    try std.testing.expect(!generic_scope.production.pair_q8);
-    try std.testing.expect(!generic_scope.production.down_q8);
-
-    var decode_only = JitRouteScopeBuilder.init(.gemma4);
-    decode_only.observeQ4_0Matrix("model.layers.0.self_attn.q_proj.weight", 2048, 1536, false);
-    const decode_scope = decode_only.finish();
-    try std.testing.expect(decode_scope.production.mmv);
-    try std.testing.expect(!decode_scope.production.mm);
+    try std.testing.expect(!generic.finish().enabled());
 
     var e2b = JitRouteScopeBuilder.init(.gemma4);
     e2b.observeQ4_0Matrix("model.layers.0.mlp.gate_proj.weight", 8960, 1536, true);
     e2b.observeQ4_0Matrix("model.layers.0.mlp.up_proj.weight", 8960, 1536, true);
     e2b.observeQ4_0Matrix("model.layers.0.mlp.down_proj.weight", 1536, 8960, true);
-    const e2b_scope = e2b.finish();
-    try std.testing.expect(e2b_scope.production.pair);
-    try std.testing.expect(!e2b_scope.production.pair_q8);
-    try std.testing.expect(!e2b_scope.production.down_q8);
+    try std.testing.expect(!e2b.finish().production.down_q8);
 
     var e4b = JitRouteScopeBuilder.init(.gemma4);
     e4b.observeQ4_0Matrix("model.layers.0.mlp.gate_proj.weight", 10240, 2560, true);
@@ -19216,105 +17871,22 @@ test "CUDA runtime JIT route builder derives required scope from observed Q4_0 s
     e4b.observeQ4_0Matrix("model.layers.1.mlp.up_proj.weight", 6144, 1536, true);
     e4b.observeQ4_0Matrix("model.layers.1.mlp.down_proj.weight", 1536, 6144, true);
     const e4b_scope = e4b.finish();
-    try std.testing.expect(e4b_scope.production.pair);
-    try std.testing.expect(e4b_scope.production.pair_q8);
     try std.testing.expect(e4b_scope.production.down_q8);
+    try std.testing.expect(e4b_scope.conformance_complete);
 }
 
-test "CUDA runtime JIT conformance covers row boundaries tails and observed shapes" {
-    var builder = JitRouteScopeBuilder.init(.gemma4);
-    builder.observeQ4_0Matrix("model.layers.0.mlp.gate_proj.weight", 8960, 1536, true);
-    builder.observeQ4_0Matrix("model.layers.0.mlp.up_proj.weight", 8960, 1536, true);
-    builder.observeQ4_0Matrix("model.layers.0.mlp.down_proj.weight", 1536, 8960, true);
-    const scope = builder.finish();
-    try std.testing.expect(scope.conformance_complete);
-    try std.testing.expect(scope.observed_shape_count >= 2);
-    try std.testing.expectEqual(@as(usize, 1), scope.pair_shape_count);
-
-    const mm = LiveRuntimeJitConformance.forRoute(.mm, scope);
-    var saw_min_rows_tail = false;
-    var saw_max_rows_tail = false;
-    var saw_observed = false;
-    var saw_observed_min_rows = false;
-    var saw_observed_max_rows = false;
-    for (mm.fixtures[0..mm.count]) |fixture| {
-        if (fixture.shape.rows == 9 and fixture.shape.in_dim == 512 and fixture.shape.out_dim == 33) {
-            saw_min_rows_tail = true;
-        }
-        if (fixture.shape.rows == 64 and fixture.shape.in_dim == 544 and fixture.shape.out_dim == 64) {
-            saw_max_rows_tail = true;
-        }
-        if (fixture.measure and fixture.shape.rows == 22 and
-            fixture.shape.in_dim == 1536 and fixture.shape.out_dim == 8960)
-        {
-            saw_observed = true;
-        }
-        if (fixture.measure and fixture.shape.rows == 9 and
-            fixture.shape.in_dim == 1536 and fixture.shape.out_dim == 8960)
-        {
-            saw_observed_min_rows = true;
-        }
-        if (fixture.measure and fixture.shape.rows == 64 and
-            fixture.shape.in_dim == 1536 and fixture.shape.out_dim == 8960)
-        {
-            saw_observed_max_rows = true;
-        }
-    }
-    try std.testing.expect(saw_min_rows_tail);
-    try std.testing.expect(saw_max_rows_tail);
-    try std.testing.expect(saw_observed);
-    try std.testing.expect(saw_observed_min_rows);
-    try std.testing.expect(saw_observed_max_rows);
-
-    const pair = LiveRuntimeJitConformance.forRoute(.pair, scope);
-    var saw_exact_pair = false;
-    for (pair.fixtures[0..pair.count]) |fixture| {
-        if (fixture.measure and fixture.shape.rows == 1 and
-            fixture.shape.in_dim == 1536 and fixture.shape.out_dim == 8960)
-        {
-            saw_exact_pair = true;
-        }
-    }
-    try std.testing.expect(saw_exact_pair);
-}
-
-test "CUDA runtime JIT observed shape overflow fails conformance closed" {
-    var builder = JitRouteScopeBuilder.init(.gemma4);
-    var index: usize = 0;
-    while (index <= JitRouteScope.max_observed_shapes) : (index += 1) {
-        builder.observeQ4_0Matrix(
-            "model.layers.0.self_attn.q_proj.weight",
-            1024 + index,
-            512 + index * q4_0_values_per_block,
-            true,
-        );
-    }
-    const scope = builder.finish();
-    try std.testing.expect(scope.production.mmv);
-    try std.testing.expect(!scope.conformance_complete);
-    try std.testing.expectEqual(JitRouteScope.max_observed_shapes, scope.observed_shape_count);
-}
-
-test "CUDA runtime JIT sampled oracle spans rows and fixture patterns vary output rows" {
-    try std.testing.expect(std.mem.containsAtLeast(
-        u8,
-        live_runtime_jit_conformance_policy_identity,
-        1,
-        "sampled-output8-all-input-rows",
-    ));
-    try std.testing.expect(std.mem.containsAtLeast(
-        u8,
-        live_runtime_jit_conformance_policy_identity,
-        1,
-        "weight-pattern-bank29-row-strided",
-    ));
+test "CUDA runtime JIT down conformance is the exact E4B shape within budget" {
+    const scope = JitRouteScope{ .production = .{ .down_q8 = true } };
+    const conformance = LiveRuntimeJitConformance.forRoute(.down_q8, scope);
+    try std.testing.expectEqual(@as(usize, 1), conformance.count);
+    const fixture = conformance.fixtures[0];
+    try std.testing.expect(fixture.measure);
+    try std.testing.expect(generatedQ4_0DownQ8E4BShapeEligible(fixture.shape.rows, fixture.shape.in_dim, fixture.shape.out_dim));
+    try std.testing.expect(liveRuntimeJitFixtureAllocationBytes(.down_q8, fixture).? <= live_runtime_jit_max_fixture_bytes);
+    try std.testing.expect(liveRuntimeJitScopeWithinFixtureBudget(scope));
 
     var row_strided_weights: [2 * live_runtime_jit_weight_pattern_count * q4_0_block_bytes]u8 = undefined;
-    try fillLiveRuntimeJitQ4_0(
-        &row_strided_weights,
-        live_runtime_jit_weight_pattern_count,
-        false,
-    );
+    try fillLiveRuntimeJitQ4_0(&row_strided_weights, live_runtime_jit_weight_pattern_count, false);
     const second_row_offset = live_runtime_jit_weight_pattern_count * q4_0_block_bytes;
     try std.testing.expect(!std.mem.eql(
         u8,
@@ -19322,117 +17894,18 @@ test "CUDA runtime JIT sampled oracle spans rows and fixture patterns vary outpu
         row_strided_weights[second_row_offset..][0..q4_0_block_bytes],
     ));
 
-    const shape = LiveRuntimeJitShape{ .rows = 2, .in_dim = 32, .out_dim = 15 };
-    var input: [shape.rows * shape.in_dim]f32 = undefined;
-    try fillLiveRuntimeJitInput(&input, shape);
-    try std.testing.expect(!std.mem.eql(
-        f32,
-        input[0..shape.in_dim],
-        input[shape.in_dim..][0..shape.in_dim],
-    ));
-    var raw_weight: [shape.out_dim * q4_0_block_bytes]u8 = undefined;
-    try fillLiveRuntimeJitQ4_0(&raw_weight, 1, false);
-    const reference = try liveRuntimeJitCpuQ4Reference(
-        std.testing.allocator,
-        &input,
-        &raw_weight,
-        shape,
-    );
-    defer std.testing.allocator.free(reference);
-    const candidate = try std.testing.allocator.dupe(f32, reference);
-    defer std.testing.allocator.free(candidate);
-    const clean = try liveRuntimeJitCpuSampledQ4ReferenceErrors(
-        std.testing.allocator,
-        &input,
-        &raw_weight,
-        shape,
-        reference,
-        candidate,
-    );
-    try std.testing.expectEqual(@as(f64, 0), clean.max_absolute);
-    candidate[(shape.rows - 1) * shape.out_dim + shape.out_dim - 1] += 1;
-    const corrupted = try liveRuntimeJitCpuSampledQ4ReferenceErrors(
-        std.testing.allocator,
-        &input,
-        &raw_weight,
-        shape,
-        reference,
-        candidate,
-    );
-    try std.testing.expect(corrupted.max_absolute > 0.9);
-
-    const measured_bytes = liveRuntimeJitFixtureAllocationBytes(
-        .mm,
-        .{ .shape = shape, .measure = true },
-    ).?;
-    const full_oracle_bytes = liveRuntimeJitFixtureAllocationBytes(
-        .mm,
-        .{ .shape = shape, .measure = false },
-    ).?;
-    try std.testing.expect(full_oracle_bytes > measured_bytes);
-}
-
-test "CUDA runtime JIT oversized fixture allocation fails conformance closed" {
-    const oversized = LiveRuntimeJitShape{
-        .rows = 1,
-        .in_dim = 2560,
-        .out_dim = 262_144,
-    };
-    try std.testing.expect(
-        liveRuntimeJitFixtureAllocationBytes(.pair, .{ .shape = oversized, .measure = true }).? >
-            live_runtime_jit_max_fixture_bytes,
-    );
-
-    var builder = JitRouteScopeBuilder.init(.gemma4);
-    builder.observeQ4_0Matrix(
-        "model.layers.0.self_attn.q_proj.weight",
-        oversized.out_dim,
-        oversized.in_dim,
-        true,
-    );
-    const scope = builder.finish();
-    try std.testing.expect(scope.enabled());
-    try std.testing.expect(!scope.conformance_complete);
-}
-
-test "CUDA runtime JIT qualification scopes retain bounded body and omit oversized head" {
-    var builder = JitRouteScopeBuilder.init(.gemma4);
-    builder.observeQ4_0Matrix("model.layers.0.mlp.gate_proj.weight", 10_240, 2_560, true);
-    builder.observeQ4_0Matrix("lm_head.weight", 262_144, 2_560, true);
-    const scope = builder.finish();
-    try std.testing.expect(!scope.conformance_complete);
-
-    const mmv_artifact = blk: {
+    const down_artifact = blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
-            const route = liveRuntimeJitRoute(artifact) orelse continue;
-            if (route == .mmv) break :blk artifact;
+            if (liveRuntimeJitRoute(artifact) != null) break :blk artifact;
         }
         return error.MissingCudaRuntimeJitProductionArtifact;
     };
-    const mm_artifact = blk: {
-        for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
-            const route = liveRuntimeJitRoute(artifact) orelse continue;
-            if (route == .mm) break :blk artifact;
-        }
-        return error.MissingCudaRuntimeJitProductionArtifact;
-    };
-    const mmv_scopes = RuntimeJitQualificationScopes.forArtifact(mmv_artifact, scope);
-    const mm_scopes = RuntimeJitQualificationScopes.forArtifact(mm_artifact, scope);
-    try std.testing.expectEqual(@as(usize, 1), mmv_scopes.count);
-    try std.testing.expectEqual(@as(usize, 1), mm_scopes.count);
-    try std.testing.expect(!mmv_scopes.complete);
-    try std.testing.expect(!mm_scopes.complete);
-    try std.testing.expect(mmv_scopes.scopes[0].containsMmvShape(10_240, 2_560));
-    try std.testing.expect(mm_scopes.scopes[0].containsMmShape(10_240, 2_560));
-    try std.testing.expect(!mmv_scopes.scopes[0].containsMmvShape(262_144, 2_560));
-    try std.testing.expect(!mm_scopes.scopes[0].containsMmShape(262_144, 2_560));
-
+    const scopes = RuntimeJitQualificationScopes.forArtifact(down_artifact, scope);
+    try std.testing.expectEqual(@as(usize, 1), scopes.count);
+    try std.testing.expect(scopes.complete);
     var installed = JitRouteScope{};
-    installed.mergeQualified(mmv_scopes.scopes[0]);
-    installed.mergeQualified(mm_scopes.scopes[0]);
-    try std.testing.expect(installed.containsMmvShape(10_240, 2_560));
-    try std.testing.expect(installed.containsMmShape(10_240, 2_560));
-    try std.testing.expect(!installed.containsMmShape(262_144, 2_560));
+    installed.mergeQualified(scopes.scopes[0]);
+    try std.testing.expect(installed.production.down_q8);
 }
 
 test "CUDA runtime JIT negative qualification memo is exact bounded and expiring" {
@@ -19466,7 +17939,7 @@ test "CUDA runtime JIT live qualifier is prepublication-sync and injectable" {
     };
     const artifact = blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |candidate| {
-            if (candidate.backend == .cuda and candidate.production_enabled) break :blk candidate;
+            if (candidate.backend == .cuda and candidate.production_enabled and liveRuntimeJitRoute(candidate) != null) break :blk candidate;
         }
         return error.MissingCudaRuntimeJitProductionArtifact;
     };
@@ -19547,10 +18020,10 @@ test "CUDA runtime JIT required boundary canonicalizes every scoped failure" {
         .required,
         error.CudaJitRequiredRouteFailed,
     ));
-    try ensureRuntimeJitRequiredComplete(.on, .{ .mmv = true });
+    try ensureRuntimeJitRequiredComplete(.on, .{ .down_q8 = true });
     try std.testing.expectError(
         error.CudaJitRequiredRouteFailed,
-        ensureRuntimeJitRequiredComplete(.required, .{ .mmv = true }),
+        ensureRuntimeJitRequiredComplete(.required, .{ .down_q8 = true }),
     );
     try ensureRuntimeJitRequiredComplete(.required, .{});
 }
@@ -19630,7 +18103,7 @@ test "CUDA runtime JIT optional work fails closed when its clock fails" {
 test "CUDA runtime JIT activation requires exact qualification and publishes bundles atomically" {
     const production = blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
-            if (artifact.backend == .cuda and artifact.production_enabled) break :blk artifact;
+            if (artifact.backend == .cuda and artifact.production_enabled and liveRuntimeJitRoute(artifact) != null) break :blk artifact;
         }
         return error.MissingCudaRuntimeJitProductionArtifact;
     };
@@ -19695,7 +18168,7 @@ test "CUDA runtime JIT retained modules pop in reverse ownership order" {
 test "CUDA runtime JIT cache misses then reuses exact keyed PTX and qualification" {
     const artifact = blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |candidate| {
-            if (candidate.backend == .cuda and candidate.production_enabled) break :blk candidate;
+            if (candidate.backend == .cuda and candidate.production_enabled and liveRuntimeJitRoute(candidate) != null) break :blk candidate;
         }
         return error.MissingCudaRuntimeJitProductionArtifact;
     };
@@ -19764,22 +18237,6 @@ test "CUDA runtime JIT cache misses then reuses exact keyed PTX and qualificatio
         try loadRuntimeJitCachedPtx(&cache, changed_target_key),
     );
 
-    var changed_scope = scope;
-    changed_scope.observed_shapes[0] = .{ 2048, 1536 };
-    changed_scope.observed_shape_count = 1;
-    const changed_scope_qualification_key = runtimeJitQualificationKey(
-        artifact,
-        changed_scope,
-        compile_key,
-        candidate_ptx_sha256,
-        &bundled_image_sha256,
-        "test-device/driver-12000",
-    );
-    try std.testing.expect(!std.mem.eql(
-        u8,
-        &qualification_key,
-        &changed_scope_qualification_key,
-    ));
     const changed_candidate_qualification_key = runtimeJitQualificationKey(
         artifact,
         scope,
@@ -19816,7 +18273,7 @@ test "CUDA runtime JIT cache misses then reuses exact keyed PTX and qualificatio
         loadRuntimeJitQualification(
             std.testing.allocator,
             &cache,
-            changed_scope_qualification_key,
+            changed_candidate_qualification_key,
             artifact,
         ),
     );
@@ -24399,78 +22856,6 @@ test "generated CUDA Q4_0 Q8_1 E2B argmax launch contract is exact" {
     );
 }
 
-test "generated CUDA llama Q8_1 E2B launch contract is typed and narrow" {
-    try std.testing.expect(Q8ActivationEncoding.q8_zp_legacy != Q8ActivationEncoding.ggml_q8_1);
-    try std.testing.expectEqual(@as(usize, 128), generated_q4_0_ggml_q8_1_down_threads);
-    try std.testing.expect(generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 6144, 0));
-    try std.testing.expect(generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 12288, 0));
-    try std.testing.expect(generatedQ4_0DownQ8E2BShapeEligible(1, 6144, 1536));
-    try std.testing.expect(generatedQ4_0DownQ8E2BShapeEligible(1, 12288, 1536));
-
-    var module: KernelModule = .{};
-    var ctx: context_mod.CudaContext = undefined;
-    ctx.observation.store(null, .release);
-    ctx.observation_enable_failed.store(false, .release);
-    const empty: buffer_mod.DeviceBuffer = .{};
-    const typed_empty = GgmlQ8_1Buffer.init(empty);
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ4_0GeneratedPairGgmlQ8_1E2B(
-            &ctx,
-            typed_empty,
-            typed_empty,
-            empty,
-            empty,
-            2,
-            1536,
-            6144,
-            0,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedPairGgmlQ8_1E2B(
-            &ctx,
-            typed_empty,
-            typed_empty,
-            empty,
-            empty,
-            1,
-            1536,
-            6144,
-            0,
-        ),
-    );
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ4_0GeneratedDownGgmlQ8_1E2B(
-            &ctx,
-            empty,
-            typed_empty,
-            empty,
-            1,
-            6144,
-            2560,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedDownGgmlQ8_1E2B(
-            &ctx,
-            empty,
-            typed_empty,
-            empty,
-            1,
-            6144,
-            1536,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchQuantizeF32GgmlQ8_1Rows(&ctx, typed_empty, empty, 1, 1536),
-    );
-}
-
 test "generated CUDA Q6_K Q8_1 argmax launch contracts are exact" {
     try std.testing.expect(linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 2560, 262144));
     try std.testing.expect(linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 3840, 262144));
@@ -24530,141 +22915,13 @@ test "generated CUDA Q6_K Q8_1 argmax launch contracts are exact" {
     );
 }
 
-test "generated CUDA Q4_0 Q8_1 E2B launch contracts are exact" {
-    const silu_activation: u8 = @backingInt(@import("../../graph/backend_contracts.zig").DecoderRuntimeActivationKind.silu);
-    try std.testing.expect(generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 6144, silu_activation));
-    try std.testing.expect(generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 12288, silu_activation));
-    try std.testing.expect(generatedQ4_0DownQ8E2BShapeEligible(1, 6144, 1536));
-    try std.testing.expect(generatedQ4_0DownQ8E2BShapeEligible(1, 12288, 1536));
-    try std.testing.expectEqual(@as(usize, 384), generated_q4_0_q8_e2b_pair_threads);
-    try std.testing.expectEqual(@as(usize, 128), generated_q4_0_q8_e2b_down_small_threads);
-    try std.testing.expectEqual(@as(usize, 256), generated_q4_0_q8_e2b_down_large_threads);
-
-    try std.testing.expect(!generatedQ4_0PairQ8E2BShapeEligible(2, 1536, 6144, silu_activation));
-    try std.testing.expect(!generatedQ4_0PairQ8E2BShapeEligible(1, 2560, 6144, silu_activation));
-    try std.testing.expect(!generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 8960, silu_activation));
-    try std.testing.expect(!generatedQ4_0PairQ8E2BShapeEligible(1, 1536, 6144, generated_q4_0_q8_e2b_max_activation + 1));
-    try std.testing.expect(!generatedQ4_0DownQ8E2BShapeEligible(2, 6144, 1536));
-    try std.testing.expect(!generatedQ4_0DownQ8E2BShapeEligible(1, 10240, 1536));
-    try std.testing.expect(!generatedQ4_0DownQ8E2BShapeEligible(1, 6144, 2560));
-
-    var module: KernelModule = .{};
-    var ctx: context_mod.CudaContext = undefined;
-    ctx.observation.store(null, .release);
-    ctx.observation_enable_failed.store(false, .release);
-    const empty_buffer: buffer_mod.DeviceBuffer = .{};
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedPairQ8E2B(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            1536,
-            6144,
-            silu_activation,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedDownQ8E2B(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            12288,
-            1536,
-        ),
-    );
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ4_0GeneratedPairQ8E2B(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            1536,
-            8960,
-            silu_activation,
-        ),
-    );
-}
-
-test "generated CUDA exact F32 E2B FFN launch contracts preserve the activation boundary" {
-    try std.testing.expect(generatedQ4_0ExactFfnPairE2BShapeEligible(1, 1536, 6144));
-    try std.testing.expect(generatedQ4_0ExactFfnPairE2BShapeEligible(1, 1536, 12288));
-    try std.testing.expect(generatedQ4_0ExactFfnDownE2BShapeEligible(1, 6144, 1536));
-    try std.testing.expect(generatedQ4_0ExactFfnDownE2BShapeEligible(1, 12288, 1536));
-    try std.testing.expectEqual(@as(usize, 128), generated_q4_0_exact_ffn_pair_threads);
-    try std.testing.expectEqual(@as(usize, 256), generated_q4_0_exact_ffn_down_threads);
-    try std.testing.expect(!generatedQ4_0ExactFfnPairE2BShapeEligible(2, 1536, 6144));
-    try std.testing.expect(!generatedQ4_0ExactFfnPairE2BShapeEligible(1, 2560, 6144));
-    try std.testing.expect(!generatedQ4_0ExactFfnDownE2BShapeEligible(1, 6144, 2560));
-
-    var module: KernelModule = .{};
-    var ctx: context_mod.CudaContext = undefined;
-    ctx.observation.store(null, .release);
-    ctx.observation_enable_failed.store(false, .release);
-    const empty_buffer: buffer_mod.DeviceBuffer = .{};
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedExactFfnPairF32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            1536,
-            6144,
-            5,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ4_0GeneratedExactFfnDownF32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            12288,
-            1536,
-        ),
-    );
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ4_0GeneratedExactFfnPairF32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            1536,
-            8960,
-            5,
-        ),
-    );
-}
-
 test "generated CUDA Q4_0 Q8_1 E4B plans reject other model shapes" {
-    try std.testing.expect(generatedQ4_0PairQ8E4BShapeEligible(1, 2560, 10240));
     try std.testing.expect(generatedQ4_0DownQ8E4BShapeEligible(1, 10240, 2560));
 
-    try std.testing.expect(!generatedQ4_0PairQ8E4BShapeEligible(2, 2560, 10240));
-    try std.testing.expect(!generatedQ4_0PairQ8E4BShapeEligible(1, 1536, 6144));
-    try std.testing.expect(!generatedQ4_0PairQ8E4BShapeEligible(1, 1536, 12288));
     try std.testing.expect(!generatedQ4_0DownQ8E4BShapeEligible(2, 10240, 2560));
     try std.testing.expect(!generatedQ4_0DownQ8E4BShapeEligible(1, 6144, 1536));
     try std.testing.expect(!generatedQ4_0DownQ8E4BShapeEligible(1, 12288, 1536));
 
-    try std.testing.expect(!generatedQ4_0PairQ8E4BShapeEligible(1, 2560, 10208));
     try std.testing.expect(!generatedQ4_0DownQ8E4BShapeEligible(1, 10240, 2528));
 
     var module: KernelModule = .{};
@@ -24672,20 +22929,6 @@ test "generated CUDA Q4_0 Q8_1 E4B plans reject other model shapes" {
     ctx.observation.store(null, .release);
     ctx.observation_enable_failed.store(false, .release);
     const empty_buffer: buffer_mod.DeviceBuffer = .{};
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ4_0GeneratedPairQ8(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            1536,
-            6144,
-            0,
-        ),
-    );
     try std.testing.expectError(
         error.InvalidCudaState,
         module.launchLinearQ4_0GeneratedDownQ8(

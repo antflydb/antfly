@@ -931,33 +931,6 @@ pub fn build(b: *std.Build) void {
         quant_kernel_cuda_paged_prefill_diff_step.dependOn(&cuda_paged_prefill_diff_unavailable.step);
     }
 
-    const quant_kernel_cuda_ffn_diff_step = b.step(
-        "quant-kernel-cuda-ffn-diff",
-        "Run raw handwritten-vs-generated CUDA exact F32 E2B FFN differential checks",
-    );
-    if (enable_cuda and targetRunsOnBuildHost(b, target)) {
-        const quant_kernel_cuda_ffn_diff_exe = b.addExecutable(.{
-            .name = "antfly-quant-kernel-cuda-ffn-diff",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/quant_kernel_cuda_ffn_diff.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-        quant_kernel_cuda_ffn_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-        runtime_graph.identities.addImports(quant_kernel_cuda_ffn_diff_exe.root_module);
-        quant_kernel_cuda_ffn_diff_exe.root_module.link_libc = true;
-        const run_quant_kernel_cuda_ffn_diff = b.addRunArtifact(quant_kernel_cuda_ffn_diff_exe);
-        run_quant_kernel_cuda_ffn_diff.addPassthruArgs();
-        run_quant_kernel_cuda_ffn_diff.step.dependOn(&cuda_artifact_source_policy_check.step);
-        quant_kernel_cuda_ffn_diff_step.dependOn(&run_quant_kernel_cuda_ffn_diff.step);
-    } else {
-        const cuda_ffn_diff_unavailable = b.addFail(
-            "quant-kernel-cuda-ffn-diff requires a host CUDA build; pass -Dcuda=true",
-        );
-        quant_kernel_cuda_ffn_diff_step.dependOn(&cuda_ffn_diff_unavailable.step);
-    }
-
     const quant_kernel_local_check_step = b.step("quant-kernel-local-check", "Run local quant kernel compiler readiness checks");
     const quant_kernel_metal_local_check_step = b.step("quant-kernel-metal-local-check", "Run local Metal quant kernel compiler readiness checks");
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_check_step);

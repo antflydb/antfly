@@ -2307,105 +2307,7 @@ pub const first_lazy_benchmark = BenchmarkCase{
     .production_enabled = false,
 };
 
-pub const first_general_cuda_q4_0_mmv_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_mmv_source);
-pub const first_general_cuda_q4_0_mm_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_mm_source);
-
-pub const first_q4_0_mmv_benchmark = BenchmarkCase{
-    .name = "q4_0_mmv",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .none,
-    .generated_kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_mmv_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_mmv_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_mmv_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_mmv_check_command,
-    .benchmark_command = first_general_cuda_q4_0_mmv_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-mmv-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_f32_tile4",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_q4_0_mm_benchmark = BenchmarkCase{
-    .name = "q4_0_mm",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_9_64,
-    .epilogue = .none,
-    .generated_kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_mm_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_mm_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_mm_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_mm_check_command,
-    .benchmark_command = first_general_cuda_q4_0_mm_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-mm-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_f32",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_general_cuda_q4_0_pair_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_pair_source);
-
-pub const first_q4_0_pair_benchmark = BenchmarkCase{
-    .name = "q4_0_pair_mmv",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .pair,
-    .generated_kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_pair_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_pair_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_pair_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_pair_check_command,
-    .benchmark_command = first_general_cuda_q4_0_pair_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-pair-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_general_cuda_q4_0_pair_q8_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_pair_q8_source);
 pub const first_general_cuda_q4_0_down_q8_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_down_q8_source);
-
-pub const first_q4_0_pair_q8_benchmark = BenchmarkCase{
-    .name = "q4_0_pair_activation_q8_1",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .pair_activation,
-    .generated_kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_pair_q8_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_pair_q8_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_pair_q8_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_pair_q8_check_command,
-    .benchmark_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-pair-q8-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
 
 pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .name = "q4_0_down_q8_1",
@@ -2430,79 +2332,11 @@ pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .production_enabled = true,
 };
 
-pub const first_benchmarks = [_]BenchmarkCase{ first_lazy_benchmark, first_q4_0_mmv_benchmark, first_q4_0_mm_benchmark, first_q4_0_pair_benchmark, first_q4_0_pair_q8_benchmark, first_q4_0_down_q8_benchmark };
+pub const first_benchmarks = [_]BenchmarkCase{ first_lazy_benchmark, first_q4_0_down_q8_benchmark };
 // Measured on NVIDIA L4 (driver 580.159.03, CUDA 13.2 nvcc) via the recorded
 // benchmark_command; geomean sequential speedup across the four Gemma4 E2B QAT
 // shapes in quant_compiler_q4_0_dims (see the checked-in evidence JSONs).
 const first_benchmark_evidence = [_]BenchmarkEvidence{
-    .{
-        .kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_mmv_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_mmv_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_mmv_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_mmv_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mmv-ptx /tmp/antfly_q4_0_mmv_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_mmv_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.184101,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_mm_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_mm_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_mm_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_mm_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mm-ptx /tmp/antfly_q4_0_mm_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_mm_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 5.911449,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_pair_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_pair_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_pair_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_pair_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-ptx /tmp/antfly_q4_0_pair_mmv_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_pair_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.290115,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_pair_q8_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_pair_q8_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_pair_q8_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_pair_q8_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-q8-ptx /tmp/antfly_q4_0_pair_activation_q8_1_mmv_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.247815,
-    },
     .{
         .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id,
         .generated_source_path = first_general_cuda_q4_0_down_q8_source_path,
@@ -2523,10 +2357,6 @@ const first_benchmark_evidence = [_]BenchmarkEvidence{
 };
 
 const first_cuda_q4_evidence_json = [_][]const u8{
-    @embedFile("../ops/cuda/generated/evidence/q4_0_mmv_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_mm_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_pair_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json"),
     @embedFile("../ops/cuda/generated/evidence/q4_0_down_q8_benchmark.json"),
 };
 const first_metal_runtime_evidence = [_]MetalRuntimeEvidence{
@@ -2704,85 +2534,12 @@ pub const first_benchmark_manifest_path = "src/ops/cuda/generated/quant_kernel_b
 pub const first_conformance_manifest_path = "src/ops/cuda/generated/quant_kernel_conformance.json";
 pub const first_cuda_generated_fatbin_options = "-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75";
 
-pub const first_general_cuda_q4_0_mmv_kernel_id = "antfly_q4_0_mmv_f32_v1";
-pub const first_general_cuda_q4_0_mmv_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_mmv.cu";
-pub const first_general_cuda_q4_0_mmv_ptx_path = "/tmp/antfly_q4_0_mmv_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_mmv_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_mmv_source_path ++ " -o " ++ first_general_cuda_q4_0_mmv_ptx_path;
-pub const first_general_cuda_q4_0_mmv_evidence_path = "src/ops/cuda/generated/evidence/q4_0_mmv_benchmark.json";
-pub const first_general_cuda_q4_0_mmv_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mmv-ptx " ++ first_general_cuda_q4_0_mmv_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_mmv_evidence_path;
-pub const first_general_cuda_q4_0_mm_kernel_id = "antfly_q4_0_mm_f32_v1";
-pub const first_general_cuda_q4_0_mm_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_mm.cu";
-pub const first_general_cuda_q4_0_mm_ptx_path = "/tmp/antfly_q4_0_mm_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_mm_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_mm_source_path ++ " -o " ++ first_general_cuda_q4_0_mm_ptx_path;
-pub const first_general_cuda_q4_0_mm_evidence_path = "src/ops/cuda/generated/evidence/q4_0_mm_benchmark.json";
-pub const first_general_cuda_q4_0_mm_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mm-ptx " ++ first_general_cuda_q4_0_mm_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_mm_evidence_path;
-pub const first_general_cuda_q4_0_pair_kernel_id = "antfly_q4_0_pair_mmv_f32_v1";
-pub const first_general_cuda_q4_0_pair_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_mmv.cu";
-pub const first_general_cuda_q4_0_pair_ptx_path = "/tmp/antfly_q4_0_pair_mmv_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_pair_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_pair_source_path ++ " -o " ++ first_general_cuda_q4_0_pair_ptx_path;
-pub const first_general_cuda_q4_0_pair_evidence_path = "src/ops/cuda/generated/evidence/q4_0_pair_benchmark.json";
-pub const first_general_cuda_q4_0_pair_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-ptx " ++ first_general_cuda_q4_0_pair_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_pair_evidence_path;
-pub const first_general_cuda_q4_0_pair_q8_kernel_id = "antfly_q4_0_pair_activation_q8_1_mmv_v1";
-pub const first_general_cuda_q4_0_pair_q8_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1.cu";
-pub const first_general_cuda_q4_0_pair_q8_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_mmv_v1.fatbin";
-pub const first_general_cuda_q4_0_pair_q8_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_pair_q8_source_path ++ " -o " ++ first_general_cuda_q4_0_pair_q8_ptx_path;
-pub const first_general_cuda_q4_0_pair_q8_evidence_path = "src/ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json";
-pub const first_general_cuda_q4_0_pair_q8_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-q8-ptx " ++ first_general_cuda_q4_0_pair_q8_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_pair_q8_evidence_path;
 pub const first_general_cuda_q4_0_down_q8_kernel_id = "antfly_q4_0_down_q8_1_mmv_v1";
 pub const first_general_cuda_q4_0_down_q8_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1.cu";
 pub const first_general_cuda_q4_0_down_q8_ptx_path = "/tmp/antfly_q4_0_down_q8_1_mmv_v1.fatbin";
 pub const first_general_cuda_q4_0_down_q8_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_down_q8_source_path ++ " -o " ++ first_general_cuda_q4_0_down_q8_ptx_path;
 pub const first_general_cuda_q4_0_down_q8_evidence_path = "src/ops/cuda/generated/evidence/q4_0_down_q8_benchmark.json";
 pub const first_general_cuda_q4_0_down_q8_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-down-q8-ptx " ++ first_general_cuda_q4_0_down_q8_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_down_q8_evidence_path;
-pub const first_e2b_cuda_q4_0_pair_q8_6144_kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_q8_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_q8_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_q8_12288_kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_q8_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_q8_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_down_q8_6144_kernel_id = "antfly_q4_0_down_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_q8_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_down_q8_6144_ptx_path = "/tmp/antfly_q4_0_down_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_q8_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_q8_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_q8_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_down_q8_12288_kernel_id = "antfly_q4_0_down_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_q8_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_down_q8_12288_ptx_path = "/tmp/antfly_q4_0_down_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_q8_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_q8_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_q8_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_ggml_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_ptx_path = "/tmp/antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_ggml_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_ptx_path = "/tmp/antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_ggml_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_ptx_path = "/tmp/antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_ggml_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_ptx_path = "/tmp/antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id = "antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_f32_e2b_6144_exact.cu";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_ptx_path = "/tmp/antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_f32_6144_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id = "antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_f32_e2b_12288_exact.cu";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_ptx_path = "/tmp/antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_f32_12288_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id = "antfly_q4_0_down_f32_e2b_6144_exact_v1";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_f32_e2b_6144_exact.cu";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_ptx_path = "/tmp/antfly_q4_0_down_f32_e2b_6144_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_f32_6144_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_f32_6144_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id = "antfly_q4_0_down_f32_e2b_12288_exact_v1";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_f32_e2b_12288_exact.cu";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_ptx_path = "/tmp/antfly_q4_0_down_f32_e2b_12288_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_f32_12288_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_f32_12288_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_ffn_benchmark_command = "scripts/gemma4/benchmark_gemma4_cuda_e2b_ffn.sh";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_kernel_id = "antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_q8_1_argmax_e2b_tile8.cu";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_ptx_path = "/tmp/antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1.fatbin";
@@ -3700,73 +3457,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .op = .{ .small_batch_matmul = .{
             .format = .q4_0,
             .row_bucket = .rows_1,
-            .epilogue = .none,
-        } },
-        .kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-        .source_path = first_general_cuda_q4_0_mmv_source_path,
-        .check_command = first_general_cuda_q4_0_mmv_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_mmv_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_mmv_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_mmv,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_9_64,
-            .epilogue = .none,
-        } },
-        .kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-        .source_path = first_general_cuda_q4_0_mm_source_path,
-        .check_command = first_general_cuda_q4_0_mm_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_mm_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_mm_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .runtime_shape = .{ .min_in_dim = 512 },
-        .cuda_kernel = .q4_0_mm,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair,
-        } },
-        .kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-        .source_path = first_general_cuda_q4_0_pair_source_path,
-        .check_command = first_general_cuda_q4_0_pair_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_pair_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_pair_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_pair_mmv,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-        .source_path = first_general_cuda_q4_0_pair_q8_source_path,
-        .check_command = first_general_cuda_q4_0_pair_q8_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
             .epilogue = .gated_down,
             .activation = .q8_1,
         } },
@@ -3778,182 +3468,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = true,
         .runtime_default_enabled = false,
         .cuda_kernel = .q4_0_down_q8_1,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_q8_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_q8_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_q8_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_q8_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_q8_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_q8_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_q8_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_q8_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_q8_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_q8_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_q8_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_q8_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_ggml_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_ggml_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_ggml_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_f32_6144_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_f32_e2b_6144_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_f32_12288_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_f32_e2b_12288_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_f32_6144_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_f32_6144_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_f32_e2b_6144_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_f32_12288_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_f32_12288_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_f32_e2b_12288_exact,
     },
     .{
         .backend = .cuda,
@@ -4908,23 +4422,7 @@ fn renderCudaSplitkOnlineDecodeSource(comptime kind: cuda_renderer.SplitkOnlineD
 
 const first_lazy_cuda_source = renderCudaKernelSource(.q4_k_small_batch_bias_gelu);
 const first_general_cuda_q4_k_mmv_source = renderCudaKernelSource(.q4_k_mmv);
-const first_general_cuda_q4_0_mmv_source = renderCudaKernelSource(.q4_0_mmv);
-const first_general_cuda_q4_0_mm_source = renderCudaKernelSource(.q4_0_mm);
-const first_general_cuda_q4_0_pair_source = renderCudaKernelSource(.q4_0_pair_mmv);
-const first_general_cuda_q4_0_pair_q8_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1);
 const first_general_cuda_q4_0_down_q8_source = renderCudaKernelSource(.q4_0_down_q8_1);
-const first_e2b_cuda_q4_0_pair_q8_6144_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_pair_q8_12288_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_down_q8_6144_source = renderCudaKernelSource(.q4_0_down_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_down_q8_12288_source = renderCudaKernelSource(.q4_0_down_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source = renderCudaKernelSource(.q4_0_pair_activation_ggml_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source = renderCudaKernelSource(.q4_0_pair_activation_ggml_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source = renderCudaKernelSource(.q4_0_down_ggml_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source = renderCudaKernelSource(.q4_0_down_ggml_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_pair_f32_6144_exact_source = renderCudaKernelSource(.q4_0_pair_activation_f32_e2b_6144_exact);
-const first_e2b_cuda_q4_0_pair_f32_12288_exact_source = renderCudaKernelSource(.q4_0_pair_activation_f32_e2b_12288_exact);
-const first_e2b_cuda_q4_0_down_f32_6144_exact_source = renderCudaKernelSource(.q4_0_down_f32_e2b_6144_exact);
-const first_e2b_cuda_q4_0_down_f32_12288_exact_source = renderCudaKernelSource(.q4_0_down_f32_e2b_12288_exact);
 const first_e2b_cuda_q4_0_q8_1_argmax_source = renderCudaKernelSource(.q4_0_q8_1_argmax_e2b_tile8);
 const first_cuda_q6_k_q8_1_argmax_k2560_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k2560_tile8);
 const first_cuda_q6_k_q8_1_argmax_k3840_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k3840_tile8);
@@ -6549,23 +6047,7 @@ pub fn artifactRuntimeWired(artifact: GeneratedMatmulArtifact) bool {
     if (artifact.backend == .cuda) {
         const kind = artifact.cuda_kernel orelse return false;
         return switch (kind) {
-            .q4_0_mmv,
-            .q4_0_mm,
-            .q4_0_pair_mmv,
-            .q4_0_pair_activation_q8_1,
-            .q4_0_pair_activation_q8_1_e2b_6144,
-            .q4_0_pair_activation_q8_1_e2b_12288,
-            .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-            .q4_0_pair_activation_ggml_q8_1_e2b_12288,
             .q4_0_down_q8_1,
-            .q4_0_down_q8_1_e2b_6144,
-            .q4_0_down_q8_1_e2b_12288,
-            .q4_0_down_ggml_q8_1_e2b_6144,
-            .q4_0_down_ggml_q8_1_e2b_12288,
-            .q4_0_pair_activation_f32_e2b_6144_exact,
-            .q4_0_pair_activation_f32_e2b_12288_exact,
-            .q4_0_down_f32_e2b_6144_exact,
-            .q4_0_down_f32_e2b_12288_exact,
             .q4_0_q8_1_argmax_e2b_tile8,
             .q6_k_q8_1_argmax_k2560_tile8,
             .q6_k_q8_1_argmax_k3840_tile8,
@@ -6640,21 +6122,6 @@ fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const 
     if (artifact.backend == .cuda) {
         const kind = artifact.cuda_kernel orelse return null;
         switch (kind) {
-            .q4_0_pair_activation_q8_1_e2b_6144,
-            .q4_0_pair_activation_q8_1_e2b_12288,
-            .q4_0_down_q8_1_e2b_6144,
-            .q4_0_down_q8_1_e2b_12288,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-            .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-            .q4_0_pair_activation_ggml_q8_1_e2b_12288,
-            .q4_0_down_ggml_q8_1_e2b_6144,
-            .q4_0_down_ggml_q8_1_e2b_12288,
-            => return "ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1",
-            .q4_0_pair_activation_f32_e2b_6144_exact,
-            .q4_0_pair_activation_f32_e2b_12288_exact,
-            .q4_0_down_f32_e2b_6144_exact,
-            .q4_0_down_f32_e2b_12288_exact,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
             .q6_k_q8_1_argmax_k2560_tile8,
             .q6_k_q8_1_argmax_k3840_tile8,
             => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
@@ -6662,13 +6129,10 @@ fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const 
         }
         return switch (artifact.row_bucket) {
             .rows_1 => switch (artifact.epilogue) {
-                .pair => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR",
                 .argmax => "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
-                .pair_activation => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8",
                 .gated_down => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8",
-                else => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV",
+                else => null,
             },
-            .rows_9_64 => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM",
             else => null,
         };
     }
@@ -6728,12 +6192,9 @@ pub fn artifactRuntimeGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 
         if (artifact.runtime_default_enabled) {
             return switch (artifact.row_bucket) {
                 .rows_1 => switch (artifact.epilogue) {
-                    .pair => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR",
-                    .pair_activation => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR_Q8",
                     .gated_down => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_DOWN_Q8",
-                    else => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV",
+                    else => null,
                 },
-                .rows_9_64 => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MM",
                 else => null,
             };
         }
@@ -8037,7 +7498,7 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
         defer std.testing.allocator.free(declaration);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, declaration));
     }
-    // The other 13 runtime-wired candidates are lib/tile quant_cuda.q4_0_q8_1_candidates.
+    // The other runtime-wired candidate (the Q4_0 LM-head argmax) is lib/tile quant_cuda.q4_0_q8_1_candidates.
     try std.testing.expectEqual(@as(usize, 2), runtime_dev_count);
     try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, "antfly_q4_0_"));
 }
@@ -8232,12 +7693,6 @@ fn cudaProductionBaselineForArtifact(artifact: anytype, op: MatmulArtifactOp) []
     const kind = artifact.cuda_kernel orelse
         return productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue);
     return switch (kind) {
-        .q4_0_pair_activation_f32_e2b_6144_exact,
-        .q4_0_pair_activation_f32_e2b_12288_exact,
-        => "antfly_linear_q4_0_pair_activation_f32_tile4_w4",
-        .q4_0_down_f32_e2b_6144_exact,
-        .q4_0_down_f32_e2b_12288_exact,
-        => "antfly_linear_q4_0_f32_tile4",
         .q6_k_q8_1_argmax_k3840_tile8 => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
         else => productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue),
     };
@@ -8383,23 +7838,7 @@ fn cudaSourceForKind(kind: cuda_renderer.KernelKind) []const u8 {
     return switch (kind) {
         .q4_k_small_batch_bias_gelu => first_lazy_cuda_source,
         .q4_k_mmv => first_general_cuda_q4_k_mmv_source,
-        .q4_0_mmv => first_general_cuda_q4_0_mmv_source,
-        .q4_0_mm => first_general_cuda_q4_0_mm_source,
-        .q4_0_pair_mmv => first_general_cuda_q4_0_pair_source,
-        .q4_0_pair_activation_q8_1 => first_general_cuda_q4_0_pair_q8_source,
-        .q4_0_pair_activation_q8_1_e2b_6144 => first_e2b_cuda_q4_0_pair_q8_6144_source,
-        .q4_0_pair_activation_q8_1_e2b_12288 => first_e2b_cuda_q4_0_pair_q8_12288_source,
-        .q4_0_pair_activation_ggml_q8_1_e2b_6144 => first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source,
-        .q4_0_pair_activation_ggml_q8_1_e2b_12288 => first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source,
         .q4_0_down_q8_1 => first_general_cuda_q4_0_down_q8_source,
-        .q4_0_down_q8_1_e2b_6144 => first_e2b_cuda_q4_0_down_q8_6144_source,
-        .q4_0_down_q8_1_e2b_12288 => first_e2b_cuda_q4_0_down_q8_12288_source,
-        .q4_0_down_ggml_q8_1_e2b_6144 => first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source,
-        .q4_0_down_ggml_q8_1_e2b_12288 => first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source,
-        .q4_0_pair_activation_f32_e2b_6144_exact => first_e2b_cuda_q4_0_pair_f32_6144_exact_source,
-        .q4_0_pair_activation_f32_e2b_12288_exact => first_e2b_cuda_q4_0_pair_f32_12288_exact_source,
-        .q4_0_down_f32_e2b_6144_exact => first_e2b_cuda_q4_0_down_f32_6144_exact_source,
-        .q4_0_down_f32_e2b_12288_exact => first_e2b_cuda_q4_0_down_f32_12288_exact_source,
         .q4_0_q8_1_argmax_e2b_tile8 => first_e2b_cuda_q4_0_q8_1_argmax_source,
         .q6_k_q8_1_argmax_k2560_tile8 => first_cuda_q6_k_q8_1_argmax_k2560_source,
         .q6_k_q8_1_argmax_k3840_tile8 => first_cuda_q6_k_q8_1_argmax_k3840_source,
@@ -9628,7 +9067,7 @@ test "quant kernel compiler artifact manifest serializes generated candidates" {
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"rms_norm\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"decode_1x\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"prefill_flash\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_kernel\": \"q4_0_pair_activation_q8_1\""));
+    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_kernel\": \"q4_0_down_q8_1\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"grid\": \"flattened_rows_by_output_blocks\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"threads_per_block\": 640"));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"output_cols_per_block\": 32"));
@@ -9925,14 +9364,8 @@ test "quant kernel compiler artifact manifest serializes generated candidates" {
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, runtime_wired_artifacts + cuda_runtime_wired_count, "\"runtime_wired\": true"));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_generated_matmul_artifacts.len - runtime_wired_artifacts - cuda_runtime_wired_count, "\"runtime_wired\": false"));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_generated_matmul_artifacts.len - runtime_wired_artifacts - cuda_runtime_wired_count, "\"runtime_gate_env\": \"\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8\""));
     try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 4, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 4, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 2, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH\""));
@@ -10351,22 +9784,15 @@ test "quant kernel compiler keeps shape-dependent CUDA routes generic" {
 }
 
 test "quant kernel compiler applies CUDA production shape constraints" {
-    const artifact = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_mm_kernel_id).?;
-    try std.testing.expectEqual(@as(usize, 512), artifact.runtime_shape.min_in_dim);
-
-    const narrow = quant_matmul.plan(.{
-        .rows = 22,
-        .in_dim = 256,
-        .out_dim = 1536,
+    const decode = quant_matmul.plan(.{
+        .rows = 1,
+        .in_dim = 1536,
+        .out_dim = 8960,
         .format = .q4_0,
     });
-    const narrow_lowering = registryLoweringForPlan(.cuda, narrow, .none);
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, narrow_lowering.production_route);
-    try std.testing.expectEqualStrings("antfly_linear_q4_0_f32", narrow_lowering.production_kernel_id);
-    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, narrow, .none));
-    const narrow_counters = plannedCountersForPlan(.cuda, narrow, .none);
-    try std.testing.expectEqual(@as(usize, 1), narrow_counters.quant_kernel_handwritten_production);
-    try std.testing.expectEqual(@as(usize, 0), narrow_counters.quant_kernel_generated_production);
+    const decode_lowering = registryLoweringForPlan(.cuda, decode, .none);
+    try std.testing.expectEqual(LoweringRoute.handwritten_production, decode_lowering.production_route);
+    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, decode, .none));
 
     const wide = quant_matmul.plan(.{
         .rows = 22,
@@ -10375,12 +9801,12 @@ test "quant kernel compiler applies CUDA production shape constraints" {
         .format = .q4_0,
     });
     const wide_lowering = registryLoweringForPlan(.cuda, wide, .none);
-    try std.testing.expectEqual(LoweringRoute.generated_production, wide_lowering.production_route);
-    try std.testing.expectEqualStrings(first_general_cuda_q4_0_mm_kernel_id, wide_lowering.production_kernel_id);
-    try std.testing.expect(generatedArtifactSupportsPlan(.cuda, wide, .none));
+    try std.testing.expectEqual(LoweringRoute.handwritten_production, wide_lowering.production_route);
+    try std.testing.expectEqualStrings("antfly_linear_q4_0_f32", wide_lowering.production_kernel_id);
+    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, wide, .none));
     const wide_counters = plannedCountersForPlan(.cuda, wide, .none);
-    try std.testing.expectEqual(@as(usize, 0), wide_counters.quant_kernel_handwritten_production);
-    try std.testing.expectEqual(@as(usize, 1), wide_counters.quant_kernel_generated_production);
+    try std.testing.expectEqual(@as(usize, 1), wide_counters.quant_kernel_handwritten_production);
+    try std.testing.expectEqual(@as(usize, 0), wide_counters.quant_kernel_generated_production);
 }
 
 test "quant kernel compiler uses exact CUDA renderer launch schedules" {
@@ -10391,11 +9817,11 @@ test "quant kernel compiler uses exact CUDA renderer launch schedules" {
         try std.testing.expectEqual(expected, compiled.lowering.schedule);
     }
 
-    const fused = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_pair_q8_kernel_id) orelse return error.MissingGeneratedArtifact;
-    const fused_schedule = cudaScheduleForArtifact(fused) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(@as(usize, 640), fused_schedule.threads_per_block);
-    try std.testing.expectEqual(@as(usize, 32), fused_schedule.tile_cols);
-    try std.testing.expectEqual(@as(usize, 768), fused_schedule.shared_memory_bytes);
+    const down = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_down_q8_kernel_id) orelse return error.MissingGeneratedArtifact;
+    const down_schedule = cudaScheduleForArtifact(down) orelse return error.MissingCudaRenderPlan;
+    try std.testing.expectEqual(@as(usize, 256), down_schedule.threads_per_block);
+    try std.testing.expectEqual(@as(usize, 4), down_schedule.tile_cols);
+    try std.testing.expectEqual(@as(usize, 128), down_schedule.shared_memory_bytes);
 }
 
 test "quant kernel compiler dev candidates never occupy production route slots" {
@@ -11168,10 +10594,6 @@ test "quant kernel compiler separates qualification from runtime rollout" {
         kernel_id: []const u8,
         runtime_gate_env: []const u8,
     }{
-        .{ .kernel_id = first_general_cuda_q4_0_mmv_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV" },
-        .{ .kernel_id = first_general_cuda_q4_0_mm_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM" },
-        .{ .kernel_id = first_general_cuda_q4_0_pair_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR" },
-        .{ .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8" },
         .{ .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8" },
     };
     for (cases) |case| {
@@ -11787,49 +11209,7 @@ test "quant kernel compiler microkernel artifacts carry typed render plans" {
     }
 }
 
-test "quant kernel compiler carries shape-specific E2B Q8 FFN candidates" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        kind: cuda_renderer.KernelKind,
-        in_dim: u32,
-        out_dim: u32,
-        threads: u16,
-    }{
-        .{ .kernel_id = first_e2b_cuda_q4_0_pair_q8_6144_kernel_id, .kind = .q4_0_pair_activation_q8_1_e2b_6144, .in_dim = 1536, .out_dim = 6144, .threads = 384 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_pair_q8_12288_kernel_id, .kind = .q4_0_pair_activation_q8_1_e2b_12288, .in_dim = 1536, .out_dim = 12288, .threads = 384 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_down_q8_6144_kernel_id, .kind = .q4_0_down_q8_1_e2b_6144, .in_dim = 6144, .out_dim = 1536, .threads = 128 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_down_q8_12288_kernel_id, .kind = .q4_0_down_q8_1_e2b_12288, .in_dim = 12288, .out_dim = 1536, .threads = 256 },
-    };
-    for (expected) |item| {
-        const artifact = generatedArtifactForKernel(.cuda, item.kernel_id) orelse return error.MissingGeneratedArtifact;
-        try std.testing.expect(!artifact.production_enabled);
-        try std.testing.expect(artifactRuntimeWired(artifact));
-        try std.testing.expectEqualStrings(
-            "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-            std.mem.span(artifactRuntimeGateEnv(artifact).?),
-        );
-        try std.testing.expect(artifact.runtime_evidence_command.len == 0);
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        try std.testing.expectEqual(item.kind, plan.kind);
-        try std.testing.expectEqual(item.in_dim, plan.launch.input_dim.fixed);
-        try std.testing.expectEqual(item.out_dim, plan.launch.output_dim.fixed);
-        try std.testing.expectEqual(item.threads, plan.launch.threads_per_block);
-        const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-        try std.testing.expectEqualStrings(item.kernel_id, compiled.artifact.kernel_id);
-        try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-        try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-        try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-        try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-        try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, item.kernel_id));
-    }
-
-    const default_pair = compileQuantKernelSource(.{
-        .backend = .cuda,
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .epilogue = .pair_activation,
-    }) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqualStrings(first_general_cuda_q4_0_pair_q8_kernel_id, default_pair.artifact.kernel_id);
+test "quant kernel compiler resolves the default CUDA Q4_0 FFN down candidate" {
     const default_down = compileQuantKernelSource(.{
         .backend = .cuda,
         .format = .q4_0,
@@ -11837,79 +11217,6 @@ test "quant kernel compiler carries shape-specific E2B Q8 FFN candidates" {
         .epilogue = .gated_down,
     }) orelse return error.MissingCompiledQuantKernelSource;
     try std.testing.expectEqualStrings(first_general_cuda_q4_0_down_q8_kernel_id, default_down.artifact.kernel_id);
-}
-
-test "quant kernel compiler carries exact F32 E2B FFN candidates" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        kind: cuda_renderer.KernelKind,
-        in_dim: u32,
-        out_dim: u32,
-        threads: u16,
-        activation: ActivationEncoding,
-        output: OutputEncoding,
-    }{
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-            .kind = .q4_0_pair_activation_f32_e2b_6144_exact,
-            .in_dim = 1536,
-            .out_dim = 6144,
-            .threads = 128,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id,
-            .kind = .q4_0_pair_activation_f32_e2b_12288_exact,
-            .in_dim = 1536,
-            .out_dim = 12_288,
-            .threads = 128,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-            .kind = .q4_0_down_f32_e2b_6144_exact,
-            .in_dim = 6144,
-            .out_dim = 1536,
-            .threads = 256,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id,
-            .kind = .q4_0_down_f32_e2b_12288_exact,
-            .in_dim = 12_288,
-            .out_dim = 1536,
-            .threads = 256,
-            .activation = .f32,
-            .output = .f32,
-        },
-    };
-    for (expected) |item| {
-        const artifact = generatedArtifactForKernel(.cuda, item.kernel_id) orelse return error.MissingGeneratedArtifact;
-        try std.testing.expect(!artifact.production_enabled);
-        try std.testing.expect(artifactRuntimeWired(artifact));
-        try std.testing.expectEqual(item.activation, artifact.activation);
-        try std.testing.expectEqual(item.output, artifact.output);
-        try std.testing.expectEqualStrings(
-            "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
-            std.mem.span(artifactRuntimeGateEnv(artifact).?),
-        );
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        try std.testing.expectEqual(item.kind, plan.kind);
-        try std.testing.expectEqual(item.in_dim, plan.launch.input_dim.fixed);
-        try std.testing.expectEqual(item.out_dim, plan.launch.output_dim.fixed);
-        try std.testing.expectEqual(item.threads, plan.launch.threads_per_block);
-        try std.testing.expectEqual(@as(u32, 128), plan.launch.static_shared_memory_bytes);
-        const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-        try std.testing.expectEqualStrings(item.kernel_id, compiled.artifact.kernel_id);
-        try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-        try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-        try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-        try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-        try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, item.kernel_id));
-    }
 }
 
 test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
