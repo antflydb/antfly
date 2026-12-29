@@ -5355,7 +5355,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid shard work discovery request");
         defer parsed.deinit();
         const port = self.api_server.cfg.shard_work_routing orelse return textResponse(ctx, 405, "shard work discovery unavailable");
-        const token = port.resolve(port.ptr, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        const token = port.resolve(group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "shard work discovery canceled"),
             error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "shard work discovery timed out"),
             else => textResponse(ctx, 503, "shard work owner unavailable"),
@@ -5395,7 +5395,7 @@ pub const AntflyApiHandler = struct {
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid split receipt request");
         if (parsed.value.group() != group) return textResponse(ctx, 400, "split receipt group mismatch");
         const port = self.api_server.cfg.split_cutover_receipt orelse return textResponse(ctx, 405, "split receipts unavailable");
-        const result = port.capture(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        const result = port.capture(ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.PrefixChanged,
             error.TopologyChanged,
             error.SplitSourceProjectionNotReady,
@@ -5420,7 +5420,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid split import");
         defer parsed.deinit();
         const port = self.api_server.cfg.split_import orelse return textResponse(ctx, 405, "split import unavailable");
-        port.apply(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        port.apply(ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.InvalidBatchRequest => textResponse(ctx, 400, "invalid split import"),
             error.TopologyChanged,
             error.IdentityNamespaceMismatch,
@@ -5745,7 +5745,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         if (parsed.value.group_id == 0 or parsed.value.node_id == 0) return textResponse(ctx, 400, "invalid Raft placement identity");
-        var bytes = reader.read_fn(reader.ptr, ctx.allocator, parsed.value) catch |err| switch (err) {
+        var bytes = reader.read(ctx.allocator, parsed.value) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.PlacementIdentityMismatch, error.PlacementNotVoter, error.MembershipEntryUnavailable, error.UnknownGroup => return textResponse(ctx, 409, @errorName(err)),
             else => return textResponse(ctx, 503, "Raft placement unavailable"),

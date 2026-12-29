@@ -31,7 +31,12 @@ pub const RouteBudget = @import("antfly_local_sources").api_routing_budget.Route
 pub const HostedGroupRouter = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    // A mounted server can supply these callbacks to a separately compiled
+    // API kernel. Only the owning archive can interpret its Zig error numbers.
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
     budget: RouteBudget = .{},
+
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
     pub const VTable = struct {
         local_node_id: *const fn (ptr: *anyopaque) u64,
@@ -81,7 +86,7 @@ pub const HostedGroupRouter = struct {
 
     pub fn projectionWorkRoute(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?GroupRoute {
         const route = self.vtable.projection_work_route orelse return null;
-        return route(self.ptr, alloc, group, self.budget);
+        return Boundary.call("projection_work_route", self.boundary_dispatch, route, .{ self.ptr, alloc, group, self.budget });
     }
 
     pub fn localNodeId(self: HostedGroupRouter) u64 {
@@ -100,7 +105,7 @@ pub const HostedGroupRouter = struct {
     pub fn groupNodeIds(self: HostedGroupRouter, alloc: std.mem.Allocator, group_id: u64) !?[]u64 {
         const fn_ptr = self.vtable.group_node_ids orelse return null;
         try self.budget.check();
-        return try fn_ptr(self.ptr, alloc, group_id, self.budget);
+        return try Boundary.call("group_node_ids", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, self.budget });
     }
 
     pub fn nodeStatus(self: HostedGroupRouter, node_id: u64, group_id: u64) ?raft_host.HostedReplicaStatus {
@@ -109,7 +114,17 @@ pub const HostedGroupRouter = struct {
     }
 
     pub fn nodeBaseUri(self: HostedGroupRouter, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-        return try self.vtable.node_base_uri(self.ptr, alloc, node_id);
+        return Boundary.call("node_base_uri", self.boundary_dispatch, self.vtable.node_base_uri, .{ self.ptr, alloc, node_id });
+    }
+
+    fn snapshotRoutes(self: HostedGroupRouter, alloc: std.mem.Allocator, ids: []const u64, policy: RoutePolicy) !?[]GroupRoute {
+        const resolve = self.vtable.resolve_group_routes orelse return null;
+        const routes = (try Boundary.call("resolve_group_routes", self.boundary_dispatch, resolve, .{ self.ptr, alloc, ids, policy, self.budget })) orelse return null;
+        if (routes.len != ids.len) {
+            freeGroupRoutes(alloc, routes);
+            return error.InvalidGroupRouteBatch;
+        }
+        return routes;
     }
 
     fn nativeOwnerUri(self: HostedGroupRouter, catalog: table_catalog.CatalogSource, alloc: std.mem.Allocator, node_id: u64, store_id: u64) !?[]u8 {
@@ -126,7 +141,8 @@ pub const HostedGroupRouter = struct {
 
     pub fn nodeBaseUriForGroup(self: HostedGroupRouter, alloc: std.mem.Allocator, group_id: u64, node_id: u64) !?[]u8 {
         try self.budget.check();
-        if (self.vtable.node_base_uri_for_group) |fn_ptr| return try fn_ptr(self.ptr, alloc, group_id, node_id, self.budget);
+        if (self.vtable.node_base_uri_for_group) |fn_ptr|
+            return Boundary.call("node_base_uri_for_group", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, node_id, self.budget });
         return try self.nodeBaseUri(alloc, node_id);
     }
 
@@ -137,7 +153,8 @@ pub const HostedGroupRouter = struct {
 
     pub fn orderedEndpoint(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?[]u8 {
         try self.budget.check();
-        if (self.vtable.ordered_endpoint) |resolve| return resolve(self.ptr, alloc, group, self.budget);
+        if (self.vtable.ordered_endpoint) |resolve|
+            return Boundary.call("ordered_endpoint", self.boundary_dispatch, resolve, .{ self.ptr, alloc, group, self.budget });
 
         // Live host routers expose mutable individual observations. Recheck
         // after resolving the URI, before sending any part of the command.
@@ -301,12 +318,8 @@ pub fn resolveGroupRoute(
 ) !?GroupRoute {
     try router.budget.check();
     if (try nativeGroupRoute(alloc, catalog, router, group_id)) |route| return route;
-    if (router.vtable.resolve_group_routes) |resolve| {
-        const routes = (try resolve(router.ptr, alloc, &.{group_id}, policy, router.budget)) orelse return null;
-        if (routes.len != 1) {
-            freeGroupRoutes(alloc, routes);
-            return error.InvalidGroupRouteBatch;
-        }
+    if (router.vtable.resolve_group_routes != null) {
+        const routes = (try router.snapshotRoutes(alloc, &.{group_id}, policy)) orelse return null;
         defer alloc.free(routes);
         return routes[0];
     }
@@ -412,15 +425,8 @@ pub fn resolveGroupRoutes(
             }
         }
     }
-    if (!includes_native) if (router.vtable.resolve_group_routes) |resolve| {
-        const resolved = try resolve(router.ptr, alloc, group_ids, policy, router.budget);
-        const routes = resolved orelse return null;
-        if (routes.len != group_ids.len) {
-            freeGroupRoutes(alloc, routes);
-            return error.InvalidGroupRouteBatch;
-        }
-        return routes;
-    };
+    if (!includes_native and router.vtable.resolve_group_routes != null)
+        return router.snapshotRoutes(alloc, group_ids, policy);
 
     const routes = try alloc.alloc(GroupRoute, group_ids.len);
     var initialized: usize = 0;
@@ -864,6 +870,12 @@ fn consumerTests() type {
                 batch_calls: usize = 0,
                 scalar_calls: usize = 0,
                 omit_last_route: bool = false,
+                failure: ?anyerror = null,
+
+                const abi = @import("antfly_runtime_abi");
+                fn foreignDispatch(call: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.error_abi.Status {
+                    return HostedGroupRouter.Boundary.local_dispatch(call, callback, args, output);
+                }
 
                 fn unexpectedSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
                     return error.UnexpectedCatalogRead;
@@ -884,6 +896,7 @@ fn consumerTests() type {
                 fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.scalar_calls += 1;
+                    if (self.failure) |err| return err;
                     return try std.fmt.allocPrint(alloc, "http://scalar-{d}", .{node_id});
                 }
 
@@ -896,6 +909,7 @@ fn consumerTests() type {
                 ) !?[]GroupRoute {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.batch_calls += 1;
+                    if (self.failure) |err| return err;
                     try std.testing.expectEqual(RoutePolicy.prefer_leader, policy);
                     const route_count = group_ids.len - @intFromBool(self.omit_last_route and group_ids.len != 0);
                     const routes = try alloc.alloc(GroupRoute, route_count);
@@ -962,6 +976,32 @@ fn consumerTests() type {
             var canceled = std.atomic.Value(bool).init(true);
             try std.testing.expectError(error.Cancelled, resolveGroupRoute(std.testing.allocator, catalog, router.withBudget(.{ .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&canceled) }), 7, .prefer_leader));
             try std.testing.expectEqual(@as(usize, 4), state.batch_calls);
+
+            var mounted = router;
+            mounted.boundary_dispatch = State.foreignDispatch;
+            state.omit_last_route = false;
+            const alloc = std.testing.allocator;
+            const fanout = (try resolveGroupRoutes(alloc, catalog, mounted, &.{ 7, 9 }, .prefer_leader)).?;
+            defer freeGroupRoutes(alloc, fanout);
+            try std.testing.expectEqualStrings("http://group-9", fanout[1].remote.base_uri);
+            var control = (try resolveGroupRoute(alloc, catalog, mounted, 7, .prefer_leader)).?;
+            defer control.deinit(alloc);
+            try std.testing.expectEqualStrings("http://group-7", control.remote.base_uri);
+
+            // A deadline reached inside the distributed runtime must still
+            // be a deadline when SQL interprets it in the API kernel.
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.Cancelled }) |failure| {
+                state.failure = failure;
+                try std.testing.expectError(failure, resolveGroupRoute(alloc, catalog, mounted, 7, .prefer_leader));
+                try std.testing.expectError(failure, resolveGroupRoutes(alloc, catalog, mounted, &.{ 7, 9 }, .prefer_leader));
+            }
+            // Only an actual ABI crossing hides an archive-private error.
+            state.failure = error.PrivateRouterFailure;
+            try std.testing.expectError(error.PrivateRouterFailure, router.nodeBaseUri(alloc, 7));
+            @import("antfly_test_error_logs").expectErrorLogs(3);
+            try std.testing.expectError(error.RuntimeBoundaryFailure, mounted.nodeBaseUri(alloc, 7));
+            try std.testing.expectError(error.RuntimeBoundaryFailure, resolveGroupRoute(alloc, catalog, mounted, 7, .prefer_leader));
+            try std.testing.expectError(error.RuntimeBoundaryFailure, resolveGroupRoutes(alloc, catalog, mounted, &.{ 7, 9 }, .prefer_leader));
         }
 
         test "SQL relation lifetime native routing keeps session issuers separate from exact data stores" {

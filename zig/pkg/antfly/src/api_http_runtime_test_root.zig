@@ -102,6 +102,93 @@ test {
     _ = table_read_source;
 }
 
+test "admission routing preserves placement, shard work, split and windowed key failures across runtime archives" {
+    const std = @import("std");
+    const abi = @import("antfly_runtime_abi");
+    const operation = @import("antfly_local_sources").api_operation;
+    const work = @import("replication/shard_work_routing.zig");
+    const cutover = @import("metadata/quepaxa_split_cutover.zig");
+    const split = @import("replication/split_import.zig");
+    const placement = @import("internal/raft_placement.zig");
+    const Context = operation.RequestContext;
+    const Fixture = struct {
+        var placeholder: u8 = 0;
+
+        // Exercise the foreign path with the supplying runtime's own
+        // dispatcher, including the native argument and result contracts.
+        fn mounted(comptime port: anytype) @TypeOf(port) {
+            const Relay = struct {
+                fn dispatch(call: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.error_abi.Status {
+                    return port.boundary_dispatch(call, callback, args, output);
+                }
+            };
+            var result = port;
+            result.boundary_dispatch = Relay.dispatch;
+            return result;
+        }
+
+        fn resolve(_: *anyopaque, _: u64, _: work.Request, _: Context) !work.Token.Encoded {
+            return error.Timeout;
+        }
+        const placement_failures = [_]anyerror{ error.PlacementIdentityMismatch, error.PlacementNotVoter, error.MembershipEntryUnavailable, error.UnknownGroup, error.PlacementNotReady };
+        fn read(_: *anyopaque, _: std.mem.Allocator, request: placement.Request) ![]u8 {
+            return placement_failures[@intCast(request.node_id - 1)];
+        }
+        fn capture(_: *anyopaque, _: std.mem.Allocator, _: u64, _: cutover.Request, _: Context) !cutover.Observation {
+            return error.PrefixChanged;
+        }
+        fn apply(_: *anyopaque, _: std.mem.Allocator, _: u64, _: split.Request, _: Context) !void {
+            return error.SplitReplicationSequenceGap;
+        }
+        fn issue(_: *anyopaque, group: u64, _: []const u8, _: Context) !operation.ShardWriteIdentity {
+            return if (group == 7) error.IdentifiedBatchUnsupported else error.PrivateIssuerFailure;
+        }
+    };
+    const router = Fixture.mounted(work.Port{ .ptr = &Fixture.placeholder, .resolve_fn = Fixture.resolve });
+    const reader = Fixture.mounted(placement.Reader{ .ptr = &Fixture.placeholder, .read_fn = Fixture.read });
+    const receipt = Fixture.mounted(cutover.Port{ .ptr = &Fixture.placeholder, .capture_fn = Fixture.capture });
+    const importer = Fixture.mounted(split.Port{ .ptr = &Fixture.placeholder, .apply_fn = Fixture.apply });
+    const issuer = Fixture.mounted(http_server.WindowedBatchKeyIssuer{ .ptr = &Fixture.placeholder, .issue_fn = Fixture.issue });
+
+    for (Fixture.placement_failures, 1..) |failure, node| {
+        try std.testing.expectError(failure, reader.read(std.testing.allocator, .{ .group_id = 7, .node_id = node }));
+    }
+    try std.testing.expectError(error.Timeout, router.resolve(7, .{
+        .metadata_group = 1,
+        .metadata_incarnation = @splat(2),
+        .table_id = 3,
+        .node = 4,
+        .placement_version = 5,
+    }, .{}));
+    try std.testing.expectError(error.PrefixChanged, receipt.capture(std.testing.allocator, 7, .{
+        .scope = .{
+            .metadata_group = 1,
+            .metadata_incarnation = @splat(2),
+            .table_id = 3,
+            .reservation = .{ .transition_id = 6, .attempt_epoch = 1, .source_group_id = 7 },
+            .destination_group = 8,
+            .sequence = 9,
+        },
+        .role = .source,
+    }, .{}));
+    try std.testing.expectError(error.SplitReplicationSequenceGap, importer.apply(std.testing.allocator, 8, .{
+        .table = "docs",
+        .catalog = .{ .metadata_group_id = 1, .metadata_incarnation = @splat(2) },
+        .replication = .{
+            .transition_id = 6,
+            .attempt_epoch = 1,
+            .source_group_id = 7,
+            .destination_group_id = 8,
+            .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 7 },
+            .operation = .delta,
+            .sequence = 9,
+        },
+    }, .{}));
+    try std.testing.expectError(error.IdentifiedBatchUnsupported, issuer.issue(7, "docs", .{}));
+    @import("antfly_test_error_logs").expectErrorLogs(1);
+    try std.testing.expectError(error.RuntimeBoundaryFailure, issuer.issue(8, "docs", .{}));
+}
+
 test "storage artifact inspection carries the reprocess intent across the owner boundary" {
     const std = @import("std");
     const a = std.testing.allocator;

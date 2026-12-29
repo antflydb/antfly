@@ -18037,12 +18037,12 @@ pub const DataServer = struct {
         if (self.quepaxa_shards != null or self.remote_metadata != null)
             api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
         if (self.quepaxa_shards != null) {
-            api_server_cfg.split_import = .{ .ptr = self, .apply = acceptQuePaxaSplitImport };
-            api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve = resolveQuePaxaShardWork };
+            api_server_cfg.split_import = .{ .ptr = self, .apply_fn = acceptQuePaxaSplitImport };
+            api_server_cfg.shard_work_routing = .{ .ptr = self, .resolve_fn = resolveQuePaxaShardWork };
             api_server_cfg.online_merge_write = self.onlineMergeWritePort();
             api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimQuePaxaGraphRequest };
             api_server_cfg.local_windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueLocalQuePaxaWindowedKey };
-            api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
+            api_server_cfg.split_cutover_receipt = .{ .ptr = self, .capture_fn = captureQuePaxaSplitCutoverReceipt, .ready = quepaxaSplitCutoverReady };
         }
         api_server_cfg.restore_owner = .{ .ptr = self, .execute_fn = restoreOwnerControl };
         api_server_cfg.restore_parent_activation = .{ .ptr = self, .execute_fn = restoreParentActivationControl };
@@ -29148,8 +29148,13 @@ pub const DataServer = struct {
         return .ok;
     }
 
-    fn mayScheduleDagRecovery(ptr: *anyopaque, group: u64) !bool {
+    fn mayScheduleDagRecovery(ptr: *anyopaque, group: u64, allowed: *bool) DagKernelAbi.Status {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        allowed.* = self.mayScheduleDagRecoveryImpl(group) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn mayScheduleDagRecoveryImpl(self: *DataServer, group: u64) !bool {
         if (self.background_jobs_shutdown.load(.acquire)) return false;
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
             .mounted => |mounted| {
@@ -70940,6 +70945,18 @@ fn consumerTests() type {
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
             const resolver = server.dagSourceResolver();
+            server.background_jobs_shutdown = .init(true);
+            try std.testing.expect(!try resolver.maySchedule(7));
+            const Probe = struct {
+                fn schedule(_: *anyopaque, group: u64, allowed: *bool) DataServer.DagKernelAbi.Status {
+                    allowed.* = true;
+                    return if (group == 7) .ok else DataServer.DagKernelAbi.statusFromError(error.ShardWorkChanged);
+                }
+            };
+            var mounted = resolver;
+            mounted.may_schedule = Probe.schedule;
+            try std.testing.expect(try mounted.maySchedule(7));
+            try std.testing.expectError(error.ShardWorkChanged, mounted.maySchedule(8));
             try std.testing.expectError(error.InvalidBatchRequest, server.sealDagSourceOnRoute(
                 std.testing.allocator,
                 "docs",

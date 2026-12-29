@@ -1488,11 +1488,18 @@ const CompletionOwner = @import("completion_plan.zig").completion.RoutedOwner;
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
-    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
+    may_schedule: ?*const fn (*anyopaque, u64, *bool) DagPortStatus = null,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
     release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
+
+    pub fn maySchedule(self: DagSourceResolver, group: u64) !bool {
+        const schedule = self.may_schedule orelse return true;
+        var allowed = false;
+        try checkDagPort(schedule(self.ptr, group, &allowed));
+        return allowed;
+    }
 };
 
 pub const ExecuteOptions = struct {

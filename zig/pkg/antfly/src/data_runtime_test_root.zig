@@ -3933,8 +3933,8 @@ const QuePaxaWorkHandoff = struct {
             .internal_service_secret = secret,
             .internal_service_issuer = issuer,
             .internal_service_accept_legacy_unauthenticated = true,
-            .split_import = .{ .ptr = &importer, .apply = CaptureImport.apply },
-            .split_cutover_receipt = .{ .ptr = &receiver.server, .capture = runtime.DataServer.captureQuePaxaSplitCutoverReceipt },
+            .split_import = .{ .ptr = &importer, .apply_fn = CaptureImport.apply },
+            .split_cutover_receipt = .{ .ptr = &receiver.server, .capture_fn = runtime.DataServer.captureQuePaxaSplitCutoverReceipt },
         }, catalog_fixture.splitAuthority(), null, null);
         defer api.deinit();
         const http_test = @import("api/http_test_runtime.zig");

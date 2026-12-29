@@ -1790,10 +1790,16 @@ pub fn fetchOAuthKeys(a: std.mem.Allocator, io: std.Io, url: []const u8, ca: ?[]
 
 pub const WindowedBatchKeyIssuer = struct {
     ptr: *anyopaque,
-    issue_fn: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+    issue_fn: @FieldType(VTable, "issue"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct {
+        issue: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+    };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
     pub fn issue(self: WindowedBatchKeyIssuer, group: u64, table: []const u8, request: api_operation.RequestContext) !api_operation.ShardWriteIdentity {
-        return self.issue_fn(self.ptr, group, table, request);
+        return Boundary.call("issue", self.boundary_dispatch, self.issue_fn, .{ self.ptr, group, table, request });
     }
 };
 
@@ -72333,7 +72339,7 @@ test "resolver curation HTTP discards a replay observation after a worker handof
     var fixture: Fixture = .{};
     const a = std.testing.allocator;
     var server = ApiHttpServer.init(a, .{
-        .shard_work_routing = .{ .ptr = &fixture, .resolve = Fixture.local },
+        .shard_work_routing = .{ .ptr = &fixture, .resolve_fn = Fixture.local },
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
     }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .linearizable_snapshot = Fixture.snapshot } }, null, null);
     defer server.deinit();
