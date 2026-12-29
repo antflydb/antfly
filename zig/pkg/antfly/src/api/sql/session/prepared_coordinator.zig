@@ -1534,10 +1534,7 @@ pub fn planMutation(
 ) !ParticipantPlan {
     if (server.cfg.dag_preparation == null) return .{};
     const catalog = server.catalogSource();
-    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-    var budget = catalog.budget(deadline);
-    budget.cancellation = context.cancellation;
-    return catalog.planParticipants(a, tables, budget) catch |err| return distributed.preDispatchRoutingError(err, .{});
+    return catalog.planParticipants(a, tables, catalog.requestBudget(context)) catch |err| return distributed.preDispatchRoutingError(err, .{});
 }
 
 /// A historical receipt takes precedence over today's participant plan.
@@ -1592,7 +1589,7 @@ pub fn commitPlannedMutation(
         break :unident null;
     };
     const source = if (authority) |*value| value else return error.GraphConstraintNotReady;
-    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), tables, dagDiscovery(server, id, context)) catch |err| {
+    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), tables, dagDiscovery(server, id, &context)) catch |err| {
         const request = identified orelse return distributed.preDispatchRoutingError(err, .{});
         if (try rejectUnadmittedGraph(source, scratch, tables[0].table_name, claimed_table, request)) |outcome| return outcome;
         return err;
@@ -2046,11 +2043,11 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
     return completeScoped(server, user, context, id, &.{}, false, true, null);
 }
 
-fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, context: local.api_operation.RequestContext) distributed.DagOwnerDiscovery.Request {
+fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, context: *const local.api_operation.RequestContext) distributed.DagOwnerDiscovery.Request {
     return .{
         .port = if (server.cfg.dag_preparation) |preparation| preparation.discover else null,
         .transaction = transaction,
-        .cancellation = context.cancellation,
+        .context = context,
     };
 }
 
@@ -2075,7 +2072,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var source: Registry = .{ .server = server, .context = context, .database_id = try databaseIdentity(&root, a) };
     if (source.database_id != frame.database) return error.InvalidLockScope;
     const captured_tables = try @import("../catalog/relation_lifetimes.zig").attachOwnerMinters(server, a, context, tables);
-    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), captured_tables, dagDiscovery(server, id, context)) catch |err| {
+    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), captured_tables, dagDiscovery(server, id, &context)) catch |err| {
         diagnoseScopedFailure(.cohort, err, @errorReturnTrace());
         return err;
     };
@@ -2410,7 +2407,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     var prepared = try server.preparePublicCommitWithIntegrity(scratch, tables, commit_context);
     defer prepared.deinit();
     const signed = try server.signCurrentRowPolicyMutationParticipants(scratch, prepared.tables, commit_context);
-    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), signed, dagDiscovery(server, id, commit_context));
+    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), signed, dagDiscovery(server, id, &commit_context));
     defer cohort.deinit(scratch);
     try @import("data_locks.zig").attachPreparation(server, scratch, root.context, id, &cohort);
     var transport: ParticipantTransport = undefined;

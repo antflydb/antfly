@@ -9081,7 +9081,7 @@ pub const AntflyApiHandler = struct {
                 }
             },
             .conflict => |conflict| {
-                const enriched_conflict = try self.api_server.enrichCommitConflict(commit_req.*, conflict);
+                const enriched_conflict = self.api_server.enrichCommitConflict(commit_req.*, conflict, commit_request);
                 var arena_impl = std.heap.ArenaAllocator.init(alloc);
                 defer arena_impl.deinit();
                 const response = try transactions_api.buildCommitResponse(
@@ -10097,7 +10097,7 @@ pub const AntflyApiHandler = struct {
             .conflict => |conflict| {
                 self.api_server.txn_sessions.publishAbortAndRetireForMutation(alloc, guard, execution_plan.?.publication) catch
                     return textResponse(ctx, 503, "transaction rejection persistence unavailable; reconcile this transaction id");
-                const enriched_conflict = try self.api_server.enrichCommitConflict(commit_req, conflict);
+                const enriched_conflict = self.api_server.enrichCommitConflict(commit_req, conflict, commit_request);
                 var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
                 defer arena_impl.deinit();
                 const response = try transactions_api.buildSessionCommitResponse(

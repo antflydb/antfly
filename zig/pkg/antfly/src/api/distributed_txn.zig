@@ -3058,7 +3058,8 @@ pub const DagOwnerDiscovery = struct {
     pub const Request = struct {
         port: ?DagOwnerDiscovery,
         transaction: db_mod.types.TxnId,
-        cancellation: db_mod.types.CancellationToken,
+        /// Borrowed until the synchronous planning pass returns.
+        context: *const RequestContext,
     };
 };
 
@@ -3295,7 +3296,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
     if (!has_native) return null;
     const cancellation = context.deadlineCancellation();
     try cancellation.check();
-    var participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, null, cancellation);
+    var participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, null, &context);
     const scoped = for (participants.items) |participant| {
         if (participant.restore_staging_scope != null) break true;
     } else false;
@@ -3351,7 +3352,7 @@ pub const ExternalPreparation = struct {
 
     pub fn initWithDagDiscovery(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, discovery: ?DagOwnerDiscovery.Request) !ExternalPreparation {
         if (try contract.transactionProducer(tables) == .legacy_cdc) return error.ChangefeedCapabilityUnsupported;
-        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery, if (discovery) |d| d.cancellation else .none);
+        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery, if (discovery) |d| d.context else null);
         // The metadata decision owner supplies provenance for this lane.
         // Ordered-history producer flags belong to data-owned completion.
         for (participants.items) |*participant| participant.source_producer = .unlabelled;
@@ -4588,42 +4589,170 @@ const ParticipantRouting = struct {
 };
 
 fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool) !std.ArrayListUnmanaged(ParticipantTxn) {
-    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null, .none);
+    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null, null);
 }
 
-fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request, cancellation: db_mod.types.CancellationToken) !std.ArrayListUnmanaged(ParticipantTxn) {
-    var budget = catalog.budget(null);
-    budget.cancellation = cancellation;
+/// Common routing for ordinary commits and externally prepared cohorts.
+/// The first enlisted group is durable. Preserve each format's relative
+/// placement of document guards and graph edges when replaying a request.
+const FragmentRouter = struct {
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    participants: *std.ArrayListUnmanaged(ParticipantTxn),
+    routes: *TableRoutes,
+    budget: table_catalog.RoutingBudget,
+
+    fn participant(self: @This(), key: []const u8, index: usize) !*ParticipantTxn {
+        try self.budget.checkpointIndex(index);
+        const routes = self.routes;
+        const group = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, key) orelse return error.UnknownGroup;
+        return ensureParticipantTxn(self.alloc, self.scratch, self.participants, &routes.groups, routes.requirements.table_name, group, routes.epoch);
+    }
+
+    fn documentConditions(self: @This(), table: TableCommitRequest) !void {
+        for (table.predicates, 0..) |predicate, i| {
+            const owner = try self.participant(predicate.key, i);
+            try owner.predicates.append(self.alloc, predicate);
+        }
+        for (table.transforms, 0..) |transform, i| {
+            const owner = try self.participant(transform.key, i);
+            try owner.transforms.append(self.alloc, transform);
+        }
+    }
+
+    fn collect(self: @This(), table: TableCommitRequest, order: enum { coordinator, registry }) !void {
+        for (table.writes, 0..) |row, i| {
+            const owner = try self.participant(row.key, i);
+            try owner.writes.append(self.alloc, row);
+        }
+        for (table.deletes, 0..) |key, i| {
+            const owner = try self.participant(key, i);
+            try owner.deletes.append(self.alloc, key);
+        }
+        if (order == .registry) try self.documentConditions(table);
+        for (table.graph_writes, 0..) |edge, i| {
+            const owner = try self.participant(edge.producingDocument(), i);
+            try owner.graph_writes.append(self.alloc, edge);
+        }
+        for (table.graph_deletes, 0..) |edge, i| {
+            const owner = try self.participant(edge.producingDocument(), i);
+            try owner.graph_deletes.append(self.alloc, edge);
+        }
+        if (order == .coordinator) try self.documentConditions(table);
+        for (table.integrity, 0..) |operation, i| {
+            const owner = try self.participant(operation.routing_key, i);
+            try owner.integrity.append(self.alloc, operation);
+        }
+        for (table.integrity_commands, 0..) |command, i| {
+            const owner = try self.participant(&command.address.routing, i);
+            try owner.integrity_commands.append(self.alloc, command);
+        }
+        if (table.relational_activation) |command| {
+            const owner = try self.participant(command.routing_key, 0);
+            if (owner.relational_activation != null) return error.InvalidTxnRequest;
+            owner.relational_activation = command;
+        }
+        if (table.relational_retirement) |command| {
+            const owner = try self.participant(command.routing_key, 0);
+            if (owner.relational_retirement != null) return error.InvalidTxnRequest;
+            owner.relational_retirement = command;
+        }
+        if (table.relational_index_maintenance) |command| {
+            const owner = try self.participant(command.routing_key, 0);
+            if (owner.group_id != command.owner_group_id) return error.PreparedGenerationChanged;
+            if (owner.relational_index_maintenance != null) return error.InvalidTxnRequest;
+            owner.relational_index_maintenance = command;
+        }
+    }
+};
+
+fn collectRangeGuards(alloc: std.mem.Allocator, a: std.mem.Allocator, participants: *std.ArrayListUnmanaged(ParticipantTxn), routes: *TableRoutes, table: TableCommitRequest, identity: RoutingIdentity) !void {
+    const groups = &routes.groups;
+    const topology_epoch = routes.epoch;
+    try @import("antfly_local_sources").api_range_read_guards.validate(table.range_guards);
+    for (table.range_guards) |owner| {
+        const fence = owner.fence;
+        if (identity.group_id != fence.metadata_group_id or
+            !std.meta.eql(identity.incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
+            return error.TopologyChanged;
+        const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, fence.route.group_id, topology_epoch);
+        if (participant.route_fence) |*existing| {
+            if (!range_reads.sameOwner(existing.*, fence)) return error.TopologyChanged;
+            existing.catalog_revision = @max(existing.catalog_revision, fence.catalog_revision);
+        } else participant.route_fence = fence;
+        const observations = try routes.guard_owners.getOrPut(a, fence.route.group_id);
+        if (!observations.found_existing) {
+            if (routes.guard_owners.count() > range_reads.max_owners) return error.TransactionTooLarge;
+            observations.value_ptr.* = .empty;
+        }
+        for (owner.proofs) |proof| {
+            if (!try range_reads.observe(observations.value_ptr, a, proof)) continue;
+            if (routes.proof_count == range_reads.max_proofs) return error.TransactionTooLarge;
+            routes.proof_count += 1;
+            try participant.range_guards.append(alloc, proof);
+        }
+    }
+}
+
+fn enlistDagOwners(alloc: std.mem.Allocator, scratch: std.mem.Allocator, participants: *std.ArrayListUnmanaged(ParticipantTxn), groups: *ParticipantGroups, table: TableCommitRequest, routing: *const ParticipantRouting, dag_owners: []const contract.DagOwnerPrepare) !void {
+    const topology_epoch = routing.topology_epoch;
+    for (dag_owners) |owner| {
+        if (owner.domains.len == 0 or owner.domains.len > 64 or table.restore_staging_scope != null) return error.InvalidTxnRequest;
+        const fence = owner.fence;
+        if (routing.metadata_group_id != fence.metadata_group_id or
+            !std.meta.eql(routing.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
+            return error.TopologyChanged;
+        const range = for (routing.ranges) |candidate| {
+            if (candidate.group_id == fence.route.group_id) break candidate;
+        } else return error.TopologyChanged;
+        const manager = @import("../metadata/table_manager.zig");
+        if (range.table_id != fence.table_id or
+            manager.rangeDocIdentityRangeId(range.*) != fence.route.range_id or
+            fence.route.identity_namespace.table_id != range.table_id or
+            fence.route.identity_namespace.shard_id != manager.rangeDocIdentityShardId(range.*) or
+            fence.route.identity_namespace.range_id != manager.rangeDocIdentityRangeId(range.*)) return error.TopologyChanged;
+        const participant = try ensureParticipantTxn(alloc, scratch, participants, groups, table.table_name, fence.route.group_id, topology_epoch);
+        if (participant.dag_domains.len != 0) return error.InvalidTxnRequest;
+        if (participant.route_fence) |existing|
+            if (!std.meta.eql(existing.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
+        participant.route_fence = fence;
+        participant.dag_domains = owner.domains;
+    }
+}
+
+fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request, context: ?*const RequestContext) !std.ArrayListUnmanaged(ParticipantTxn) {
+    var budget = if (context) |ctx| catalog.requestBudget(ctx.*) else catalog.budget(null);
+    if (context) |ctx| budget.cancellation = ctx.deadlineCancellation();
+    try budget.checkpoint();
     const producer = try contract.transactionProducer(tables);
     for (tables) |table| {
         if (table.source_admission != null) return error.UnsupportedOperation;
         if (table.graph_preparation != null and table.trigger_receipts.len == 0) return error.SqlTriggerContextRequired;
     }
-    var reserved_tables = std.StringHashMapUnmanaged(void).empty;
-    defer reserved_tables.deinit(alloc);
     var participants = std.ArrayListUnmanaged(ParticipantTxn).empty;
     errdefer {
         for (participants.items) |*participant| participant.deinit(alloc);
         participants.deinit(alloc);
     }
 
-    var table_groups: std.StringHashMapUnmanaged(ParticipantGroups) = .empty;
-    defer {
-        var it = table_groups.valueIterator();
-        while (it.next()) |groups| groups.deinit(alloc);
-        table_groups.deinit(alloc);
-    }
-    // Cascades can enlist additional tables after SQL admission. All participants
-    // in a transaction must prepare against the same metadata incarnation.
-    var bound_incarnation: ?[16]u8 = null;
-    for (tables) |table| if (table.bound_catalog_incarnation) |incarnation| {
-        if (bound_incarnation) |bound| if (!std.mem.eql(u8, &bound, &incarnation)) return error.CatalogGenerationChanged;
-        bound_incarnation = incarnation;
-    };
-    for (tables) |table| {
-        var routing = (try ParticipantRouting.init(alloc, catalog, table.table_name, freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0, budget)) orelse return error.TableNotFound;
-        defer routing.deinit(alloc);
-        const topology_epoch = routing.topology_epoch;
+    var workspace = std.heap.ArenaAllocator.init(alloc);
+    defer workspace.deinit();
+    const scratch = workspace.allocator();
+    var by_name: RoutesByName = .empty;
+    const bound_incarnation = try collectTableRoutes(scratch, &by_name, tables);
+    // An alias cannot acquire a newer route, or an independent native pin.
+    const cuts = try scratch.alloc(ParticipantRouting, by_name.count());
+    var acquired: usize = 0;
+    defer for (cuts[0..acquired]) |*cut| cut.deinit(alloc);
+    for (by_name.values(), cuts) |*routes, *routing| {
+        try budget.checkpoint();
+        const table = routes.requirements;
+        routing.* = (try ParticipantRouting.init(alloc, catalog, table.table_name, freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0, budget)) orelse return error.TableNotFound;
+        acquired += 1;
+        routes.ranges = routing.ranges;
+        routes.epoch = routing.topology_epoch;
+        const identity = RoutingIdentity{ .group_id = routing.metadata_group_id, .incarnation = routing.metadata_incarnation };
+        try identity.requireIncarnation(bound_incarnation);
         const captured_persistence = switch (routing.execution) {
             .replicated => null,
             .native_local => |value| @as(?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, value),
@@ -4636,29 +4765,16 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 (try catalog.restoreScopeForGroup(table.table_name, routing.ranges[0].group_id)) == null or
                 (try catalog.restorePlanForGroup(table.table_name, routing.ranges[0].group_id)) == null) return error.SqlRelationOwnerChanged;
         }
-        const slot = try table_groups.getOrPut(alloc, table.table_name);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        const groups = slot.value_ptr;
+    }
 
-        if (bound_incarnation) |incarnation| {
-            const actual = routing.metadata_incarnation orelse return error.CatalogGenerationChanged;
-            if (!std.mem.eql(u8, &actual, &std.fmt.bytesToHex(incarnation, .lower))) return error.CatalogGenerationChanged;
-        }
-        try @import("antfly_local_sources").api_range_read_guards.validate(table.range_guards);
-        for (table.range_guards) |owner| {
-            const fence = owner.fence;
-            if (routing.metadata_group_id != fence.metadata_group_id or
-                !std.meta.eql(routing.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
-                return error.TopologyChanged;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, fence.route.group_id, topology_epoch);
-            if (participant.route_fence) |*existing| {
-                if (!@import("antfly_local_sources").api_range_read_guards.sameOwner(existing.*, fence)) return error.TopologyChanged;
-                existing.catalog_revision = @max(existing.catalog_revision, fence.catalog_revision);
-            } else participant.route_fence = fence;
-            for (owner.proofs) |proof| try participant.range_guards.append(alloc, proof);
-        }
-
-        if (table.document_revision_handoffs.len != 0) try reserved_tables.put(alloc, table.table_name, {});
+    for (tables) |table| {
+        try budget.checkpoint();
+        const table_index = by_name.getIndex(table.table_name).?;
+        const routing = &cuts[table_index];
+        const routes = &by_name.values()[table_index];
+        const groups = &routes.groups;
+        const topology_epoch = routing.topology_epoch;
+        try collectRangeGuards(alloc, scratch, &participants, routes, table, .{ .group_id = routing.metadata_group_id, .incarnation = routing.metadata_incarnation });
         if (table.document_revision_handoffs.len > external_registry.max_participants) return error.TransactionTooLarge;
         for (table.document_revision_handoffs, 0..) |handoff, handoff_index| {
             try handoff.validate();
@@ -4674,7 +4790,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             }
             if (!std.mem.eql(u8, &handoff.scope.metadata_incarnation, &(routing.metadata_incarnation orelse return error.TopologyChanged))) return error.TopologyChanged;
             for (handoff.references) |reference| if (routing.resolveGroupForKey(reference.key) != range.group_id) return error.TopologyChanged;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, range.group_id, topology_epoch);
+            const participant = try ensureParticipantTxn(alloc, scratch, &participants, groups, table.table_name, range.group_id, topology_epoch);
             if (participant.document_revision_handoff) |previous| {
                 if (!previous.scope.eql(handoff.scope) or previous.references.len != handoff.references.len) return error.InvalidTxnRequest;
                 for (previous.references, handoff.references) |left, right| {
@@ -4682,58 +4798,21 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 }
             } else participant.document_revision_handoff = handoff;
         }
-        for (table.writes, 0..) |write, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(write.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.writes.append(alloc, write);
-        }
-        for (table.deletes, 0..) |key, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.deletes.append(alloc, key);
-        }
-        for (table.predicates, 0..) |predicate, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(predicate.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.predicates.append(alloc, predicate);
-        }
-        for (table.transforms, 0..) |transform, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(transform.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.transforms.append(alloc, transform);
-        }
-        for (table.graph_writes, 0..) |write, item_index| {
-            try budget.checkpointIndex(item_index);
-            const key = if (write.owner_document.len != 0) write.owner_document else if (write.owner.len != 0) write.owner else write.source;
-            const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.graph_writes.append(alloc, write);
-        }
-        for (table.graph_deletes, 0..) |delete, item_index| {
-            try budget.checkpointIndex(item_index);
-            const key = if (delete.owner_document.len != 0) delete.owner_document else if (delete.owner.len != 0) delete.owner else delete.source;
-            const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.graph_deletes.append(alloc, delete);
-        }
-        for (table.integrity, 0..) |operation, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(operation.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.integrity.append(alloc, operation);
-        }
-        for (table.integrity_commands, 0..) |command, item_index| {
-            try budget.checkpointIndex(item_index);
-            const group_id = routing.resolveGroupForKey(&command.address.routing) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.integrity_commands.append(alloc, command);
-        }
+        const router: FragmentRouter = .{ .alloc = alloc, .scratch = scratch, .participants = &participants, .routes = routes, .budget = budget };
+        try router.collect(table, .registry);
+        if (table.dag_owners.len != 0)
+            try enlistDagOwners(alloc, scratch, &participants, groups, table, routing, table.dag_owners);
+    }
+
+    // All source and read participants are known. Discover external
+    // voters once for the entire physical table, then bind its proofs.
+    for (by_name.values(), cuts) |*routes, *routing| {
+        try budget.checkpoint();
+        const table = routes.requirements;
+        const groups = &routes.groups;
+        const topology_epoch = routing.topology_epoch;
         const dag_owners = owners: {
-            if (table.dag_owners.len != 0) break :owners table.dag_owners;
+            if (table.dag_owners.len != 0) break :owners &.{};
             const cut = routing.compact orelse break :owners &.{};
             if (!cut.has_dag) break :owners &.{};
             var source_groups: std.ArrayList(u64) = .empty;
@@ -4747,68 +4826,29 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             const request = discovery orelse return error.GraphConstraintNotReady;
             const port = request.port orelse return error.GraphConstraintNotReady;
             var discovered: []const contract.DagOwnerPrepare = undefined;
-            try checkDagPort(port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, request.cancellation, &discovered));
+            try budget.checkpoint();
+            try checkDagPort(port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, budget.cancellation, &discovered));
             if (discovered.len == 0) return error.GraphConstraintNotReady;
             break :owners discovered;
         };
-        for (dag_owners) |owner| {
-            if (owner.domains.len == 0 or owner.domains.len > 64 or table.restore_staging_scope != null) return error.InvalidTxnRequest;
-            const fence = owner.fence;
-            if (routing.metadata_group_id != fence.metadata_group_id or
-                !std.meta.eql(routing.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
-                return error.TopologyChanged;
-            const range = for (routing.ranges) |candidate| {
-                if (candidate.group_id == fence.route.group_id) break candidate;
-            } else return error.TopologyChanged;
-            const manager = @import("../metadata/table_manager.zig");
-            if (range.table_id != fence.table_id or
-                manager.rangeDocIdentityRangeId(range.*) != fence.route.range_id or
-                fence.route.identity_namespace.table_id != range.table_id or
-                fence.route.identity_namespace.shard_id != manager.rangeDocIdentityShardId(range.*) or
-                fence.route.identity_namespace.range_id != manager.rangeDocIdentityRangeId(range.*)) return error.TopologyChanged;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, fence.route.group_id, topology_epoch);
-            if (participant.dag_domains.len != 0) return error.InvalidTxnRequest;
-            if (participant.route_fence) |existing|
-                if (!std.meta.eql(existing.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
-            participant.route_fence = fence;
-            participant.dag_domains = owner.domains;
-        }
-        if (table.relational_activation) |command| {
-            const group_id = routing.resolveGroupForKey(command.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_activation != null) return error.InvalidTxnRequest;
-            participant.relational_activation = command;
-        }
-        if (table.relational_retirement) |command| {
-            const group_id = routing.resolveGroupForKey(command.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_retirement != null) return error.InvalidTxnRequest;
-            participant.relational_retirement = command;
-        }
-        if (table.relational_index_maintenance) |command| {
-            const group_id = routing.resolveGroupForKey(command.routing_key) orelse return error.UnknownGroup;
-            if (group_id != command.owner_group_id) return error.PreparedGenerationChanged;
-            const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_index_maintenance != null) return error.InvalidTxnRequest;
-            participant.relational_index_maintenance = command;
-        }
+        try enlistDagOwners(alloc, scratch, &participants, groups, table, routing, dag_owners);
         // A rowless statement still owns an immutable schema/program cut.
         // Enlist one real first-range owner; no fabricated document key or
         // per-shard VM invocation is needed to retain its native 2PC fence.
         var statement_group: ?u64 = null;
         for (table.trigger_receipts) |receipt| if (receipt.processed.rows.len == 0) {
             const group = routing.resolveGroupForKey("") orelse return error.UnknownGroup;
-            _ = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group, topology_epoch);
+            _ = try ensureParticipantTxn(alloc, scratch, &participants, groups, table.table_name, group, topology_epoch);
             statement_group = group;
             break;
         };
         if (table.commit_requires == .direct_enrichments and groups.count() == 0) {
-            _ = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, routing.resolveGroupForKey("") orelse return error.UnknownGroup, topology_epoch);
+            _ = try ensureParticipantTxn(alloc, scratch, &participants, groups, table.table_name, routing.resolveGroupForKey("") orelse return error.UnknownGroup, topology_epoch);
         }
         // Match all enlisted owner proofs in one traversal of this table's
         // ranges. Guarded reads keep their observed fence and bound writes get
         // a fence from the same routing snapshot used to choose their group.
-        if (bound_incarnation != null or table.range_guards.len != 0 or (routing.compact != null and routing.compact.?.statement_timeline != null)) {
+        if (bound_incarnation != null or routes.guard_owners.count() != 0 or (routing.compact != null and routing.compact.?.statement_timeline != null)) {
             var remaining = groups.count();
             for (routing.ranges) |range| {
                 if (remaining == 0) break;
@@ -4833,42 +4873,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             // has no receipt to authenticate and votes on its read set alone.
             if (has_rows or has_edges or participant.transforms.items.len != 0 or owns_statement)
                 participant.graph_preparation = table.graph_preparation;
-            if (participant.row_policy_principal_proof.len != 0 and
-                (!std.mem.eql(u8, participant.row_policy_principal_proof, table.row_policy_principal_proof) or
-                    !std.mem.eql(u8, participant.row_policy_database, table.row_policy_database) or
-                    participant.row_policy_admitted_at_seconds != table.row_policy_admitted_at_seconds))
-                return error.InvalidTxnRequest;
-            participant.source_producer = producer;
-            participant.row_policy_principal_proof = table.row_policy_principal_proof;
-            participant.row_policy_database = table.row_policy_database;
-            participant.row_policy_admitted_at_seconds = table.row_policy_admitted_at_seconds;
-            participant.normalized_graph_rows = table.normalized_graph_rows;
-            if (participant.commit_requires != null and table.commit_requires != null and participant.commit_requires != table.commit_requires) return error.InvalidTxnRequest;
-            if (table.commit_requires) |requirement| participant.commit_requires = requirement;
-            if (participant.relational_schema_version) |existing| {
-                if (table.relational_schema_version) |requested| {
-                    if (existing != requested) return error.InvalidTxnRequest;
-                }
-            } else participant.relational_schema_version = table.relational_schema_version;
-            if (participant.schema_version) |existing| {
-                if (table.schema_version) |requested| if (existing != requested) return error.CatalogGenerationChanged;
-            } else participant.schema_version = table.schema_version;
-            if (participant.relational_integrity_generation_set) |existing| {
-                const requested = table.relational_integrity_generation_set orelse return error.PreparedGenerationChanged;
-                if (!std.mem.eql(u8, &existing, &requested)) return error.PreparedGenerationChanged;
-            } else participant.relational_integrity_generation_set = table.relational_integrity_generation_set;
-            participant.relational_repair = table.relational_repair;
-            const routed_restore_scope = (try catalog.restoreScopeForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_scope;
-            if (participant.restore_staging_scope) |existing| {
-                const requested = routed_restore_scope orelse return error.RestoreStagingChanged;
-                if (!std.mem.eql(u8, &existing, &requested)) return error.RestoreStagingChanged;
-            } else participant.restore_staging_scope = routed_restore_scope;
-            const routed_restore_plan = (try catalog.restorePlanForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_plan_id;
-            if (participant.restore_staging_plan_id) |existing| {
-                const requested = routed_restore_plan orelse return error.RestoreStagingChanged;
-                if (!std.mem.eql(u8, &existing, &requested)) return error.RestoreStagingChanged;
-            } else participant.restore_staging_plan_id = routed_restore_plan;
-            try validateRestorePlan(participant.restore_staging_scope, participant.restore_staging_plan_id);
+            try applyTableRequirements(participant, table, catalog, producer);
             // Hidden restore activation uses its existing scoped transaction
             // protocol. A public native route would require an external SQL
             // decision owner and is deliberately incompatible with that scope.
@@ -4898,16 +4903,11 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                         participant.trigger_receipts = captured;
                     }
                     if (participant.trigger_receipts.len != 0) {
-                        // A rowless statement receipt can belong to a different
-                        // range than its edges. Bind the witness to every receipt
-                        // owner, never to unrelated predicate-only ranges.
-                        participant.graph_preparation = table.graph_preparation;
                         var minter = table.trigger_minter orelse return error.SqlTriggerContextRequired;
                         // Only this trusted fanout can narrow the already
                         // prepared receipt set to this exact owner range.
                         minter.receipts_digest = try @import("antfly_local_sources").sql_catalog.trigger_handoff.receiptsDigest(alloc, participant.trigger_receipts);
                         participant.route_fence.?.admission_trigger_minter = minter;
-                        participant.graph_preparation = table.graph_preparation;
                     } else if (table.graph_preparation != null and
                         (participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0))
                     {
@@ -4921,7 +4921,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
     // Validate the coalesced final image, not individual statement fragments.
     // A predicate-only peer needs no revision; every mutated document does.
     for (participants.items) |participant| {
-        if (reserved_tables.contains(participant.table_name) and participant.document_revision_handoff == null and
+        if (by_name.getPtr(participant.table_name).?.requirements.document_revision_handoffs.len != 0 and participant.document_revision_handoff == null and
             (participant.writes.items.len != 0 or participant.deletes.items.len != 0 or participant.transforms.items.len != 0)) return error.InvalidTxnRequest;
         try participant.validateDocumentRevisionHandoff(alloc);
     }
@@ -6651,6 +6651,7 @@ const TableRoutes = struct {
     guard_owners: std.AutoHashMapUnmanaged(u64, range_reads.ProofMap) = .empty,
     proof_count: usize = 0,
     has_addressed_work: bool = false,
+    has_mutations: bool = false,
 
     fn mergeRequirements(self: *@This(), table: TableCommitRequest) !void {
         const prior = &self.requirements;
@@ -6658,8 +6659,22 @@ const TableRoutes = struct {
         if (!std.mem.eql(u8, prior.row_policy_principal_proof, table.row_policy_principal_proof) or
             !std.mem.eql(u8, prior.row_policy_database, table.row_policy_database) or
             prior.row_policy_admitted_at_seconds != table.row_policy_admitted_at_seconds or
-            prior.normalized_graph_rows != table.normalized_graph_rows or prior.relational_repair != table.relational_repair)
+            prior.relational_repair != table.relational_repair)
             return error.InvalidTxnRequest;
+        if (!std.meta.eql(prior.sql_persistence, table.sql_persistence)) return error.SqlRelationOwnerChanged;
+        try mergeRequirement(&prior.relation_owner_minter, table.relation_owner_minter, error.SqlRelationOwnerChanged);
+        // A read-only alias must not overwrite the signed source program.
+        // Each physical table has at most one prepared statement manifest.
+        if (table.trigger_receipts.len != 0) {
+            if (prior.trigger_receipts.len != 0) return error.InvalidSqlTriggerManifest;
+            prior.trigger_receipts = table.trigger_receipts;
+            prior.trigger_minter = table.trigger_minter;
+            prior.graph_preparation = table.graph_preparation;
+        }
+        // Only presence is needed here. Route the individual handoffs,
+        // owner votes and range proofs from their original fragments.
+        if (prior.document_revision_handoffs.len == 0) prior.document_revision_handoffs = table.document_revision_handoffs;
+        if (prior.dag_owners.len == 0) prior.dag_owners = table.dag_owners;
         if (!std.meta.eql(prior.restore_staging_scope, table.restore_staging_scope) or
             !std.meta.eql(prior.restore_staging_plan_id, table.restore_staging_plan_id)) return error.RestoreStagingChanged;
         try mergeRequirement(&prior.schema_version, table.schema_version, error.CatalogGenerationChanged);
@@ -6695,6 +6710,44 @@ const RoutingIdentity = struct {
 };
 
 const RoutesByName = std.StringArrayHashMapUnmanaged(TableRoutes);
+
+/// A SQL label is not a physical participant. Group by the resolved table
+/// before choosing any owners. Keep the request order for row enlistment.
+fn collectTableRoutes(a: std.mem.Allocator, by_name: *RoutesByName, tables: []const TableCommitRequest) !?[16]u8 {
+    var bound_incarnation: ?[16]u8 = null;
+    for (tables) |table| {
+        try TableRoutes.mergeRequirement(&bound_incarnation, table.bound_catalog_incarnation, error.CatalogGenerationChanged);
+        const slot = try by_name.getOrPut(a, table.table_name);
+        if (slot.found_existing) try slot.value_ptr.mergeRequirements(table) else slot.value_ptr.* = .{ .requirements = table };
+        if (db_mod.types.mutation_admission.mutatesSource(table)) {
+            if (slot.value_ptr.has_mutations and slot.value_ptr.requirements.normalized_graph_rows != table.normalized_graph_rows)
+                return error.InvalidTxnRequest;
+            slot.value_ptr.requirements.normalized_graph_rows = table.normalized_graph_rows;
+            slot.value_ptr.has_mutations = true;
+        }
+        slot.value_ptr.has_addressed_work = slot.value_ptr.has_addressed_work or table.range_guards.len != 0 or
+            slot.value_ptr.has_mutations or
+            table.predicates.len != 0 or table.integrity.len != 0 or table.integrity_commands.len != 0 or
+            table.relational_activation != null or table.relational_retirement != null or table.relational_index_maintenance != null;
+    }
+    return bound_incarnation;
+}
+
+fn applyTableRequirements(participant: *ParticipantTxn, table: TableCommitRequest, catalog: table_catalog.CatalogSource, producer: @FieldType(ParticipantTxn, "source_producer")) !void {
+    participant.source_producer = producer;
+    participant.row_policy_principal_proof = table.row_policy_principal_proof;
+    participant.row_policy_database = table.row_policy_database;
+    participant.row_policy_admitted_at_seconds = table.row_policy_admitted_at_seconds;
+    participant.normalized_graph_rows = table.normalized_graph_rows;
+    participant.commit_requires = table.commit_requires;
+    participant.relational_schema_version = table.relational_schema_version;
+    participant.schema_version = table.schema_version;
+    participant.relational_integrity_generation_set = table.relational_integrity_generation_set;
+    participant.relational_repair = table.relational_repair;
+    participant.restore_staging_scope = (try catalog.restoreScopeForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_scope;
+    participant.restore_staging_plan_id = (try catalog.restorePlanForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_plan_id;
+    try validateRestorePlan(participant.restore_staging_scope, participant.restore_staging_plan_id);
+}
 
 // Keep the caller's enlisted name alive after the catalog snapshot is released.
 fn tableRoutingFailure(target: ?*[]const u8, name: []const u8, err: anyerror) anyerror {
@@ -6961,16 +7014,7 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
     defer workspace.deinit();
     const a = workspace.allocator();
     var by_name: RoutesByName = .empty;
-    var bound_incarnation: ?[16]u8 = null;
-    for (tables) |table| {
-        try TableRoutes.mergeRequirement(&bound_incarnation, table.bound_catalog_incarnation, error.CatalogGenerationChanged);
-        const slot = try by_name.getOrPut(a, table.table_name);
-        if (slot.found_existing) try slot.value_ptr.mergeRequirements(table) else slot.value_ptr.* = .{ .requirements = table };
-        slot.value_ptr.has_addressed_work = slot.value_ptr.has_addressed_work or table.range_guards.len != 0 or
-            table.writes.len != 0 or table.deletes.len != 0 or table.graph_writes.len != 0 or table.graph_deletes.len != 0 or
-            table.predicates.len != 0 or table.transforms.len != 0 or table.integrity.len != 0 or table.integrity_commands.len != 0 or
-            table.relational_activation != null or table.relational_retirement != null or table.relational_index_maintenance != null;
-    }
+    const bound_incarnation = try collectTableRoutes(a, &by_name, tables);
     const authority = table_catalog.decisionCatalog(catalog);
     var generation: ?*table_catalog.RoutingGeneration = null;
     defer if (generation) |g| g.release();
@@ -7033,91 +7077,10 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
         };
         const groups = &routes.groups;
         const topology_epoch = routes.epoch;
-        try @import("antfly_local_sources").api_range_read_guards.validate(table.range_guards);
-        for (table.range_guards) |owner| {
-            const fence = owner.fence;
-            if (identity.group_id != fence.metadata_group_id or
-                !std.meta.eql(identity.incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
-                return error.TopologyChanged;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, fence.route.group_id, topology_epoch);
-            if (participant.route_fence) |*existing| {
-                if (!range_reads.sameOwner(existing.*, fence)) return error.TopologyChanged;
-                existing.catalog_revision = @max(existing.catalog_revision, fence.catalog_revision);
-            } else participant.route_fence = fence;
-            const observations = try routes.guard_owners.getOrPut(a, fence.route.group_id);
-            if (!observations.found_existing) {
-                if (routes.guard_owners.count() > range_reads.max_owners) return error.TransactionTooLarge;
-                observations.value_ptr.* = .empty;
-            }
-            for (owner.proofs) |proof| {
-                if (!try range_reads.observe(observations.value_ptr, a, proof)) continue;
-                if (routes.proof_count == range_reads.max_proofs) return error.TransactionTooLarge;
-                routes.proof_count += 1;
-                try participant.range_guards.append(alloc, proof);
-            }
-        }
+        try collectRangeGuards(alloc, a, participants, routes, table, identity);
 
-        for (table.writes) |write| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, write.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.writes.append(alloc, write);
-        }
-        for (table.deletes) |key| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.deletes.append(alloc, key);
-        }
-        for (table.graph_writes) |edge| {
-            const routing_key = edge.producingDocument();
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.graph_writes.append(alloc, edge);
-        }
-        for (table.graph_deletes) |edge| {
-            const routing_key = edge.producingDocument();
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.graph_deletes.append(alloc, edge);
-        }
-        for (table.predicates) |predicate| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, predicate.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.predicates.append(alloc, predicate);
-        }
-        for (table.transforms) |transform| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, transform.key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.transforms.append(alloc, transform);
-        }
-        for (table.integrity) |operation| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, operation.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.integrity.append(alloc, operation);
-        }
-        for (table.integrity_commands) |command| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, &command.address.routing) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            try participant.integrity_commands.append(alloc, command);
-        }
-        if (table.relational_activation) |command| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, command.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_activation != null) return error.InvalidTxnRequest;
-            participant.relational_activation = command;
-        }
-        if (table.relational_retirement) |command| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, command.routing_key) orelse return error.UnknownGroup;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_retirement != null) return error.InvalidTxnRequest;
-            participant.relational_retirement = command;
-        }
-        if (table.relational_index_maintenance) |command| {
-            const group_id = table_catalog.resolveGroupForKeyFromRanges(routes.ranges, command.routing_key) orelse return error.UnknownGroup;
-            if (group_id != command.owner_group_id) return error.PreparedGenerationChanged;
-            const participant = try ensureParticipantTxn(alloc, a, participants, groups, table.table_name, group_id, topology_epoch);
-            if (participant.relational_index_maintenance != null) return error.InvalidTxnRequest;
-            participant.relational_index_maintenance = command;
-        }
+        const router: FragmentRouter = .{ .alloc = alloc, .scratch = a, .participants = participants, .routes = routes, .budget = budget };
+        try router.collect(table, .coordinator);
         // Stable IDs may already have an ordered participant list on disk
         // from an earlier binary. Reconstruct its first-enlistment order.
         if ((retain_terminal or !routes.has_addressed_work) and table.commit_requires == .direct_enrichments and groups.count() == 0) {
@@ -7174,19 +7137,7 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                 }
             }
             participant.decision_epoch = decision_epoch;
-            participant.source_producer = producer;
-            participant.row_policy_principal_proof = table.row_policy_principal_proof;
-            participant.row_policy_database = table.row_policy_database;
-            participant.row_policy_admitted_at_seconds = table.row_policy_admitted_at_seconds;
-            participant.normalized_graph_rows = table.normalized_graph_rows;
-            participant.commit_requires = table.commit_requires;
-            participant.relational_schema_version = table.relational_schema_version;
-            participant.schema_version = table.schema_version;
-            participant.relational_integrity_generation_set = table.relational_integrity_generation_set;
-            participant.relational_repair = table.relational_repair;
-            participant.restore_staging_scope = (try catalog.restoreScopeForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_scope;
-            participant.restore_staging_plan_id = (try catalog.restorePlanForGroup(participant.table_name, participant.group_id)) orelse table.restore_staging_plan_id;
-            try validateRestorePlan(participant.restore_staging_scope, participant.restore_staging_plan_id);
+            try applyTableRequirements(participant, table, catalog, producer);
         }
     }
     var result = identity;
@@ -16456,6 +16407,136 @@ test "distributed txn SQL relation lifetime local participant seals trigger effe
     try local.sql_catalog.trigger_native_admission.verify(a, fixture.view, received.req.asBatch(received.txn_id, received.topology_epoch), "actual-local-user-key", "local-issuer", @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), false);
 }
 
+test "distributed txn physical table discovery sees all and only mutating aliases once" {
+    const Fixture = struct {
+        const Self = @This();
+        const tm = @import("../metadata/table_manager.zig");
+        tables: [1]tm.TableRecord = .{.{ .table_id = 7, .name = "docs", .routing_has_dag = true }},
+        ranges: [3]tm.RangeRecord = .{
+            .{ .group_id = 11, .range_id = 31, .table_id = 7, .start_key = "", .end_key = "m" },
+            .{ .group_id = 12, .range_id = 32, .table_id = 7, .start_key = "m", .end_key = "r" },
+            .{ .group_id = 13, .range_id = 33, .table_id = 7, .start_key = "r" },
+        },
+        captures: usize = 0,
+        releases: usize = 0,
+        discoveries: usize = 0,
+        sources: [3]u64 = @splat(0),
+        duplicate: bool = false,
+        owners: [2]contract.DagOwnerPrepare = undefined,
+        domains: [1]db_mod.types.DagDomainPrepare = undefined,
+
+        fn snapshot(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.captures += 1;
+            return .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat('1'),
+                .catalog_revision = 4,
+                .tables = &self.tables,
+                .ranges = &self.ranges,
+            };
+        }
+        fn release(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+        }
+        fn discover(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, cut: table_catalog.AuthoritativeTableRoutingSnapshot, groups: []const u64, id: db_mod.types.TxnId, _: db_mod.types.CancellationToken, out: *[]const contract.DagOwnerPrepare) DagPortStatus {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.discoveries += 1;
+            self.sources = @splat(0);
+            @memcpy(self.sources[0..groups.len], groups);
+            self.domains[0] = .fromSourceEffects(@splat(8), 1, 1, id, @splat(5), &.{});
+            self.owners[0] = .{ .fence = cut.fenceForRoute(cut.routeForRange(cut.ranges[1])), .domains = &self.domains };
+            self.owners[1] = self.owners[0];
+            out.* = self.owners[0..if (self.duplicate) @as(usize, 2) else 1];
+            return .ok;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    // A producing document always outranks an edge's source. The same
+    // participants own the same effects in both durable enlistment orders.
+    inline for (.{ .coordinator, .registry }) |order| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const fragment: TableCommitRequest = .{
+            .table_name = "docs",
+            .writes = &.{.{ .key = "a", .value = "{}" }},
+            .predicates = &.{.{ .key = "n", .expected_version = 4 }},
+            .graph_writes = &.{.{ .index_name = "links", .source = "a", .target = "n", .edge_type = "links", .owner_document = "z", .owner = "b" }},
+            .graph_deletes = &.{.{ .index_name = "links", .source = "a", .target = "n", .edge_type = "links", .owner = "z" }},
+        };
+        var grouped: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
+        var routes: TableRoutes = .{ .requirements = fragment, .ranges = &.{ &fixture.ranges[0], &fixture.ranges[1], &fixture.ranges[2] }, .epoch = 1 };
+        const router: FragmentRouter = .{ .alloc = scratch, .scratch = scratch, .participants = &grouped, .routes = &routes, .budget = .{} };
+        try router.collect(fragment, order);
+        try std.testing.expectEqual(3, grouped.items.len);
+        const edge = grouped.items[if (order == .registry) 2 else 1];
+        const guarded = grouped.items[if (order == .registry) 1 else 2];
+        try std.testing.expectEqual(11, grouped.items[0].group_id);
+        try std.testing.expectEqualDeep(fragment.writes, grouped.items[0].writes.items);
+        try std.testing.expectEqual(13, edge.group_id);
+        try std.testing.expectEqualDeep(fragment.graph_writes, edge.graph_writes.items);
+        try std.testing.expectEqualDeep(fragment.graph_deletes, edge.graph_deletes.items);
+        try std.testing.expectEqual(12, guarded.group_id);
+        try std.testing.expectEqualDeep(fragment.predicates, guarded.predicates.items);
+    }
+    var catalog = table_catalog.emptyCatalogSource();
+    var callbacks = catalog.vtable.*;
+    callbacks.linearizable_table_routing_snapshot = Fixture.snapshot;
+    callbacks.free_routing_snapshot = Fixture.release;
+    catalog.ptr = &fixture;
+    catalog.vtable = &callbacks;
+    var context: RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    const discovery: DagOwnerDiscovery.Request = .{
+        .port = .{ .ptr = &fixture, .discover = Fixture.discover },
+        .transaction = @splat(3),
+        .context = &context,
+    };
+    const remove: TableCommitRequest = .{ .table_name = "docs", .deletes = &.{"a"} };
+    const check: TableCommitRequest = .{ .table_name = "docs", .predicates = &.{.{ .key = "b", .expected_version = 1 }} };
+    const distant: TableCommitRequest = .{ .table_name = "docs", .deletes = &.{"z"}, .commit_requires = .none };
+    const barrier: TableCommitRequest = .{ .table_name = "docs", .commit_requires = .direct_enrichments };
+    for ([_][]const TableCommitRequest{ &.{ remove, check }, &.{ check, remove }, &.{ remove, check, distant }, &.{ barrier, distant } }, 0..) |inputs, i| {
+        var prepared = try ExternalPreparation.initWithDagDiscovery(a, catalog, inputs, discovery);
+        defer prepared.deinit(a);
+        try std.testing.expectEqual(i + 1, fixture.captures);
+        try std.testing.expectEqual(fixture.captures, fixture.releases);
+        try std.testing.expectEqual(i + 1, fixture.discoveries);
+        const expected: [3]u64 = switch (i) {
+            2 => .{ 11, 13, 0 },
+            3 => .{ 13, 0, 0 },
+            else => .{ 11, 0, 0 },
+        };
+        try std.testing.expectEqualDeep(expected, fixture.sources);
+        try std.testing.expectEqual(@as(usize, if (i == 2) 3 else 2), prepared.manifest.len);
+        for (prepared.manifest, prepared.participants.items) |member, participant| {
+            if (participant.group_id == 12) {
+                try std.testing.expectEqual(.authority, member.dag.?.role);
+            } else {
+                try std.testing.expectEqual(.source, member.dag.?.role);
+                if (participant.group_id == 11) try std.testing.expectEqualDeep(check.predicates, participant.predicates.items);
+            }
+            if (i == 3) try std.testing.expectEqual(.direct_enrichments, participant.commit_requires.?);
+        }
+    }
+    var bound = remove;
+    bound.dag_owners = fixture.owners[0..1];
+    var prebound = try ExternalPreparation.initWithDagDiscovery(a, catalog, &.{ bound, check }, discovery);
+    defer prebound.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), fixture.discoveries);
+    try std.testing.expectError(error.InvalidTxnRequest, ExternalPreparation.initWithDagDiscovery(a, catalog, &.{ bound, bound }, discovery));
+    fixture.duplicate = true;
+    try std.testing.expectError(error.InvalidTxnRequest, ExternalPreparation.initWithDagDiscovery(a, catalog, &.{ remove, check }, discovery));
+    try std.testing.expectEqual(@as(usize, 5), fixture.discoveries);
+    try std.testing.expectEqual(fixture.captures, fixture.releases);
+    const captures = fixture.captures;
+    context.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, ExternalPreparation.initWithDagDiscovery(a, catalog, &.{ remove, check }, discovery));
+    try std.testing.expectEqual(captures, fixture.captures);
+}
+
 test "SQL native graph fanout keeps the witness with each row or graph receipt and preserves read guards" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -16514,6 +16595,27 @@ test "SQL native graph fanout keeps the witness with each row or graph receipt a
             try std.testing.expect(fence.admission_trigger_minter != null);
             try std.testing.expectEqual(1, request.trigger_receipts.len);
             try std.testing.expectEqual(@intFromBool(participant.group_id == 13), request.trigger_receipts[0].processed.rows.len);
+        }
+    }
+
+    // Separately bound labels for the read and mutation must keep the
+    // original signer on both the row and edge. The guard has no trigger.
+    var source = table;
+    source.predicates = table.predicates[0..1];
+    const guard: TableCommitRequest = .{ .table_name = "docs", .predicates = table.predicates[1..] };
+    for ([_][]const TableCommitRequest{ &.{ source, guard }, &.{ guard, source } }) |fragments| {
+        const grouped = try buildParticipantTxns(a, catalog, fragments, false);
+        try std.testing.expectEqual(3, grouped.items.len);
+        for (grouped.items) |part| {
+            if (part.group_id == 12) {
+                try std.testing.expect(part.graph_preparation == null and part.route_fence.?.admission_trigger_minter == null);
+                try std.testing.expectEqualDeep(guard.predicates, part.predicates.items);
+            } else {
+                try std.testing.expect(part.normalized_graph_rows);
+                try std.testing.expectEqualDeep(table.graph_preparation, part.graph_preparation);
+                try std.testing.expect(part.route_fence.?.admission_trigger_minter != null);
+                try std.testing.expectEqual(1, part.trigger_receipts.len);
+            }
         }
     }
 

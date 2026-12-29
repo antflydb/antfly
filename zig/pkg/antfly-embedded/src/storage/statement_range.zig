@@ -286,11 +286,11 @@ pub const PreparedVoteV1 = struct {
         return vote.predicates.len != 0 and writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
     }
 
-    pub fn capture(input: types.BatchRequest) !PreparedVoteV1 {
+    pub fn capture(input: types.BatchRequest, origin: MetadataReceipt.Input) !PreparedVoteV1 {
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
-        try MetadataReceipt.requireLiteralInput(&literal, .participant);
+        try MetadataReceipt.requireLiteralInput(&literal, origin);
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
             literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
             literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
@@ -783,15 +783,16 @@ pub const MetadataReceipt = struct {
     }
 
     pub fn captureFrozenRow(batch: @import("db/types.zig").BatchRequest) !PreparedVoteV1 {
-        // Conditional writes need the participant's durable predicate
-        // outcome. A standalone row stamp has no such vote.
-        if (batch.predicates.len != 0) return error.UnsupportedTimelineEffect;
-        return PreparedVoteV1.capture(batch);
+        return PreparedVoteV1.capture(batch, .row);
     }
 
-    fn requireLiteralInput(batch: *const @import("db/types.zig").BatchRequest, kind: enum { row, participant }) !void {
+    const Input = enum { row, participant };
+    fn requireLiteralInput(batch: *const @import("db/types.zig").BatchRequest, kind: Input) !void {
+        // Only PREPARE stores and resolves predicate outcomes, even when
+        // the guarded mutation is just a literal delete.
+        if (kind == .row and batch.predicates.len != 0) return error.UnsupportedTimelineEffect;
         if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0 and
-            (kind == .row or batch.predicates.len == 0)) return error.UnsupportedTimelineEffect;
+            batch.predicates.len == 0) return error.UnsupportedTimelineEffect;
         if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
         try requireEnvelope(batch);
     }

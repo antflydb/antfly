@@ -17133,9 +17133,16 @@ pub const ApiHttpServer = struct {
         return try self.docJsonMatchesRowFilter(key, document, filter);
     }
 
-    fn currentVersionForConflict(self: *ApiHttpServer, table_name: []const u8, key: []const u8) !?u64 {
+    // This lookup is diagnostic only. A leadership change after abort
+    // must not turn a certified conflict into an unknown write outcome.
+    fn currentVersionForConflict(self: *ApiHttpServer, table_name: []const u8, key: []const u8, request: api_operation.RequestContext) ?u64 {
         const source = self.table_reads orelse return null;
-        var lookup = (try source.lookup(self.alloc, table_name, key, .{}, .read_index)) orelse return 0;
+        request.ensureActive() catch return null;
+        var lookup = (source.lookup(self.alloc, table_name, key, .{
+            .execution_deadline_ns = request.deadline_ns,
+            .execution_io = request.deadline_io,
+            .cancellation = request.cancellation,
+        }, .read_index) catch return null) orelse return 0;
         defer lookup.deinit(self.alloc);
         return lookup.version;
     }
@@ -17159,19 +17166,14 @@ pub const ApiHttpServer = struct {
         self: *ApiHttpServer,
         req: transactions_api.OwnedTransactionCommitRequest,
         conflict: distributed_txn.CommitConflict,
-    ) !transactions_api.CommitConflict {
+        request: api_operation.RequestContext,
+    ) transactions_api.CommitConflict {
         var base = transactions_api.conflictFromOutcome(conflict);
         base.table_name = req.logicalName(conflict.table_name);
         if (base.kind != .version_conflict or base.key.len == 0) return base;
-        var enriched = transactions_api.versionConflict(
-            base.table_name,
-            base.key,
-            expectedVersionForConflict(req, base.table_name, base.key),
-            try self.currentVersionForConflict(req.physicalName(base.table_name), base.key),
-        );
-        enriched.group_id = base.group_id;
-        enriched.phase = base.phase;
-        return enriched;
+        base.expected_version = expectedVersionForConflict(req, base.table_name, base.key);
+        base.current_version = self.currentVersionForConflict(conflict.table_name, base.key, request);
+        return base;
     }
 
     pub fn tableApi(
@@ -53789,8 +53791,31 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         try std.testing.expectEqual(calls, fake.commit_calls);
     }
     fake.snapshot_failure = null;
+    const decided: distributed_txn.CommitConflict = .{
+        .table_name = "lifetime_rows",
+        .key = "absent",
+        .message = "version conflict",
+        .group_id = 702,
+        .phase = .prepare,
+    };
+    var observations = [_]transactions_api.TransactionReadItem{.{
+        .table_name = @constCast("lifetime_rows"),
+        .key = @constCast("absent"),
+        .expected_version = 5,
+    }};
+    const guarded: transactions_api.OwnedTransactionCommitRequest = .{ .read_set = &observations };
+    try std.testing.expectEqual(@as(?u64, 0), server.enrichCommitConflict(guarded, decided, .{}).current_version);
+    const expired = server.enrichCommitConflict(guarded, decided, .{ .deadline_ns = 0 });
+    try std.testing.expectEqual(.version_conflict, expired.kind);
+    try std.testing.expect(expired.current_version == null);
     for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress }) |read_failure| {
         fake.read_failure = read_failure;
+        const aborted = server.enrichCommitConflict(guarded, decided, .{});
+        try std.testing.expectEqual(.version_conflict, aborted.kind);
+        try std.testing.expectEqual(decided.phase, aborted.phase);
+        try std.testing.expectEqual(decided.group_id, aborted.group_id);
+        try std.testing.expectEqual(@as(?u64, 5), aborted.expected_version);
+        try std.testing.expect(aborted.current_version == null);
         try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
         try std.testing.expect(retained == null);
         try std.testing.expectEqual(calls, fake.commit_calls);

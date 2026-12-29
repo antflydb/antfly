@@ -88,7 +88,15 @@ and to distributed document groups.
 The API selects a participant plan from one authoritative routing cut.
 Every participating table keeps its name and ID, including tables used only
 for a version predicate. Only a source with row or edge effects enrolls a
-DAG authority. After reading any earlier decision, compare the measured
+DAG authority. Coalesce logical aliases by physical table before acquiring
+a route. Collect the complete source and guard group set before discovering
+authorities once per table. A prebound authority roster skips discovery.
+Keep the strongest commit requirement and reject conflicting credentials,
+owners or signed manifests. Ordinary and registry transactions use the same
+row, edge, predicate and integrity routing. An edge follows its producing
+document. Keep the first-enlistment order of each durable format.
+
+After reading any earlier decision, compare the measured
 cohort with that plan before BEGIN. An identified source can enlist remote
 voters, but every writer must still match both the reserved table and group.
 
@@ -181,7 +189,15 @@ authority. Bind the exact predicates into the ordered PREPARE body
 and retain their read guards through transaction resolution. A read-only
 participant produces no enrichment packet. Validate the version and
 digest fields before ordering. Reject hidden write effects or a
-substituted read set. Standalone row stamps cannot contain predicates.
+substituted read set. The storage boundary checks the same rule for both
+literal and frozen row stamps. Only a participant vote can have predicates,
+including a predicate on a different key than the deleted document.
+
+After an abort the decision, phase, reason and participant remain authoritative.
+A version lookup can add diagnostics within the original request budget.
+Version zero means an observed absence. On a failed lookup, leave the
+current version unknown and return the conflict. An ambiguous predicate
+failure must never attribute the result to an arbitrary key.
 For an identified graph operation, both fresh planning and recovered
 manifests require exactly one source on the claimed group and one table
 across source and authority votes.

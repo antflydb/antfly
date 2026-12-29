@@ -1522,7 +1522,7 @@ fn check(payload: Stamp.Payload, rows: ?Request) !void {
             // A raw-first projection may only contain literal effects.
             // Conditional writes need a durable outcome and transforms
             // need their resolved post-images before split projection.
-            if (req.transforms.len != 0 or req.predicates.len != 0 or req.schema_version != null or
+            if (req.transforms.len != 0 or req.schema_version != null or
                 req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
                 req.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
         },
@@ -1925,7 +1925,7 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
     if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
     if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != target.fence.route.group_id) return error.InvalidTimelineVote;
     if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0)
-        return try visibility.PreparedVoteV1.capture(ordinary);
+        return try visibility.PreparedVoteV1.capture(ordinary, .participant);
     try check(.{ .rows = clock }, ordinary);
     return null;
 }
@@ -3060,6 +3060,18 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectEqualDeep(guard.predicates, checked_vote.predicates);
         const unbound = try literalEnvelope(guard);
         try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&unbound));
+        for ([_][]const u8{ "x", "other" }) |key| {
+            var deletion = guard;
+            deletion.deletes = &.{key};
+            const stamped = try encodePrepare(a, target, probe, clock, deletion, observed);
+            defer a.free(stamped.bytes);
+            var replay = try decode(a, target, stamped.bytes);
+            defer replay.deinit(a);
+            try std.testing.expect(replay.participant_effect == .frozen_prepare);
+            const plain = try literalEnvelope(deletion);
+            try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&plain));
+            try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, .{ .rows = clock }, plain));
+        }
     }
     // PREPARE-specific validation must not open the generic metadata envelope.
     const isolated = try literalEnvelope(req);

@@ -67,6 +67,13 @@ when a new regression runs on a prior binary.
   revision. Require the current revision before any sealed replay and
   reject a newer requested revision without advancing the log.
 
+* A windowed retry on the 68b302ec84 server with the expanded schema
+  test from 36d8bcebc1 returned 400 after a schema change. The latter
+  revision passed 16 apply tests, the runtime compile check, all 11
+  adapter tests including cold return, 169 query and executor tests and
+  the server build. The build host reached its free disk threshold before
+  the separate handoff target started.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.
