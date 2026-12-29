@@ -495,8 +495,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 4, -9])
+@pytest.mark.parametrize("loopback_s3", [False, True])
 def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
-    monkeypatch, tmp_path, exit_code
+    monkeypatch, tmp_path, exit_code, loopback_s3
 ):
     import hashlib
     from pathlib import Path
@@ -509,12 +510,27 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     output = tmp_path / "report.json"
     output.write_text('{"matrix": {"passed": true}}')
     case = "test_read.py::test_get[{engine}]"
-    monkeypatch.setattr(matrix, "scenarios", lambda include_recovery: [case])
+
+    def scenarios(include_recovery, include_loopback_s3):
+        assert not include_recovery
+        assert include_loopback_s3 is loopback_s3
+        return [case]
+
+    monkeypatch.setattr(matrix, "scenarios", scenarios)
     monkeypatch.setattr(matrix, "REJECTIONS", {})
+    monkeypatch.setattr(matrix.shutil, "which", lambda name: name)
+    monkeypatch.setenv("ANTFLY_E2E_LOOPBACK_S3", "unrelated")
     monkeypatch.setattr(
         matrix.sys,
         "argv",
-        ["matrix", "--binary", str(binary), "--report", str(output)],
+        [
+            "matrix",
+            "--binary",
+            str(binary),
+            "--report",
+            str(output),
+            *(["--include-loopback-s3"] if loopback_s3 else []),
+        ],
     )
     overrides = {
         "ANTFLY_E2E_DATA_BIN",
@@ -529,6 +545,7 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
         assert cwd == matrix.ROOT and not check
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        assert env.get("ANTFLY_E2E_LOOPBACK_S3") == ("1" if loopback_s3 else None)
         assert overrides.isdisjoint(env)
         nodes = list(matrix.node_ids([case]))
         assert command[-2:] == nodes
@@ -561,10 +578,33 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     verdict = json.loads(output.read_text())["matrix"]
     assert verdict["passed"] == (exit_code == 0)
     assert verdict["binary_sha256"] == digest
+    assert verdict["include_loopback_s3"] is loopback_s3
     assert bool(verdict["failures"]) == (exit_code in (4, -9))
     if exit_code == -9:
         assert json.loads(output.read_text())["matched"] == 1
     assert set(tmp_path.iterdir()) == {binary, output}
+
+
+def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
+    import replication_matrix as matrix
+
+    base = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
+    full = list(matrix.node_ids(matrix.scenarios(True, include_loopback_s3=True)))
+    assert full[: len(base)] == base
+    added = full[len(base) :]
+    assert len(added) == 16
+    for engine in ("raft", "quepaxa"):
+        for backup_format in ("native", "portable"):
+            for fault in (
+                "decision",
+                "aggregate",
+                "unavailable",
+                "decision_unavailable",
+            ):
+                assert (
+                    "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
+                    f"[{fault}-{backup_format}-{engine}]" in added
+                )
 
 
 def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
@@ -590,6 +630,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
                 == 1
             )
         recovery = extended[len(base) :]
+        for fault in ("begin", "chunk", "seal", "accepted"):
+            node = (
+                "test_online_merge_recovery.py::"
+                "test_native_cdc_upload_survives_checkpoint_owner_merge"
+                f"[{engine}-cdc_{fault}]"
+            )
+            assert recovery.count(node) == 1
         for mode in ("create_reply", "create_unconfirmed"):
             node = (
                 "test_metadata_mutation_discovery.py::"

@@ -147,7 +147,18 @@ pub const ShardWriteIdentity = struct {
     windowed_incarnation: ?[32]u8 = null,
 };
 
+/// Borrowed by one synchronous public batch. Both the coordinator and the
+/// response encoder can run on different workers or in separate runtimes.
+pub const BatchFailure = struct {
+    error_name: ?[]const u8 = null,
+    transaction_id: ?[32]u8 = null,
+};
+
 pub const RequestContext = struct {
+    pub fn noteBatchFailure(self: RequestContext, err: anyerror) void {
+        if (self.batch_failure) |failure| failure.error_name = @errorName(err);
+    }
+
     pub fn checkCatalogIncarnation(self: RequestContext, epoch: ?@import("../system_catalog/relation_reconciliation.zig").Epoch) !void {
         const expected = self.bound_catalog_incarnation orelse return;
         if (epoch == null or !std.mem.eql(u8, &expected, &epoch.?.incarnation)) return error.CatalogGenerationChanged;
@@ -171,6 +182,7 @@ pub const RequestContext = struct {
     model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
+    batch_failure: ?*BatchFailure = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.
     /// Set only at the first possible durable submission (or existing job).
@@ -358,15 +370,17 @@ pub const RequestContext = struct {
     /// APIs, whose absolute clock is platform monotonic rather than Io awake.
     pub fn platformDeadline(self: RequestContext) !RequestContext {
         try self.ensureActive();
-        const deadline = self.deadline_ns orelse return self;
         const borrow = self.deadline_io orelse return self;
+        // A consumer can supply its own platform cutoff for an unbounded
+        // request. Do not leave a borrowed epoch attached to that cutoff.
+        var normalized = self;
+        normalized.deadline_io = null;
+        const deadline = self.deadline_ns orelse return normalized;
         const platform_now = platform_time.monotonicNs();
         var receiver = try borrow.receive();
         const source_now: u64 = @intCast(@max(0, std.Io.Clock.now(.awake, receiver.io()).nanoseconds));
         if (source_now >= deadline) return error.DeadlineExceeded;
-        var normalized = self;
         normalized.deadline_ns = platform_now +| (deadline - source_now);
-        normalized.deadline_io = null;
         return normalized;
     }
 };

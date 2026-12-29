@@ -51,12 +51,13 @@ pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     };
 }
 
-/// Only a scoped admission, proof or retirement may use the higher decoder. Activation does
-/// not change the general SQL or restore command ceiling.
+/// Only a scoped admission, proof or retirement may use the higher decoder.
+/// Inspect the schema manifest separately from the raw owner input bytes.
 pub fn indexCommandFenceDecoder(command: storage.TransitionCommand) ?u16 {
     const wire = @import("schema_reader_wire.zig");
     const scoped = switch (command) {
         .begin_relational_index_publication => |bytes| wire.requiresScopedIndexAdmission(bytes),
+        .apply_schema_validation => |bytes| if (@import("schema_validation/ledger.zig").decoderJson(bytes)) |manifest| wire.requiresNativeOwnerPin(manifest) else false,
         .ack_relational_index_publication => |bytes| wire.indexOwnerAckDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
         .accept_relational_index_delivery, .complete_relational_index_source => |bytes| wire.indexDeliveryDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
         .apply_system_catalog => |bytes| wire.requiresIndexRetirement(bytes),
@@ -311,10 +312,12 @@ test "QuePaxa scoped index admission has a dedicated catalog decoder" {
     for ([_]storage.TransitionCommand{
         .{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1,\"before\":{\"sql_persistence\":{\"kind\":\"unlogged\"}}}}" },
         .{ .ack_relational_index_publication = pinned },
+        .{ .apply_schema_validation = pinned },
         .{ .accept_relational_index_delivery = pinned },
         .{ .complete_relational_index_source = pinned },
     }) |command| try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(command));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .ack_relational_index_publication = "{\"proof\":{\"native_pin\":null}}" }));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_schema_validation = "{\"proof\":{\"native_pin\":null},\"annotation\":\"native_pin\"}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1}}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_system_catalog = scoped }));
     try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .apply_system_catalog = "{\"sql_relation\":{\"change\":{\"sql_index_retirement\":{}}}}" }));
@@ -577,7 +580,7 @@ pub fn Group(comptime Peer: type) type {
         query_population_jobs: ?@import("query_population_job.zig").Port = null,
         ranked_sql: ?*ranked.Gate = null,
         tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
-        catalog_mutation_mutex: std.Io.Mutex = .init,
+        catalog_mutation_mutex: std.Io.RwLock = .init,
         system_catalog_proposals: JournalCounters = .{},
         sequence_counter_proposals: JournalCounters = .{},
         other_journaled_proposals: JournalCounters = .{},
@@ -803,6 +806,15 @@ pub fn Group(comptime Peer: type) type {
         fn captureAssignedCut(self: *Self, request: RequestContext, capture: anytype) !ReadCut {
             try request.ensureActive();
             const scheduled = request.metadata_work orelse return error.NotLeader;
+            const cut = try self.captureWorkCut(scheduled, capture);
+            try request.ensureActive();
+            return cut;
+        }
+
+        /// Check ownership before opening the projection, under the same
+        /// applied-prefix lock. An unrelated catalog write between two
+        /// independent reads would otherwise invalidate a healthy worker.
+        pub fn captureWorkCut(self: *Self, scheduled: jobs.WorkToken, capture: anytype) !ReadCut {
             const Capture = struct {
                 ownership: Ownership,
                 expected: jobs.WorkToken,
@@ -816,9 +828,7 @@ pub fn Group(comptime Peer: type) type {
                 }
             };
             var combined = Capture{ .ownership = .{ .group = self }, .expected = scheduled, .work = capture };
-            const cut = try self.captureReadCut(&combined);
-            try request.ensureActive();
-            return cut;
+            return self.captureReadCut(&combined);
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: placement.Backend, request: RequestContext) !?u64 {
@@ -1142,6 +1152,23 @@ pub fn Group(comptime Peer: type) type {
                 return self.proposeObserved(cut.index, request_id, command, submitted, .{});
             }
             return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
+        }
+
+        /// A state-machine compare is allowed to follow unrelated decisions.
+        /// Verify the original certified prefix and incarnation. A worker's
+        /// ownership proof still authorizes only its immediate successor.
+        pub fn proposeComparedAtApply(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, comparison: @import("catalog_session.zig").ApplyCompare, submitted: ?*bool) !CommittedReceipt {
+            const command = comparison.command();
+            if (owner != null) return self.proposeAfterObserved(owner, cut, request_id, command, submitted);
+            try self.requireReadCut(cut, .historical);
+            try comparison.validateKind(self.peer.alloc);
+            // Admission and decoder activation still require the certified
+            // read position. Only the choice of proposal slot is relaxed.
+            if (request_id == activation_request) return error.ReservedCatalogActivation;
+            try self.validateUserProposal(cut.index, command, false);
+            const encoded = try self.encodeProposalAt(cut.index, command);
+            defer self.peer.alloc.free(encoded);
+            return self.submitEncoded(null, request_id, encoded, submitted, .{});
         }
 
         fn requireReadCut(self: *Self, cut: ReadCut, mode: enum { historical, current }) !void {
@@ -1605,7 +1632,7 @@ pub fn Group(comptime Peer: type) type {
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {
-                .begin_relational_index_publication, .apply_system_catalog => indexCommandFenceDecoder(command) orelse 0,
+                .begin_relational_index_publication, .apply_schema_validation, .apply_system_catalog => indexCommandFenceDecoder(command) orelse 0,
                 .complete_relational_index_source, .accept_relational_index_delivery => |bytes| index_wire.indexDeliveryDecoderVersion(bytes),
                 .ack_relational_index_publication => |bytes| if (index_wire.indexOwnerAckDecoderVersion(bytes) > table_topology_version) index_wire.indexOwnerAckDecoderVersion(bytes) else 0,
                 else => 0,
@@ -1751,6 +1778,13 @@ pub fn Group(comptime Peer: type) type {
                 .apply_store_report_baseline, .apply_store_report_update, .upsert_store, .upsert_store_heartbeat => {},
                 else => return error.InvalidStoreReportCommand,
             }
+            // A stream of local reports can otherwise invalidate every
+            // catalog cut while a checkpoint verifies its signed roster.
+            // Reports can commit concurrently with one another. Wait only
+            // for exclusive admission, then compare the original cut, since
+            // a remote proposer can still advance the log during the wait.
+            try self.catalog_mutation_mutex.lockShared(self.peer.io);
+            defer self.catalog_mutation_mutex.unlockShared(self.peer.io);
             return self.cutAt(try self.commitObservedAfter(cut, command));
         }
 
@@ -1850,6 +1884,10 @@ pub fn Group(comptime Peer: type) type {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
+            return self.submitEncoded(prefix, request_id, encoded, submitted, context);
+        }
+
+        fn submitEncoded(self: *Self, prefix: ?u64, request_id: u128, encoded: []const u8, submitted: ?*bool, context: RequestContext) !CommittedReceipt {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             try context.ensureActive();

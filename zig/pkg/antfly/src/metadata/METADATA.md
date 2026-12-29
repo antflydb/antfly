@@ -101,9 +101,19 @@ workers. A gateway can stop probing at the first suitable endpoint. The hint
 grants no authority. The destination still checks the current assignment
 before accepting worker commands. Privacy policy writes and scan creation
 require this worker because both can stage private scan data.
-An endpoint exposing only Raft topology
-retains the elected-leader preference.
-A request that never reached admission can try another endpoint. A rejected
+An endpoint exposing only Raft topology retains the elected-leader preference.
+After a cold restart, a voter can answer topology probes before it can
+accept writes. Direct requests can repeat discovery while the assignment or
+election settles. Each additional pass leaves at least a quarter of the
+original budget for delivery. Forwarded requests keep their original hop
+and campaign limits.
+
+An unsent request or an explicit rejection before admission can try
+another endpoint. A 503 alone supplies no such proof. The
+[shared schema recovery test](../../../../e2e/antfly/test_metadata_mutation_discovery.py)
+first rejects an attempt before admission, then substitutes a second 503
+for a committed reply. The gateway reports an unknown outcome, and cold
+recovery must observe exactly one schema version. A rejected
 conditional proposal can be rebuilt only when the next attempt carries
 the same precondition. A coordinator must consult its own durable step.
 Losing a response or failing to copy an applied result invalidates the

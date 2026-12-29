@@ -1048,10 +1048,17 @@ pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, reque
     }
 }
 
+const SessionAbort = struct {
+    rollback_owner: ?registry.Owner = null,
+    // This diagnostic can accompany only an authenticated abort receipt.
+    // A negative vote by itself is never the terminal decision.
+    reason: ?transactions.CommitConflictReason = null,
+};
+
 /// A sealed request can have a definite admission rejection while its old
 /// native locks still require several cancellation/release quanta. Finish only
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
-fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
+fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, abort: SessionAbort, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
     // Recovery may need several passes. Share one live client deadline
     // across them, including re-observation after an uncertain response.
     const bounded = try @import("session.zig").completionContext(context);
@@ -1059,7 +1066,7 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
         server: *http.ApiHttpServer,
         txn_id: [16]u8,
         expected_seal: []const u8,
-        rollback_owner: ?registry.Owner,
+        abort: SessionAbort,
         context: local.api_operation.RequestContext,
         observation: session_completion.SealedObservation = .{},
 
@@ -1075,14 +1082,14 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
             if (state.external_preparation_prepared) return error.SqlTransactionOutcomeUnknown;
             self.observation = .fromSession(state, self.expected_seal);
             if (self.observation.acknowledged) return true;
-            try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.rollback_owner, self.context);
+            try recoverSealedSession(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.abort, self.context);
             return false;
         }
         pub fn pause(self: *@This()) !void {
             try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(1), .awake);
         }
     };
-    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .rollback_owner = rollback_owner, .context = bounded };
+    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .abort = abort, .context = bounded };
     try session_completion.drainSealedSession(&driver);
     return driver.observation;
 }
@@ -1092,7 +1099,7 @@ pub const sessionRequiresPhysicalRecovery = session_completion.sessionRequiresPh
 pub const sessionPhysicalRecoveryFailure = session_completion.sessionPhysicalRecoveryFailure;
 
 fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, context: local.api_operation.RequestContext) !void {
-    return recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, null, context);
+    return recoverSealedSession(server, txn_id, bytes, prepared, aborted, committed, .{}, context);
 }
 
 /// Both COMMIT and ROLLBACK seal a session_commit, even with no participants.
@@ -1164,7 +1171,7 @@ test "SQL prepared native retirement resumes a lost rollback only for the sealed
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, pendingAbort(a, identity, replaced, admitted, owner, 999));
 }
 
-fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, rollback_owner: ?registry.Owner, context: local.api_operation.RequestContext) !void {
+fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []const u8, prepared: bool, aborted: bool, committed: bool, abort: SessionAbort, context: local.api_operation.RequestContext) !void {
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1231,13 +1238,14 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
             // A lost admission or abort reply can leave the exact operation
             // preparing. Advance its observed revision only, then reread the
             // receipt even when the CAS succeeded. Never infer local success.
-            if (try pendingAbort(a, seal.identity, cut.receipts[0], record, rollback_owner, @import("antfly_platform").time.realtimeNs())) |action| {
-                _ = Registry.advance(&source, a, record, action) catch |err| return if (rollback_owner != null) sessionPhysicalRecoveryFailure(err) else err;
+            if (try pendingAbort(a, seal.identity, cut.receipts[0], record, abort.rollback_owner, @import("antfly_platform").time.realtimeNs())) |action| {
+                _ = Registry.advance(&source, a, record, action) catch |err| return if (abort.rollback_owner != null) sessionPhysicalRecoveryFailure(err) else err;
             }
             return error.MetadataMutationOutcomeUnknown;
         }
         if (seal.identity.kind == .session_commit) {
-            _ = (server.txn_sessions.recordExternalCommitReceipt(server.alloc, txn_id, cut.receipts[0]) catch |err| {
+            const reason = if (cut.receipts[0].status == .aborted) abort.reason else null;
+            _ = (server.txn_sessions.recordExternalCommitReceiptWithReason(server.alloc, txn_id, cut.receipts[0], reason) catch |err| {
                 diagnoseScopedFailure(.session_receipt, err, @errorReturnTrace());
                 return err;
             }) orelse return error.SqlTransactionNotActive;
@@ -1365,9 +1373,7 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
         const source_member = for (record.participants) |member| {
             if (member.dag) |dag| if (dag.capturesSource()) break member;
         } else return error.InvalidCatalogRecord;
-        if (resolver.may_schedule) |may_schedule| {
-            if (!try may_schedule(resolver.ptr, source_member.route.route.group_id)) return;
-        }
+        if (!try resolver.maySchedule(source_member.route.route.group_id)) return;
         source.context.deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s;
     } else if (!general_maintenance) return;
     if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {
@@ -2091,7 +2097,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         return err;
     };
     const participant_options = try preparationOptions(server, context);
-    const rollback_owner: ?registry.Owner = if (abort) try identity.owner(a) else null;
+    var rejection: SessionAbort = .{ .rollback_owner = if (abort) try identity.owner(a) else null };
     var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
         diagnoseScopedFailure(.seal, err, @errorReturnTrace());
         return err;
@@ -2126,8 +2132,10 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
                 // Deliver a voted abort through the same native participants
                 // before observing the session seal. Recovery rereads the
                 // durable decision, including after a raced or lost reply.
-                if (err == error.VersionConflict)
+                if (distributed.rejectedSessionVote(err)) {
+                    rejection.reason = distributed.prepareConstraintReason(err);
                     _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
+                }
                 break :deliver;
             };
         if (cohort.manifest.len == 0) {
@@ -2144,7 +2152,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
-    const completion = drainSealedSessionCompletion(server, id, bytes, rollback_owner, context) catch |err| observe: {
+    const completion = drainSealedSessionCompletion(server, id, bytes, rejection, context) catch |err| observe: {
         // A deadline or lost authority still leaves the same sealed purpose
         // pending. Only an authenticated terminal journal below is definitive.
         diagnoseScopedFailure(.session, err, @errorReturnTrace());
@@ -2154,6 +2162,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     };
     const terminal = completion.outcome;
     if (terminal == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
+    const constraint_failure = if (terminal == .aborted) @import("session.zig").constraintFailure(rejection.reason) else null;
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.
@@ -2166,6 +2175,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             // sealed decision remains authoritative and can be reconciled by ID.
             .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
             .pending_abort_cleanup = terminal == .aborted,
+            .constraint_failure = constraint_failure,
             .reconciliation_id = id,
         };
     };
@@ -2177,7 +2187,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .committed_pending => .committed_pending,
         .committed_repair_required => .committed_repair_required,
         .unknown => unreachable,
-    }, .reconciliation_id = id };
+    }, .constraint_failure = constraint_failure, .reconciliation_id = id };
 }
 
 // Convert before sealing. Explicit PREPARE and session COMMIT must

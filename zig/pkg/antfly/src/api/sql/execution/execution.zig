@@ -30,7 +30,15 @@ const setting_catalog = @import("antfly_local_sources").sql_setting_catalog;
 /// DWARF or inspect statement data on the request thread.
 pub fn diagnoseCatalogConflictTrace(err: anyerror, trace: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
-        const bit: u8 = if (err == error.CatalogGenerationChanged) 1 else if (err == error.PreparedGenerationChanged) 2 else if (err == error.GenerationRetired) 4 else if (err == error.IntegrityCatalogChanged) 8 else if (err == error.InvalidSqlTriggerDefinition) 16 else return;
+        const bit: u8 = switch (err) {
+            error.CatalogGenerationChanged => 1,
+            error.PreparedGenerationChanged => 2,
+            error.GenerationRetired => 4,
+            error.IntegrityCatalogChanged => 8,
+            error.InvalidSqlTriggerDefinition => 16,
+            error.SessionLeaseLost => 32,
+            else => return,
+        };
         const Once = struct {
             var seen: std.atomic.Value(u8) = .init(0);
         };
@@ -534,12 +542,13 @@ const ImplicitTransaction = struct {
         const connection = self.root.connection_id orelse return;
         const fence = self.root.context.sql_command_fence orelse return;
         self.root.server.sql_connection_admission.requireRetirement(self.root.server.embedding_provider_runtime.io, .init(connection, self.session.scope.principal), fence.command);
+        const cleanup = @import("../session/session.zig").cleanupContext(.{});
         for (0..8) |_| {
-            var current = (producer.load(store, self.root.server.alloc, connection) catch return) orelse return;
+            var current = (producer.loadControlled(store, self.root.server.alloc, connection, cleanup) catch return) orelse return;
             defer current.deinit();
             if (current.value.ticket == null or !std.meta.eql(current.value.ticket.?.command, fence.command) or
                 !current.value.registration.lease.backend.eql(fence.backend)) return;
-            if (!current.value.recovery) producer.requestRecovery(store, current.value.principal, current.value) catch |err| switch (err) {
+            if (!current.value.recovery) producer.requestRecovery(store, current.value.principal, current.value, cleanup) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return,
             };

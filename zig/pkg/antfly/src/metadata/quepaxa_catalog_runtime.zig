@@ -234,7 +234,7 @@ pub fn Server(comptime voters: usize) type {
                     return;
                 },
             }
-            if (try self.host.recoverLiveCatalog(root, key)) return;
+            if (try self.host.recoverLiveCatalog(root, key, .fromAtomic(&self.stopping))) return;
             if (self.host.profile.compact_after_entries) |threshold|
                 _ = try self.host.compactLiveCatalog(root, key, threshold);
         }

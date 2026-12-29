@@ -31,7 +31,8 @@ const kernel_errors = @import("kernel_error_identity");
 const native_birth = @import("../metadata/native_primary_birth.zig");
 const policy = local.common_config.primary_key_policy;
 const raft = @import("raft_engine").core;
-const state_machine = @import("../raft/state_machine/mod.zig");
+const application = @import("../replication/application.zig");
+const raft_entries = @import("../raft/state_machine/entries.zig");
 const managed_file = @import("../metadata/managed_table_file.zig");
 const row_log = @import("managed_row_log.zig");
 const membership = @import("managed_membership_admission.zig");
@@ -2004,6 +2005,10 @@ pub fn prepareManagedFileWithKeyring(a: std.mem.Allocator, io: std.Io, node: Nod
 /// Storage-only proposals can update the legacy key/value projection. Native
 /// document, relational, and topology commands need separate durable owners.
 pub fn requireProjectionEntry(entry: raft.Entry) !void {
+    return requireProjectionCommand(raft_entries.project(entry));
+}
+
+fn requireProjectionCommand(entry: application.DecodedCommittedEntry) !void {
     if (entry.entry_type == .normal) {
         if (entry.data.len == 0) return;
         if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4 and
@@ -3283,6 +3288,10 @@ pub const Replica = struct {
     }
 
     pub fn requireEntry(self: *const Replica, entry: raft.Entry) !void {
+        return self.requireCommand(raft_entries.project(entry));
+    }
+
+    fn requireCommand(self: *const Replica, entry: application.DecodedCommittedEntry) !void {
         if (self.native_writer) |*writer| {
             if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
             if (entry.data.len != 0) _ = try NativeWriter.decodeCommand(entry.data, writer.plan.digest);
@@ -3293,7 +3302,7 @@ pub const Replica = struct {
             try self.verifyActivation(try row_log.Activation.decode(entry.data), entry.term);
             return;
         }
-        if (!row_log.looksLike(entry.data)) return requireProjectionEntry(entry);
+        if (!row_log.looksLike(entry.data)) return requireProjectionCommand(entry);
         if (entry.entry_type != .normal or self.row_owner == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const command = try row_log.decodeBounded(entry.data, scope.bounds orelse return error.ManagedPrimaryKeyPolicyUnavailable);
@@ -3989,7 +3998,7 @@ pub const Replica = struct {
         var offset: usize = @intCast(projected.commit_index - cut.index);
         while (offset < tail.len) {
             const end = offset + @min(tail.len - offset, 128);
-            const entries = try state_machine.encodeCommittedEntries(a, tail[offset..end]);
+            const entries = try raft_entries.encodeCommittedEntries(a, tail[offset..end]);
             defer a.free(entries);
             try self.applyProjection(.{ .group_id = cut.group, .commit_index = tail[end - 1].index, .entries_bytes = entries });
             offset = end;
@@ -4421,7 +4430,7 @@ pub const Replica = struct {
             const projected = try candidate.projection.latestBatch(slot.cut.group) orelse return error.MembershipEntryUnavailable;
             if (projected.commit_index != slot.cut.index and projected.commit_index != plan.leader.applied_index)
                 return error.MembershipEntryUnavailable;
-            const entries = try state_machine.encodeCommittedEntries(a, wal.store.entries_state.items);
+            const entries = try raft_entries.encodeCommittedEntries(a, wal.store.entries_state.items);
             defer a.free(entries);
             try candidate.projectionBuilder().applyBatch(.{
                 .group_id = slot.cut.group,
@@ -5834,7 +5843,7 @@ pub const Replica = struct {
 
     /// This placement owns the live projection only. Peer and retained
     /// snapshots require separate admission and cannot use the general builder.
-    pub fn projectionBuilder(self: *Replica) state_machine.SnapshotBuilder {
+    pub fn projectionBuilder(self: *Replica) application.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{ .build_snapshot = denySnapshotExport, .install_snapshot = denySnapshotInstall, .apply_batch = applyBatch } };
     }
 
@@ -5846,26 +5855,28 @@ pub const Replica = struct {
         return error.ManagedApplySnapshotProtectionRequired;
     }
 
-    fn projectedEntry(entry: state_machine.DecodedCommittedEntry, data: []const u8) raft.Entry {
-        return .{
-            .term = entry.term,
-            .index = entry.index,
-            .entry_type = switch (entry.entry_type) {
-                .normal => .normal,
-                .conf_change => .conf_change,
-                .conf_change_v2 => .conf_change_v2,
-            },
-            .data = @constCast(data),
-        };
+    // A recovered projection may lead the WAL's completed cursor. Accept its
+    // replayed prefix, but never let a gap reach a primary or a decoder fence.
+    fn requireOrderedBatch(self: *Replica, batch: application.ApplyBatch, entries: []const application.DecodedCommittedEntry) !u64 {
+        if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index)
+            return error.InvalidCommittedEntriesEncoding;
+        for (entries, 0..) |entry, i| {
+            if (entry.index == 0 or entry.term == 0 or (i != 0 and entry.index - 1 != entries[i - 1].index))
+                return error.InvalidCommittedEntriesEncoding;
+        }
+        const latest = try self.projection.latestBatch(batch.group_id);
+        const applied = if (latest) |prior| prior.commit_index else 0;
+        if (entries[0].index > applied +| 1) return error.InvalidCommittedEntriesEncoding;
+        return applied;
     }
 
-    fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
+    fn applyBatch(ptr: *anyopaque, batch: application.ApplyBatch) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (batch.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
         if (self.native_writer != null) return self.applyNativeBatch(batch);
         if (self.row_scope == null) return self.applyProjection(batch);
         const a = self.cohort.?.alloc;
-        const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
+        const entries = try application.decodeCommittedEntries(a, batch.entries_bytes);
         defer a.free(entries);
         if (self.membership_slot) |slot| {
             try slot.requireMounted(&self.wal, self.placement);
@@ -5879,11 +5890,9 @@ pub const Replica = struct {
         var no_match_activation = self.row_no_match_activation;
         var projected_proofs: usize = 0;
         var projected_proof_bytes: usize = 0;
-        if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
-        for (entries, 0..) |entry, i| {
-            if (entry.index == 0 or entry.term == 0 or (i > 0 and entry.index - 1 != entries[i - 1].index))
-                return error.InvalidCommittedEntriesEncoding;
-            try self.requireEntry(projectedEntry(entry, entry.data));
+        _ = try self.requireOrderedBatch(batch, entries);
+        for (entries) |entry| {
+            try self.requireCommand(entry);
             if (row_log.looksLike(entry.data)) native += 1;
             const activation_index = if (activation) |current| current.index else entry.index;
             if (row_log.hasConditions(entry.data) and activation_index >= entry.index)
@@ -5916,8 +5925,6 @@ pub const Replica = struct {
         // The private store commits the rows and Raft position together.
         // Its durable receipt makes replay safe if projection publication
         // or the WAL applied-index update subsequently fails.
-        const projected = try a.alloc(raft.Entry, entries.len);
-        defer a.free(projected);
         const Digest = std.crypto.hash.Blake3;
         const redacted = try a.alloc([row_log.Projection.max_encoded_bytes]u8, native);
         defer a.free(redacted);
@@ -5927,7 +5934,7 @@ pub const Replica = struct {
         var next_proof: usize = 0;
         var next: usize = 0;
         const durable_applied = self.wal.durableCompletedAppliedIndex();
-        for (entries, projected) |entry, *projection| {
+        for (entries) |*entry| {
             var data = entry.data;
             const prefix: ?[]const u8 = if (!row_log.Activation.hasPrefix(data))
                 null
@@ -5960,9 +5967,9 @@ pub const Replica = struct {
                 data = receipt.encode(&redacted[next]);
                 next += 1;
             }
-            projection.* = projectedEntry(entry, data);
+            entry.data = data;
         }
-        const bytes = try state_machine.encodeCommittedEntries(a, projected);
+        const bytes = try application.encodeCommittedEntries(a, entries);
         defer a.free(bytes);
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = bytes });
         self.row_activation = activation;
@@ -5970,27 +5977,20 @@ pub const Replica = struct {
         self.row_no_match_activation = no_match_activation;
     }
 
-    fn applyNativeBatch(self: *Replica, batch: state_machine.ApplyBatch) !void {
+    fn applyNativeBatch(self: *Replica, batch: application.ApplyBatch) !void {
         const writer = &self.native_writer.?;
         const a = writer.alloc;
-        const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
+        const entries = try application.decodeCommittedEntries(a, batch.entries_bytes);
         defer a.free(entries);
-        if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index)
-            return error.InvalidCommittedEntriesEncoding;
-        const projected = try a.alloc(raft.Entry, entries.len);
+        const applied = try self.requireOrderedBatch(batch, entries);
+        const projected = try a.dupe(application.DecodedCommittedEntry, entries);
         defer a.free(projected);
         const digests = try a.alloc([NativeWriter.digest_frame.len + 32]u8, entries.len);
         defer a.free(digests);
-        const latest = try self.projection.latestBatch(batch.group_id);
-        const applied = if (latest) |prior| prior.commit_index else 0;
-        if (entries[0].index > applied +| 1) return error.InvalidCommittedEntriesEncoding;
         var retirement = writer.retirement;
         var retirement_projection: [NativeWriter.max_projection_bytes]u8 = undefined;
-        for (entries, projected, digests, 0..) |entry, *projection, *digest, i_entry| {
-            if (entry.term == 0 or entry.index == 0 or (i_entry != 0 and entries[i_entry - 1].index != entry.index - 1))
-                return error.InvalidCommittedEntriesEncoding;
+        for (entries, projected, digests) |entry, *projection, *digest| {
             if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
-            projection.* = projectedEntry(entry, entry.data);
             if (entry.data.len == 0) {
                 if (retirement) |receipt| if (receipt.index == entry.index) return error.ConflictingDataApplyBatch;
             } else {
@@ -6011,7 +6011,7 @@ pub const Replica = struct {
             }
             if (entry.index <= applied) try self.verifyNativeProjection(a, batch.group_id, projection.*);
         }
-        const projection_bytes = try state_machine.encodeCommittedEntries(a, projected);
+        const projection_bytes = try application.encodeCommittedEntries(a, projected);
         defer a.free(projection_bytes);
 
         // A committed fence must stop admissions even if applying the
@@ -6031,7 +6031,7 @@ pub const Replica = struct {
         if (document_position) |position| writer.document_position = position;
     }
 
-    fn verifyNativeProjection(self: *Replica, a: std.mem.Allocator, group: u64, entry: raft.Entry) !void {
+    fn verifyNativeProjection(self: *Replica, a: std.mem.Allocator, group: u64, entry: application.DecodedCommittedEntry) !void {
         if (linked) {
             var prior = try self.projection.committedNormalEntry(group, entry.term, entry.index, NativeWriter.max_projection_bytes);
             defer prior.deinit();
@@ -6043,7 +6043,7 @@ pub const Replica = struct {
         }
     }
 
-    fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {
+    fn applyProjection(self: *Replica, batch: application.ApplyBatch) !void {
         if (linked)
             try self.projection.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes)
         else
@@ -6671,11 +6671,11 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         // Replay the exact admitted bytes so the projection digest matches.
         const body = try a.dupe(u8, host.replica.wal.store.entries_state.items[@intCast(index - 1)].data);
         defer a.free(body);
-        const entries = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
+        const entries = try raft_entries.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
         defer a.free(entries);
         try host.replica.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = index, .entries_bytes = entries });
         body[body.len - 1] ^= 1;
-        const changed = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
+        const changed = try raft_entries.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
         defer a.free(changed);
         try std.testing.expectError(error.ConflictingDataApplyBatch, host.replica.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = index, .entries_bytes = changed }));
 
@@ -7136,10 +7136,31 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         const entry: raft.Entry = .{ .index = activation_index, .term = hard.current_term, .data = proof };
         try legacy.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{entry} });
         try std.testing.expectEqual(.conditional, legacy.wal.row_decoder_floor);
-        const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
+        const gap = try application.encodeSingleCommand(a, entry.term, activation_index + 1, entry.data);
+        defer a.free(gap);
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, legacy.projectionBuilder().applyBatch(.{
+            .group_id = 31,
+            .commit_index = activation_index + 1,
+            .entries_bytes = gap,
+        }));
+        try std.testing.expect(legacy.row_activation == null);
+        try std.testing.expect(try legacy.projection.latestBatch(31) == null);
+        const encoded = try raft_entries.encodeCommittedEntries(a, &.{entry});
         defer a.free(encoded);
         try legacy.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = activation_index, .entries_bytes = encoded });
         try std.testing.expectEqualDeep(Replica.ProjectedActivation{ .index = activation_index, .protocol = protocol }, legacy.row_activation.?);
+
+        // Projection publication can lead the completed cursor. Retrying
+        // the same prefix must work while a missing successor must fail.
+        try legacy.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = activation_index, .entries_bytes = encoded });
+        const skipped = try application.encodeSingleCommand(a, entry.term, activation_index + 2, "");
+        defer a.free(skipped);
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, legacy.projectionBuilder().applyBatch(.{
+            .group_id = 31,
+            .commit_index = activation_index + 2,
+            .entries_bytes = skipped,
+        }));
+        try std.testing.expectEqual(@as(u64, activation_index), (try legacy.projection.latestBatch(31)).?.commit_index);
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
     }
     {
@@ -7203,7 +7224,7 @@ test "managed relational activation survives cold reopen and rejects mismatched 
             .term = mismatched.wal.store.hard_state.current_term,
             .data = @constCast("del:" ++ Replica.activation_key),
         };
-        const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
+        const encoded = try raft_entries.encodeCommittedEntries(a, &.{entry});
         defer a.free(encoded);
         // Inject a projection that has reached the durable cut but lacks
         // the activation. The normal reducer forbids this mutation.
@@ -7299,7 +7320,7 @@ test "controlled data replica isolates two encrypted groups beside an ordinary p
     };
     const marker = "put:shared-node=per-group-projection";
     const entries = [_]raft.Entry{.{ .term = 2, .index = 1, .entry_type = .normal, .data = @constCast(marker) }};
-    const encoded = try state_machine.encodeCommittedEntries(a, &entries);
+    const encoded = try raft_entries.encodeCommittedEntries(a, &entries);
     defer a.free(encoded);
     {
         const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = root } else .{ .root_dir = root, .io = io };
