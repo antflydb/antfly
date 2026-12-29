@@ -128,14 +128,15 @@ class LinkedOwnerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "incomplete owner"):
             verify(False)
 
-        def check_construction(phase="ingestion"):
+        def check_construction(phase="ingestion", storage=False):
             return checked_stop(
                 docker,
                 "subject",
                 phase,
                 profile=True,
                 owner_slabs=True,
-                construction=True,
+                construction=not storage,
+                storage=storage,
             )
 
         with self.assertRaisesRegex(RuntimeError, "mismatched"):
@@ -147,6 +148,14 @@ class LinkedOwnerTest(unittest.TestCase):
             check_construction()
         self.assertEqual(
             check_construction("recovery 1")["largest_owner_peak_bytes"], 0
+        )
+        extra[-4] = (
+            "antfly_owner_construction peak_bytes=1073741824 pool_misses=0 sequence=4"
+        )
+        with self.assertRaisesRegex(RuntimeError, "invalid construction"):
+            check_construction()
+        self.assertEqual(
+            check_construction(storage=True)["largest_owner_peak_bytes"], 2**30
         )
         extra[-4] = "antfly_owner_construction peak_bytes=9999 pool_misses=0 sequence=4"
         with self.assertRaisesRegex(RuntimeError, "invalid construction"):
