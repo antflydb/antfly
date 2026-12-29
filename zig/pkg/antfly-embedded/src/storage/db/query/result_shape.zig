@@ -3276,7 +3276,9 @@ test "applyStoredSearchPatternFilters keeps shared source identities distinct wh
             for ([_]bool{ true, false }) |member| try Harness.run(std.testing.allocator, mode, exclude, member);
         }
     }
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ Harness.Mode.reverse, false, true });
+    // Arena padding and in-place growth must not change the failure
+    // index as the backing allocator reuses blocks between runs.
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ Harness.Mode.reverse, false, true });
 }
 
 test "applyStoredSearchPatternFilters advances reverse membership once across count windows" {
