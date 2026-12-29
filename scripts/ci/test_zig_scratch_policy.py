@@ -738,10 +738,10 @@ def root_signing_calls(source):
 
 def raw_proof_operations(source):
     """Distinguish the four-argument primitive from receipt.verifyPq methods."""
-    methods = {
+    historical = {"verifyRetainedClassical", "verifyReporterAtActivation"}
+    methods = historical | {
         "verifyPq",
         "verifyPinnedPq",
-        "verifyRetainedClassical",
         "signWithContext",
         "verifyWithContext",
         "signWithPublic",
@@ -780,7 +780,7 @@ def raw_proof_operations(source):
             and argument_count(ts, pairs, i + 1) < 4
         ):
             continue
-        if token.value == "verifyRetainedClassical":
+        if token.value in historical:
             yield f"{token.value}:{owner}"
         else:
             yield token.value
@@ -1819,6 +1819,7 @@ class HybridProofPolicy(unittest.TestCase):
                 try @import("mldsa87.zig").verify(key, message, domain, sig);
                 try verifyPq(key, message, domain, sig);
                 const legacy = verifyRetainedClassical;
+                const previous = @field(request, "verifyReporterAtActivation");
             }
             pub const verifyPq = codec.verify;
             fn verifyRetainedClassical() void {}
@@ -1835,7 +1836,11 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertEqual(
             list(raw_proof_operations(source)),
-            ["verifyPq", "verifyRetainedClassical:accept"],
+            [
+                "verifyPq",
+                "verifyRetainedClassical:accept",
+                "verifyReporterAtActivation:accept",
+            ],
         )
 
     def test_context_free_pq_verifiers_require_review(self):
@@ -2077,6 +2082,7 @@ class HybridProofPolicy(unittest.TestCase):
             direct.extend((name, op) for op in raw_proof_operations(path.read_text()))
         framework = "metadata/detached_proof.zig"
         fk = "metadata/fk_initial_retirement_ack.zig"
+        store = "metadata/storage/apply_store.zig"
         self.assertCountEqual(
             direct,
             [
@@ -2088,6 +2094,8 @@ class HybridProofPolicy(unittest.TestCase):
                 (framework, "signWithPublic"),
                 (fk, "verifyRetainedClassical:validate"),
                 (fk, "verifyRetainedClassical:testHybridRetirement"),
+                (store, "verifyReporterAtActivation:checkStandaloneNativeOwnerTxn"),
+                (store, "verifyReporterAtActivation:validateNativeRestartSnapshot"),
             ],
         )
 
@@ -2566,7 +2574,9 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "native_reporter.active(activation.version)andverifier==null", admit
         )
-        self.assertIn("request.verifyPq(verifier)", admit)
+        self.assertIn(
+            "request.verifyReporterAtActivation(activation.version,verifier)", admit
+        )
 
     def test_native_reporter_classical_issuance_is_fixture_only(self):
         root = ROOT / "antfly/src/metadata"
@@ -2599,7 +2609,21 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertLess(floor, admission.index(write))
         snapshot = function_flow(store, "validateNativeRestartSnapshot")
         self.assertNotIn("break:blknull", snapshot)
-        self.assertIn("request.verifyPq(verifier)", snapshot)
+        self.assertIn(
+            "request.verifyReporterAtActivation(activation.value.version,verifier)",
+            snapshot,
+        )
+        self.assertIn(
+            "if(ProofPolicy.native_reporter.active(version))returnself.verifyPq(public);"
+            "if(version<protocol.store_root_enrollment_versionorpublic!=nullor"
+            "self.reporter_mldsa87!=null)returnerror.InvalidStandaloneNativeOwner;"
+            "tryself.validate();",
+            function_flow(reporter, "verifyReporterAtActivation"),
+        )
+        self.assertIn(
+            "detached.Family.native_reporter.admit(public,&self.reporter_mldsa87)",
+            function_flow(reporter, "verifyPq"),
+        )
 
     def test_native_boot_submissions_require_hybrid_proofs_before_proposal(self):
         root = ROOT / "antfly/src/metadata"
@@ -3130,18 +3154,44 @@ class HybridProofPolicy(unittest.TestCase):
         ):
             self.assertIn("verifyRetainedCohortProofs(", function_flow(store, name))
 
-    def test_managed_installations_always_bind_the_enrolled_verifier(self):
+    def test_detached_admission_requires_both_inputs_for_every_family(self):
         root = ROOT / "antfly/src/metadata"
         codec = (root / "detached_proof.zig").read_text()
-        self.assertIn(
-            "if(public)|key|returntryself.require(key,encoded);",
-            function_flow(codec, "admit"),
-        )
+        # The wire representation must never select a historical policy.
+        for suffix in ("", "Slice"):
+            flow = function_flow(codec, "admit" + suffix)
+            self.assertTrue(
+                flow.endswith(
+                    "!Evidence{if(public)|key|returntryself.require"
+                    + suffix
+                    + "(key,encoded);returnerror.Forbidden;}"
+                ),
+                flow,
+            )
         self.assertTrue(
             function_flow(codec, "require").endswith(
                 "{if(encoded.*)|*signature|returnself.bind(public,signature);returnerror.Forbidden;}"
             )
         )
+        self.assertIn(
+            "returnself.bind(public,tryrequiredBytes(encoded));",
+            function_flow(codec, "requireSlice"),
+        )
+        self.assertIn(
+            "constbytes=encodedorelsereturnerror.Forbidden;",
+            function_flow(codec, "requiredBytes"),
+        )
+        # Old schema rows have their own enrollment and signature checks.
+        retained = (root / "schema_validation/retained.zig").read_text()
+        self.assertIn(
+            "constpublic=tryhybrid.retainedRootVerifier(a,reader,group,"
+            "receipt.proof.identity,receipt.schema_validation_mldsa87!=null);"
+            "if(public==null)returnfalse;receipt.verifyCountersignature(a,public)",
+            function_flow(retained, "verifyReceipt"),
+        )
+
+    def test_managed_installations_always_bind_the_enrolled_verifier(self):
+        root = ROOT / "antfly/src/metadata"
         managed = (root / "managed_table_file.zig").read_text()
         self.assertIn(
             "tryself.root.verify(digest);"

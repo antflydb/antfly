@@ -25305,7 +25305,7 @@ pub const ApplyStore = struct {
             return error.StoreRootEnrollmentChanged;
         const verifier = try self.nativeReporterVerifierTxn(txn, group_id, activation.version, request.identity);
         if (ProofPolicy.native_reporter.active(activation.version) and verifier == null) return error.StoreRootEnrollmentChanged;
-        try request.verifyPq(verifier);
+        try request.verifyReporterAtActivation(activation.version, verifier);
         const current = try self.loadStoreHeaderTxn(txn, group_id, request.identity.store_id);
         errdefer if (current) |record| metadata_table_manager.freeStore(self.alloc, record);
         if (current) |record| {
@@ -78891,7 +78891,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
         if (confirmed.pq_key_id == null) return error.InvalidMetadataSnapshot;
         break :blk hybrid.lookupVerifier(reader, group_id, confirmed) catch return error.InvalidMetadataSnapshot;
     } else null;
-    request.verifyPq(verifier) catch return error.InvalidMetadataSnapshot;
+    request.verifyReporterAtActivation(activation.value.version, verifier) catch return error.InvalidMetadataSnapshot;
     const incarnation = try decodeMetadataIncarnationRecord(values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
     if (!std.mem.eql(u8, &incarnation.incarnation, &request.identity.metadata_incarnation)) return error.InvalidMetadataSnapshot;
     try metadata_table_manager.requireSchemaReaderAtFloor(incarnation.schema_reader_floor, .{ .store_id = request.identity.store_id, .node_id = request.identity.node_id, .reporter_incarnation = request.reporter_incarnation, .schema_reader = request.schema_reader });
