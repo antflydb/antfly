@@ -9214,6 +9214,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db ordered timeline client receipts",
             "db standalone client receipt",
             "storage.hot_standby client receipt",
+            "storage.hot_standby durable outbox codec",
+            "storage.hot_standby durable outbox binds",
             "storage.hot_standby normalizes client receipts",
             "mutation admission preserves original",
             "db ordered timeline rejects legacy publication ",

@@ -103,12 +103,15 @@ class ReplicationBackend:
             timeout=30,
         )
 
-    def lookup(self, key):
-        response = _get(
-            self.session,
-            self.api_url + harness.lookup_key_path(self.table, key),
-            consistency="read_index",
-        )
+    def lookup(self, key, *, mounting=False):
+        url = self.api_url + harness.lookup_key_path(self.table, key)
+        if mounting:
+            response = _get(self.session, url, consistency="read_index")
+        else:
+            response = self.session.get(
+                url, params={"consistency": "read_index"}, timeout=10
+            )
+            assert response.status_code == 200, (response.status_code, response.text)
         return response.json(), response.headers["X-Antfly-Version"]
 
     def seed(self, rows):
@@ -146,6 +149,7 @@ class ReplicationBackend:
             assert response.status_code == 503, response.text
             assert response.json()["code"] == "ha_mutation_not_replicated"
             assert response.json()["surface"] == "table_index"
+            assert self.session.get(url, timeout=10).status_code == 404
             return
         if self.name == "standalone":
             assert response.status_code == 400, response.text
@@ -298,7 +302,7 @@ def test_identified_increment_survives_lost_reply_and_restart(replication_backen
     before_restart = backend.lookup("source")
     assert before_restart[0] == {"counter": 2}
     backend.restart()
-    assert backend.lookup("source") == before_restart
+    assert backend.lookup("source", mounting=True) == before_restart
     _assert_replay(backend, "lost", lost, {"counter": 2})
     _assert_replay(backend, "acknowledged", first, {"counter": 2})
 
@@ -371,7 +375,7 @@ def test_concurrent_identified_increment_survives_recovery(replication_backend):
     # Compare the exact row and version before any recovery request can
     # reconstruct a receipt or accidentally apply another increment.
     backend.restart()
-    assert backend.lookup("source") == committed
+    assert backend.lookup("source", mounting=True) == committed
     _assert_replay(backend, key, receipt, committed[0])
 
 
@@ -380,7 +384,9 @@ def test_identified_increment_across_graph_admission(replication_backend):
     backend = replication_backend
     backend.seed({"source": {"counter": 0, "parents": ["target"]}, "target": {}})
     lost = _committed(backend.batch(_increment(), key="before", lose_reply=True))
+    prior = backend.lookup("source")
     backend.activate_graph()
+    assert backend.lookup("source") == prior
     _assert_replay(backend, "before", lost, {"counter": 1, "parents": ["target"]})
     after = _committed(backend.batch(_increment(), key="after"))
     _assert_replay(backend, "after", after, {"counter": 2, "parents": ["target"]})
@@ -391,6 +397,18 @@ def test_identified_increment_across_graph_admission(replication_backend):
         assert rejected.json()["code"] == "graph_cycle"
         retry = backend.batch(cycle, key="cycle")
         assert retry.status_code == 409 and retry.json() == rejected.json()
+        assert backend.lookup("target")[0] == {}
+
+    # Cold recovery must distinguish the two decisions from each other
+    # and from the current graph policy. Neither retry rewinds the row.
+    current = backend.lookup("source")
+    backend.restart()
+    assert backend.lookup("source", mounting=True) == current
+    _assert_replay(backend, "before", lost, current[0])
+    _assert_replay(backend, "after", after, current[0])
+    if backend.supports_dag:
+        again = backend.batch(cycle, key="cycle")
+        assert again.status_code == 409 and again.json() == rejected.json()
         assert backend.lookup("target")[0] == {}
 
 

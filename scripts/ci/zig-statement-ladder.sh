@@ -91,6 +91,7 @@ if [[ "$stage" == release ]]; then
         "ordered artifact inventory authored preparation is deduplicated and allocation safe"
         "committed owner apply queues one catalog refresh for a blocked statement publication"
         "committed owner apply resumes the historical open after serving refresh"
+        "committed owner apply restricts a retired graph replay to the covered receipt"
         "QuePaxa successor publishes a retained cross-shard commit after coordinator loss"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
         "db ordered timeline merge charges both replay pages and recovers every donor row"

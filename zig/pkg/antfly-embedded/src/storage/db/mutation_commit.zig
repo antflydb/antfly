@@ -786,6 +786,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
 
             var effective_req: types.BatchRequest = .{
+                // A receipt and the afterimage form one replay operation.
+                // Preserve its original producer across a standby cutover.
+                .source_producer = if (opts.client_receipt != null) req.source_producer else .unlabelled,
                 .artifact_catalog = req.artifact_catalog,
                 .row_policy_principal_proof = req.row_policy_principal_proof,
                 .row_policy_database = req.row_policy_database,

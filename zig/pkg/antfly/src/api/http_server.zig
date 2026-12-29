@@ -17602,6 +17602,11 @@ pub const ApiHttpServer = struct {
         retained_preparation: *?@import("antfly_local_sources").api_relational_integrity_commit.Prepared,
     ) !?distributed_txn.CommitOutcome {
         std.debug.assert(retained_preparation.* == null);
+        // A failover receipt lookup must not evaluate current defaults,
+        // triggers or constraints. Its dedicated port rechecks access and
+        // admits only a previously committed payload.
+        if (request.batch_identity) |identity| if (identity.receipt_only)
+            return self.commitPreparedPublicBatch(alloc, source, tables, sync_level, request);
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var integrity_reads = @import("sql/execution/policy_integrity_reads.zig").Cache.init(self, request);
         defer integrity_reads.deinit();
@@ -17811,7 +17816,8 @@ pub const ApiHttpServer = struct {
         const profile_id = beginBatchPhaseProfile();
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
         defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
-        self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
+        const receipt_only = if (request.batch_identity) |identity| identity.receipt_only else false;
+        if (!receipt_only) self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
             error.InvalidBatchRequest => return error.InvalidBatchRequest,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.TableNotFound => return error.NotFound,
@@ -17975,6 +17981,7 @@ pub const ApiHttpServer = struct {
                 return error.WriteUnavailable;
             },
             error.CommitDecisionUnknown, error.AbortDecisionNotDurable => return error.OutcomeUnknown,
+            error.SyncPolicyUnsatisfied => return error.WriteUnavailable,
             // The dual-role FK source fence rejects an old-generation batch
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
@@ -53904,6 +53911,7 @@ test "api http server stale no-FK catalog cannot take uncoordinated batch path" 
 
 test "api http server routes table batches through the batch commit hook" {
     const FakeStatus = struct {
+        reject_preparation: bool = false,
         tables: [1]metadata_table_manager.TableRecord = .{.{
             .table_id = 1,
             .name = "docs",
@@ -53923,6 +53931,7 @@ test "api http server routes table batches through the batch commit hook" {
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.reject_preparation) return error.TestUnexpectedResult;
             return .{
                 .status = try status(ptr),
                 .tables = &self.tables,
@@ -53936,6 +53945,7 @@ test "api http server routes table batches through the batch commit hook" {
     };
 
     const FakeWrites = struct {
+        searches: usize = 0,
         batch_calls: usize = 0,
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
@@ -53954,9 +53964,30 @@ test "api http server routes table batches through the batch commit hook" {
                     .batch = batch,
                     .commit_transaction = commitTransaction,
                     .commit_batch = commitBatch,
+                    .commit_identified_batch = lookupReceipt,
                     .commit_batch_with_cancellation = commitBatchWithCancellation,
                 },
             };
+        }
+
+        fn lookupReceipt(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync: db_mod.types.SyncLevel,
+            cancellation: db_mod.types.CancellationToken,
+            identity: api_operation.ShardWriteIdentity,
+        ) anyerror!distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try cancellation.check();
+            try std.testing.expect(identity.receipt_only);
+            try std.testing.expectEqual(@as(u64, 3), identity.group);
+            try std.testing.expectEqual(.write, sync);
+            try std.testing.expectEqual(.ordinary, tables[0].source_producer);
+            try std.testing.expectEqualStrings("doc:a", tables[0].writes[0].key);
+            self.searches += 1;
+            if (identity.id != 17) return error.IdentifiedReceiptAbsent;
+            return .{ .committed = .{ .participant_count = 1 } };
         }
 
         fn batch(
@@ -54047,6 +54078,28 @@ test "api http server routes table batches through the batch commit hook" {
     defer std.testing.allocator.free(batch_body);
 
     const baseline = manager.snapshot().memory.used_bytes;
+    {
+        // A promoted owner can recover an old decision even if evaluating
+        // today's defaults would fail. A miss must never reach ordinary apply.
+        const mode = server.cfg.deployment_mode;
+        server.cfg.deployment_mode = .standalone;
+        defer server.cfg.deployment_mode = mode;
+        status.reject_preparation = true;
+        defer status.reject_preparation = false;
+        const req: db_mod.types.BatchRequest = .{
+            .writes = &.{.{ .key = "doc:a", .value = "{}" }},
+            .sync_level = .write,
+        };
+        var ctx: api_operation.RequestContext = .{ .batch_identity = .{ .id = 17, .group = 3, .receipt_only = true } };
+        try server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req);
+        ctx.batch_identity.?.id = 18;
+        try std.testing.expectError(error.IdentifiedReceiptAbsent, server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req));
+        try std.testing.expectEqual(@as(usize, 2), writes.searches);
+        try std.testing.expectEqual(@as(usize, 0), writes.batch_commit_calls);
+        try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
+        try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);
+        try std.testing.expectEqual(baseline, manager.snapshot().memory.used_bytes);
+    }
     {
         var occupied = try manager.reserveImmediate(.inference_model_residency, plan_size * 2 - baseline);
         defer occupied.release();

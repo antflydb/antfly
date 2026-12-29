@@ -114,7 +114,7 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // exact probed progress or ordered command.
 // Version 169 binds local document receipts to the provider commit.
 // Publication uses the pinned replication contract and the storage outbox.
-pub const abi_version: u32 = 170;
+pub const abi_version: u32 = 171;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1652,6 +1652,12 @@ pub const OpeningLookupObserver = extern struct {
 };
 
 pub const OpenRequest = extern struct {
+    pub const GraphReplay = extern struct {
+        term: u64,
+        index: u64,
+        covered: u8 = 0,
+    };
+
     version: u32 = abi_version,
     _reserved0: u32 = 0,
     context: ?*anyopaque = null,
@@ -1685,6 +1691,9 @@ pub const OpenRequest = extern struct {
     /// may predate the configuration already persisted by this replica.
     /// 2 additionally prepares missing graph indexes for exact mutation replay.
     historical_raft_apply: u8 = 0,
+    /// Exact ordered graph replay, borrowed through open. A covered entry
+    /// still goes through ordered apply for its original outcome.
+    graph_replay: ?*GraphReplay = null,
     /// Optional result: the physical owner opened for exact topology control
     /// while current-catalog index reconciliation remains fence-deferred.
     owner_catalog_deferred_out: ?*u8 = null,

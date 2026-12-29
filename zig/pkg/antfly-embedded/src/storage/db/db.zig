@@ -14530,7 +14530,10 @@ pub const DB = struct {
         // claim local commit when its publisher is missing or incompatible.
         return switch (err) {
             error.ReplicationPublisherUnavailable, error.SyncPolicyUnsatisfied, error.WalNoLongerRetained => error.HASyncCommitWouldBlock,
-            else => err,
+            error.HASyncCommitWouldBlock, error.HASyncCommitWaitLimitExceeded, error.HASyncCommitWaitMissingContext, error.HASyncCommitWaitStandbyNotInPolicy, error.HAReadOnlyStandby, error.HAPromotedStandbyRequiresPrimaryOpen, error.HAFencedPrimary, error.NotLeader, error.RowPolicyAuthenticationRequired => err,
+            // A downstream failure cannot turn a committed increment into
+            // an ordinary failed request. Recover with the same identity.
+            else => error.CommitDecisionUnknown,
         };
     }
 
@@ -14543,7 +14546,13 @@ pub const DB = struct {
             try self.enforcePortableRuntimeGate();
             try enforceReplicationWriteGateOptional(self.local_execution.replication_write_gate);
         }
+        // An external retry observes a durable outcome. Give it the same
+        // revocable lease as any other raw read, including during a sync
+        // drain. Replicated decisions retain their original apply authority.
+        var access = if (opts.bypass_replication_write_gate) null else try self.local_execution.row_policy_gate.enterRawRead();
+        defer if (access) |*lease| lease.release();
         const history = try apply_receipts.clientHistory(self.alloc, self.core.store, client);
+        if (access) |*lease| try lease.checkCurrent();
         switch (types.mutation_admission.decide(client.digest, history, .{})) {
             .ordinary => return false,
             .conflict => return error.RequestConflict,
@@ -14571,6 +14580,7 @@ pub const DB = struct {
             // without workers. Recheck role and fence before acknowledging.
             if (!opts.bypass_replication_write_gate)
                 self.enforceReplicationWriteGate() catch |err| return clientReceiptDurabilityError(err);
+            if (access) |*lease| try lease.checkCurrent();
             return true;
         }
         // A duplicate at a later log position consumes the position without
@@ -14626,6 +14636,10 @@ pub const DB = struct {
         defer if (tracked.primary_committed.?.*) self.drainContextNoticeOutboxBestEffort();
         self.batchInternalWithVisibility(req, profile, tracked) catch |err| {
             if (tracked.primary_committed.?.*) std.log.warn("batch visibility failed after the primary write committed: {s}", .{@errorName(err)});
+            if (opts.client_receipt != null and !opts.bypass_replication_write_gate) {
+                if (tracked.primary_committed.?.*) return clientReceiptDurabilityError(err);
+                if (err == error.ReplicationPublisherUnavailable) return error.SyncPolicyUnsatisfied;
+            }
             if (tracked.primary_committed.?.*) switch (err) {
                 error.TextMergeBackpressureTimeout,
                 error.TextMergeRuntimeShutdown,
@@ -219947,20 +219961,130 @@ const ClientReceiptCounter = struct {
         .ttl_cleanup = .{ .enabled = false },
     };
     const seed: types.BatchRequest = .{ .writes = &.{.{ .key = "counter", .value = "{\"count\":1}" }} };
-    const increment: types.BatchRequest = .{ .transforms = &.{.{
+    const increment: types.BatchRequest = .{ .source_producer = .ordinary, .transforms = &.{.{
         .key = "counter",
         .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }},
     }} };
-    const changed: types.BatchRequest = .{ .transforms = &.{.{
+    const changed: types.BatchRequest = .{ .source_producer = .ordinary, .transforms = &.{.{
         .key = "counter",
         .operations = &.{.{ .op = .inc, .path = "count", .value_json = "8" }},
     }} };
 
     fn receipt(id: u128, request: types.BatchRequest) !types.ClientReceipt {
         const a = std.testing.allocator;
-        const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+        const bytes = try @import("../../api/batch_internal.zig").encodeIdentifiedRows(a, "docs", request);
         defer a.free(bytes);
         return types.ClientReceipt.init("docs", 8, id, types.mutation_admission.fingerprintOf(bytes));
+    }
+
+    // Install the same ordered source binding a certified authority publishes
+    // to a remote shard. This storage operation is independent of whether a
+    // public adapter permits clients to create a DAG index.
+    fn expectGraphReplay(db: *DB, id: u128, request: types.BatchRequest, lineage: ?[16]u8) !void {
+        const t = std.testing;
+        const policy = types.mutation_admission;
+        const dag = @import("../../graph/dag_authority.zig");
+        const inventory = @import("artifact_inventory.zig");
+        const ns = @import("online_source_contract.zig").namespaceBytes;
+        const local_ns = ns(db.core.identity_namespace);
+        const remote_ns = ns(.{ .table_id = db.core.identity_namespace.table_id, .shard_id = 9, .range_id = 9 });
+        const table: [16]u8 = @splat(2);
+        const original = try receipt(id, request);
+        const collision = try receipt(id, changed);
+        const fresh = try receipt(99, request);
+        const recovered = try apply_receipts.clientHistory(t.allocator, db.core.store, original);
+        try t.expect(policy.decide(original.digest, recovered, .{}) == .replay);
+        const version = try documentVersionForTest(t.allocator, db, "counter");
+        const cut = try db.primaryReplayCut();
+        const sequence = db.core.nextDerivedSequence();
+        var position = (try db.orderedApplyReceipt()) orelse OrderedApplyReceipt{ .term = 0, .index = 0 };
+        position.term += 1;
+        const acquire: dag.SourceFenceCommand = .{
+            .namespace = local_ns,
+            .action = .acquire,
+            .fence = .{ .activation = @splat(3), .snapshot = @splat(4) },
+        };
+        var publish = acquire;
+        publish.action = .release;
+        publish.bindings = .{ .authority_namespace = remote_ns, .producers = &.{.{
+            .config_json =
+            \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
+            ,
+            .name = "taxonomy",
+            .generation = 41,
+            .table_identity = table,
+            .edge_types = &.{"broader"},
+            .fields = &.{.{ .edge_type = "broader", .field_name = "parents" }},
+        }} };
+        for ([_]dag.SourceFenceCommand{ acquire, publish }) |control| {
+            position.index += 1;
+            const batch: types.BatchRequest = .{ .dag_source_fence = control };
+            if (lineage) |owner| {
+                try db.applyOrderedTimelineMutation(batch, position, .{ .lineage = owner, .physical = position.index }, false);
+            } else {
+                try db.applyOrderedCommittedMutation(batch, position, false);
+            }
+            if (control.action == .acquire) {
+                var read = try db.core.store.beginReadTxn();
+                defer read.abort();
+                try t.expectEqualDeep(acquire.fence, (try dag.SourceFence.read(&read)).?);
+                try t.expectError(error.GraphConstraintBusy, dag.SourceFence.requireWritable(&read));
+            }
+        }
+
+        // Read the new constraint and the old client decision at one durable
+        // cut. Only an unseen key is eligible for graph coordination.
+        {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try t.expect(try publish.alreadyReleased(&read));
+            try dag.SourceFence.requireWritable(&read);
+            const domains = try inventory.boundDagDomains(arena.allocator(), &read, local_ns);
+            try t.expectEqual(1, domains.len);
+            try t.expectEqual(remote_ns, domains[0].authority_namespace);
+            try t.expectEqual(try dag.domain(table, 41, "taxonomy", "broader"), domains[0].id);
+            const constraints: policy.Constraints = .{ .graph = domains.len != 0 };
+            const prior = try apply_receipts.clientHistoryTxn(&read, original.key);
+            const unseen = try apply_receipts.clientHistoryTxn(&read, fresh.key);
+            try t.expectEqualDeep(recovered, prior);
+            try t.expectEqual(original.key, collision.key);
+            const claim = try policy.recorded(policy.decide(original.digest, prior, constraints));
+            try t.expectEqual(policy.Claim.ordinary_applied, claim.?);
+            try t.expectError(error.RequestConflict, policy.recorded(policy.decide(collision.digest, prior, constraints)));
+            try t.expect(policy.decide(fresh.digest, unseen, constraints) == .coordinate);
+        }
+        if (lineage) |owner| {
+            // Both distributed logs may redeliver an accepted command under
+            // a later position. Consume that position without a second row.
+            const range = db.core.byteRange();
+            const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+            const before = (try db.probeStatementAdmission(owner, bounds, original.key)).?;
+            try t.expectEqualDeep(recovered, before.client_history);
+            try t.expectEqual(position, before.progress.position);
+            position.index += 1;
+            var duplicate = request;
+            duplicate.source_producer = .ordinary;
+            duplicate.timestamp_ns = position.index;
+            const clock: apply_receipts.visibility.RowClock = .{ .lineage = owner, .physical = position.index };
+            try t.expect(try db.applyOrderedTimelineMutationWithAdmission(duplicate, position, clock, false, .{ .client = original }) == null);
+            const after = (try db.probeStatementAdmission(owner, bounds, original.key)).?;
+            var expected = before.progress;
+            expected.position = position;
+            try t.expectEqualDeep(expected, after.progress);
+            try t.expectEqualDeep(recovered, after.client_history);
+        } else {
+            try db.applyDocumentBatch(request, null, original, true, .none);
+            try t.expectError(error.IdentifiedReceiptAbsent, db.applyDocumentBatch(request, null, fresh, true, .none));
+            try db.batchIdentified(request, original, .none);
+            try t.expectError(error.RequestConflict, db.batchIdentified(changed, collision, .none));
+            try t.expectEqual(position, (try db.orderedApplyReceipt()).?);
+            try t.expectEqualDeep(recovered, try apply_receipts.clientHistory(t.allocator, db.core.store, original));
+        }
+        try t.expectEqual(version, try documentVersionForTest(t.allocator, db, "counter"));
+        try t.expectEqual(cut, try db.primaryReplayCut());
+        try t.expectEqual(sequence, db.core.nextDerivedSequence());
     }
 
     fn expectCounter(db: *DB, count: f64, edited: bool) !void {
@@ -220033,6 +220157,8 @@ test "db ordered timeline client receipts survive leader loss including graph re
     try t.expectError(error.IntentConflict, policy.recorded(policy.decide(reject.digest, rejection.client_history, .{ .graph = true })));
     try t.expectEqualDeep(observed.progress, rejection.progress);
     try t.expectEqualDeep(claim.progress, rejection.progress);
+    try C.expectGraphReplay(&replacement, 51, C.increment, lineage);
+    try C.expectCounter(&replacement, 2, false);
 }
 
 test "db standalone client receipt survives reopen while derived replay is behind" {
@@ -220079,10 +220205,116 @@ test "db standalone client receipt survives reopen while derived replay is behin
     var reopened = try DB.open(a, dir.path(), options);
     defer reopened.close();
     try reopened.batchIdentified(request, receipt, .none);
+    try C.expectGraphReplay(&reopened, 17, request, null);
     try t.expectError(error.RequestConflict, reopened.batchIdentified(C.changed, try C.receipt(17, C.changed), .none));
     try C.expectCounter(&reopened, 2, false);
     try t.expectEqual(version, try documentVersionForTest(a, &reopened, "counter"));
     try t.expectEqual(cut, try reopened.primaryReplayCut());
+    // A valid key does not preserve the reader's former authority.
+    try reopened.local_execution.row_policy_gate.beginPreparing(.disabled);
+    try t.expectError(error.RowPolicyAuthenticationRequired, reopened.batchIdentified(request, receipt, .none));
+    try t.expectError(error.RowPolicyAuthenticationRequired, reopened.batchIdentified(C.changed, try C.receipt(17, C.changed), .none));
+    try t.expect(reopened.local_execution.row_policy_gate.quiesced());
+}
+
+const ClientReceiptPublisher = struct {
+    const contract = @import("replication_contract.zig");
+    const outbox = @import("durable_outbox.zig");
+    const C = ClientReceiptCounter;
+    const t = std.testing;
+
+    append_blocked: bool = false,
+    received: u64 = 0,
+    applied: u64 = 0,
+    published: ?[32]u8 = null,
+    recovered: usize = 0,
+
+    fn next(raw: *anyopaque) u64 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return self.received + 1;
+    }
+    fn identity(_: *anyopaque) contract.Publisher.Identity {
+        return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
+    }
+    fn publish(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, payload: []const u8, namespace: doc_identity.Namespace) !u64 {
+        const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+        try t.expectEqual(outbox.Kind.batch, kind);
+        try t.expect(namespace.eql(C.options.identity_namespace.?));
+        if (self.append_blocked) return error.TestAppendFailed;
+        self.received += 1;
+        self.published = types.mutation_admission.fingerprintOf(payload);
+        return self.received;
+    }
+    fn recover(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, namespace: doc_identity.Namespace) !u64 {
+        const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+        try t.expectEqual(outbox.Kind.batch, kind);
+        self.recovered += 1;
+        if (pending.from_lsn > self.received) {
+            try t.expectEqual(self.received + 1, pending.from_lsn);
+            return publish(mirror, kind, pending.payload, namespace);
+        }
+        try t.expectEqual(self.published.?, types.mutation_admission.fingerprintOf(pending.payload));
+        return pending.from_lsn;
+    }
+    fn preflight(_: contract.AsyncEffectMirror, _: bool) !void {}
+    fn complete(mirror: contract.AsyncEffectMirror, lsn: u64) !void {
+        const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+        const progress = switch (mirror.requirements.acknowledgement.?.level) {
+            .received => self.received,
+            .applied => self.applied,
+        };
+        if (progress < lsn) return error.TestAcknowledgementFailed;
+    }
+    fn bind(self: *@This()) contract.AsyncEffectMirror {
+        return .{
+            .publisher = .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } },
+            .requirements = .{
+                .synchronous = true,
+                .durable_outbox = true,
+                .acknowledgement = .{ .level = .applied, .required = 1, .electorate = @splat(1) },
+            },
+        };
+    }
+    fn deny(_: *const anyopaque) anyerror!void {
+        return error.NotLeader;
+    }
+    fn record(lsn: u64, payload: []const u8) replication_record_mod.RecordView {
+        return .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1, .lsn = lsn, .previous_lsn = lsn - 1, .payload = payload };
+    }
+};
+
+test "storage.hot_standby client receipt blocks overtaking a missing append until recovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const C = ClientReceiptCounter;
+    var dir = try TestDirectory.init("receipt-append-fence");
+    defer dir.cleanup();
+    var mirror = ClientReceiptPublisher{ .append_blocked = true };
+    var db = try DB.open(a, dir.path(), C.options);
+    defer db.close();
+    try db.batch(C.seed);
+    db.local_execution.replication_async_batch_mirror = mirror.bind();
+    defer db.local_execution.replication_async_batch_mirror = null;
+    const original = try C.receipt(7, C.increment);
+    const next = try C.receipt(8, C.increment);
+    try t.expectError(error.CommitDecisionUnknown, db.batchIdentified(C.increment, original, .none));
+    try t.expect(db.async_context.primary_replication_append_pending.load(.acquire));
+    try t.expectError(error.TestAppendFailed, db.batchIdentified(C.increment, next, .none));
+    try t.expectEqual(@as(u64, 0), mirror.received);
+    try C.expectCounter(&db, 2, false);
+    try t.expect(try apply_receipts.clientHistory(a, db.core.store, next) == .absent);
+    mirror.append_blocked = false;
+    try t.expectError(error.CommitDecisionUnknown, db.applyDocumentBatch(C.increment, null, original, true, .none));
+    try t.expectEqual(@as(u64, 1), mirror.received);
+    mirror.applied = 1;
+    try db.batchIdentified(C.increment, original, .none);
+    try t.expect(!db.async_context.primary_replication_append_pending.load(.acquire));
+    try t.expectEqual(@as(u64, 1), mirror.received);
+    try C.expectCounter(&db, 2, false);
+    mirror.applied = 2;
+    try db.batchIdentified(C.increment, next, .none);
+    try t.expectEqual(@as(u64, 2), mirror.received);
+    try C.expectCounter(&db, 3, false);
 }
 
 test "storage.hot_standby client receipt fences lost acknowledgements and survives promotion" {
@@ -220090,55 +220322,8 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     const a = t.allocator;
     const C = ClientReceiptCounter;
     const contract = @import("replication_contract.zig");
-    const outbox = @import("durable_outbox.zig");
     const ingress = @import("replication_ingress.zig");
-    const Mirror = struct {
-        published: ?[32]u8 = null,
-        recovered: usize = 0,
-
-        fn next(_: *anyopaque) u64 {
-            return 1;
-        }
-        fn identity(_: *anyopaque) contract.Publisher.Identity {
-            return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
-        }
-        fn publish(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, payload: []const u8, namespace: doc_identity.Namespace) !u64 {
-            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
-            try t.expectEqual(outbox.Kind.batch, kind);
-            try t.expect(namespace.eql(C.options.identity_namespace.?));
-            if (self.published != null) return error.UnexpectedPublish;
-            self.published = types.mutation_admission.fingerprintOf(payload);
-            return 1;
-        }
-        fn recover(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, _: doc_identity.Namespace) !u64 {
-            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
-            try t.expectEqual(outbox.Kind.batch, kind);
-            self.recovered += 1;
-            try t.expectEqual(self.published.?, types.mutation_admission.fingerprintOf(pending.payload));
-            return pending.from_lsn;
-        }
-        fn preflight(_: contract.AsyncEffectMirror, _: bool) !void {}
-        fn complete(_: contract.AsyncEffectMirror, lsn: u64) !void {
-            try t.expectEqual(@as(u64, 1), lsn);
-            return error.TestAcknowledgementFailed;
-        }
-        fn bind(self: *@This()) contract.AsyncEffectMirror {
-            return .{
-                .publisher = .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } },
-                .requirements = .{
-                    .synchronous = true,
-                    .durable_outbox = true,
-                    .acknowledgement = .{ .level = .applied, .required = 1, .electorate = @splat(1) },
-                },
-            };
-        }
-        fn deny(_: *const anyopaque) anyerror!void {
-            return error.NotLeader;
-        }
-        fn record(lsn: u64, payload: []const u8) replication_record_mod.RecordView {
-            return .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1, .lsn = lsn, .previous_lsn = lsn - 1, .payload = payload };
-        }
-    };
+    const Mirror = ClientReceiptPublisher;
     var primary_dir = try TestDirectory.init("client-receipt-primary");
     defer primary_dir.cleanup();
     var standby_dir = try TestDirectory.init("client-receipt-standby");
@@ -220154,7 +220339,7 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         try writer.batch(C.seed);
         writer.local_execution.replication_async_batch_mirror = mirror.bind();
         defer writer.local_execution.replication_async_batch_mirror = null;
-        try t.expectError(error.TestAcknowledgementFailed, writer.batchIdentified(C.increment, receipt, .none));
+        try t.expectError(error.CommitDecisionUnknown, writer.batchIdentified(C.increment, receipt, .none));
         try t.expect(!writer.async_context.primary_replication_append_pending.load(.acquire));
     }
 
@@ -220187,6 +220372,11 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         try standby.batch(C.seed);
         standby.local_execution.replication_write_gate = fenced;
         const first = Mirror.record(pending.from_lsn, pending.payload);
+        {
+            var decoded = try replication_effects_mod.decodeBatchMutationRequest(a, first);
+            defer decoded.deinit();
+            try t.expectEqual(.ordinary, decoded.value.request.source_producer);
+        }
         try ingress.applyRecord(&standby, first);
         try ingress.applyRecord(&standby, first);
         try t.expectEqual(@as(u64, 1), try standby.replicationAppliedSequence());
@@ -220199,7 +220389,7 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         }
         try t.expectError(error.NotLeader, standby.batchIdentified(C.increment, receipt, .none));
         // The primary still owes the acknowledgement even after standby apply.
-        try t.expectError(error.TestAcknowledgementFailed, primary.batchIdentified(C.increment, receipt, .none));
+        try t.expectError(error.CommitDecisionUnknown, primary.batchIdentified(C.increment, receipt, .none));
         primary.local_execution.replication_write_gate = fenced;
         try t.expectError(error.NotLeader, primary.batchIdentified(C.increment, receipt, .none));
         try t.expectError(error.NotLeader, primary.batchIdentified(C.increment, fresh, .none));
@@ -220238,10 +220428,8 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     defer promoted.close();
     try t.expectEqual(@as(u64, 4), try promoted.replicationAppliedSequence());
     const recovered = try apply_receipts.clientHistory(a, promoted.core.store, receipt);
-    for ([_]bool{ false, true }) |graph| {
-        try t.expect(types.mutation_admission.decide(receipt.digest, recovered, .{ .graph = graph }) == .replay);
-        try t.expect(types.mutation_admission.decide(changed.digest, recovered, .{ .graph = graph }) == .conflict);
-    }
+    try t.expect(types.mutation_admission.decide(receipt.digest, recovered, .{}) == .replay);
+    try t.expect(types.mutation_admission.decide(changed.digest, recovered, .{}) == .conflict);
     try promoted.applyDocumentBatch(C.increment, null, receipt, true, .none);
     try t.expectError(error.IdentifiedReceiptAbsent, promoted.applyDocumentBatch(C.increment, null, fresh, true, .none));
     try t.expectError(error.RequestConflict, promoted.applyDocumentBatch(C.changed, null, changed, true, .none));
@@ -220253,6 +220441,8 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     try t.expectEqual(cut, try promoted.primaryReplayCut());
     try promoted.batchIdentified(C.increment, fresh, .none);
     try promoted.batchIdentified(C.increment, receipt, .none);
+    try C.expectCounter(&promoted, 3, true);
+    try C.expectGraphReplay(&promoted, 7, C.increment, null);
     try C.expectCounter(&promoted, 3, true);
     try t.expectEqual(@as(u64, 4), try promoted.replicationAppliedSequence());
 }

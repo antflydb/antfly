@@ -6652,6 +6652,12 @@ fn storageOwnerOpenImpl(
 ) kernel_owner_abi.Status {
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.graph_replay) |replay| {
+        if (request.historical_raft_apply != 2 or request.catalog_mode != .descriptor or
+            request.has_identity_namespace != 1 or replay.index == 0 or replay.term == 0)
+            return .invalid_argument;
+        replay.covered = 0;
+    }
     const lifetime_recovery = request.catalog_mode == .lifetime_recovery;
     const durable_catalog = switch (request.catalog_mode) {
         .descriptor => false,
@@ -7111,6 +7117,20 @@ fn storageOwnerOpenImpl(
             return storageOwnerStatusFromError(err);
         };
     } else {
+        // A restart can replay an old entry after the graph was dropped.
+        // Resolve coverage on this physical root before asking the catalog
+        // to install an index that retirement is already reclaiming.
+        var catalog_apply = request.historical_raft_apply;
+        if (request.graph_replay) |replay| {
+            const covered = handle.db.orderedMutationAlreadyApplied(.{ .term = replay.term, .index = replay.index }) catch |err| {
+                lifetime_cause = err;
+                return storageOwnerStatusFromError(err);
+            };
+            if (covered) {
+                replay.covered = 1;
+                catalog_apply = 1;
+            }
+        }
         const deferred = local_write.configureStorageKernelOwnerDbAtOpen(
             alloc,
             &handle.db,
@@ -7123,7 +7143,7 @@ fn storageOwnerOpenImpl(
             if (owner_context) |context| context.remoteContent() else null,
             if (owner_context) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
-            request.historical_raft_apply,
+            catalog_apply,
         ) catch |err| {
             lifetime_cause = err;
             return storageOwnerStatusFromError(err);
@@ -11429,7 +11449,7 @@ pub fn batchStorageKernelJson(
     handle.db.applyDocumentBatch(owned.req, document_child_range_dispatcher, receipt, receipt_only, cancellation) catch |err|
         return storageOwnerStatusFromError(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
-        return storageOwnerStatusFromError(err);
+        return storageOwnerStatusFromError(if (receipt != null) error.CommitDecisionUnknown else err);
     out_buf.* = .{
         .ptr = response.ptr,
         .len = response.len,

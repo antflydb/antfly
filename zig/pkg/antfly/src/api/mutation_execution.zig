@@ -46,6 +46,15 @@ pub fn execute(
     if (key) |identity| if (identity.receipt_only) {
         if (identity.windowed_incarnation != null or server.cfg.deployment_mode != .standalone)
             return error.IdentifiedReceiptAbsent;
+        if (server.source.vtable.system_catalog != null) {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const bindings = try @import("sql/triggers/raw.zig").resolvePhysicalBindings(server.source, arena.allocator(), context, &.{tables[0].table_name});
+            if (bindings.storage_tables.len != 1) return error.InvalidSqlBackendResponse;
+            const binding = bindings.storage_tables[0] orelse return error.TableNotFound;
+            try binding.requireRequestAccess(context.native_service, context.sql_relation_owner);
+            try context.ensureActive();
+        }
         return try writer.commitIdentifiedBatch(a, tables, sync, context.deadlineCancellation(), identity);
     };
 

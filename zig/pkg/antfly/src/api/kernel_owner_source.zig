@@ -2879,6 +2879,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         restore_scope_digest: ?[32]u8 = null,
         frozen_population_scope: ?[32]u8 = null,
         graph_replay_indexes_prepared: bool = false,
+        // A covered open is useful for this one receipt. It never grants
+        // a later write permission to run without the graph namespace.
+        graph_replay_covered: ?db_types.OrderedApplyReceipt = null,
         // Exact descriptor/target proof, owned by this physical generation.
         // Shared repair steps may reuse it until a structural follow-up is due.
         repair_target: ?[]u8 = null,
@@ -3711,6 +3714,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .{
             .ptr = self,
             .prepares_rows_atomically = true,
+            // The identified document port preserves the ordinary producer
+            // in both its fingerprint and its atomic storage batch.
+            .supports_transaction_producers = true,
             .supports_transaction_producer_phases = true,
             .validates_local_decision_route = true,
             .vtable = &.{
@@ -13637,7 +13643,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.mutex.unlock();
             return error.RaftApplyWriterUnavailable;
         };
-        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog)) |lease| {
+        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog, entry)) |lease| {
             claimed_open = self.claimApplyOpenLocked(lease.entry, request);
             self.mutex.unlock();
             return lease;
@@ -13670,7 +13676,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return failed.projection_failure.?;
         }
         if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
-        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog)) |lease| {
+        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog, entry)) |lease| {
             claimed_open = self.claimApplyOpenLocked(lease.entry, request);
             return lease;
         }
@@ -13785,10 +13791,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         raw_descriptor: descriptor_contract.Descriptor,
         projected: ?[]const u8,
         needs_index_catalog: bool,
+        position: ?db_types.OrderedApplyReceipt,
     ) ?Lease {
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
-            if (needs_index_catalog and !entry.graph_replay_indexes_prepared) continue;
+            if (needs_index_catalog and !entry.graph_replay_indexes_prepared and
+                (position == null or !std.meta.eql(entry.graph_replay_covered, position))) continue;
             if (entry.retired or entry.closing) continue;
             var descriptor = raw_descriptor;
             descriptor.indexes_json = projected orelse blk: {
@@ -14267,6 +14275,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         });
         var catalog_deferred: u8 = 0;
         var missing_graph_index: u8 = 0;
+        const position = if (controls.apply_open) |request| request.entry else null;
+        var replay: ?abi.OpenRequest.GraphReplay = if (controls.prepare_graph_indexes and position != null)
+            .{ .term = position.?.term, .index = position.?.index }
+        else
+            null;
         var lifetime_json: []const u8 = "";
         defer if (lifetime_json.len != 0) self.alloc.free(lifetime_json);
         var lifetime_context_json: []const u8 = "";
@@ -14377,6 +14390,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .catalog_mode = if (controls.native_adoption != null) .lifetime_recovery else if (controls.durable_catalog) .durable_only else .descriptor,
             .owner_catalog_deferred_out = &catalog_deferred,
             .missing_graph_index_out = &missing_graph_index,
+            .graph_replay = if (replay) |*receipt| receipt else null,
             .dense_embedding_storage = if (controls.native_adoption != null) .persisted else if (descriptor.table_storage) |settings| switch (settings.dense_embeddings) {
                 .primary_lsm => .primary_lsm,
                 .vector_store => .vector_store,
@@ -14437,7 +14451,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 group_id,                       @tagName(admission),                    @tagName(controls.recovery), @tagName(residency), controls.startup_shared_open,
                 controls.historical_raft_apply, OpeningLookup.ordinary(raw_descriptor), platform_time.monotonicNs(),
             });
-            defer if (trace_open) std.log.info("antfly_stall_owner_open group={d} phase=end at_ns={d}", .{ group_id, platform_time.monotonicNs() });
+            defer if (trace_open) std.log.info("antfly_stall_owner_open group={d} phase=end graph_position={d} covered={} at_ns={d}", .{
+                group_id, if (replay) |item| item.index else 0, replay != null and replay.?.covered == 1, platform_time.monotonicNs(),
+            });
             var fresh = try client.Owner.open(open_request);
             lock(&self.mutex.state);
             if (entry.sql_persistence == null and !self.bindingCurrent(entry)) {
@@ -14462,7 +14478,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         entry.owner = owner;
         entry.apply_handoff_until_ns = .init(if (controls.apply_open != null) platform_time.monotonicNs() +| apply_handoff_timeout_ns else 0);
         entry.apply_projection = if (controls.historical_raft_apply) physical.pin() else null;
-        entry.graph_replay_indexes_prepared = controls.prepare_graph_indexes or (!controls.historical_raft_apply and missing_graph_index == 0);
+        entry.graph_replay_covered = if (replay != null and replay.?.covered == 1) position else null;
+        entry.graph_replay_indexes_prepared = (controls.prepare_graph_indexes and entry.graph_replay_covered == null) or
+            (!controls.historical_raft_apply and missing_graph_index == 0);
         entry.catalog_deferred = catalog_deferred != 0;
         entry.resident = residency == .resident or foreground_handoff;
         entry.observeInstalledCatalog(controls);
@@ -16911,7 +16929,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try cancellation.check();
         const batch = try LocalRows.identifyDocument(alloc, tables, sync, identity);
         const receipt = batch.receipt;
-        _ = try self.applyLocalRows(alloc, identity.group, tables[0].table_name, batch.rows, null, .{ .cancellation = cancellation }, .{
+        _ = try self.applyLocalRows(alloc, identity.group, tables[0].table_name, batch.rows, null, .{ .cancellation = cancellation, .recovery = .join_write }, .{
             .value = .{ .key = receipt.key, .digest = receipt.digest },
             .receipt_only = identity.receipt_only,
         });
@@ -20394,6 +20412,56 @@ test "committed catch-up does not reconcile an older index-only descriptor" {
     var second = try lease.owner().lookupJson("docs", "{\"key\":\"doc:second\"}");
     defer second.deinit();
     try std.testing.expect(std.mem.indexOf(u8, second.bytes(), "second") != null);
+}
+
+test "committed owner apply restricts a retired graph replay to the covered receipt" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Source = ProvisionedKernelOwnerSource;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const live: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":1}",
+        .indexes_json = "{}",
+    };
+    var old = live;
+    old.indexes_json = "{\"links\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"link\",\"field\":\"ref\"}]}}";
+    const row: db_types.BatchRequest = .{ .writes = &.{.{ .key = "a", .value = "{\"ref\":\"b\"}" }} };
+    {
+        var initial = Source.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer initial.deinit();
+        try applyCommittedForTest(&initial, a, 1, "docs", live, .{ .writes = &.{.{ .key = "b", .value = "{}" }} }, 1, 1);
+        try applyCommittedForTest(&initial, a, 1, "docs", old, row, 1, 2);
+    }
+    const request = try Source.ApplyOpen.init(a, root, 1, "docs", old);
+    defer request.deinit(a);
+    request.entry = .{ .term = 1, .index = 2 };
+    request.prepare_graph_indexes = true;
+    {
+        var latest = Source.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+        defer latest.deinit();
+        var current = try latest.acquireDescriptorOnce(1, "docs", request.path, live, .shared, .resident, .{});
+        defer current.deinit();
+        const reconciled = try current.owner().reconcile("docs", live.schema_json, live.indexes_json, null, false);
+        try t.expectEqual(@as(u64, 0), reconciled.indexes_added);
+    }
+    var source = Source.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    var failure: ?anyerror = null;
+    var opened = try source.acquireApplyControlOwner(request, &failure);
+    defer opened.deinit();
+    try t.expect(!opened.entry.graph_replay_indexes_prepared);
+    try t.expectEqualDeep(request.entry, opened.entry.graph_replay_covered);
+    var replay = try source.acquireApplyOnlyWithCatalog(1, "docs", old, true, request.entry);
+    defer replay.deinit();
+    try t.expect(replay.entry == opened.entry);
+    try t.expectError(error.RaftApplyWriterUnavailable, source.acquireApplyOnlyWithCatalog(1, "docs", old, true, .{ .term = 2, .index = 2 }));
+    try t.expectError(error.RaftApplyWriterUnavailable, source.acquireApplyOnlyWithCatalog(1, "docs", old, true, .{ .term = 1, .index = 3 }));
+    try t.expectError(error.RaftApplyWriterUnavailable, source.acquireApplyOnlyWithCatalog(1, "docs", old, true, null));
 }
 
 test "source owner graph replay prepares its pinned index catalog" {
