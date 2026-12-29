@@ -3596,7 +3596,9 @@ must survive activation and cold recovery. Use stripped binaries for both
 versions.
 
 Use `--compacted-voter-replacement` to stage a fresh voter from an
-authenticated application snapshot with compacted history. The fixture checks
+authenticated application snapshot with compacted history. The fixture stops
+a retained voter and pauses the spare. The old quorum must refuse to seal
+until the spare returns and confirms the successor quorum. The fixture checks
 the snapshot checkpoint and WAL format before activation. A retained voter
 that was offline through sealing then installs the checkpoint from the only
 online successor. The new quorum recovers the original receipt and a
@@ -3742,8 +3744,14 @@ A cold majority of the newest data voters must recover the write between
 cutovers, enforce the first write's idempotency key, and accept a new write.
 
 Use `--disjoint-compacted-voter-replacement` to reserve three fresh physical
-roots and activate a compacted successor with no predecessor voters. The
-cold successor verifies current shard work authority and rejects a token
+roots and activate a compacted successor with no predecessor voters. Before
+the seal, the fixture rejects destination checks without an admin grant,
+with a different plan digest or sent to the wrong voter. It suspends two
+fresh voters, requires the seal to fail, and commits a write to the
+predecessor. The seal then succeeds with one predecessor and one successor
+offline. Both members of the cold
+successor majority must recover that write. The cold successor also
+verifies current shard work authority and rejects a token
 from the sealed configuration, including when paired with a current
 placement record. The retired listener serves an exact retry and forwards a
 new identified write through the new placement. With the entire predecessor

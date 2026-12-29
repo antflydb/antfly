@@ -43340,6 +43340,93 @@ pub const DataServer = struct {
 
     const SuccessorControl = @import("../replication/quepaxa_successor_control.zig");
 
+    const SuccessorDestinationCheck = struct {
+        const Client = @import("../replication/quepaxa_successor_client.zig").Client;
+        const Member = @FieldType(SuccessorControl.Destination, "member");
+
+        server: *DataServer,
+        arena: std.mem.Allocator,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
+        catalog: antfly.metadata_api.CatalogIdentity,
+        command: SuccessorControl.Command,
+        context: antfly.public_api.operation.RequestContext,
+        local: Member,
+        decoder_version: u16,
+
+        /// A spare has no mounted peer yet. Match both local keys against
+        /// the exact physical root enrolled in the current catalog.
+        fn localDestination(self: *const @This()) !SuccessorControl.Destination {
+            const server = self.server;
+            const host = server.quepaxa_shards orelse return error.WrongReplicaPlacement;
+            const remote = server.remote_metadata orelse return error.MissingMetadataApi;
+            const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+            const root = server.write_source.replica_root_dir;
+            var signer = try keys.load(self.arena, host.io, root);
+            defer std.crypto.secureZero(u8, &signer.seed);
+            if (signer.root_incarnation != self.local.root_incarnation or
+                !std.meta.eql(signer.public_key, self.local.root_public_key)) return error.WrongReplicaRoot;
+            var pq = (try keys.loadPqIdentity(self.arena, host.io, root, signer.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            const identity: Retention.Enrollment = .{
+                .metadata_incarnation = self.catalog.metadata_incarnation,
+                .node_id = self.local.node_id,
+                .store_id = self.local.store_id,
+                .root_incarnation = self.local.root_incarnation,
+                .public_key = self.local.root_public_key,
+                .pq_key_id = pq.key_id,
+            };
+            const confirmation = try remote.readSystemCatalogAtIdentity(self.arena, self.context, .{ .store_root_enrollment_status = identity }, self.catalog);
+            try identity.requireEnrolled(self.arena, confirmation);
+            return .{ .member = self.local, .plan_digest = self.command.plan_digest, .decoder_version = self.decoder_version };
+        }
+
+        fn observe(ptr: *anyopaque, member: Member) anyerror!?SuccessorControl.Destination {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const store = findSnapshotStore(self.snapshot.stores, member.store_id) orelse return null;
+            if (!member.matchesStore(store) or !store.live or store.drain_requested or store.raft_url.len == 0) return null;
+            try self.context.ensureActive();
+            return self.check(member, store.api_url) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                else => {
+                    try self.context.ensureActive();
+                    std.log.debug("QuePaxa successor preflight deferred group={d} node={d} err={s}", .{
+                        self.command.group, member.node_id, @errorName(err),
+                    });
+                    return null;
+                },
+            };
+        }
+
+        fn check(self: *const @This(), member: Member, endpoint: []const u8) !SuccessorControl.Destination {
+            // Avoid a loopback RPC while holding this host's reconcile lock.
+            if (member.node_id == self.local.node_id) {
+                if (!std.meta.eql(member, self.local)) return error.WrongReplicaRoot;
+                return self.localDestination();
+            }
+            if (endpoint.len == 0) return error.WrongReplicaPlacement;
+            const cfg = &self.server.api_server_cfg;
+            const authority = cfg.effectiveSettingAuthority() orelse return error.MissingSettingAuthority;
+            const host = self.server.quepaxa_shards orelse return error.WrongReplicaPlacement;
+            var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(self.context.cancellation);
+            const client: Client = .{
+                .io = host.io,
+                .executor = try self.server.distributedReadExecutor(),
+                .service = .{
+                    .secret = cfg.internal_service_secret orelse return error.MissingServiceAuthority,
+                    .issuer = cfg.internal_service_issuer orelse return error.MissingServiceAuthority,
+                },
+                .setting_secret = authority.secret,
+                .setting_issuer = authority.issuer,
+                .timeout_ms = @intCast(@min(try self.context.remainingTimeoutMs() orelse 1000, 1000)),
+                .cancellation = &cancellation,
+            };
+            var command = self.command;
+            command.action = .{ .check_destination = .{ .node_id = member.node_id } };
+            const path = try Client.pathFor(self.arena, command.group, command.table);
+            return client.execute(SuccessorControl.Destination, self.arena, endpoint, path, command);
+        }
+    };
+
     fn controlQuePaxaSuccessor(ptr: *anyopaque, a: std.mem.Allocator, command: SuccessorControl.Command, request: antfly.public_api.operation.RequestContext) SuccessorControl.Result {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const body = self.executeQuePaxaSuccessor(a, command, request) catch |err| {
@@ -43479,10 +43566,26 @@ pub const DataServer = struct {
             const index = try old.prepareProtectedCompaction(request);
             return std.json.Stringify.valueAlloc(a, .{ .applied_index = index }, .{});
         }
-        if (command.action == .seal) {
+        if (command.action == .seal or command.action == .check_destination) {
+            const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
+            const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            var check: SuccessorDestinationCheck = .{
+                .server = self,
+                .arena = tmp,
+                .snapshot = snapshot,
+                .catalog = catalog,
+                .command = command,
+                .context = request,
+                .local = local_root,
+                .decoder_version = Replica.configuredPeer(host.peerConfigFor(Replica), projection).decoder_version,
+            };
+            if (command.action == .check_destination) {
+                if (!local_destination_ready or command.action.check_destination.node_id != local_root.node_id) return error.WrongReplicaRoot;
+                return std.json.Stringify.valueAlloc(a, try check.localDestination(), .{});
+            }
             if (eligible_destinations <= plan.successor.len / 2) return error.SuccessorPlanQuorumUnavailable;
             const old = retained orelse return error.WrongReplicaRoot;
-            return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request), .{});
+            return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request, .{ .ptr = &check, .observe = SuccessorDestinationCheck.observe }), .{});
         }
         if (command.action == .prepare_learner) {
             const old = retained orelse return error.WrongReplicaRoot;
@@ -43561,7 +43664,7 @@ pub const DataServer = struct {
                     !std.meta.eql(try membership.planDigest(seal.content.bytes(), plan.predecessor_epoch + 1), @as(?[32]u8, ready.plan_digest)))
                     return error.WrongSuccessor;
             }
-            _ = try old.sealSuccessor(plan, ready, request);
+            _ = try old.sealSuccessor(plan, ready, request, null);
             try old.applySealedCut(ready, request);
         }
         const table_host = try host.bind(registration.node_id, catalog);

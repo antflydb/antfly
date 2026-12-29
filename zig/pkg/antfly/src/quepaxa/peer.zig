@@ -1721,10 +1721,6 @@ pub fn Peer(comptime Log: type) type {
             return if (got.message.decoder_version >= required) .supported else .incompatible;
         }
 
-        fn decoderReady(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !bool {
-            return try self.probeDecoder(voter, required, purpose) == .supported;
-        }
-
         /// A failed RPC provides no version evidence. Catalog operations
         /// negotiating a decoder floor may fall back only after a voter
         /// actually advertises an incompatible version.
@@ -1773,12 +1769,20 @@ pub fn Peer(comptime Log: type) type {
         /// Confirm a majority of the current configuration using only the
         /// supplied voters. Reconfiguration can exclude retiring voters.
         pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
-            return self.requireProbeQuorum(required, eligible, .capability);
+            if (try self.decoderQuorumSupportAmong(required, eligible) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
-        fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
+        /// A live quorum takes precedence over negative replies from a
+        /// minority. Without a quorum, distinguish a known decoder mismatch
+        /// from a missing vote so callers can require independent evidence.
+        pub fn decoderQuorumSupportAmong(self: *Self, required: u16, eligible: []const u64) !DecoderSupport {
+            return self.probeQuorum(required, eligible, .capability);
+        }
+
+        fn probeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !DecoderSupport {
             try self.requireLocalDecoderVersion(required);
-            const Calls = RemoteCalls(decoderReady);
+            const Calls = RemoteCalls(probeDecoder);
             var events: [n]Calls.Event = undefined;
             var calls = Calls.init(self.io, &events);
             defer calls.selected.cancelDiscard();
@@ -1788,13 +1792,19 @@ pub fn Peer(comptime Log: type) type {
                 calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
-            if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
+            if (try self.probeDecoder(self.log.local, required, .capability) != .supported)
+                return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
+            var missing: DecoderSupport = .unavailable;
             for (0..probes) |_| {
-                if (ready > n / 2) return;
-                if (try (try calls.next()).reply) ready += 1;
+                if (ready > n / 2) return .supported;
+                switch (try (try calls.next()).reply) {
+                    .supported => ready += 1,
+                    .incompatible => missing = .incompatible,
+                    .unavailable => {},
+                }
             }
-            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+            return if (ready > n / 2) .supported else missing;
         }
 
         /// A draining voter keeps serving but stops counting toward other
@@ -1833,7 +1843,8 @@ pub fn Peer(comptime Log: type) type {
                 others[count] = node;
                 count += 1;
             }
-            try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
+            if (try self.probeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
         fn readQuorum(self: *Self, required: u64, all: bool) !u64 {

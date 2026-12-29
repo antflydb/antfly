@@ -35,6 +35,8 @@ test {
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
     _ = @import("data/quepaxa_replica.zig");
+    _ = @import("data/quepaxa_successor_admission.zig");
+    _ = @import("data/quepaxa_work_probe.zig");
     _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;
     _ = runtime_status;

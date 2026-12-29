@@ -164,17 +164,26 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     setVersion(&cluster.peers[2], 43);
     try cluster.peers[0].requireDecoderVersion(43);
     try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
+    // The old quorum is current, but replacing the second voter would leave
+    // the only other retained voter below the decoder floor.
+    const retained = [_]u64{ members[0], members[2] };
+    try cluster.peers[0].requireDecoderQuorum(45);
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderQuorumSupportAmong(45, &retained));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderQuorumAmong(45, &retained));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
     setVersion(&cluster.peers[2], 45);
     try std.testing.expectEqual(.supported, try cluster.peers[0].decoderSupport(45));
     try cluster.peers[0].requireDecoderVersion(45);
     cluster.stop(1);
     try std.testing.expectEqual(.unavailable, try cluster.peers[0].decoderSupport(45));
+    try std.testing.expectEqual(.supported, try cluster.peers[0].decoderQuorumSupportAmong(45, &retained));
+    try std.testing.expectEqual(.unavailable, try cluster.peers[0].decoderQuorumSupportAmong(45, members[0..2]));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
     // A known incompatibility is conclusive even when a different
     // member cannot be reached. The result must not depend on voter order.
     setVersion(&cluster.peers[2], 43);
     try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderSupport(45));
+    try std.testing.expectEqual(.incompatible, try cluster.peers[0].decoderQuorumSupportAmong(45, &members));
     setVersion(&cluster.peers[2], 45);
     setVersion(&cluster.peers[0], 43);
     try std.testing.expectEqual(.incompatible, try cluster.peers[2].decoderSupport(45));

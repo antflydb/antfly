@@ -9367,6 +9367,11 @@ def assert_initial_placement(
                         cluster.credentials, command, "admin"
                     )
                 status, body = json_request(endpoint, "POST", command, headers=headers)
+                if (
+                    expected_status == status == 503
+                    and body == b"SuccessorPlanQuorumUnavailable"
+                ):
+                    break
                 retryable = status in (503, 504) or (
                     wait_for_decoder
                     and status == 426
@@ -9429,18 +9434,60 @@ def assert_initial_placement(
                 time.sleep(0.2)
             raise AssertionError("The replacement worker did not activate the cut")
 
+        @contextmanager
+        def paused_voters(voters):
+            with ExitStack() as resume:
+                for voter in voters:
+                    process = processes[voter]
+                    process.send_signal(signal.SIGSTOP)
+                    resume.callback(process.send_signal, signal.SIGCONT)
+                yield
+
+        def require_refused_seal(unavailable):
+            # A current predecessor quorum alone cannot justify an irreversible
+            # seal. Stale liveness records for spares must not count as support.
+            with paused_voters(unavailable):
+                refusal = control(donor, {"seal": {}}, expected_status=503)
+                assert refusal == b"SuccessorPlanQuorumUnavailable", refusal
+
         if not automatic_replacement:
             control(donor, {"seal": {}}, grant=False, expected_status=403)
+        if disjoint:
+            check = {"check_destination": {"node_id": replacement}}
+            control(replacement, check, grant=False, expected_status=403)
+            control(fresh_joiner, check, expected_status=409)
+            different_plan = list(approved["digest"])
+            different_plan[0] ^= 1
+            control(
+                replacement,
+                check,
+                approval={"digest": different_plan},
+                expected_status=409,
+            )
+            destination = control(replacement, check)
+            assert destination["member"] == physical_root(replacement), destination
+            assert destination["plan_digest"] == approved["digest"], destination
+            assert destination["decoder_version"] > 0, destination
+            require_refused_seal(quorum)
+            status, body = json_request(
+                stores[donor]["api_url"] + batch_path,
+                "POST",
+                {
+                    "sync_level": "write",
+                    "inserts": {"after-refused-seal": {"count": 17}},
+                },
+            )
+            assert status == 201 and json.loads(body)["inserted"] == 1, (status, body)
+            print(
+                "An unavailable successor majority left the predecessor writable",
+                flush=True,
+            )
         if verify_encrypted_replacement and compacted:
             prepare_snapshot = {"prepare_protected_compaction": {}}
             control(donor, prepare_snapshot, grant=False, expected_status=403)
-            retiring_process = processes[retired]
-            retiring_process.send_signal(signal.SIGSTOP)
-            try:
+            with paused_voters((retired,)):
                 status = control(donor, prepare_snapshot, expected_status=426)
                 assert status == b"ApplicationDecoderUnavailable", status
-            finally:
-                retiring_process.send_signal(signal.SIGCONT)
             activated = control(donor, prepare_snapshot, wait_for_decoder=True)
             assert activated["applied_index"] > 1, activated
             print(
@@ -9622,7 +9669,13 @@ def assert_initial_placement(
                 flush=True,
             )
         else:
-            ready = control(donor, {"seal": {}}, wait_for_decoder=True)
+            if cold_retained_join:
+                # The old majority still includes a retiring voter. Once
+                # the retained witness stops, the fresh root is essential.
+                require_refused_seal((replacement,))
+            # A disjoint quorum can seal with the late joiner offline.
+            with paused_voters(set(successor) - set(quorum) if disjoint else ()):
+                ready = control(donor, {"seal": {}}, wait_for_decoder=True)
             assert ready == control(donor, {"seal": {}}, wait_for_decoder=True)
             seal_peer = retired if cold_retained_join else witness
             assert ready == control(seal_peer, {"seal": {}}, wait_for_decoder=True)
@@ -9996,6 +10049,18 @@ def assert_initial_placement(
         restarted = cold_open_data_majority(
             stores, quorum, read_path, keep=(donor,) if disjoint else ()
         )
+        if disjoint:
+            for voter in quorum:
+                status, body = json_request(
+                    restarted[voter]["api_url"]
+                    + "/db/v1/tables/placed/documents/after-refused-seal?consistency=read_index",
+                    "GET",
+                )
+                assert status == 200 and json.loads(body) == {"count": 17}, (
+                    voter,
+                    status,
+                    body,
+                )
         if verify_encrypted_replacement:
             donor_envelopes = verify_voter(donor, 2)
             replacement_envelopes = verify_voter(

@@ -3114,6 +3114,17 @@ with retries disabled. In both cases a cold metadata majority recovers the exact
 abort receipt and cold data voters preserve the original rows.
 [Metadata handoff fault test](../../e2e/antfly/test_metadata_mutation_discovery.py)
 
+Before sealing a configuration, the data service checks decoder support.
+A majority of retained physical roots can authorize the seal even if a
+spare is offline. When an incompatible decoder prevents that majority,
+the seal waits for the upgrade. When too few roots overlap or a retained
+voter is unreachable, the coordinator must confirm a decoder quorum of
+the current voters and independently contact a majority of the planned
+destinations. Each destination checks the applied plan, enrolled root
+identity and decoder before staging. These checks only admit the seal.
+Activation still requires signed receipts for the same sealed prefix
+from a majority of the new voters.
+
 The hosted disjoint replacement test reserves a completely fresh compacted
 voter roster, rejects predecessor work tokens on the cold successor, and
 verifies exact retries through a retired API listener. After all predecessor
