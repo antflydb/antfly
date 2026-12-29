@@ -113,22 +113,22 @@ pub const Model = struct {
     session: backends.Session,
     load_ns: u64,
 
-    pub fn open(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, backend: backends.BackendType) !Model {
+    /// Heap-allocated: the session and tokenizer may keep pointers into the
+    /// manifest, so it must not move after they are made.
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, backend: backends.BackendType) !*Model {
         const started = std.Io.Clock.awake.now(io);
-        var manifest = try manifest_mod.loadFromDir(allocator, dir);
-        errdefer manifest.deinit();
-        const kind = try tokenizer_loader.select(allocator, dir, manifest);
-        var tokenizers = try tokenizer_loader.loadSelected(allocator, dir, &manifest, kind, .{});
-        errdefer tokenizers.deinit(allocator);
-        const session = try session_factory.createSessionFromManifest(allocator, dir, &manifest, backend, .{}, .dynamic, null, null, false);
-        return .{
-            .allocator = allocator,
-            .dir = dir,
-            .manifest = manifest,
-            .tokenizers = tokenizers,
-            .session = session,
-            .load_ns = @intCast(started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds),
-        };
+        const self = try allocator.create(Model);
+        errdefer allocator.destroy(self);
+        self.allocator = allocator;
+        self.dir = dir;
+        self.manifest = try manifest_mod.loadFromDir(allocator, dir);
+        errdefer self.manifest.deinit();
+        const kind = try tokenizer_loader.select(allocator, dir, self.manifest);
+        self.tokenizers = try tokenizer_loader.loadSelected(allocator, dir, &self.manifest, kind, .{});
+        errdefer self.tokenizers.deinit(allocator);
+        self.session = try session_factory.createSessionFromManifest(allocator, dir, &self.manifest, backend, .{}, .dynamic, null, null, false);
+        self.load_ns = @intCast(started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+        return self;
     }
 
     pub fn tokenizer(self: *const Model) Tokenizer {
@@ -137,10 +137,11 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        const allocator = self.allocator;
         self.session.close();
-        self.tokenizers.deinit(self.allocator);
+        self.tokenizers.deinit(allocator);
         self.manifest.deinit();
-        self.* = undefined;
+        allocator.destroy(self);
     }
 };
 

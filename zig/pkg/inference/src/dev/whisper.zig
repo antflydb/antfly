@@ -32,7 +32,7 @@ pub fn transcribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) a
     }
     const audio = try c_file.readFile(allocator, positional[0]);
     defer allocator.free(audio);
-    var model = try direct.Model.open(allocator, io, args.model, common.backend);
+    const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
     const config = session_factory.getWhisperConfig(model.session) orelse return error.InvalidModelForTranscription;
     var prompt = try whisper_prompt.PromptCache.init(allocator, args.model, model.tokenizer());

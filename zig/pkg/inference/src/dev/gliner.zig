@@ -27,7 +27,7 @@ pub fn extract(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anye
         std.debug.print("gliner extract needs <text> <label>...\n", .{});
         return error.InvalidArguments;
     }
-    var model = try direct.Model.open(allocator, io, args.model, common.backend);
+    const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
     var pipeline = gliner.GlinerPipeline{
         .allocator = allocator,

@@ -29,7 +29,7 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) any
         std.debug.print("gpt generate needs <prompt>\n", .{});
         return error.InvalidArguments;
     }
-    var model = try direct.Model.open(allocator, io, args.model, common.backend);
+    const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
     const config = session_factory.getGptConfig(model.session) orelse return error.MissingDecoderConfig;
     const kind: runtime.kv.pool.BackendKind = switch (model.session.backend()) {
