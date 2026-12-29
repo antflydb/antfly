@@ -11,8 +11,8 @@
 .address_size 64
 
 	// .globl	antfly_depthwise_3x3_residual_f32
-// _ZZ21florence_cross_q1_f32E6scores has been demoted
-// _ZZ21florence_cross_q1_f32E7scratch has been demoted
+// _ZZ37antfly_cross_attention_q1_h12_d64_f32E6scores has been demoted
+// _ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch has been demoted
 // _ZZ33antfly_layer_norm_warp_finish_f16P6__halfPKfS2_S2_jjfE4sums has been demoted
 // _ZZ33antfly_layer_norm_warp_finish_f16P6__halfPKfS2_S2_jjfE5sumsq has been demoted
 // _ZZ40antfly_window_layer_norm_warp_finish_f16P6__halfPKfS2_S2_jjfjjjE4sums has been demoted
@@ -460,11 +460,11 @@ $L__BB1_10:
 	ret;
 
 }
-	// .globl	florence_exact_gelu_f16
-.visible .entry florence_exact_gelu_f16(
-	.param .u64 florence_exact_gelu_f16_param_0,
-	.param .u64 florence_exact_gelu_f16_param_1,
-	.param .u32 florence_exact_gelu_f16_param_2
+	// .globl	antfly_exact_gelu_finite_f32_f16
+.visible .entry antfly_exact_gelu_finite_f32_f16(
+	.param .u64 antfly_exact_gelu_finite_f32_f16_param_0,
+	.param .u64 antfly_exact_gelu_finite_f32_f16_param_1,
+	.param .u32 antfly_exact_gelu_finite_f32_f16_param_2
 )
 {
 	.reg .pred 	%p<5>;
@@ -474,9 +474,9 @@ $L__BB1_10:
 	.reg .b64 	%rd<10>;
 
 
-	ld.param.u64 	%rd2, [florence_exact_gelu_f16_param_0];
-	ld.param.u64 	%rd3, [florence_exact_gelu_f16_param_1];
-	ld.param.u32 	%r2, [florence_exact_gelu_f16_param_2];
+	ld.param.u64 	%rd2, [antfly_exact_gelu_finite_f32_f16_param_0];
+	ld.param.u64 	%rd3, [antfly_exact_gelu_finite_f32_f16_param_1];
+	ld.param.u32 	%r2, [antfly_exact_gelu_finite_f32_f16_param_2];
 	mov.u32 	%r3, %ntid.x;
 	mov.u32 	%r4, %ctaid.x;
 	mov.u32 	%r5, %tid.x;
@@ -542,14 +542,14 @@ $L__BB2_6:
 	ret;
 
 }
-	// .globl	florence_cross_q1_f32
-.visible .entry florence_cross_q1_f32(
-	.param .u64 florence_cross_q1_f32_param_0,
-	.param .u64 florence_cross_q1_f32_param_1,
-	.param .u64 florence_cross_q1_f32_param_2,
-	.param .u64 florence_cross_q1_f32_param_3,
-	.param .u32 florence_cross_q1_f32_param_4,
-	.param .u32 florence_cross_q1_f32_param_5
+	// .globl	antfly_cross_attention_q1_h12_d64_f32
+.visible .entry antfly_cross_attention_q1_h12_d64_f32(
+	.param .u64 antfly_cross_attention_q1_h12_d64_f32_param_0,
+	.param .u64 antfly_cross_attention_q1_h12_d64_f32_param_1,
+	.param .u64 antfly_cross_attention_q1_h12_d64_f32_param_2,
+	.param .u64 antfly_cross_attention_q1_h12_d64_f32_param_3,
+	.param .u32 antfly_cross_attention_q1_h12_d64_f32_param_4,
+	.param .u32 antfly_cross_attention_q1_h12_d64_f32_param_5
 )
 {
 	.reg .pred 	%p<32>;
@@ -557,16 +557,16 @@ $L__BB2_6:
 	.reg .b32 	%r<86>;
 	.reg .b64 	%rd<25>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ21florence_cross_q1_f32E6scores[4096];
+	.shared .align 4 .b8 _ZZ37antfly_cross_attention_q1_h12_d64_f32E6scores[4096];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ21florence_cross_q1_f32E7scratch[1024];
+	.shared .align 4 .b8 _ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch[1024];
 
-	ld.param.u64 	%rd3, [florence_cross_q1_f32_param_0];
-	ld.param.u64 	%rd4, [florence_cross_q1_f32_param_1];
-	ld.param.u64 	%rd5, [florence_cross_q1_f32_param_2];
-	ld.param.u64 	%rd6, [florence_cross_q1_f32_param_3];
-	ld.param.u32 	%r32, [florence_cross_q1_f32_param_4];
-	ld.param.u32 	%r31, [florence_cross_q1_f32_param_5];
+	ld.param.u64 	%rd3, [antfly_cross_attention_q1_h12_d64_f32_param_0];
+	ld.param.u64 	%rd4, [antfly_cross_attention_q1_h12_d64_f32_param_1];
+	ld.param.u64 	%rd5, [antfly_cross_attention_q1_h12_d64_f32_param_2];
+	ld.param.u64 	%rd6, [antfly_cross_attention_q1_h12_d64_f32_param_3];
+	ld.param.u32 	%r32, [antfly_cross_attention_q1_h12_d64_f32_param_4];
+	ld.param.u32 	%r31, [antfly_cross_attention_q1_h12_d64_f32_param_5];
 	mov.u32 	%r1, %ctaid.x;
 	mul.wide.u32 	%rd7, %r1, -1431655765;
 	shr.u64 	%rd8, %rd7, 35;
@@ -597,7 +597,7 @@ $L__BB2_6:
 	add.s64 	%rd15, %rd11, %rd14;
 	ld.global.f32 	%f2, [%rd15];
 	shl.b32 	%r39, %r80, 2;
-	mov.u32 	%r40, _ZZ21florence_cross_q1_f32E6scores;
+	mov.u32 	%r40, _ZZ37antfly_cross_attention_q1_h12_d64_f32E6scores;
 	add.s32 	%r79, %r40, %r39;
 	mad.lo.s32 	%r41, %r2, %r31, %r80;
 	shl.b32 	%r42, %r1, 6;
@@ -660,7 +660,7 @@ $L__BB3_5:
 
 $L__BB3_6:
 	shl.b32 	%r64, %r3, 2;
-	mov.u32 	%r65, _ZZ21florence_cross_q1_f32E7scratch;
+	mov.u32 	%r65, _ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch;
 	add.s32 	%r16, %r65, %r64;
 	st.shared.f32 	[%r16], %f115;
 	bar.sync 	0;
@@ -738,19 +738,19 @@ $L__BB3_20:
 	@%p17 bra 	$L__BB3_22;
 
 	ld.shared.f32 	%f55, [%r16];
-	ld.shared.f32 	%f56, [_ZZ21florence_cross_q1_f32E7scratch+4];
+	ld.shared.f32 	%f56, [_ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch+4];
 	max.f32 	%f57, %f55, %f56;
 	st.shared.f32 	[%r16], %f57;
 
 $L__BB3_22:
 	bar.sync 	0;
-	ld.shared.f32 	%f8, [_ZZ21florence_cross_q1_f32E7scratch];
+	ld.shared.f32 	%f8, [_ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch];
 	bar.sync 	0;
 	setp.ge.u32 	%p18, %r3, %r31;
 	mov.f32 	%f118, 0f00000000;
 	@%p18 bra 	$L__BB3_25;
 
-	mov.u32 	%r67, _ZZ21florence_cross_q1_f32E6scores;
+	mov.u32 	%r67, _ZZ37antfly_cross_attention_q1_h12_d64_f32E6scores;
 	add.s32 	%r81, %r67, %r64;
 	mov.f32 	%f118, 0f00000000;
 	mov.u32 	%r82, %r3;
@@ -851,14 +851,14 @@ $L__BB3_39:
 	bar.sync 	0;
 	@%p17 bra 	$L__BB3_41;
 
-	ld.shared.f32 	%f99, [_ZZ21florence_cross_q1_f32E7scratch+4];
+	ld.shared.f32 	%f99, [_ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch+4];
 	ld.shared.f32 	%f100, [%r16];
 	add.f32 	%f101, %f99, %f100;
 	st.shared.f32 	[%r16], %f101;
 
 $L__BB3_41:
 	bar.sync 	0;
-	ld.shared.f32 	%f12, [_ZZ21florence_cross_q1_f32E7scratch];
+	ld.shared.f32 	%f12, [_ZZ37antfly_cross_attention_q1_h12_d64_f32E7scratch];
 	shr.u32 	%r85, %r3, 6;
 	setp.ge.u32 	%p28, %r85, %r31;
 	mov.f32 	%f120, 0f00000000;
@@ -866,7 +866,7 @@ $L__BB3_41:
 
 	and.b32  	%r70, %r3, 63;
 	shl.b32 	%r71, %r85, 2;
-	mov.u32 	%r72, _ZZ21florence_cross_q1_f32E6scores;
+	mov.u32 	%r72, _ZZ37antfly_cross_attention_q1_h12_d64_f32E6scores;
 	add.s32 	%r84, %r72, %r71;
 	mad.lo.s32 	%r73, %r2, %r31, %r85;
 	shl.b32 	%r74, %r1, 6;
@@ -1143,14 +1143,14 @@ $L__BB4_10:
 	ret;
 
 }
-	// .globl	florence_split_qkv_f16
-.visible .entry florence_split_qkv_f16(
-	.param .u64 florence_split_qkv_f16_param_0,
-	.param .u64 florence_split_qkv_f16_param_1,
-	.param .u64 florence_split_qkv_f16_param_2,
-	.param .u64 florence_split_qkv_f16_param_3,
-	.param .u32 florence_split_qkv_f16_param_4,
-	.param .u32 florence_split_qkv_f16_param_5
+	// .globl	antfly_split_qkv_f32_f16
+.visible .entry antfly_split_qkv_f32_f16(
+	.param .u64 antfly_split_qkv_f32_f16_param_0,
+	.param .u64 antfly_split_qkv_f32_f16_param_1,
+	.param .u64 antfly_split_qkv_f32_f16_param_2,
+	.param .u64 antfly_split_qkv_f32_f16_param_3,
+	.param .u32 antfly_split_qkv_f32_f16_param_4,
+	.param .u32 antfly_split_qkv_f32_f16_param_5
 )
 {
 	.reg .pred 	%p<2>;
@@ -1160,12 +1160,12 @@ $L__BB4_10:
 	.reg .b64 	%rd<19>;
 
 
-	ld.param.u64 	%rd1, [florence_split_qkv_f16_param_0];
-	ld.param.u64 	%rd2, [florence_split_qkv_f16_param_1];
-	ld.param.u64 	%rd3, [florence_split_qkv_f16_param_2];
-	ld.param.u64 	%rd4, [florence_split_qkv_f16_param_3];
-	ld.param.u32 	%r3, [florence_split_qkv_f16_param_4];
-	ld.param.u32 	%r2, [florence_split_qkv_f16_param_5];
+	ld.param.u64 	%rd1, [antfly_split_qkv_f32_f16_param_0];
+	ld.param.u64 	%rd2, [antfly_split_qkv_f32_f16_param_1];
+	ld.param.u64 	%rd3, [antfly_split_qkv_f32_f16_param_2];
+	ld.param.u64 	%rd4, [antfly_split_qkv_f32_f16_param_3];
+	ld.param.u32 	%r3, [antfly_split_qkv_f32_f16_param_4];
+	ld.param.u32 	%r2, [antfly_split_qkv_f32_f16_param_5];
 	mov.u32 	%r4, %ntid.x;
 	mov.u32 	%r5, %ctaid.x;
 	mov.u32 	%r6, %tid.x;
@@ -1217,18 +1217,18 @@ $L__BB5_2:
 	ret;
 
 }
-	// .globl	florence_append_self_kv_f32
-.visible .entry florence_append_self_kv_f32(
-	.param .u64 florence_append_self_kv_f32_param_0,
-	.param .u64 florence_append_self_kv_f32_param_1,
-	.param .u64 florence_append_self_kv_f32_param_2,
-	.param .u64 florence_append_self_kv_f32_param_3,
-	.param .u64 florence_append_self_kv_f32_param_4,
-	.param .u64 florence_append_self_kv_f32_param_5,
-	.param .u32 florence_append_self_kv_f32_param_6,
-	.param .u32 florence_append_self_kv_f32_param_7,
-	.param .u32 florence_append_self_kv_f32_param_8,
-	.param .u32 florence_append_self_kv_f32_param_9
+	// .globl	antfly_append_gather_kv_rows_f32
+.visible .entry antfly_append_gather_kv_rows_f32(
+	.param .u64 antfly_append_gather_kv_rows_f32_param_0,
+	.param .u64 antfly_append_gather_kv_rows_f32_param_1,
+	.param .u64 antfly_append_gather_kv_rows_f32_param_2,
+	.param .u64 antfly_append_gather_kv_rows_f32_param_3,
+	.param .u64 antfly_append_gather_kv_rows_f32_param_4,
+	.param .u64 antfly_append_gather_kv_rows_f32_param_5,
+	.param .u32 antfly_append_gather_kv_rows_f32_param_6,
+	.param .u32 antfly_append_gather_kv_rows_f32_param_7,
+	.param .u32 antfly_append_gather_kv_rows_f32_param_8,
+	.param .u32 antfly_append_gather_kv_rows_f32_param_9
 )
 {
 	.reg .pred 	%p<3>;
@@ -1236,16 +1236,16 @@ $L__BB5_2:
 	.reg .b64 	%rd<22>;
 
 
-	ld.param.u64 	%rd3, [florence_append_self_kv_f32_param_0];
-	ld.param.u64 	%rd4, [florence_append_self_kv_f32_param_1];
-	ld.param.u64 	%rd5, [florence_append_self_kv_f32_param_2];
-	ld.param.u64 	%rd6, [florence_append_self_kv_f32_param_3];
-	ld.param.u64 	%rd7, [florence_append_self_kv_f32_param_4];
-	ld.param.u64 	%rd8, [florence_append_self_kv_f32_param_5];
-	ld.param.u32 	%r13, [florence_append_self_kv_f32_param_6];
-	ld.param.u32 	%r10, [florence_append_self_kv_f32_param_7];
-	ld.param.u32 	%r11, [florence_append_self_kv_f32_param_8];
-	ld.param.u32 	%r12, [florence_append_self_kv_f32_param_9];
+	ld.param.u64 	%rd3, [antfly_append_gather_kv_rows_f32_param_0];
+	ld.param.u64 	%rd4, [antfly_append_gather_kv_rows_f32_param_1];
+	ld.param.u64 	%rd5, [antfly_append_gather_kv_rows_f32_param_2];
+	ld.param.u64 	%rd6, [antfly_append_gather_kv_rows_f32_param_3];
+	ld.param.u64 	%rd7, [antfly_append_gather_kv_rows_f32_param_4];
+	ld.param.u64 	%rd8, [antfly_append_gather_kv_rows_f32_param_5];
+	ld.param.u32 	%r13, [antfly_append_gather_kv_rows_f32_param_6];
+	ld.param.u32 	%r10, [antfly_append_gather_kv_rows_f32_param_7];
+	ld.param.u32 	%r11, [antfly_append_gather_kv_rows_f32_param_8];
+	ld.param.u32 	%r12, [antfly_append_gather_kv_rows_f32_param_9];
 	mov.u32 	%r14, %ntid.x;
 	mov.u32 	%r15, %ctaid.x;
 	mov.u32 	%r16, %tid.x;

@@ -362,17 +362,17 @@
   },
   {
     "family": "encoder_decoder_f16",
-    "file": "florence_fused.ptx",
+    "file": "encoder_decoder_f16.ptx",
     "entry": "antfly_depthwise_3x3_residual_f32",
     "producer": "vision_f16_programs.cu",
     "exports": [
       "antfly_depthwise_3x3_residual_f32",
       "antfly_layer_norm_warp_finish_f16",
-      "florence_exact_gelu_f16",
-      "florence_cross_q1_f32",
+      "antfly_exact_gelu_finite_f32_f16",
+      "antfly_cross_attention_q1_h12_d64_f32",
       "antfly_window_layer_norm_warp_finish_f16",
-      "florence_split_qkv_f16",
-      "florence_append_self_kv_f32"
+      "antfly_split_qkv_f32_f16",
+      "antfly_append_gather_kv_rows_f32"
     ],
     "nvcc_flags": [],
     "target": 80,

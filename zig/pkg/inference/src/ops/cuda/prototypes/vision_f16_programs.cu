@@ -63,7 +63,7 @@ extern "C" __global__ void antfly_layer_norm_warp_finish_f16(
     ANTFLY_F16_ROW_NORM(base)
 }
 
-extern "C" __global__ void florence_exact_gelu_f16(__half* out, const float* input, unsigned count) {
+extern "C" __global__ void antfly_exact_gelu_finite_f32_f16(__half* out, const float* input, unsigned count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float x = input[i];
@@ -74,7 +74,7 @@ extern "C" __global__ void florence_exact_gelu_f16(__half* out, const float* inp
 // Decoder Q1 cross attention, exact FP32 storage/softmax. Cooperate across
 // each contiguous 64-value key, then across four key partitions for the value
 // reduction. This avoids the generic kernel's strided per-thread key loads.
-extern "C" __global__ void florence_cross_q1_f32(
+extern "C" __global__ void antfly_cross_attention_q1_h12_d64_f32(
     float* out, const float* q, const float* k, const float* v,
     unsigned batch, unsigned sequence) {
     constexpr unsigned heads = 12, dim = 64, hidden = heads * dim;
@@ -156,7 +156,7 @@ extern "C" __global__ void antfly_window_layer_norm_warp_finish_f16(
 }
 
 // Fuse the existing FP32 QKV split with its three independent FP16 casts.
-extern "C" __global__ void florence_split_qkv_f16(
+extern "C" __global__ void antfly_split_qkv_f32_f16(
     __half* q, __half* k, __half* v, const float* input,
     unsigned count, unsigned dim) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -169,7 +169,7 @@ extern "C" __global__ void florence_split_qkv_f16(
 
 // Append both rows and gather live page prefixes in one launch. Move raw F32
 // bits; the KV cache and attention input retain their original precision.
-extern "C" __global__ void florence_append_self_kv_f32(
+extern "C" __global__ void antfly_append_gather_kv_rows_f32(
     float* out_k, float* out_v, float* slab_k, float* slab_v,
     const float* next_k, const float* next_v,
     unsigned count, unsigned capacity, unsigned old_length, unsigned dim) {

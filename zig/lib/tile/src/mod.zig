@@ -115,3 +115,4 @@ pub const causal_relative_gqa_training = @import("causal_relative_gqa_training.z
 pub const dense_bf16_matvec = @import("dense_bf16_matvec.zig");
 pub const routed_block_scaled_matvec = @import("routed_block_scaled_matvec.zig");
 pub const routed_block_scaled_projection = @import("routed_block_scaled_projection.zig");
+pub const encoder_decoder_f16 = @import("encoder_decoder_f16.zig");

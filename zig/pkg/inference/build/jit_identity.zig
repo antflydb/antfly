@@ -181,7 +181,7 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/paged_attention_bf16.ptx",
         "src/ops/cuda/bf16_activation.ptx",
         "src/ops/cuda/vision_projection_bf16.ptx",
-        "src/ops/cuda/florence_fused.ptx",
+        "src/ops/cuda/encoder_decoder_f16.ptx",
         "src/ops/cuda/prototypes/gated_delta_recurrent.cu",
         "src/ops/cuda/prototypes/paged_attention_bf16_programs.cu",
         "src/ops/cuda/prototypes/bf16_activation_programs.cu",

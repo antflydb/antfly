@@ -152,13 +152,13 @@ pub const vision_projection_bf16 = nativeProfile("vision_projection_bf16", "visi
 pub const encoder_decoder_f16_entries = .{
     .token_depthwise_residual = "antfly_depthwise_3x3_residual_f32",
     .layer_norm_f16 = "antfly_layer_norm_warp_finish_f16",
-    .exact_gelu_f16 = "florence_exact_gelu_f16",
-    .cross_q1_h12_d64_f32 = "florence_cross_q1_f32",
+    .exact_gelu_f16 = "antfly_exact_gelu_finite_f32_f16",
+    .cross_q1_h12_d64_f32 = "antfly_cross_attention_q1_h12_d64_f32",
     .window_norm_f16 = "antfly_window_layer_norm_warp_finish_f16",
-    .split_qkv_f16 = "florence_split_qkv_f16",
-    .append_self_kv_f32 = "florence_append_self_kv_f32",
+    .split_qkv_f16 = "antfly_split_qkv_f32_f16",
+    .append_self_kv_f32 = "antfly_append_gather_kv_rows_f32",
 };
-pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_fused.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
+pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "encoder_decoder_f16.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
 
 pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
