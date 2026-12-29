@@ -1740,7 +1740,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             predecessor.peer.statement_profile = protocol.statement_v1_profile;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, Replica.open(&table_host, &peer_routes, predecessor));
             predecessor.peer.statement_profile = protocol.mounted_timeline_profile;
-            predecessor.peer.decoder_version = protocol.mounted_timeline_batch_floor - 1;
+            predecessor.peer.decoder_version = protocol.mounted_statement_floor - 1;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, Replica.open(&table_host, &peer_routes, predecessor));
         }
         var second_replica = try Replica.open(&table_host, &peer_routes, options);
@@ -1941,7 +1941,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try std.testing.expectError(error.InvalidTableTransitionFence, table_host.observeBaseline(request));
                 try std.testing.expectError(error.InvalidTableTransitionFence, table_host.observeDrainedBaseline(request, @splat(43)));
                 const cold = try table_host.observeDrainedBaseline(request, @splat(41));
-                try std.testing.expectEqual(@import("common/data_raft_protocol.zig").mounted_timeline_batch_floor, cold.batch_protocol);
+                try std.testing.expectEqual(@import("common/data_raft_protocol.zig").mounted_statement_floor, cold.batch_protocol);
                 try std.testing.expectEqualDeep(prior.authority, cold.authority);
                 try std.testing.expectEqualDeep(prior.hash, cold.hash);
                 try std.testing.expectEqual(prior.index, cold.index);
@@ -2304,7 +2304,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 second_replica.peer.config.statement_profile = timeline_protocol.statement_v1_profile;
                 try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.observeBaseline(request));
                 second_replica.peer.config.statement_profile = timeline_protocol.mounted_timeline_profile;
-                second_replica.peer.config.decoder_version = timeline_protocol.mounted_timeline_batch_floor - 1;
+                second_replica.peer.config.decoder_version = timeline_protocol.mounted_statement_floor - 1;
                 try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.observeBaseline(request));
                 second_replica.peer.config.decoder_version = mounted.decoder_version;
                 const cut = try table_host.observeBaseline(request);
@@ -2323,10 +2323,10 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, stale));
                     try std.testing.expectEqual(cut.index, try second_replica.appliedIndex());
                     stale = cut;
-                    stale.batch_protocol = timeline_protocol.mounted_timeline_batch_floor;
+                    stale.batch_protocol = timeline_protocol.mounted_statement_floor;
                     try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, stale));
                     const advanced = try table_host.ensureBaselineProtocol(request, cut);
-                    try std.testing.expectEqual(timeline_protocol.mounted_timeline_batch_floor, advanced.batch_protocol);
+                    try std.testing.expectEqual(timeline_protocol.mounted_statement_floor, advanced.batch_protocol);
                     try std.testing.expectEqual(cut.index + 1, advanced.index);
                     try std.testing.expectError(error.PrefixChanged, table_host.ensureBaselineProtocol(request, cut));
                     const recovered = try table_host.observeBaseline(request);

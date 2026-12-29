@@ -5537,7 +5537,7 @@ test "data raft history control protocol guard follows ordered activation withou
         for ([_]u16{ 0, 2, data_raft_protocol.batch_protocol_version + 1 }) |minimum| try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = minimum }}, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
         try std.testing.expectEqual(@as(usize, 0), deletes.items.len);
-        for ([_]u16{ 0, data_raft_protocol.quepaxa_generation_successor_decoder_version, data_raft_protocol.maximum_decodable_batch_protocol_version + 1 }) |invalid| {
+        for ([_]u16{ 0, data_raft_protocol.quepaxa_generation_successor_decoder_version, 130, 131, 132, data_raft_protocol.maximum_decodable_batch_protocol_version + 1 }) |invalid| {
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .set_raft_batch_protocol = invalid }}, &writes, &deletes));
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{ .{ .set_raft_batch_protocol = invalid }, .{ .require_batch_protocol = 1 } }, &writes, &deletes));
         }

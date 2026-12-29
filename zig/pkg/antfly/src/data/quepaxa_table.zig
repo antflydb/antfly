@@ -597,7 +597,7 @@ pub const TableHost = struct {
         try self.requireBaselinePlan(read, initial, plan, accepted);
         const verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, read.deadline_ns);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
-        const ready = if (initial.batch_protocol >= protocol.mounted_timeline_batch_floor) initial else try self.ensureBaselineProtocol(read, initial);
+        const ready = if (initial.batch_protocol >= protocol.mounted_statement_floor) initial else try self.ensureBaselineProtocol(read, initial);
         _ = try self.drainBaseline(read, ready, plan, accepted);
         return self.proveDrainedOwner(read, plan, accepted, signer);
     }
@@ -627,7 +627,7 @@ pub const TableHost = struct {
         const logical = plan.logicalDigest();
         const cut = try observe(entry.work.ptr, &read, .{ .drained = logical });
         if (cut.authority != .drain or !std.meta.eql(cut.authority.drain, logical) or
-            cut.batch_protocol < protocol.mounted_baseline_batch_floor) return error.InvalidTimelineOwner;
+            cut.batch_protocol < protocol.mounted_statement_floor) return error.InvalidTimelineOwner;
         mounted_range.placement = cut.placement;
         mounted_range.primary_root = cut.primary_root;
         mounted_range.quepaxa = cut.config;
@@ -2056,7 +2056,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try store.raftBatchProtocolVersionForRequest(group);
-            if (active < protocol.mounted_successor_batch_floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
+            if (active < protocol.mounted_statement_floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
             const installed = try store.installedStatementRoute(temp, group);
             defer installed.deinit();
             const route = &installed.value;
@@ -2153,7 +2153,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var current = try self.captureBaseline(read, &prefix, null);
             current.mount_generation = expected.mount_generation;
             if (!std.meta.eql(current, expected)) return error.PrefixChanged;
-            const floor = protocol.mounted_timeline_batch_floor;
+            const floor = protocol.mounted_statement_floor;
             if (drain == null and current.batch_protocol >= floor) return current;
             if (drain != null and current.batch_protocol < floor) return error.UnsupportedRaftBatchProtocolVersion;
 
@@ -2264,7 +2264,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const before = try self.readSplitPrefix(group, quorum);
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try store.raftBatchProtocolVersionForRequest(group);
-            const floor = if (child) protocol.batch_split_destination_protocol_version else protocol.mounted_timeline_batch_floor;
+            const floor = if (child) protocol.batch_split_destination_protocol_version else protocol.mounted_statement_floor;
             if (active < floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
             var primary: u128 = undefined;
             const sequence = if (child) imported: {
@@ -2299,10 +2299,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // There is no seal on the private daughter. Raise its floor before
             // signing the copy, while failure can still roll the split back.
             var chosen = before;
-            if (child and active < protocol.mounted_successor_batch_floor) {
+            if (child and active < protocol.mounted_statement_floor) {
                 try context.ensureActive();
-                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
-                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, contract.table_name, protocol.mounted_successor_batch_floor);
+                try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, contract.table_name, protocol.mounted_statement_floor);
                 defer a.free(barrier);
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
@@ -2311,7 +2311,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 chosen = try self.checkedSplitPrefix(group, applied);
                 if (chosen.point.index != before.point.index + 1 or !std.meta.eql(chosen.point.config, before.point.config) or
                     !std.meta.eql(chosen.voter, before.voter)) return error.PrefixChanged;
-                if (try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_successor_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+                if (try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_statement_floor) return error.UnsupportedRaftBatchProtocolVersion;
                 const checked = try verifier.importedCopy(row);
                 if (checked.sequence != sequence or checked.binding.root != primary) return error.PrefixChanged;
             }
@@ -2368,8 +2368,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .cancellation = request.cancellation,
             };
             _ = try self.statementWait(&read);
-            const admission = try self.mountedProposal(a, &read, before.admitted, protocol.mounted_timeline_batch_floor);
-            const digest = try admission.target.admissionDigest(a);
+            const admission = try self.mountedTarget(a, &read, before.admitted);
+            const digest = try admission.admissionDigest(a);
             const verifier = owner.statementVerifier(group, input.table, desc, deadline);
             const binding = try verifier.statementBindingWithCancellation(request.cancellation);
             if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
@@ -2403,16 +2403,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entries = @import("statement_entry.zig");
             var chosen = before;
             if (input.retire or point.seal == null) {
-                // Only a new freeze prepares the group to advance to the
-                // successor decoder. Release and rollback are current-format
-                // commands on the installed timeline checked above. Waiting
-                // for every voter would strand a seal after one voter fails.
-                if (!input.retire and admission.active < protocol.mounted_successor_batch_floor)
-                    try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
                 const inner = if (input.retire and point.seal == null)
-                    try entries.encode(a, admission.target, .{ .close = point.closed }, null)
+                    try entries.encode(a, admission, .{ .close = point.closed }, null)
                 else
-                    try (try entries.SealCommand.forMountedSplit(&plan.?, group, authorization.frozen.sequence, point, if (input.retire) .release else .freeze, if (input.retire) binding.root else null)).encode(a, admission.target);
+                    try (try entries.SealCommand.forMountedSplit(&plan.?, group, authorization.frozen.sequence, point, if (input.retire) .release else .freeze, if (input.retire) binding.root else null)).encode(a, admission);
                 const source_abort = input.retire and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
                 const bytes = if (source_abort) try (entries.SourceControl{
                     .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
@@ -2444,7 +2438,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return error.InvalidTableTransitionFence;
             try self.confirmSplitPrefix(group, quorum, chosen);
             try request.ensureActive();
-            if (!input.retire and try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_successor_batch_floor)
+            if (!input.retire and try store.raftBatchProtocolVersionForRequest(group) < protocol.mounted_statement_floor)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (!input.retire) return .{ .frozen = try Activation.Split.Frozen.signAt(&plan.?, ordinal, chosen.voter, native, raw, authorization.frozen.sequence, signer, chosen.point) };
             var current = prior;
@@ -2518,10 +2512,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // A hidden destination has only the bootstrap protocol.
                 // Probe the complete roster before the successor atomically
                 // raises its durable decoder floor with the new route.
-                const required = if (group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_timeline_batch_floor;
+                const required = if (group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_statement_floor;
                 if (active < required or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
-                if (active < protocol.mounted_successor_batch_floor)
-                    try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_successor_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+                if (active < protocol.mounted_statement_floor)
+                    try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
                 const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
                 _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
             }
@@ -2584,7 +2578,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const quorum = try self.statementWait(read);
-            try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+            try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             var prefix: Peer.AppliedPrefix = undefined;
             var current = try self.captureBaseline(read, &prefix, plan.logicalDigest());
             current.mount_generation = expected.mount_generation;
@@ -2625,9 +2619,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // authority and cannot authorize a protocol proposal.
             if (drain != null) {
                 const capability = self.peer.config;
-                if (protocol.mountedStatementDecoder(capability.decoder_version, capability.statement_profile, capability.statement_install_format) < protocol.mounted_timeline_batch_floor)
+                if (protocol.mountedStatementDecoder(capability.decoder_version, capability.statement_profile, capability.statement_install_format) < protocol.mounted_statement_floor)
                     return error.ApplicationDecoderUnavailable;
-            } else try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+            } else try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             var initial: WorkObservation = .{ .mount = self, .prefix_only = drain != null };
             const index = try quorum.run(.admission, observeWork, .{ self, &initial, entropy.interface() });
@@ -2653,7 +2647,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (held.applied_index != index or held.installed() or held.receiver != null or held.source_scope != null)
                 return error.InvalidTimelinePosition;
             if (!std.meta.eql(held.statement_drain, drain)) return error.InvalidTableTransitionFence;
-            if (drain != null and active < protocol.mounted_baseline_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+            if (drain != null and active < protocol.mounted_statement_floor) return error.UnsupportedRaftBatchProtocolVersion;
             // Cold recovery may briefly own the apply latch. Only retry
             // contention within the original observation budget. Each
             // attempt releases its native lease before yielding. The final
@@ -2697,12 +2691,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return captureMountedStatement(ptr, read, null);
         }
 
-        const MountedProposal = struct {
-            target: @import("statement_entry.zig").Target,
-            active: u16,
-        };
-
-        fn mountedProposal(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, prefix: Peer.AppliedPrefix, floor: u16) !MountedProposal {
+        fn mountedTarget(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, prefix: Peer.AppliedPrefix) !@import("statement_entry.zig").Target {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             if (checkpoint.owner != self.apply or !self.publicServing()) return error.InvalidTimelineOwner;
             const group = read.fence.route.group_id;
@@ -2711,13 +2700,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (member.node != config.node or !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members))) return error.InvalidTimelineOwner;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try projection.raftBatchProtocolVersionForRequest(group);
-            if (active < floor or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
+            if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
             const commands = @import("statement_entry.zig");
             const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
             const installed = try projection.installedStatementRoute(alloc, group);
             defer installed.deinit();
             if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
-            return .{ .target = target, .active = active };
+            return target;
         }
 
         fn orderMountedBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, before: *const TableHost.StatementCut, barrier: TableHost.Barrier) !Activation.OwnerProof {
@@ -2730,7 +2719,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var prefix: Peer.AppliedPrefix = undefined;
             const current = try captureMountedStatement(ptr, read, &prefix);
             try requireSameStatementPrefix(current, before);
-            const proposal = try self.mountedProposal(alloc, read, prefix, protocol.mounted_baseline_batch_floor);
+            const proposal = try self.mountedTarget(alloc, read, prefix);
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             const voter_placement = try checkpoint.placementFor(group, prefix.config.epoch, fence);
             if (voter_placement.root != barrier.signer.root_incarnation) return error.InvalidTimelineOwner;
@@ -2766,11 +2755,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             // Reassert the same close. The decision occupies the slot a
             // pre-fence BEGIN would need, without inventing new visibility.
-            const bytes = try @import("statement_entry.zig").encode(alloc, proposal.target, .{ .close = head.closed }, null);
+            const bytes = try @import("statement_entry.zig").encode(alloc, proposal, .{ .close = head.closed }, null);
             defer alloc.free(bytes);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const index = try self.chooseStatement(alloc, read, null, proposal.target, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random);
+            const index = try self.chooseStatement(alloc, read, null, proposal, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random);
             const applied = try observeMountedStatement(ptr, read);
             const cut = applied.proof.quepaxa orelse return error.InvalidTimelineOwner;
             if (applied.proof.applied_index != index or cut.configuration != prefix.config.epoch or
@@ -2872,10 +2861,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     break :blk &current;
                 },
             };
-            const proposal = try self.mountedProposal(alloc, read, prefix, protocol.mounted_baseline_batch_floor);
-            const target = proposal.target;
+            const target = try self.mountedTarget(alloc, read, prefix);
             if (action == .source) return try self.submitSourceStep(alloc, read, quorum, prefix, target, expected, action.source);
-            const active = proposal.active;
+            const active = protocol.mounted_statement_floor;
             const commands = @import("statement_entry.zig");
             const admission = @import("statement_close.zig");
             const timeline = read.fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -4171,13 +4159,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (!std.meta.eql(prefix.cut, expected.cut) or !std.meta.eql(prefix.config, expected.config)) return error.PrefixChanged;
             if (claim.node != prefix.config.node) return error.InvalidTimelineOwner;
             const commands = @import("statement_entry.zig");
-            const proposal = try self.mountedProposal(a, &read, prefix, protocol.mounted_baseline_batch_floor);
-            // A profile 14 group can have drained or installed before this
-            // upgrade. Only its first new claim needs the all-voter check.
-            // Projection raises the decoder floor in the same chosen slot.
-            if (proposal.active < protocol.mounted_timeline_batch_floor)
-                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
-            const target = proposal.target;
+            const target = try self.mountedTarget(a, &read, prefix);
             const progress = current.observed.progress.progress;
             if (progress.seal != null) return error.TopologyChanged;
             const close = try commands.encode(a, target, .{ .close = progress.closed }, null);
@@ -4451,18 +4433,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var prefix: Peer.AppliedPrefix = undefined;
                 var cut = try captureMountedStatement(self, &read, &prefix);
                 try cut.bindMount(generation);
-                const proposal = try self.mountedProposal(a, &read, prefix, @max(floor, protocol.mounted_baseline_batch_floor));
+                if (floor > protocol.mounted_statement_floor) return error.UnsupportedRaftBatchProtocolVersion;
+                const proposal = try self.mountedTarget(a, &read, prefix);
                 const now = try admission.Admission.atPrefix(group, timeline, cut.proof);
                 if (input == .control) {
                     const observed = cut.observed.progress;
                     if (!try admission.admitsProposal(&bound, cut.proof, observed.binding, observed.progress, now)) return error.ReadUnavailable;
-                    const body = try input.control.command.encode(a, table, proposal.target.descriptor, proposal.active);
+                    const body = try input.control.command.encode(a, table, proposal.descriptor, protocol.mounted_statement_floor);
                     defer a.free(body);
-                    const encoded = try commands.encodeOwnerControl(a, proposal.target, body);
+                    const encoded = try commands.encodeOwnerControl(a, proposal, body);
                     defer a.free(encoded);
                     // PrefixChanged proves that the value did not win.
                     // Never choose another slot after a lost acknowledgment.
-                    _ = self.chooseStatement(a, &read, null, proposal.target, quorum, prefix, .{ .slot = random.int(u64) }, encoded, random) catch |err| switch (err) {
+                    _ = self.chooseStatement(a, &read, null, proposal, quorum, prefix, .{ .slot = random.int(u64) }, encoded, random) catch |err| switch (err) {
                         error.PrefixChanged => continue,
                         else => return err,
                     };
@@ -4470,13 +4453,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 const req = input.artifact.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
-                const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, proposal.active, physical);
-                const bytes = try commands.proposeRows(a, proposal.target, cut.proof, cut.observed.progress, now, .{
+                const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, protocol.mounted_statement_floor, physical);
+                const bytes = try commands.proposeRows(a, proposal, cut.proof, cut.observed.progress, now, .{
                     .lineage = timeline.lineage,
                     .physical = physical,
                 }, request);
                 defer a.free(bytes);
-                _ = self.chooseStatement(a, &read, &req, proposal.target, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random) catch |err| switch (err) {
+                _ = self.chooseStatement(a, &read, &req, proposal, quorum, prefix, .{ .fresh = random.int(u128) | 1 }, bytes, random) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -5400,8 +5383,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             errdefer lease.deinit();
             var prefix: Peer.AppliedPrefix = undefined;
             const cut = try captureMountedStatement(self, &read, &prefix);
-            const proposal = try self.mountedProposal(a, &read, prefix, protocol.mounted_baseline_batch_floor);
-            const digest = try proposal.target.admissionDigest(a);
+            const proposal = try self.mountedTarget(a, &read, prefix);
+            const digest = try proposal.admissionDigest(a);
             const projected = try projection.observeMergeMembership(a, group);
             const head = projected.statement_head orelse return error.MissingTimelineBaseline;
             const primary = cut.observed.progress;

@@ -3718,7 +3718,7 @@ pub const ApplyStore = struct {
                         installation = try statement_control.decodeInstall(alloc, owner.group, .{ .term = entry.term, .index = entry.index }, entry.data);
                         if (installation.?.replacement) |cut| {
                             if (cut.plan.prior.usesQuePaxa() or cut.plan.next.usesQuePaxa()) {
-                                const floor = @import("../../common/data_raft_protocol.zig").mounted_successor_batch_floor;
+                                const floor = @import("../../common/data_raft_protocol.zig").mounted_statement_floor;
                                 if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
                                     try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
                             }
@@ -3754,11 +3754,8 @@ pub const ApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
-                        if (shard_work.Claim.isStatement(entry.data)) {
-                            const floor = @import("../../common/data_raft_protocol.zig").mounted_timeline_batch_floor;
-                            if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
-                                try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
-                        }
+                        if (shard_work.Claim.isStatement(entry.data))
+                            try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").mounted_statement_floor });
                         if (stamped.source) |step| {
                             if (!std.meta.eql(step.prior, record.logical_digest)) return error.InvalidTimelineOwner;
                             if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
@@ -3788,15 +3785,6 @@ pub const ApplyStore = struct {
                                         defer shard_state_store.freeSplitState(alloc, active);
                                         return error.ConflictingSplitTransition;
                                     }
-                                    // A mounted parent verifies every voter before
-                                    // proposing its freeze. Persist that guarantee
-                                    // atomically with the seal so recovery of a
-                                    // decided successor needs only a quorum. A
-                                    // separate barrier would advance the applied
-                                    // position independently of the native seal.
-                                    const protocol_floor = @import("../../common/data_raft_protocol.zig");
-                                    if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) == protocol_floor.mounted_timeline_batch_floor)
-                                        try operations.append(alloc, .{ .set_raft_batch_protocol = protocol_floor.mounted_successor_batch_floor });
                                     statement_seal = cmd.seal;
                                 },
                                 .release => {

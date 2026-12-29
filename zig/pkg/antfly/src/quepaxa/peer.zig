@@ -1852,8 +1852,8 @@ pub fn Peer(comptime Log: type) type {
         /// An ordinary batch decoder does not imply timeline support.
         /// Require a fresh, exact profile on every configured voter before
         /// admitting a baseline. Older voters cannot answer this probe.
-        pub fn requireStatementCapability(self: *Self, floor: u16, profile: u16, format: u16) !void {
-            if (floor == 0 or profile == 0 or format == 0) return error.ApplicationDecoderUnavailable;
+        pub fn requireStatementCapability(self: *Self) !void {
+            const protocol = @import("../common/data_raft_protocol.zig");
             for (0..n) |voter| {
                 var nonce: [32]u8 = undefined;
                 try self.io.randomSecure(&nonce);
@@ -1863,7 +1863,8 @@ pub fn Peer(comptime Log: type) type {
                 };
                 defer got.response.deinit(self.alloc);
                 const capability = got.message.statement_capability;
-                if (capability.decoder < floor or capability.profile != profile or capability.install_format != format)
+                if (!protocol.isMountedStatementFloor(capability.decoder) or capability.profile != protocol.mounted_timeline_profile or
+                    capability.install_format != protocol.statement_install_format)
                     return error.ApplicationDecoderUnavailable;
             }
         }

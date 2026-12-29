@@ -27707,7 +27707,7 @@ pub const DataServer = struct {
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
             const protocol = @import("../common/data_raft_protocol.zig");
-            const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.mounted_successor_batch_floor else protocol.statement_v1_batch_floor;
+            const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.mounted_statement_floor else protocol.statement_v1_batch_floor;
             const preflight = try self.preflightStatementFloor(a, group, deadline, floor);
             const bytes = try installation.preflight(a, store, verifier, target, mounted, before.term, before.applied_index);
             const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = previous.target };
@@ -80953,7 +80953,7 @@ fn consumerTests() type {
                 const saved = fake.versions;
                 defer fake.versions = saved;
                 fake.versions = @splat(protocol.batch_protocol_version);
-                const mounted = protocol.mounted_successor_batch_floor;
+                const mounted = protocol.mounted_statement_floor;
                 try std.testing.expectEqual(mounted, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
                 fake.decoders[2] = Fake.profile - 1;
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);

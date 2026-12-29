@@ -2015,7 +2015,7 @@ and rechecks the durable transition under a linearizable read for every
 grant. Losing the bytes or changing a signer requires fresh discovery.
 No read or recovery probe writes publication history.
 
-Profile 10 lets the source record an ordered cancellation when PREPARE
+The source can record an ordered cancellation when PREPARE
 never arrived. Require the original full range, no seal and no conflicting
 attempt. Clear any earlier finalized attempt's acknowledgment when
 recording the cancellation. Delayed PREPARE then observes the terminal
@@ -2048,20 +2048,19 @@ a decision is already durable. Check leadership before and after this
 read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
-The current main protocol uses decoder format 6 for drain, installation,
-successor and the persistent route record. A restored voter rechecks the
-format before applying any command. Raft profile 17 and mounted profile
-19 require the typed owner controls described below. Mounted barriers
-130 through 132 supersede the experimental 127 through 129 range. Those
-old barriers are invalid in the new protocol. This is a pre-release
-cutover for distributed tables. It leaves existing Lite roots unchanged.
+The main branch uses decoder format 6 for drain, installation, successor
+and the persistent route record. A restored voter rechecks the format
+before applying any command. Raft profile 20 and mounted profile 21
+both require the complete native contract. On a mounted owner, barrier
+133 covers the initial drain, work transfer and split successors. Peers
+prove support before the drain or before installing a hidden daughter.
+Recovery can then use an eligible quorum without another protocol
+upgrade during a freeze. Barriers 127 through 132 are invalid on replay
+and restore. This pre-release change leaves existing Lite roots unchanged.
 
-Peer profile 8 introduced atomic narrowing and bound the daughter
-checkpoint position. Profile 9 also restores the raw source range on
-rollback. Check every applying replica again before any transition.
-Only the qualification build advertises this capability.
-
-Profile 11 carries PREPARE, START and source acknowledgment in ordered
+Every applying replica checks the daughter checkpoint position and
+narrows the range atomically. Rollback restores the raw source range.
+The source orders PREPARE, START and acknowledgments in
 close entries. They leave the native document range intact. Admission
 samples the data prefix before asking the metadata leader to check the
 active receipt, phase, attempt, parent, daughter and split key digest.
@@ -2079,7 +2078,7 @@ change eligibility. Rebinding to a different incarnation still requires
 ordered removal of both full and compact evidence. Retry retention is
 independent of the split lifetime.
 
-Profile 12 includes the original range in the ordered source PREPARE.
+The ordered source PREPARE includes the original range.
 The installed digest authenticates both bounds. A voter without a raw
 range stages those bounds together with preparation and its watermark.
 An existing conflicting range fails admission. This keeps followers
@@ -2134,7 +2133,7 @@ before ordering rollback. Delayed replies for other cuts and inspection
 signatures have no authority to cancel. A timeout leaves the attempt
 retryable. If a write wins the next log slot, the seal must resample.
 
-In the qualification build, reconciliation resolves the exact public
+Reconciliation resolves the exact public
 binding to its table ID and physical name. It samples the activation
 digest and transition fence together in one storage read. Both the
 sequential and batched planners submit the same conditional command.
