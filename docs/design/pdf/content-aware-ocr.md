@@ -652,6 +652,15 @@ frame. The receipt does not store another transcript. A match retains
 redactions, conflicting witnesses and other quality checks remain in force.
 This is machine evidence and cannot set human verification.
 
+On replay, check the saved frame version, reader and rendered dimensions
+against the receipt and unit. Reject unresolved detections, ambiguous
+tables, recovery outputs and rejected visual results even when the frame
+digest matches. The consumer also checks extraction completeness, run
+counts, glyphs, positioning, ordering and unrendered annotations before
+accepting this proof. A private review screen can use detector boxes to
+direct attention above a footer. A clean margin or a matching identifier
+alone cannot establish complete transcription.
+
 An attempted read without matching proof leaves the retained text under
 review with partial OCR. Disagreement alone cannot trigger crop recovery
 or substitute a prior transcript. A native-only page keeps its OCR task
@@ -674,6 +683,17 @@ The application must authenticate the event and separately verify the result aga
 before promotion. Antfly cannot attest to a reviewer identity supplied by
 a source document. Keep the journal, reviewer authorization, comparison
 policy and serving alias in the application.
+
+Grepstein separates machine quality from search migration. Its default
+`complete` check requires resolution of literal review findings. For
+`v3_preserved` with `--coverage available`, compare against serving v1.
+Keep v2 in the evidence bound to review decisions. A warning or a difference
+from v2 alone does not prevent a page that preserves v1 from remaining
+searchable. New failures, unverifiable comparisons, missing identifiers,
+lost evidence and invalid decisions still block an unattended cutover.
+Validate existing corrections against their sources and journal events.
+Keep the quality flags, provenance, review queue and human attribution
+unchanged across either migration path.
 
 ### Retiring a reader without rewriting accepted OCR
 

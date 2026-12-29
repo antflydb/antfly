@@ -58,6 +58,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	secondary := "A B C"
 	var conflict, concurrent, wrongArtifact bool
 	var failed, staleFailure, invalidSuggestion bool
+	var baselineFailed bool
+	var journalReads, decisionReads int
+	var insertDuringScan bool
 	var failedReads int
 	var comparisons int
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -75,7 +78,16 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			out = map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "Check the label."}, "finish_reason": "stop"}}}
 		case path == "/tables/source/documents/pdf":
 			out = doc
+		case path == "/tables/decisions/documents":
+			journalReads++
+			if insertDuringScan && journalReads == 3 {
+				prefix := "ocr:" + reviewHash([]byte("source")) + ":head:"
+				out = map[string]string{"_id": prefix + hash, "event": hash}
+				break
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
 		case strings.HasPrefix(path, "/tables/decisions/documents/"):
+			decisionReads++
 			key := strings.TrimPrefix(path, "/tables/decisions/documents/")
 			event, ok := ledger[key]
 			if !ok {
@@ -91,7 +103,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			name := strings.Split(path, "/artifacts/")[1]
 			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
-			if failed && name == correctedUnits {
+			if failed && name == correctedUnits || baselineFailed && name == corpusUnits {
 				failedReads++
 				m["ocr_failed_count"], m["incomplete_unit_count"], m["ocr_failed_page_numbers"] = 1, 1, []int{1}
 				if staleFailure && failedReads > 1 {
@@ -133,7 +145,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				evidence := fmt.Sprintf(`"provenance":{"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q},`, frame, reviewHash([]byte("alternate")))
 				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(evidence), 1))
 			}
-			if failed && producer == correctedUnits {
+			if failed && producer == correctedUnits || baselineFailed && producer == corpusUnits {
 				data := bytes.Replace(out.(json.RawMessage), []byte("completed_embedded_preferred"), []byte("failed_ocr"), 1)
 				if invalidSuggestion {
 					data = bytes.Replace(data, []byte(reviewHash([]byte("alternate"))), []byte(hash), 1)
@@ -294,6 +306,119 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("wanted %s got %v", want, err)
 		}
 	}
+	t.Run("available keeps machine warnings separate from verified decisions", func(t *testing.T) {
+		artifact, route = correctedUnits, route+"_preserved"
+		defer func() {
+			failed, hidden, covered, concurrent, baselineFailed = false, false, false, false, false
+			task, reason = "partial", "partial_review"
+			text, baseline, secondary = "A B", "A B", "A B C"
+			artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
+			current, commits = generation, 0
+			ledger = map[string]reviewEvent{}
+		}()
+		available := func(want string, warnings, verified int) {
+			t.Helper()
+			q, err := inspectRecord(t.Context(), client, table, row, profile, artifact, true, corpusUnits)
+			if want != "" {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("wanted %q, got %v", want, err)
+				}
+				return
+			}
+			if err != nil || q.AdvisoryPages != warnings || q.VerifiedPages != verified || q.Compared != 1 || q.SecondaryCompared != 1 {
+				t.Fatalf("wrong result %+v, %v", q, err)
+			}
+		}
+		t.Run("sealed publication uses sparse head scans", func(t *testing.T) {
+			state := t.TempDir()
+			writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
+			candidate, _ := selectPipeline("v3_preserved")
+			inspect := func(baseline string) (extractionQualification, error) {
+				return inspectPublication(t.Context(), client, table, state, 2, candidate, false, true, baseline)
+			}
+			reason = "footer_only"
+			journalReads, decisionReads = 0, 0
+			q, err := inspect(corpusUnits)
+			if err != nil || q.AdvisoryPages != 1 || q.VerifiedPages != 0 || q.Records != 1 || q.Compared != 1 || q.SecondaryCompared != 1 || journalReads != 4 || decisionReads != 0 {
+				t.Fatalf("unexpected available result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
+			}
+			metadata := doc["metadata"].(map[string]any)
+			metadata["original_pages"] = 2.0
+			_, sourceErr := inspect(corpusUnits)
+			metadata["original_pages"] = 4.0
+			if sourceErr == nil || !strings.Contains(sourceErr.Error(), "source differs") {
+				t.Fatalf("unbound source passed through sparse scan %v", sourceErr)
+			}
+			if _, err = inspect(secondaryUnits); err == nil {
+				t.Fatal("silently ignored serving v2")
+			}
+			journalReads, insertDuringScan = 0, true
+			defer func() { insertDuringScan = false }()
+			if _, err = inspect(corpusUnits); err == nil || !strings.Contains(err.Error(), "changed during qualification") {
+				t.Fatalf("concurrent decision missed %v", err)
+			}
+		})
+		reason = "footer_only"
+		check("incomplete literal")
+		available("", 1, 0)
+		sourceKey, _ := json.Marshal([]any{"source", "pdf", version, 3})
+		fragmentKey := "ocr:" + reviewHash([]byte("source")) + ":head:" + reviewHash(sourceKey)
+		fragment := reviewEvent{ID: "pdf", Page: 3, Reviewer: "alice", At: "now", reviewCommand: reviewCommand{Version: version, Row: "42", Action: "publish", Fragments: []reviewFragment{{Text: "A B", Box: []float64{0, 0, 1, 1}}}}}
+		fragment.Event = fragment.identity("source")
+		ledger[fragmentKey] = fragment
+		available("missing or stale published review", 0, 0)
+		projection, _ := fragment.projection(3)
+		doc["ocr_reviews"] = map[string]any{"v" + reviewHash([]byte(version)): map[string]any{"p3": projection}}
+		defer delete(doc, "ocr_reviews")
+		available("", 1, 0)
+		text = "A new B"
+		available("published correction missing", 0, 0)
+		text = baseline
+		delete(ledger, fragmentKey)
+		available("unbound published review", 0, 0)
+		delete(doc, "ocr_reviews")
+		secondary = baseline
+		available("", 1, 0)
+		text += " extra"
+		available("", 1, 0)
+		text = "A"
+		available("literal_regression", 0, 0)
+		text, baseline, secondary = "A", "<invoice", "A B"
+		available("literal_comparison_unsupported", 0, 0)
+		text, baseline, secondary = "A B", "A B", "A B"
+		reason = "unverified_text_layer"
+		available("", 1, 0)
+		reason = "partial_review"
+		available("missing", 0, 0)
+		hidden = true
+		available("", 1, 0)
+		hidden = false
+		reason = "unknown_flag"
+		available("unsupported literal review", 0, 0)
+		task, reason = "", "footer_only"
+		available("missing or incomplete", 0, 0)
+		task, failed = "partial", true
+		available("new OCR failure", 0, 0)
+		baselineFailed = true
+		available("", 0, 0)
+		failed, baselineFailed = false, false
+		p := request(route, nil, 200)
+		if p.Binding == nil || p.Verified || p.Binding.Reason != reason {
+			t.Fatal("advisory missing from review")
+		}
+		cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
+		request(route, &cmd, 200)
+		available("", 0, 1)
+		concurrent = true
+		available("changed during qualification", 0, 0)
+		concurrent = false
+		current++
+		available("stale", 0, 0)
+		current--
+		cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
+		request(route, &cmd, 200)
+		available("revoked", 0, 0)
+	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true
 		defer func() { failed, staleFailure, invalidSuggestion = false, false, false }()
@@ -502,6 +627,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("lost publication or transaction binding")
 			}
 			check("awaiting publication")
+			if _, err := inspectRecord(t.Context(), client, table, row, profile, artifact, true, corpusUnits); err == nil || !strings.Contains(err.Error(), "awaiting publication") {
+				t.Fatalf("pending edit under available: %v", err)
+			}
 			if state := request(route, nil, 200); !state.Pending || state.Displaced {
 				t.Fatal("lost pending correction")
 			}

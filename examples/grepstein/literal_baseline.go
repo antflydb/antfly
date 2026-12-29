@@ -62,7 +62,7 @@ func (r *failureReport) includes(page int) bool {
 	return found
 }
 
-func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (*literalBaseline, error) {
+func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport, advisory bool) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
 	raw, err := qualificationGet(manifestCtx, client, ref.endpoint)
 	if err != nil {
@@ -83,7 +83,7 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 		return nil, fmt.Errorf("%s: compare %s: %w", record.ID, name, err)
 	}
 	for _, page := range diff.NewlyFailed {
-		if !report.includes(page) {
+		if !advisory && !report.includes(page) {
 			return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, page)
 		}
 	}
@@ -163,26 +163,30 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // alias points at only one. A proof includes BOTH manifest and page hashes.
 // No text or model output from a sibling is ever copied into the candidate.
 type comparisonSet struct {
+	// Available coverage against v1 still binds both frozen references for
+	// review. Only v1 is the serving baseline in this comparison.
+	availableV1        bool
 	report             *failureReport
 	primary, secondary *literalBaseline
 	previewPage        int
 }
 
-func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (comparisonSet, error) {
+func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport, availableV1 bool) (comparisonSet, error) {
 	set := comparisonSet{report: report}
 	var err error
 	if record.unitsArtifact == correctedUnits {
 		if name != "" && name != corpusUnits && name != secondaryUnits {
 			return set, fmt.Errorf("expected v1 or v2 before v3_preserved")
 		}
+		set.availableV1 = availableV1
 		name = corpusUnits
-		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report)
+		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report, set.availableV1)
 		if err != nil {
 			return set, err
 		}
 	}
 	if name != "" {
-		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report)
+		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report, false)
 	}
 	return set, err
 }
@@ -198,25 +202,31 @@ func (s comparisonSet) verify(ctx context.Context, client *http.Client) error {
 	return nil
 }
 
-func (s comparisonSet) assess(n int, text string) (reason, proof string, err error) {
+func (s comparisonSet) assess(n int, text string) (reason, proof string, primaryIssue string, err error) {
 	if s.primary == nil {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	if s.secondary == nil {
-		return "", "", s.primary.compare(n, text)
+		return "", "", "", s.primary.compare(n, text)
 	}
 	var hashes [4]string
 	var changed, unsupported bool
 	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
 		if n < 1 || n > len(ref.pages) {
-			return "", "", fmt.Errorf("unbound baseline page %d", n)
+			return "", "", "", fmt.Errorf("unbound baseline page %d", n)
 		}
 		hashes[2*i], hashes[2*i+1] = ref.manifestHash, reviewHash([]byte(ref.pages[n-1]))
 		// Ordered coverage catches losses but can also pass an invented
 		// identifier, a new negation or text added to a redaction.
 		changed = changed || !sameFrozenLiteral(ref.pages[n-1], text)
-		if err := ref.compare(n, text); err != nil {
-			if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+		comparisonErr := ref.compare(n, text)
+		if i == 0 && comparisonErr != nil {
+			// Keep this independent of the combined reason. For example, an
+			// unsupported v1 page can also have a proven loss against v2.
+			primaryIssue = comparisonReason(comparisonErr)
+		}
+		if comparisonErr != nil {
+			if errors.Is(comparisonErr, evidence.ErrUnsupportedLiteral) {
 				unsupported = true
 				continue
 			}
@@ -239,5 +249,5 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		}
 	}
 	raw, _ := json.Marshal(hashes)
-	return reason, reviewHash(raw), nil
+	return reason, reviewHash(raw), primaryIssue, nil
 }

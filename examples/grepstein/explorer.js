@@ -315,6 +315,30 @@ function reviewControls(side, original, page, version, pipeline) {
       if (receipt.reason === "unverified_text_layer") {
         help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
       }
+      const detection = data.comparison?.detection;
+      if (receipt.reason === "footer_only" && detection) {
+        const hint = document.createElement("details"), summary = document.createElement("summary");
+        summary.textContent = detection.above_footer ?
+          "Check possible text above the bottom margin (" + detection.above_footer + ")" :
+          "Detections are confined to the bottom margin";
+        hint.open = detection.above_footer > 0;
+        const note = document.createElement("p");
+        note.textContent = "Check the entire page. Detection can miss text or mistake shapes for words.";
+        const source = document.createElement("small");
+        source.textContent = detection.detector + " · " + detection.width + " × " + detection.height + " pixels from top left";
+        hint.append(summary, note, source);
+        for (const box of detection.boxes || []) {
+          const location = document.createElement("div");
+          location.textContent = "Check box [" + box.map(Math.round).join(", ") + "]";
+          hint.append(location);
+        }
+        if (detection.above_footer > (detection.boxes || []).length) {
+          const limit = document.createElement("small");
+          limit.textContent = "Showing the first " + detection.boxes.length + " locations.";
+          hint.append(limit);
+        }
+        verification.append(hint);
+      }
       if (receipt.change === "literal_comparison_unsupported") {
         help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";
       }
@@ -397,7 +421,12 @@ function reviewControls(side, original, page, version, pipeline) {
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
               item.text !== data.text) {
             button(verification, "Use full-page suggestion as draft", () => {
-              if (id !== loadID || (changed() && !confirm("Replace your unsaved edits with the unverified suggestion?"))) return;
+              if (id !== loadID) return;
+              const differs = item.text !== data.comparison.v1 || item.text !== data.comparison.v2;
+              if ((changed() || differs) && !confirm(
+                (changed() ? "Replace your unsaved edits? " : "") +
+                (differs ? "This suggestion differs from an earlier transcript. It may add commentary or guess obscured text. " : "") +
+                "Load it as an unverified draft for comparison with the original?")) return;
               edit.value = item.text;
               edit.oninput();
               message.textContent = "Draft only. Check every word, table cell and page identifier against the original before publishing.";

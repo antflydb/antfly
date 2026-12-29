@@ -40,7 +40,9 @@ func (r correctionReceipt) valid() bool {
 }
 
 type reviewProof struct {
-	Interruption string `json:"-"`
+	allowMissing bool
+	Detection    *reviewDetection `json:"-"`
+	Interruption string           `json:"-"`
 	Suggestions  *reviewCandidates
 	Retained     *retainedReading
 	Comparison   string             `json:"comparison_sha256,omitempty"`
@@ -213,12 +215,14 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 			}
 			report = &failureReport{pages: failures, preview: preview}
 		}
-		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report)
+		refs, err = loadComparisons(ctx, manifestCtx, client, tableURL, record, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, raw, report, false)
 		if err != nil {
 			return nil, "", err
 		}
 	}
-	refs.previewPage = page - first + 1
+	if report != nil || readOnly && refs.secondary != nil {
+		refs.previewPage = page - first + 1
+	}
 	var binding *pageVerification
 	var literal string
 	_, err = walkLiteralPages(ctx, client, tableURL, id, doc.URL, snapshot.Count, corpusProfile{Evidence: pdfPageEvidence}, artifact, *m.Attempted, true, failures, nil, func(n int, text, reason string, proof reviewProof) error {
@@ -239,6 +243,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		if e == nil {
 			binding.withProof(snapshot, proof)
 			view.correction = proof.Correction
+			view.Detection = proof.Detection
 			if refs.secondary != nil {
 				view.Suggestions, view.Retained = proof.Suggestions, proof.Retained
 				view.Primary, view.Secondary = refs.primary.pages[n-1], refs.secondary.pages[n-1]
@@ -300,13 +305,16 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	return binding, literal, nil
 }
 
-// Only flagged pages consult the private journal. Hold keys and versions for
+// Available coverage also checks for decisions on now-unflagged pages. Hold versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
+	availableV1                   bool
+	fragments                     map[string]any
+	heads                         *reviewHeads
 	readError                     error
 	snapshot                      ocrSnapshot
 	versions                      map[string]string
-	pages                         int
+	pages, advisory               int
 	redacted, obscured, corrected int
 }
 
@@ -318,15 +326,23 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		return c.readError
 	}
 
-	endpoint, encoded, ok := strings.Cut(tableURL, "/tables/")
-	table, err := url.PathUnescape(encoded)
-	journal := os.Getenv("GREPSTEIN_REVIEW_TABLE")
-	if !ok || err != nil || !reviewTableName.MatchString(table) || !reviewTableName.MatchString(journal) || table == journal {
-		return errors.New("whole-page verification requires a private review journal")
+	table, ledger, scope, err := reviewLocation(tableURL)
+	if err != nil {
+		return err
 	}
-	ledger := endpoint + "/tables/" + journal
-	scope := "ocr:" + reviewHash([]byte(table)) + ":"
 	page := first + n - 1
+	source, _ := json.Marshal([]any{table, id, version, page})
+	key := reviewHash(source)
+	fragmentKey, decisionKey := scope+"head:"+key, verificationKey(scope, key, correctedUnits)
+	if proof.allowMissing && proof.Correction == nil && c.heads.absent(fragmentKey) && c.heads.absent(decisionKey) {
+		if err := c.checkFragment(page, first, reviewEvent{}); err != nil {
+			return err
+		}
+		if reason != "" {
+			c.advisory++
+		}
+		return nil
+	}
 	lookup := func(base, key string, value any) (string, error) {
 		v, err := lookupReview(ctx, client, tableURL, base, key, value)
 		if err != nil {
@@ -348,18 +364,22 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 			return c.readError
 		}
 	}
-	source, _ := json.Marshal([]any{table, id, version, page})
-	key := reviewHash(source)
 	valid := func(e reviewEvent) bool {
 		return e.ID == id && e.Version == version && e.Page == page && e.Event == e.identity(table)
 	}
 	var fragment, head, event reviewEvent
-	fv, err := lookup(ledger, scope+"head:"+key, &fragment)
+	fv, err := lookup(ledger, fragmentKey, &fragment)
 	if err != nil {
 		return err
 	}
 	if fv != "0" && (!valid(fragment) || fragment.Verification != nil) {
 		return errors.New("unverified fragment decision")
+	}
+	if c.heads != nil && c.heads.keys != nil && c.heads.keys[fragmentKey] != fragment.Event {
+		return errors.New("fragment changed during qualification")
+	}
+	if err := c.checkFragment(page, first, fragment); err != nil {
+		return err
 	}
 	binding, err := bindTranscript(c.snapshot, first, page, fragment, text, reason)
 	if err != nil {
@@ -384,6 +404,17 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	v, err := lookup(ledger, verificationKey(scope, key, c.snapshot.Name), &head)
 	if err != nil {
 		return err
+	}
+	if c.heads != nil && c.heads.keys != nil && c.heads.keys[decisionKey] != head.Event {
+		return errors.New("review decision changed during qualification")
+	}
+	// A missing head is distinct from a revoked, superseded or pending
+	// decision. Retain both negative reads for the final version check.
+	if v == "0" && proof.allowMissing && proof.Correction == nil && c.snapshot.Name == correctedUnits {
+		if reason != "" {
+			c.advisory++
+		}
+		return nil
 	}
 	if v != "0" && valid(head) && head.Action == "correct" && head.Verification != nil && head.Verification.Generation == binding.Generation {
 		return errors.New("transcript correction awaiting publication")
@@ -444,7 +475,8 @@ type repairPreview struct {
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
-	Repair          *repairPreview `json:"-"`
+	Detection       *reviewDetection `json:"detection,omitempty"`
+	Repair          *repairPreview   `json:"-"`
 	correction      *correctionReceipt
 	Suggestions     *reviewCandidates `json:"review_evidence,omitempty"`
 	Retained        *retainedReading  `json:"retained_literal,omitempty"`
