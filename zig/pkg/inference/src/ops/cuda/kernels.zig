@@ -13279,18 +13279,18 @@ pub const KernelModule = struct {
         try launch1d(function, ctx, count, &params);
     }
 
-    pub fn launchGliner25AttentionSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, scores: buffer_mod.DeviceBuffer, c2p: buffer_mod.DeviceBuffer, p2c: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, buckets: buffer_mod.DeviceBuffer, sequence: usize, relative: usize, heads: usize, first_head: usize, boundary: bool, model_heads: usize) !void {
+    pub fn launchGliner25AttentionSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, scores: buffer_mod.DeviceBuffer, c2p: buffer_mod.DeviceBuffer, p2c: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, buckets: buffer_mod.DeviceBuffer, sequence: usize, relative: usize, heads: usize, first_head: usize, model_heads: usize) !void {
         const function = self.gliner25_attention_softmax_f32 orelse return error.CudaKernelUnavailable;
         if (sequence == 0 or sequence > 512 or relative == 0 or relative > 1023 or heads == 0 or heads > 128 or model_heads == 0 or model_heads > 16 or first_head >= 8 * model_heads or first_head + heads > 8 * model_heads) return error.InvalidCudaState;
         try checkBytes(scores, heads * sequence * sequence);
         try checkBytes(c2p, heads * sequence * relative);
         try checkBytes(p2c, heads * sequence * relative);
         const documents = (first_head + heads + model_heads - 1) / model_heads;
-        try checkRawBytes(mask, documents * sequence * @as(usize, if (boundary) 4 else 8));
-        if (boundary or buckets.ptr != 0) try checkRawBytes(buckets, (2 * sequence - 1) * 4);
+        try checkRawBytes(mask, documents * sequence * 8);
+        if (buckets.ptr != 0) try checkRawBytes(buckets, (2 * sequence - 1) * 4);
         var pointers = [_]driver_mod.CUdeviceptr{ scores.ptr, c2p.ptr, p2c.ptr, mask.ptr, buckets.ptr };
-        var dimensions = [_]u32{ try toU32(sequence), try toU32(relative), try toU32(heads), try toU32(first_head), @intFromBool(boundary), try toU32(model_heads) };
-        var params: [11]?*anyopaque = undefined;
+        var dimensions = [_]u32{ try toU32(sequence), try toU32(relative), try toU32(heads), try toU32(first_head), try toU32(model_heads) };
+        var params: [10]?*anyopaque = undefined;
         for (&pointers, 0..) |*pointer, i| params[i] = @ptrCast(pointer);
         for (&dimensions, 0..) |*dimension, i| params[i + 5] = @ptrCast(dimension);
         try launchBlocks(function, ctx, heads * sequence, 256, &params);

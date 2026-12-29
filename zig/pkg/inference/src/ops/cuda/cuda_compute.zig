@@ -36299,7 +36299,7 @@ pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuf
     const blas = trainingBlas(self) catch return false;
     if (!blas.supportsWorkspace()) return false;
     const workspace = self.cublaslt_workspace_scratch.acquire(&self.ctx, attention.workspace_limit) catch return false;
-    if (try attention.run(&self.ctx, blas, &self.kernels, workspace, output, inputs, batch, sequence, heads, relative, false)) self.stats.gliner25_pointer_fp32_attention_calls += 1;
+    if (try attention.run(&self.ctx, blas, &self.kernels, workspace, output, inputs, batch, sequence, heads, relative)) self.stats.gliner25_pointer_fp32_attention_calls += 1;
     self.stats.gliner25_gemm_fp32_attention_calls += 1;
     return true;
 }

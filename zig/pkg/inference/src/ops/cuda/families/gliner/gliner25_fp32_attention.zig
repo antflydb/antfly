@@ -48,19 +48,21 @@ fn ptr(buffer: Buffer) *anyopaque {
     return @ptrFromInt(buffer.ptr);
 }
 
-pub fn run(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, output: Buffer, inputs: [7]Buffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool) !bool {
-    return runMode(ctx, blas, kernels, workspace, output, inputs, batch, sequence, heads, relative, boundary, !@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_POINTER_BATCHES"));
+pub fn run(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, output: Buffer, inputs: [7]Buffer, batch: usize, sequence: usize, heads: usize, relative: usize) !bool {
+    return runMode(ctx, blas, kernels, workspace, output, inputs, batch, sequence, heads, relative, !@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_POINTER_BATCHES"));
 }
 
-fn runMode(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, output: Buffer, inputs: [7]Buffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool, pointer_batches: bool) !bool {
+/// inputs: q, k, v, q_r, k_r, optional compact relative bucket IDs (i32,
+/// 2*sequence-1; a null buffer selects expanded relative rows) and i64 key masks.
+fn runMode(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, output: Buffer, inputs: [7]Buffer, batch: usize, sequence: usize, heads: usize, relative: usize, pointer_batches: bool) !bool {
     const p = plan(batch, sequence, heads, 64, relative) orelse return error.InvalidCudaState;
     const hidden = heads * 64;
     const document_elements = sequence * hidden;
     const input_bytes = batch * document_elements * 4;
     for (inputs[0..3]) |input| _ = try region(input, 0, input_bytes);
     for (inputs[3..5]) |input| _ = try region(input, 0, relative * hidden * 4);
-    _ = try region(inputs[6], 0, batch * sequence * @as(usize, if (boundary) 4 else 8));
-    if (boundary or inputs[5].ptr != 0) _ = try region(inputs[5], 0, (2 * sequence - 1) * 4);
+    _ = try region(inputs[6], 0, batch * sequence * 8);
+    if (inputs[5].ptr != 0) _ = try region(inputs[5], 0, (2 * sequence - 1) * 4);
     _ = try region(output, 0, input_bytes);
     _ = try region(workspace, 0, p.workspace_bytes);
     const cc = try region(workspace, 0, p.heads_per_group * p.score_elements * 4);
@@ -79,7 +81,7 @@ fn runMode(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, out
             try blas.pointerBatched(ctx.stream, ptr(views[5]), ptr(views[0]), ptr(views[1]), group, sequence, 64, sequence, hidden, hidden, sequence, true);
             try blas.pointerBatched(ctx.stream, ptr(views[6]), ptr(views[0]), ptr(views[4]), group, sequence, 64, relative, hidden, hidden, relative, true);
             try blas.pointerBatched(ctx.stream, ptr(views[7]), ptr(views[1]), ptr(views[3]), group, sequence, 64, relative, hidden, hidden, relative, true);
-            try kernels.launchGliner25AttentionSoftmaxF32(ctx, cc, cp, pc, inputs[6], inputs[5], sequence, relative, group, first, boundary, heads);
+            try kernels.launchGliner25AttentionSoftmaxF32(ctx, cc, cp, pc, inputs[6], inputs[5], sequence, relative, group, first, heads);
             try blas.pointerBatched(ctx.stream, ptr(views[8]), ptr(views[5]), ptr(views[2]), group, sequence, sequence, 64, sequence, hidden, hidden, false);
         }
         return true;
@@ -98,7 +100,7 @@ fn runMode(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, out
             try blas.strided(ctx.stream, ptr(cc), ptr(q), ptr(k), group, sequence, 64, sequence, hidden, hidden, sequence, 64, 64, p.score_elements, true);
             try blas.strided(ctx.stream, ptr(cp), ptr(q), ptr(kr), group, sequence, 64, relative, hidden, hidden, relative, 64, 64, p.relative_elements, true);
             try blas.strided(ctx.stream, ptr(pc), ptr(k), ptr(qr), group, sequence, 64, relative, hidden, hidden, relative, 64, 64, p.relative_elements, true);
-            try kernels.launchGliner25AttentionSoftmaxF32(ctx, cc, cp, pc, inputs[6], inputs[5], sequence, relative, group, b * heads + h, boundary, heads);
+            try kernels.launchGliner25AttentionSoftmaxF32(ctx, cc, cp, pc, inputs[6], inputs[5], sequence, relative, group, b * heads + h, heads);
             try blas.strided(ctx.stream, ptr(out), ptr(cc), ptr(v), group, sequence, sequence, 64, sequence, hidden, hidden, p.score_elements, 64, 64, false);
         }
     }
@@ -119,7 +121,7 @@ test "GLiNER FP32 attention groups bound scratch independently of batch" {
         try std.testing.expect(plan(shape[0], shape[1], shape[2], shape[3], shape[4]) == null);
 }
 
-test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
+test "GLiNER FP32 attention CUDA compact and expanded relative rows match CPU" {
     try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -134,15 +136,14 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
     try std.testing.expect(kernels.gliner25_attention_softmax_f32 != null);
     var blas = try Blas.init(ctx.stream);
     defer blas.deinit();
-    for ([_][5]usize{ .{ 31, 2, 17, 1, 2 }, .{ 129, 12, 17, 1, 2 }, .{ 512, 16, 1023, 0, 2 }, .{ 128, 16, 255, 0, 8 }, .{ 512, 16, 37, 2, 8 }, .{ 128, 12, 512, 1, 8 } }) |geometry| {
+    for ([_][5]usize{ .{ 31, 2, 17, 1, 2 }, .{ 129, 12, 17, 1, 2 }, .{ 512, 16, 1023, 0, 2 }, .{ 128, 16, 255, 0, 8 }, .{ 512, 16, 37, 1, 8 }, .{ 128, 12, 512, 1, 8 } }) |geometry| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const temp = arena.allocator();
         const s = geometry[0];
         const h = geometry[1];
         const r = geometry[2];
-        const boundary = geometry[3] == 1;
-        const compact = boundary or geometry[3] == 2;
+        const compact = geometry[3] == 1;
         const batch = geometry[4];
         const hidden = h * 64;
         const count = batch * s * hidden;
@@ -151,13 +152,11 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
             values.* = try temp.alloc(f32, if (operand < 3) count else r * hidden);
             for (values.*, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 197 + operand * 13)) * 0.13) * 0.3;
         }
-        const masks32 = try temp.alloc(i32, batch * s);
         const masks64 = try temp.alloc(i64, batch * s);
-        for (masks32, masks64, 0..) |*v32, *v64, i| {
+        for (masks64, 0..) |*v64, i| {
             const document = i / s;
             const token = i % s;
-            v32.* = @intFromBool(document + 1 < batch and token % 7 != (document + 3) % 7 and (s < 129 or token >= 64));
-            v64.* = v32.*;
+            v64.* = @intFromBool(document + 1 < batch and token % 7 != (document + 3) % 7 and (s < 129 or token >= 64));
         }
         const buckets = try temp.alloc(i32, 2 * s - 1);
         for (buckets, 0..) |*value, i| value.* = @intCast((i / 3) % r);
@@ -165,7 +164,7 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
         defer for (&inputs) |*input| input.free(&ctx);
         for (&inputs, 0..) |*input, i| {
             if (i == 5 and !compact) continue;
-            const bytes = if (i < 5) std.mem.sliceAsBytes(host[i]) else if (i == 5) std.mem.sliceAsBytes(buckets) else if (boundary) std.mem.sliceAsBytes(masks32) else std.mem.sliceAsBytes(masks64);
+            const bytes = if (i < 5) std.mem.sliceAsBytes(host[i]) else if (i == 5) std.mem.sliceAsBytes(buckets) else std.mem.sliceAsBytes(masks64);
             input.* = try Buffer.alloc(&ctx, bytes.len);
             try input.copyFromHost(&ctx, bytes);
         }
@@ -173,18 +172,18 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
         defer output.free(&ctx);
         var workspace = try Buffer.alloc(&ctx, plan(batch, s, h, 64, r).?.workspace_bytes);
         defer workspace.free(&ctx);
-        _ = try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, boundary, false);
+        _ = try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, false);
         const reference = try temp.alloc(f32, count);
         try output.copyToHost(&ctx, std.mem.sliceAsBytes(reference));
         try ctx.synchronize();
-        try std.testing.expect(try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, boundary, true));
+        try std.testing.expect(try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, true));
         const actual = try temp.alloc(f32, count);
         try output.copyToHost(&ctx, std.mem.sliceAsBytes(actual));
         try ctx.synchronize();
         for (actual, reference, 0..) |value, baseline, i| {
             try std.testing.expect(std.math.isFinite(value));
             try std.testing.expectApproxEqAbs(baseline, value, 3e-5);
-            if (i >= (batch - 1) * s * hidden or (boundary and masks32[i / hidden] == 0)) try std.testing.expectEqual(@as(f32, 0), value);
+            if (i >= (batch - 1) * s * hidden) try std.testing.expectEqual(@as(f32, 0), value);
         }
         const scores = try temp.alloc(f64, s);
         // Selected query rows cover tails and mask transitions; every output
@@ -199,7 +198,7 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
                     const kv: f64 = host[1][(document * s + ki) * hidden + head * 64 + d];
                     sum += qv * kv + qv * host[4][bucket * hidden + head * 64 + d] + kv * host[3][bucket * hidden + head * 64 + d];
                 }
-                score.* = if (masks32[document * s + ki] == 0) -std.math.inf(f64) else sum / @sqrt(@as(f64, 192));
+                score.* = if (masks64[document * s + ki] == 0) -std.math.inf(f64) else sum / @sqrt(@as(f64, 192));
                 maximum = @max(maximum, score.*);
             }
             var denominator: f64 = 0;
@@ -209,9 +208,9 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
             }
             for (0..64) |d| {
                 var value: f64 = 0;
-                if (!boundary or masks32[document * s + qi] != 0) for (scores, 0..) |score, ki| {
+                for (scores, 0..) |score, ki| {
                     value += score / denominator * host[2][(document * s + ki) * hidden + head * 64 + d];
-                };
+                }
                 try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value)), actual[(document * s + qi) * hidden + head * 64 + d], 3e-5);
             }
         };
@@ -220,7 +219,7 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
             for (0..4) |round| for (0..2) |index| {
                 const pointer_batches = if (round % 2 == 0) index else 1 - index;
                 const event = try ctx.beginProfileEventPair();
-                for (0..8) |_| _ = try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, boundary, pointer_batches == 1);
+                for (0..8) |_| _ = try runMode(&ctx, &blas, &kernels, workspace, output, inputs, batch, s, h, r, pointer_batches == 1);
                 times[pointer_batches] += try ctx.endProfileEventPairUs(event);
             };
             std.debug.print("gliner_fp32_attention b8_s128_h12 strided_us={} pointer_us={} iterations=32 alternating_blocks=4\n", .{ times[0], times[1] });
