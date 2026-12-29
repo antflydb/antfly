@@ -696,20 +696,16 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
     assert "document_chunks_v1" in encoded_detail
     assert "full_text_index" in encoded_detail
 
-    assert (
-        stateful_api.put(
-            f"/tables/{table_name}/artifacts/document_chunks_v1/enrichment",
-            {
-                "kind": "chunk",
-                "source_artifact_name": "document_units_v1",
-                "field": "text",
-                "chunk_size": 256,
-                "chunk_overlap": 25,
-                "full_text_index": True,
-            },
-        )
-        == {}
-    )
+    path = f"/tables/{table_name}/artifacts/document_chunks_v1/enrichment"
+    replacement = {
+        "kind": "chunk",
+        "source_artifact_name": "document_units_v1",
+        "field": "text",
+        "chunk_size": 256,
+        "chunk_overlap": 25,
+        "full_text_index": True,
+    }
+    assert stateful_api.put(path, replacement) == {}
     replaced = stateful_api.get_table(table_name)
     replaced_detail = json.dumps(replaced, sort_keys=True)
     assert '"chunk_size": 256' in replaced_detail
@@ -740,12 +736,19 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
     assert decoded_name in decoded_detail
     assert quote(decoded_name, safe="") not in decoded_detail
 
-    assert (
-        stateful_api.delete(
-            f"/tables/{table_name}/artifacts/document_chunks_v1/enrichment"
-        )
-        == {}
+    # The default index still consumes this producer. Neither turning off
+    # publication nor deleting the producer may leave orphaned postings.
+    disabled = stateful_api._request(
+        "PUT", path, {**replacement, "full_text_index": False}
     )
+    assert disabled.status_code == 409, disabled.text
+    assert disabled.json()["error"] == "artifact_producer_in_use"
+    assert disabled.json()["retryable"] is False
+    removed = stateful_api._request("DELETE", path)
+    assert removed.status_code == 409, removed.text
+    assert "artifact dependency" in removed.text
+    stateful_api.delete_index(table_name, "full_text_index_v0")
+    assert stateful_api.delete(path) == {}
     assert (
         stateful_api.delete(
             f"/tables/{table_name}/artifacts/{quote(decoded_name, safe='')}/enrichment"
