@@ -272,6 +272,29 @@ readers request bounded startup waits during activation. A retryable
 `INFERENCE_STARTING` response carries a capacity delay, separate from time
 spent executing a read.
 
+For background PDF extraction, a typed capacity refusal, rate limit or
+model-load timeout on a grounded review crop can defer publication. The
+existing scoped retry scheduler owns the deadline and honors provider
+delays. A private checkpoint caps this optional work at five retries per
+document, or fewer if the worker attempt limit is lower. A timeout after
+execution may have started, a malformed response, a canceled operation
+or a quality warning alone cannot schedule this recovery.
+
+Seal the resolved page spool before parking the request. On the next
+attempt, require the same input PDF, producer, execution settings, prior
+publication, review revision and literal witnesses. Validate each page
+against freshly parsed geometry. Carry completed pages and retry only
+interrupted slots, without another primary read. Recheck preservation and
+the normal publication fences. The previous published generation remains
+visible while waiting. An exhausted retry publishes the retained evidence
+and its diagnostic subject to those same checks.
+
+Alternate two private slots so a partial write cannot displace a sealed
+attempt. Retire both slots once the contiguous replay watermark passes the
+request, including when the source was removed or replaced. This state
+belongs to the worker store. It does not schedule previously published
+pages or replicate private results between stores.
+
 For an explicit full content-aware auto OCR refresh of the same PDF, compare
 each candidate to the corresponding stored unit before publication. Require
 the prior page binding, literal tokens in order and unchanged table evidence.
@@ -372,8 +395,8 @@ reference checks for completed crop attempts. Retain the older reading
 only if it covers every existing literal term. Otherwise keep the
 published reading and the alternate evidence for review. Count untouched
 pages in ordinal order without loading their reference bodies.
-An interrupted invocation or preflight leaves the primary available for
-another explicit pass. A warning with prior calls but no receipt cannot
+After bounded automatic recovery, an interrupted invocation or preflight
+leaves the primary available for another explicit pass. A warning with prior calls but no receipt cannot
 prove completion. Digest repairs never consult the reference.
 
 Use this snapshot for sealed migrations. Changes to the baseline do not

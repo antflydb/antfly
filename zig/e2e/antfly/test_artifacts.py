@@ -1128,9 +1128,24 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     server.whole_page_text = f"![text](10,10,990,990) {stamp}"
     server.recovery_model = alternate
     # One successful primary, then two interrupted attempts at the same slot.
-    server.read_failures = [None] + [
+    # A capacity refusal can resume automatically. An execution timeout
+    # is ambiguous and must still require an explicit review selection.
+    automatic = alternate_result in ("matching", "compare")
+    refusal = (
         (503, {"error": "INFERENCE_STARTING", "retryable": True})
-    ] * 2
+        if automatic
+        else (
+            504,
+            {"error": "INFERENCE_TIMEOUT", "phase": "executing", "retryable": True},
+        )
+    )
+    server.read_failures = [None, refusal, refusal]
+    server.alternate_text = {
+        "compare": "Office schedule AB12345679",
+        "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
+        "stamp": "Office schedule AB12345679",
+        "transcript": "Open weekends from noon until six\n" + stamp,
+    }[alternate_result]
     install(
         candidate,
         content_aware=True,
@@ -1159,23 +1174,15 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         return None
 
     previous = 0
-    for attempt in range(3):
-        if attempt == 2:
-            # The primary and frozen transcript agree on the stamp in every
-            # case. The alternate may contradict only the body of the page.
-            server.whole_page_text = {
-                "compare": "Office schedule AB12345679",
-                "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
-                "stamp": "Office schedule AB12345679",
-                "transcript": "Open weekends from noon until six\n" + stamp,
-            }[alternate_result]
+    attempts = 1 if automatic else 3
+    for attempt in range(attempts):
         result = api.post(endpoint, selection)
         assert result["reprocessed"] == 1, result
         current = wait_until(published, timeout_s=60)
         assert current, api.debug_logs()[-2000:]
         previous = current["generation"]
         quality = json.loads(current["manifest_json"])["quality_counts"]
-        assert quality["retryable_pages"] == int(attempt < 2)
+        assert quality["retryable_pages"] == int(attempt + 1 < attempts)
         selection.update(selection="needs_review", reasons=["footer_only"])
     response = api.post(
         f"/tables/{table}/query",
@@ -1215,7 +1222,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     else:
         assert provenance["ocr_recovery"]["outcome"] == "review"
         suggestions = json.loads(provenance["grounded_page_json"])["candidates"]
-        assert [item["text"] for item in suggestions] == [server.whole_page_text]
+        assert [item["text"] for item in suggestions] == [server.alternate_text]
     if alternate_result != "matching":
         assert provenance["quality"]["status"] == "needs_review"
         assert provenance["quality"]["reasons"] == ["literal_disagreement"]
@@ -1228,6 +1235,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert _published_manifest(api, table, "pdf")["generation"] == before["generation"]
     calls = server.stats()["requests"][initial_calls:]
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
+    assert len({call["images"][0]["sha256"] for call in calls[1:]}) == 1
 
 
 def _advance_generator_job(api, endpoint):
