@@ -116,14 +116,15 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
     const archived_primary = directory_owner.* != null;
     const vector_spool = @import("../api/restore_vector_spool.zig");
     const physical = if (manifest) |*loaded| protection != null and vector_spool.plaintextPrimary(loaded.value()) else false;
-    const logical_key = artifact.format == .native and !archived_primary and !physical and
-        try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename);
-    if (artifact.format == .portable or logical_key) {
+    // Portable and logical decoders inherit the target's protection even
+    // when the retained tree lacks its envelope. Never infer plaintext
+    // permission from the absence of an on-disk key.
+    if (!archived_primary and !physical) {
         if (protection) |key| {
             directory_owner.* = try alloc.dupe(u8, key.owner);
             opts.primary_backend.lsm.directory_key = key;
             opts.primary_backend.lsm.directory_key.?.owner = directory_owner.*.?;
-        } else if (logical_key) return error.LsmDirectoryKeyRequired;
+        } else if (try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename)) return error.LsmDirectoryKeyRequired;
     } else if (directory_owner.*) |owner| {
         // Reuse the provider selected for this decoder's spools, even if a
         // concurrent rewrap changes the mount. Only the archive supplies the
@@ -148,6 +149,16 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
     };
 }
 
+/// A released scope marker authenticates no storage policy. A protected
+/// target may restart an unfinished download from its pinned source, but
+/// must not adopt a marked plaintext tree. The normal decoder open still
+/// authenticates the envelope and its exact owner before importing rows.
+fn requireDecoderEnrollment(io: std.Io, target: *db.DB, path: []const u8) !void {
+    if (target.core.primary_store_owner.storageMount().directoryKeyForRead() == null) return;
+    if (!try @import("replica_protection.zig").TablePath.coldRestoreDirectoryPresent(io, path, true))
+        return error.InvalidRestoreSourceCheckpoint;
+}
+
 /// Build a source decoder once per scope, using the existing generation
 /// staging/publish protocol. Replays open the same immutable decoder; they do
 /// not download or hash the corpus for each 128-row import page.
@@ -165,6 +176,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     if (existing) |bytes| {
         defer alloc.free(bytes);
         if (!std.mem.eql(u8, bytes, &input.scope.digest())) return error.RestoreStagingScopeChanged;
+        try requireDecoderEnrollment(env.io, target, env.cache_path);
         // A previous receipt may have failed after rename. Reconcile the
         // publisher's durable marker before treating the decoder as available.
         try transition.completeDurableAdoption();
@@ -178,7 +190,9 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     defer alloc.free(completed_work);
     const completed_files = try std.fmt.allocPrint(alloc, "{s}/files", .{completed_work});
     defer alloc.free(completed_files);
-    if (try materialization.hasScope(alloc, env.io, durable_stage, input.scope) or try materialization.hasScope(alloc, env.io, completed_files, input.scope)) {
+    const staged = try materialization.hasScope(alloc, env.io, durable_stage, input.scope);
+    if (staged or try materialization.hasScope(alloc, env.io, completed_files, input.scope)) {
+        try requireDecoderEnrollment(env.io, target, if (staged) durable_stage else completed_files);
         try materialization.installDurableTree(alloc, env.io, completed_work, durable_stage, input.scope);
         var candidate = try transition.adoptDurableStaging(durable_stage);
         defer candidate.deinit();
@@ -1710,6 +1724,123 @@ test "restore owner verified decoder encrypts physical plaintext checkpoints acr
 
 const DecoderOriginTestMode = enum { bounded, plain_primary, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors, sealed_unmanifested_vectors };
 
+fn expectKeylessDecoderRefused(alloc: std.mem.Allocator, env: Environment, target: *db.DB, request: Request, original: []const u8) !void {
+    const materialization = @import("../api/restore_materialization.zig");
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, executeResident(alloc, target, env, request, .{}));
+    try std.testing.expect(try materialization.hasScope(alloc, env.io, original, request.scope));
+    try std.testing.expect(!try restoreFilePresent(alloc, env.io, original, "directory.key"));
+    if (!std.mem.eql(u8, original, env.cache_path))
+        try std.testing.expect(!try materialization.hasScope(alloc, env.io, env.cache_path, request.scope));
+    try std.testing.expect(target.restore_decoder_cache.decoder == null);
+    var status = (try target.restoreStagingStatus(alloc)).?;
+    defer status.deinit();
+    try std.testing.expectEqual(staging.Phase.importing, status.value.phase);
+    try std.testing.expectEqual(@as(u64, 0), status.value.rows);
+}
+
+// Reproduce the v0.3.12 plaintext layout independently of the protected
+// target. A valid scope and a readable decoder cannot authorize adoption.
+fn testReleasedDecoderCuts(alloc: std.mem.Allocator, env: Environment, target: *db.DB, request: Request, root: []u8, artifact_path: []const u8) !void {
+    const materialization = @import("../api/restore_materialization.zig");
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    const artifact = request.source.?.artifact;
+    var previous = env;
+    const live = try std.fmt.allocPrint(alloc, "{s}.previous", .{env.cache_path});
+    defer alloc.free(live);
+    previous.cache_path = live;
+    if (artifact.native_manifest_size_bytes == 0) {
+        // A logical decoder has no physical manifest from which to infer a key.
+        var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(live, env.runtime, env.io);
+        defer transition.deinit();
+        try publishSinglePassDecoder(alloc, previous, &transition, request.scope, null, .{
+            .format = .native,
+            .source_path = artifact_path,
+            .expected_namespace = request.scope.source_namespace,
+            .owner_range = target.core.byteRange(),
+            .cohort_seal = artifact.cohort_seal,
+            .cancellation = .none,
+        }, null, .{});
+    } else {
+        const work = try std.fmt.allocPrint(alloc, "{s}.materializing", .{live});
+        defer alloc.free(work);
+        const files = try std.fs.path.join(alloc, &.{ work, "files" });
+        defer alloc.free(files);
+        const stage = try materialization.stagePath(alloc, live, request.scope);
+        defer alloc.free(stage);
+        var location: backups.BackupLocation = .{ .file = root };
+        for (0..200) |_| {
+            var manifest = (try materialization.step(alloc, env.io, &location, artifact, request.scope, work, .none)) orelse continue;
+            manifest.deinit();
+            break;
+        } else return error.SourceMaterializationDidNotConverge;
+        // The released writer retained the manifest only beside progress.
+        const extra = try std.fs.path.join(alloc, &.{ files, materialization.retained_native_manifest });
+        defer alloc.free(extra);
+        try std.Io.Dir.cwd().deleteFile(env.io, extra);
+        var options = db.OpenOptions.inspectTransportedPrimary();
+        options.backend_runtime = env.runtime;
+        options.identity_namespace = request.scope.source_namespace;
+        options.prefer_existing_identity_namespace = false;
+        var decoder = try db.DB.open(alloc, files, options);
+        decoder.close();
+        const marker = try std.fs.path.join(alloc, &.{ files, "restore-source.scope" });
+        defer alloc.free(marker);
+        _ = try native_backup.writeFileDurable(env.io, marker, &request.scope.digest());
+        try fs.syncDirPortable(env.io, files);
+        try expectKeylessDecoderRefused(alloc, previous, target, request, files);
+        try materialization.installDurableTree(alloc, env.io, work, stage, request.scope);
+        try expectKeylessDecoderRefused(alloc, previous, target, request, stage);
+        var transition = try generation.beginProcessExclusiveWithRuntimeAndIo(live, env.runtime, env.io);
+        defer transition.deinit();
+        var candidate = try transition.adoptDurableStaging(stage);
+        defer candidate.deinit();
+        try std.testing.expectEqual(generation.PublicationOutcome.durable, try candidate.publish());
+    }
+    try expectKeylessDecoderRefused(alloc, previous, target, request, live);
+}
+
+// The clear transfer writer still emits the v0.3.12 v1 JSON checkpoint
+// with an unkeyed checksum. A protected owner must never trust its prefix.
+fn testInterruptedPlaintextDownload(alloc: std.mem.Allocator, io: std.Io, root: []u8, work: []const u8, artifact: metadata_staging.SourceArtifact, scope: staging.Scope) ![]u8 {
+    const materialization = @import("../api/restore_materialization.zig");
+    var location: backups.BackupLocation = .{ .file = root };
+    if (try materialization.stepWithBudget(alloc, io, &location, artifact, null, scope, work, null, .none, 1)) |complete| {
+        var finished = complete;
+        finished.deinit();
+        return error.TestUnexpectedResult;
+    }
+    const progress = try std.fs.path.join(alloc, &.{ work, "progress" });
+    defer alloc.free(progress);
+    const bytes = try native_backup.readFileAlloc(alloc, io, progress, 4096);
+    defer alloc.free(bytes);
+    try std.testing.expect(bytes.len > 32);
+    const raw = bytes[0 .. bytes.len - 32];
+    try std.testing.expectEqualSlices(u8, &staging.digest(raw), bytes[raw.len..]);
+    var cursor = try std.json.parseFromSlice(struct { version: u8, scope: staging.Digest }, alloc, raw, .{ .ignore_unknown_fields = true });
+    defer cursor.deinit();
+    try std.testing.expectEqual(@as(u8, 1), cursor.value.version);
+    try std.testing.expectEqual(scope.digest(), cursor.value.scope);
+    const next = try std.fs.path.join(alloc, &.{ work, "progress.next" });
+    defer alloc.free(next);
+    _ = try native_backup.writeFileDurable(io, next, bytes);
+    const retained = try materialization.readPinnedNativeManifest(alloc, io, work, artifact);
+    defer alloc.free(retained);
+    var manifest = try native_backup.parseManifestBytes(alloc, retained);
+    defer manifest.deinit();
+    for (manifest.value().artifacts) |item| {
+        if (item.role == .projection or item.role == .shared_acceleration or item.size_bytes == 0) continue;
+        const path = try std.fs.path.join(alloc, &.{ work, "files", item.install_path });
+        errdefer alloc.free(path);
+        const prefix = try native_backup.readFileAlloc(alloc, io, path, 1);
+        defer alloc.free(prefix);
+        try std.testing.expectEqual(@as(usize, 1), prefix.len);
+        prefix[0] ^= 1;
+        _ = try native_backup.writeFileDurable(io, path, prefix);
+        return path;
+    }
+    return error.TestUnexpectedResult;
+}
+
 /// Old logical archives can retain source-vector references in their raw KV records.
 fn writeLegacyLogicalReferenceFixture(source: *db.DB, alloc: std.mem.Allocator, root: []const u8) !u64 {
     const io = std.testing.io;
@@ -1990,7 +2121,16 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     }
     const work_root = try std.fmt.allocPrint(alloc, "{s}.materializing", .{cache_path});
     defer alloc.free(work_root);
-    if (encrypted and !portable and !single_pass) {
+    if (!portable and (mode == .plain_primary or mode == .single_pass)) {
+        try testReleasedDecoderCuts(alloc, env, &target, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, root, artifact_path);
+        try std.testing.expectEqual(@as(u64, 1), apply.index);
+    }
+    const plaintext_prefix: ?[]u8 = if (mode == .plain_primary)
+        try testInterruptedPlaintextDownload(alloc, env.io, root, work_root, artifact, scope)
+    else
+        null;
+    defer if (plaintext_prefix) |path| alloc.free(path);
+    if (encrypted and !portable and !single_pass and plaintext_prefix == null) {
         try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(std.testing.io, work_root);
         // Simulate an interrupted predecessor. Its unkeyed cursor cannot
         // certify a byte prefix for the protected owner after upgrading.
@@ -2068,6 +2208,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         const pending = try executeResident(alloc, &target, bounded_env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{});
         try std.testing.expectEqual(staging.Phase.importing, pending.phase);
         try std.testing.expectEqual(@as(u64, 0), pending.rows);
+        if (plaintext_prefix) |path| {
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(env.io, path, .{}));
+            try std.testing.expect(try restoreFilePresent(alloc, env.io, work_root, "files/.restore-primary-spool/scope.enc"));
+            try std.testing.expect(try restoreFilePresent(alloc, env.io, work_root, "files/directory.key"));
+        }
         // Both the source-copy SHA prefix and native owner admission survive a
         // worker/root restart without repeating the remote prefix transfer.
         target.close();

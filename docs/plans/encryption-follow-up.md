@@ -359,6 +359,31 @@ independent copy invalidated both the existing observations and a new
 replay. Removing the active name still left the listed retained transfer
 dependent on its key.
 
+### Plaintext downloads and protected staging
+
+The stripped macOS arm64 Debug build of `antfly-api-restore-owner-test`
+passed 42 steps and 58 tests across its two test roots. The source patch
+digest over `9db1f584e8` began with `bd9e050e6189`.
+
+The [owner fixture](../../zig/pkg/antfly/src/storage/restore_owner.zig)
+uses the current plaintext writer to reproduce the v0.3.12 progress
+layout. After changing the first downloaded byte, the protected owner
+discarded the prefix, downloaded from the pinned source, restarted and
+verified the rows and vectors. A marked plaintext physical decoder was
+refused in each of the three staging locations. A logical decoder
+without a physical manifest was also refused in the final cache.
+The checks cover owner recovery from these files. They do not cover
+an upgrade of an in-flight released cluster job.
+
+Four [native transfers](../../zig/e2e/antfly/test_backup_restore.py) from
+the pinned v0.3.12 CLI (`d9c0ce1e605d`) passed on encrypted APFS in 142
+seconds with stripped Debug CLI `0e2d939fba0f` on macOS arm64. Each
+restore started on the new cluster. Both Raft and QuePaxa restored
+document and relational tables. The fixture stopped two data voters
+after observing encrypted spool bytes, checked that the old job was
+still pending and the target absent, stopped the last voter to audit
+the retained files, then completed the same job after restart.
+
 ### Populated QuePaxa projections
 
 The [encrypted grant tests](../../zig/e2e/antfly/test_context_sources_auth.py)
