@@ -633,7 +633,8 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
 fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod.CUgraphExec {
     const state = &self.plan_frame;
     var owned = log;
-    if (state.relaunchable.getPtr(owned.key)) |entry| {
+    const map_key = relaunchKey(owned.key, owned.planner_state);
+    if (state.relaunchable.getPtr(map_key)) |entry| {
         if (entry.exec == null and entry.log.same(&owned)) {
             const exec = try self.ctx.instantiateGraph(graph);
             entry.exec = exec;
@@ -651,7 +652,7 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
     if (state.relaunchable.count() >= max_relaunchable) evictOne(self);
     const exec = if (state.trust_first_recording) try self.ctx.instantiateGraph(graph) else null;
     errdefer if (exec != null) self.ctx.destroyGraphExec(exec);
-    try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock, .exec = exec });
+    try state.relaunchable.put(self.allocator, map_key, .{ .log = owned, .used = state.clock, .exec = exec });
     // A graph executable handle is itself nullable, so returning it as is
     // would wrap "no executable yet" as a present, null handle and the
     // caller would launch it.
@@ -676,6 +677,14 @@ fn evictOne(self: *CudaCompute) void {
     };
 }
 
+/// A relaunchable frame's recordings are compared, and relaunched, per
+/// arena state as well as per frame key: a forward that alternates
+/// between two arena states (an escaped result held by the next forward
+/// under one key, `plan_arena` escapes) keeps one recording for each.
+fn relaunchKey(frame_key: u64, planner_state: u64) u64 {
+    return std.hash.Wyhash.hash(planner_state, std.mem.asBytes(&frame_key));
+}
+
 /// Run a verified frame again without its calls. Declines, before
 /// anything happened, unless the arena is where the recordings started and
 /// the inputs are the recorded tensors.
@@ -683,7 +692,8 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     const self = compute(ctx);
     const state = &self.plan_frame;
     if (!enabled() or !state.graphs or state.active or self.debug_cuda_graph_capture_active) return false;
-    const entry = state.relaunchable.getPtr(frame.key) orelse return false;
+    const arena_state = plan_arena.plannerState(self) orelse return false;
+    const entry = state.relaunchable.getPtr(relaunchKey(frame.key, arena_state)) orelse return false;
     if (entry.exec == null) return false;
     const log = &entry.log;
     if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;

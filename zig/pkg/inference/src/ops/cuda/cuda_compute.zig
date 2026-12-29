@@ -17095,22 +17095,34 @@ test "a CUDA plan arena serves a result its recording kept past the forward from
         try std.testing.expectEqual(@as(u64, 0), history.ptr);
     }
     try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
-    // Still held when the next replay asks: that replay allocates as
-    // usual and says where it parted.
+    // Still held when the next replay asks (the next step reads it): that
+    // replay takes the slot's other buffer, so the two alternate.
     try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
     var held = try allocDeviceBuffer(&compute, 1 << 16);
     var history = try allocDeviceBuffer(&compute, 6144);
     releaseDeviceBuffer(&compute, &held);
     plan_arena.endForward(ctx, true);
+    try std.testing.expectEqual(first_address, history.ptr);
     try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
     var s2 = try allocDeviceBuffer(&compute, 1 << 16);
     var other = try allocDeviceBuffer(&compute, 6144);
     releaseDeviceBuffer(&compute, &s2);
     plan_arena.endForward(ctx, true);
     try std.testing.expect(other.ptr != history.ptr);
+    try std.testing.expect(!compute.plan_arena.planner.?.owns(other.ptr));
+    try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+    // Both sides held: the replay allocates as usual and says where it
+    // parted.
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
+    var s3 = try allocDeviceBuffer(&compute, 1 << 16);
+    var third = try allocDeviceBuffer(&compute, 6144);
+    releaseDeviceBuffer(&compute, &s3);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(third.ptr != history.ptr and third.ptr != other.ptr);
     try std.testing.expectEqual(@import("../../plan/layout.zig").Planner.Miss.unplanned, plan_arena.divergence(&compute).first.?.why);
     releaseDeviceBuffer(&compute, &history);
     releaseDeviceBuffer(&compute, &other);
+    releaseDeviceBuffer(&compute, &third);
 }
 
 test "a CUDA plan arena idle on an idle stream gives its buffer up while a new forward is recorded" {
