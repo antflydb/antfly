@@ -570,10 +570,27 @@ backups exercise lost shard, pin and release replies and owner crashes during
 freeze, export and release. The changefeed cases check published restores,
 replay after a cold restart and expiry after losing the catalog worker.
 They also distinguish a delayed quota report from confirmed storage pressure.
+The native PostgreSQL CDC cases check cold metadata recovery in both
+cutover modes, provider reseeding, and checkpoint owner merges interrupted
+at upload start, chunk transfer, sealing, and acceptance. Like the Iceberg
+case in the base matrix, they need a disposable PostgreSQL database with
+`wal_level=logical`. Set `ANTFLY_TEST_PG_DSN` and `ANTFLY_TEST_PSQL_BIN`
+for a user that can create publications and replication slots.
 The direct enrichment gate sends a failing batch through every data gateway
 and verifies that neither the insert nor the delete took effect.
 The store-report tests in [catalog resilience](test_catalog_resilience.py)
 run separately because they use internal endpoints.
+
+Add `--include-loopback-s3` to the matrix command to require 16 more
+[backup publication cases](test_backup_publication.py). Install `minio` and
+`aws` on `PATH`. Each case starts an empty bucket on a new loopback server
+with a temporary identity. The proxy loses a successful conditional decision
+or aggregate write reply, or returns 503 while the write is unavailable.
+Both Raft and QuePaxa must reconcile native and portable backups after a
+cold catalog restart. The report records whether this group was required.
+For a targeted pytest run, set `ANTFLY_E2E_LOOPBACK_S3=1` and
+`ANTFLY_E2E_QUEPAXA=1` and select
+`test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog`.
 The enrichment tests hold a provider response across a worker handoff,
 including a return to the original node under a new term or assignment.
 The tenant scenarios use authenticated data gateways on
