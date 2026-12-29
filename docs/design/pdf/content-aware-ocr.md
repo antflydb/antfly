@@ -833,7 +833,10 @@ provides `ocr.recovery_render` and at least two recovery slots, split the
 longer axis into overlapping halves. Reuse one bounded render and one
 recovery deadline. Check orientation per crop, map each box back into
 the primary raster and record its actual dimensions, DPI and rotation.
-A truncated first crop still permits the second attempt. Store the two
+A truncated first crop still permits the second attempt. A crop that
+reaches the bottom of a failed page can retain body text followed by
+the exact stamp on its own line. Reject a bare, repeated or conflicting
+stamp. Keep the original crop text as private evidence. Store the two
 observations separately with a `regions` receipt. Overlap creates duplicate
 text, so concatenation cannot establish a complete transcript.
 
