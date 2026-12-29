@@ -218,7 +218,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("pkg/antfly-embedded/src/storage/lite/capabilities.zig"),
             .target = artifact.root_module.resolved_target,
             .optimize = artifact.root_module.optimize,
-            .imports = &.{.{ .name = "antfly_lite_options", .module = artifact.root_module.import_table.get("antfly_lite_options").? }},
+            .imports = &.{.{ .name = "antfly_build_capabilities", .module = artifact.root_module.import_table.get("antfly_build_capabilities").? }},
         }));
         const expression = if (unit == .api_kernel)
             "@import(\"antfly_hash\").Adler32.hash(\"cache probe\") ^ std.hash.Wyhash.hash(0, specs.ard) ^ std.hash.Wyhash.hash(0, specs.antfly) ^ " ++
@@ -262,7 +262,7 @@ pub fn build(b: *std.Build) void {
         \\pub fn main() void {
         \\    std.debug.print("CACHE_PROBE {s} {x} {x} {x} {x} {x} {x} {x} {x}\n", .{
         \\        @import("build_info").version(), probe_cli(), probe_distributed(),
-        \\        probe_serverless(), probe_inference(), probe_api_kernel(), probe_storage_kernel(), probe_local_query(), probe_enrichment_compute(),
+        \\        probe_serverless(), if (@import("antfly_build_capabilities").local_inference_runtime) probe_inference() else @as(u64, 0), probe_api_kernel(), probe_storage_kernel(), probe_local_query(), probe_enrichment_compute(),
         \\    });
         \\}
     );
@@ -367,8 +367,8 @@ fn inspect(module: *std.Build.Module, unit: runtime.RuntimeLibraryUnit, metadata
             std.debug.panic("compute archive depends on storage contract {s}", .{name});
         if (std.mem.eql(u8, name, "vopr"))
             std.debug.panic("{s} archive depends on simulation test support", .{@tagName(unit)});
-        if (unit != .distributed and unit != .storage_kernel and std.mem.eql(u8, name, "antfly_lite_options"))
-            std.debug.panic("{s} archive depends on Lite capability settings", .{@tagName(unit)});
+        if (unit != .distributed and unit != .storage_kernel and std.mem.eql(u8, name, "antfly_build_capabilities"))
+            std.debug.panic("{s} archive depends on local inference capability settings", .{@tagName(unit)});
         if (unit != .api_kernel and (std.mem.eql(u8, name, "antfly_mcp") or std.mem.eql(u8, name, "antfly_a2a")))
             std.debug.panic("{s} archive depends on API protocol adapters", .{@tagName(unit)});
         if ((unit == .serverless or unit == .local_query) and std.mem.eql(u8, name, "raft_engine"))

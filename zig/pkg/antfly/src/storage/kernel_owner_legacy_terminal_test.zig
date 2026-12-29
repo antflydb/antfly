@@ -125,8 +125,18 @@ test "storage owner legacy terminal resolution crosses native ABI and survives r
         const commit_time = 1_700_000_000_000_000_000;
         try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_timestamped_batch_at_raft_entry(null, &.{ .entry = .{ .version = abi.abi_version - 1 } }));
         try std.testing.expectError(error.InvalidArgument, native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, 0));
-        try native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, commit_time);
-        try native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, commit_time);
+        // A reopened owner can briefly deny writer admission. Retry the same
+        // entry as Raft would, then submit it again to verify idempotence.
+        for (0..2) |_| {
+            for (0..1000) |_| {
+                native.timestampedBatchAtRaftEntry("docs", batch, 1, 5, commit_time) catch |err| {
+                    if (err != error.RaftApplyWriterUnavailable) return err;
+                    try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+                    continue;
+                };
+                break;
+            } else return error.RaftApplyWriterUnavailable;
+        }
     }
     {
         var db = try db_mod.DB.open(a, path, options);

@@ -44,6 +44,7 @@ const control_only_storage_sources = storage_source_options.control_only;
 const LegacyLiteHandle = if (control_only_storage_sources) struct {} else antfly.lite.backend.Handle;
 const LegacyAuthBackend = if (control_only_storage_sources) struct {} else antfly.lsm_backend.BackendHandle;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
+const local_inference = @import("antfly_build_capabilities").local_inference_runtime;
 const inline_inference_codegen = builtin.is_test;
 const inference_host = if (inline_inference_codegen) @import("antfly_inference_host") else struct {};
 const inference_chunker = @import("inference_chunker");
@@ -7716,6 +7717,16 @@ pub fn runFromIterator(
         return;
     }
 
+    if (!local_inference and (cli.inference_preload_models.items.len != 0 or
+        cli.inference_models_dir != null or cli.inference_ml_dir != null or
+        cli.inference_host_budget_mb != null or cli.inference_backend_budget_mb != null or
+        cli.inference_combined_budget_mb != null or cli.inference_kv_budget_mb != null or
+        cli.inference_scratch_budget_mb != null or cli.inference_kernel_jit_mode != null))
+    {
+        std.log.err("Embedded inference options require a build with -Dlocal-inference=true", .{});
+        return error.UnsupportedOperation;
+    }
+
     try preflightOpenFileLimit();
 
     var termination_signals = antfly.common.runtime_lifecycle.ProcessSignalScope.install();
@@ -7747,6 +7758,10 @@ pub fn runFromIterator(
 
     var loaded_config: ?antfly.common.config.Config = try loadStandaloneConfig(alloc, setup_io.io(), cli.config_path, &secret_store);
     defer if (loaded_config) |*cfg| cfg.deinit();
+    if (!local_inference and loaded_config != null and loaded_config.?.inference.preload.len != 0) {
+        std.log.err("Model preload requires a build with -Dlocal-inference=true", .{});
+        return error.UnsupportedOperation;
+    }
     if (loaded_config) |*cfg| try applyHotStandbyConfigDefaults(alloc, &cli, cfg);
 
     antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
@@ -7946,9 +7961,9 @@ pub fn runFromIterator(
     }
     // The linked inference archive retains std.Io for its full node lifetime.
     // Keep the corresponding host lane lease until after node destruction.
-    var inference_lane_lease = try node_backend_runtime.ptr().acquireInferenceLane();
-    defer inference_lane_lease.release();
-    const inference_io = inference_lane_lease.io();
+    var inference_lane_lease = if (local_inference) try node_backend_runtime.ptr().acquireInferenceLane() else {};
+    defer if (local_inference) inference_lane_lease.release();
+    const inference_io = if (local_inference) inference_lane_lease.io() else {};
     var lite_backend: ?LegacyLiteHandle = null;
     var legacy_keyring: if (control_only_storage_sources) void else @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     if (comptime !control_only_storage_sources) {
@@ -8054,108 +8069,15 @@ pub fn runFromIterator(
     );
     defer storage_maintenance.deinit();
 
-    // Standalone always owns a local Antfly node. In production its heavy
-    // implementation is code-generated in the inference archive and reached
-    // through an opaque internal ABI; the shipped artifact remains one binary.
+    // The optional local node is reached through the inference archive's ABI.
     const loaded_cfg = if (loaded_config) |*cfg| cfg else null;
-    const configured_preload = if (loaded_cfg) |cfg| cfg.inference.preload else &.{};
-    const loaded_preload = if (cli.inference_preload_models.items.len == 0 and configured_preload.len != 0) blk: {
-        const out = try alloc.alloc(inference_bridge.WarmModel, configured_preload.len);
-        for (configured_preload, 0..) |model, i| {
-            out[i] = .{
-                .kind = inference_bridge.String.init(model.kind),
-                .name = inference_bridge.String.init(model.name),
-                .backend = inference_bridge.OptionalString.init(model.backend),
-                .format = inference_bridge.OptionalString.init(model.format),
-                .quantization = inference_bridge.OptionalString.init(model.quantization),
-                .cuda_precision = inference_bridge.OptionalString.init(if (model.cuda_precision) |value| @tagName(value) else null),
-                .residency_mode = switch (model.residency_mode orelse .auto) {
-                    .auto => .auto,
-                    .resident => .resident,
-                    .streamed => .streamed,
-                },
-                .memory_budget_mb = model.memory_budget_mb orelse 0,
-            };
-        }
-        break :blk out;
-    } else &.{};
-    defer if (loaded_preload.len != 0) alloc.free(loaded_preload);
-    const active_preload = if (cli.inference_preload_models.items.len != 0)
-        cli.inference_preload_models.items
-    else
-        loaded_preload;
-    const content_security_json = if (loaded_cfg) |cfg|
-        if (cfg.effectiveAntflyContentSecurity()) |security|
-            try std.json.Stringify.valueAlloc(alloc, security.*, .{})
-        else
-            null
-    else
-        null;
-    defer if (content_security_json) |json| alloc.free(json);
-    const s3_credentials_json = if (loaded_cfg) |cfg|
-        if (cfg.inference.s3_credentials) |credentials|
-            try std.json.Stringify.valueAlloc(alloc, credentials, .{})
-        else
-            null
-    else
-        null;
-    defer if (s3_credentials_json) |json| alloc.free(json);
-
     const configured_inference: antfly.common.config.Config.InferenceConfig =
         if (loaded_cfg) |cfg| cfg.inference else .{};
     // An explicit inference endpoint is a process-isolation contract, not a
     // fallback hint. In this mode standalone must not retain hidden in-process
     // routes or provider callbacks that can route a wedged native/GPU kernel
     // back into the database process.
-    const embedded_inference_enabled = configured_inference.api_url == null;
-    const effective_kernel_jit_mode = try resolveKernelJitMode(
-        configured_inference.kernel_jit.mode,
-        platform.env.getenv("ANTFLY_INFERENCE_KERNEL_JIT_MODE"),
-        cli.inference_kernel_jit_mode,
-    );
-    var worker_environment: std.ArrayList(@typeInfo(@FieldType(InferenceRuntimeConfigWire, "worker_environment")).pointer.child) = .empty;
-    defer worker_environment.deinit(alloc);
-    var environment_iterator = init.environ_map.iterator();
-    while (environment_iterator.next()) |entry| {
-        try worker_environment.append(alloc, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
-    }
-    var inference_resource_policy = if (loaded_cfg) |cfg| cfg.resources else platform.resource_policy.Resources{};
-    if (cli.inference_host_budget_mb) |value| inference_resource_policy.inference.memory.max_host_bytes = try mibToBytes(value);
-    if (cli.inference_backend_budget_mb) |value| inference_resource_policy.inference.memory.max_device_bytes = try mibToBytes(value);
-    if (cli.inference_combined_budget_mb) |value| inference_resource_policy.inference.memory.max_combined_bytes = try mibToBytes(value);
-    if (cli.inference_kv_budget_mb) |value| inference_resource_policy.inference.memory.max_kv_bytes = try mibToBytes(value);
-    if (cli.inference_scratch_budget_mb) |value| inference_resource_policy.inference.memory.max_scratch_bytes = try mibToBytes(value);
-    const audio_readers = if (loaded_cfg) |cfg| try cfg.transcribers.hostedReaders(alloc) else try alloc.alloc(antfly.transcribing.NamedConfig, 0);
-    defer alloc.free(audio_readers);
-    // The CLI knows it implements `inference _worker`. Supply its OS path
-    // explicitly: the inference owner is a static archive and cannot infer
-    // whether its final linker host is this CLI or an embedding application.
-    const worker_executable = std.process.executablePathAlloc(init.io, alloc) catch null;
-    defer if (worker_executable) |path| alloc.free(path);
-    const inference_runtime_config_json = try std.json.Stringify.valueAlloc(alloc, InferenceRuntimeConfigWire{
-        .audio_readers = audio_readers,
-        .embedded_enabled = embedded_inference_enabled,
-        .worker_executable = worker_executable,
-        .worker_environment = worker_environment.items,
-        .resources = inference_resource_policy,
-        .generation_batching = configured_inference.generation_batching,
-        .cooperative_execution = configured_inference.cooperative_execution,
-        .kernel_jit = .{
-            .mode = effective_kernel_jit_mode,
-            .cache_dir = configured_inference.kernel_jit.cache_dir,
-            .max_cache_bytes_mb = configured_inference.kernel_jit.max_cache_bytes_mb,
-            .preload_budget_ms = configured_inference.kernel_jit.preload_budget_ms,
-        },
-        .prompt_cache = .{
-            .enabled = configured_inference.prompt_cache.enabled,
-            .mode = configured_inference.prompt_cache.mode,
-            .max_bytes_mb = configured_inference.prompt_cache.max_bytes_mb,
-            .min_tokens = configured_inference.prompt_cache.min_tokens,
-            .ttl_ms = configured_inference.prompt_cache.ttl_ms,
-        },
-    }, .{});
-    defer alloc.free(inference_runtime_config_json);
-
+    const embedded_inference_enabled = local_inference and configured_inference.api_url == null;
     // Inherited policy stays live even when inference runs in a replaceable
     // worker. Explicit inference policy retains its configured precedence.
     const SecuritySource = struct {
@@ -8180,37 +8102,130 @@ pub fn runFromIterator(
         }
     };
     var security_source = SecuritySource{ .remote = remote_content, .explicit = if (loaded_cfg) |cfg| if (cfg.inference.content_security) |*security| security else null else null };
-    var handle: ?*anyopaque = null;
-    const inference_create_context = inference_bridge.CreateContext{
-        .abi_version = inference_bridge.abi_version,
-        .data_dir_ptr = data_dir.ptr,
-        .data_dir_len = data_dir.len,
-        .models_dir = inference_bridge.OptionalString.init(cli.inference_models_dir orelse if (loaded_cfg) |cfg| cfg.inference.models_dir else null),
-        .ml_dir = inference_bridge.OptionalString.init(cli.inference_ml_dir orelse if (loaded_cfg) |cfg| cfg.inference.ml_dir else null),
-        .host_limit_bytes = try mibToBytes(cli.inference_host_budget_mb orelse 0),
-        .backend_limit_bytes = try mibToBytes(cli.inference_backend_budget_mb orelse 0),
-        .combined_limit_bytes = try mibToBytes(cli.inference_combined_budget_mb orelse 0),
-        .kv_limit_bytes = try mibToBytes(cli.inference_kv_budget_mb orelse 0),
-        .scratch_limit_bytes = try mibToBytes(cli.inference_scratch_budget_mb orelse 0),
-        .process_memory_limit_bytes = process_memory_limit_bytes,
-        .process_memory_limit_provenance = inferenceMemoryLimitProvenance(
-            process_memory_resolution.effective_source,
-        ),
-        .preload_ptr = if (!embedded_inference_enabled or active_preload.len == 0) null else active_preload.ptr,
-        .preload_len = if (embedded_inference_enabled) active_preload.len else 0,
-        .keep_alive = inference_bridge.OptionalString.init(if (loaded_cfg) |cfg| cfg.inference.keep_alive else null),
-        .max_loaded_models = if (loaded_cfg) |cfg| cfg.inference.max_loaded_models orelse 0 else 0,
-        .has_max_loaded_models = if (loaded_cfg) |cfg| @intFromBool(cfg.inference.max_loaded_models != null) else 0,
-        .content_security_json = inference_bridge.OptionalString.init(content_security_json),
-        .content_security_source = .{ .context = &security_source, .acquire = SecuritySource.acquire, .release = SecuritySource.release },
-        .s3_credentials_json = inference_bridge.OptionalString.init(s3_credentials_json),
-        .runtime_config_json = inference_bridge.String.init(inference_runtime_config_json),
-        .executor = .init(&inference_io),
-        .out_handle = &handle,
-    };
-    const antfly_node = if (comptime inline_inference_codegen) blk: {
-        break :blk try inference_host.linkedInferenceCreate(&inference_create_context);
-    } else blk: {
+    // Only the executor and live security callbacks borrow this frame.
+    // The host parses the worker configuration during create.
+    const antfly_node: ?*anyopaque = if (local_inference) create: {
+        const configured_preload = if (loaded_cfg) |cfg| cfg.inference.preload else &.{};
+        const loaded_preload = if (cli.inference_preload_models.items.len == 0 and configured_preload.len != 0) blk: {
+            const out = try alloc.alloc(inference_bridge.WarmModel, configured_preload.len);
+            for (configured_preload, 0..) |model, i| {
+                out[i] = .{
+                    .kind = inference_bridge.String.init(model.kind),
+                    .name = inference_bridge.String.init(model.name),
+                    .backend = inference_bridge.OptionalString.init(model.backend),
+                    .format = inference_bridge.OptionalString.init(model.format),
+                    .quantization = inference_bridge.OptionalString.init(model.quantization),
+                    .cuda_precision = inference_bridge.OptionalString.init(if (model.cuda_precision) |value| @tagName(value) else null),
+                    .residency_mode = switch (model.residency_mode orelse .auto) {
+                        .auto => .auto,
+                        .resident => .resident,
+                        .streamed => .streamed,
+                    },
+                    .memory_budget_mb = model.memory_budget_mb orelse 0,
+                };
+            }
+            break :blk out;
+        } else &.{};
+        defer if (loaded_preload.len != 0) alloc.free(loaded_preload);
+        const active_preload = if (cli.inference_preload_models.items.len != 0)
+            cli.inference_preload_models.items
+        else
+            loaded_preload;
+        const content_security_json = if (loaded_cfg) |cfg|
+            if (cfg.effectiveAntflyContentSecurity()) |security|
+                try std.json.Stringify.valueAlloc(alloc, security.*, .{})
+            else
+                null
+        else
+            null;
+        defer if (content_security_json) |json| alloc.free(json);
+        const s3_credentials_json = if (loaded_cfg) |cfg|
+            if (cfg.inference.s3_credentials) |credentials|
+                try std.json.Stringify.valueAlloc(alloc, credentials, .{})
+            else
+                null
+        else
+            null;
+        defer if (s3_credentials_json) |json| alloc.free(json);
+
+        const effective_kernel_jit_mode = try resolveKernelJitMode(
+            configured_inference.kernel_jit.mode,
+            platform.env.getenv("ANTFLY_INFERENCE_KERNEL_JIT_MODE"),
+            cli.inference_kernel_jit_mode,
+        );
+        var worker_environment: std.ArrayList(@typeInfo(@FieldType(InferenceRuntimeConfigWire, "worker_environment")).pointer.child) = .empty;
+        defer worker_environment.deinit(alloc);
+        var environment_iterator = init.environ_map.iterator();
+        while (environment_iterator.next()) |entry| {
+            try worker_environment.append(alloc, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.* });
+        }
+        var inference_resource_policy = if (loaded_cfg) |cfg| cfg.resources else platform.resource_policy.Resources{};
+        if (cli.inference_host_budget_mb) |value| inference_resource_policy.inference.memory.max_host_bytes = try mibToBytes(value);
+        if (cli.inference_backend_budget_mb) |value| inference_resource_policy.inference.memory.max_device_bytes = try mibToBytes(value);
+        if (cli.inference_combined_budget_mb) |value| inference_resource_policy.inference.memory.max_combined_bytes = try mibToBytes(value);
+        if (cli.inference_kv_budget_mb) |value| inference_resource_policy.inference.memory.max_kv_bytes = try mibToBytes(value);
+        if (cli.inference_scratch_budget_mb) |value| inference_resource_policy.inference.memory.max_scratch_bytes = try mibToBytes(value);
+        const audio_readers = if (loaded_cfg) |cfg| try cfg.transcribers.hostedReaders(alloc) else try alloc.alloc(antfly.transcribing.NamedConfig, 0);
+        defer alloc.free(audio_readers);
+        // The CLI knows it implements `inference _worker`. Supply its OS path
+        // explicitly: the inference owner is a static archive and cannot infer
+        // whether its final linker host is this CLI or an embedding application.
+        const worker_executable = std.process.executablePathAlloc(init.io, alloc) catch null;
+        defer if (worker_executable) |path| alloc.free(path);
+        const inference_runtime_config_json = try std.json.Stringify.valueAlloc(alloc, InferenceRuntimeConfigWire{
+            .audio_readers = audio_readers,
+            .embedded_enabled = embedded_inference_enabled,
+            .worker_executable = worker_executable,
+            .worker_environment = worker_environment.items,
+            .resources = inference_resource_policy,
+            .generation_batching = configured_inference.generation_batching,
+            .cooperative_execution = configured_inference.cooperative_execution,
+            .kernel_jit = .{
+                .mode = effective_kernel_jit_mode,
+                .cache_dir = configured_inference.kernel_jit.cache_dir,
+                .max_cache_bytes_mb = configured_inference.kernel_jit.max_cache_bytes_mb,
+                .preload_budget_ms = configured_inference.kernel_jit.preload_budget_ms,
+            },
+            .prompt_cache = .{
+                .enabled = configured_inference.prompt_cache.enabled,
+                .mode = configured_inference.prompt_cache.mode,
+                .max_bytes_mb = configured_inference.prompt_cache.max_bytes_mb,
+                .min_tokens = configured_inference.prompt_cache.min_tokens,
+                .ttl_ms = configured_inference.prompt_cache.ttl_ms,
+            },
+        }, .{});
+        defer alloc.free(inference_runtime_config_json);
+
+        var handle: ?*anyopaque = null;
+        const inference_create_context = inference_bridge.CreateContext{
+            .abi_version = inference_bridge.abi_version,
+            .data_dir_ptr = data_dir.ptr,
+            .data_dir_len = data_dir.len,
+            .models_dir = inference_bridge.OptionalString.init(cli.inference_models_dir orelse if (loaded_cfg) |cfg| cfg.inference.models_dir else null),
+            .ml_dir = inference_bridge.OptionalString.init(cli.inference_ml_dir orelse if (loaded_cfg) |cfg| cfg.inference.ml_dir else null),
+            .host_limit_bytes = try mibToBytes(cli.inference_host_budget_mb orelse 0),
+            .backend_limit_bytes = try mibToBytes(cli.inference_backend_budget_mb orelse 0),
+            .combined_limit_bytes = try mibToBytes(cli.inference_combined_budget_mb orelse 0),
+            .kv_limit_bytes = try mibToBytes(cli.inference_kv_budget_mb orelse 0),
+            .scratch_limit_bytes = try mibToBytes(cli.inference_scratch_budget_mb orelse 0),
+            .process_memory_limit_bytes = process_memory_limit_bytes,
+            .process_memory_limit_provenance = inferenceMemoryLimitProvenance(
+                process_memory_resolution.effective_source,
+            ),
+            .preload_ptr = if (!embedded_inference_enabled or active_preload.len == 0) null else active_preload.ptr,
+            .preload_len = if (embedded_inference_enabled) active_preload.len else 0,
+            .keep_alive = inference_bridge.OptionalString.init(if (loaded_cfg) |cfg| cfg.inference.keep_alive else null),
+            .max_loaded_models = if (loaded_cfg) |cfg| cfg.inference.max_loaded_models orelse 0 else 0,
+            .has_max_loaded_models = if (loaded_cfg) |cfg| @intFromBool(cfg.inference.max_loaded_models != null) else 0,
+            .content_security_json = inference_bridge.OptionalString.init(content_security_json),
+            .content_security_source = .{ .context = &security_source, .acquire = SecuritySource.acquire, .release = SecuritySource.release },
+            .s3_credentials_json = inference_bridge.OptionalString.init(s3_credentials_json),
+            .runtime_config_json = inference_bridge.String.init(inference_runtime_config_json),
+            .executor = .init(&inference_io),
+            .out_handle = &handle,
+        };
+        if (comptime inline_inference_codegen)
+            break :create try inference_host.linkedInferenceCreate(&inference_create_context);
         const inference_api = try linkedInferenceApi(
             inference_bridge.Capability.provider |
                 inference_bridge.Capability.route_manifest |
@@ -8219,23 +8234,23 @@ pub fn runFromIterator(
         );
         const status = inference_api.create(&inference_create_context);
         if (!status.isOk()) return inference_bridge.errorFromStatus(status);
-        break :blk handle orelse return error.InferenceRuntimeStartupFailed;
-    };
-    var local_inference_connection_context = LocalInferenceConnectionContext{
-        .handle = antfly_node,
-    };
-    var embedded_provider_lifetime = EmbeddedInferenceProviderLifetime{
-        .handle = antfly_node,
-    };
+        break :create handle orelse return error.InferenceRuntimeStartupFailed;
+    } else null;
+    var local_inference_connection_context: ?LocalInferenceConnectionContext = if (antfly_node) |node| LocalInferenceConnectionContext{
+        .handle = node,
+    } else null;
+    var embedded_provider_lifetime: ?EmbeddedInferenceProviderLifetime = if (antfly_node) |node| EmbeddedInferenceProviderLifetime{
+        .handle = node,
+    } else null;
     // Until DataServer exists, error cleanup is owned here. Once its
     // ResourceManager is attached below, the regular defer is registered
     // after DataServer's so tokenizer budget callbacks are torn down first.
     var antfly_node_needs_errdeinit = true;
-    errdefer if (antfly_node_needs_errdeinit) {
+    errdefer if (antfly_node_needs_errdeinit) if (antfly_node) |node| {
         if (comptime inline_inference_codegen)
-            inference_host.linkedInferenceDestroy(antfly_node)
+            inference_host.linkedInferenceDestroy(node)
         else
-            linkedInferenceApiInfallible().destroy(antfly_node);
+            linkedInferenceApiInfallible().destroy(node);
     };
     // Attach before opening any context-backed auth/system stores. Those
     // handles intentionally retain the storage context for their lifetime;
@@ -8247,7 +8262,7 @@ pub fn runFromIterator(
     // and its default credential, not the disabled embedded runtime, which
     // would answer ModelNotFound or run the model in-process.
     if (comptime control_only_storage_sources) if (embedded_inference_enabled)
-        try storage_kernel_context.attachInferenceProvider(antfly_node);
+        try storage_kernel_context.attachInferenceProvider(antfly_node.?);
 
     var active_audio_runtime = try antfly.common.audio_runtime.ActiveRuntime.initWithOptions(
         alloc,
@@ -8677,14 +8692,14 @@ pub fn runFromIterator(
             .inference_max_concurrent_requests = if (loaded_config) |*cfg| cfg.resources.inference.admission.max_concurrent_requests else antfly.common.config.default_inference_max_concurrent_requests,
             .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
             .inference_request_admission_source = if (embedded_inference_enabled) .{
-                .ptr = antfly_node,
+                .ptr = antfly_node.?,
                 .try_acquire_fn = tryAcquireEmbeddedInferenceRequest,
                 .release_fn = releaseEmbeddedInferenceRequest,
                 .stats_fn = embeddedInferenceRequestStats,
             } else null,
             .local_inference_connection_target = if (embedded_inference_enabled) .{
                 .capabilities = inference_connection_abi.Capability.streaming_response,
-                .context = &local_inference_connection_context,
+                .context = &local_inference_connection_context.?,
                 .invoke = invokeLocalInferenceConnection,
             } else null,
             .ard_base_url = cli.ard_base_url,
@@ -8796,11 +8811,13 @@ pub fn runFromIterator(
             @panic("standalone provider shutdown barrier failed");
         };
         supervisor.enterShutdownStage(.inference);
-        embedded_provider_lifetime.quiesce();
-        if (comptime inline_inference_codegen)
-            inference_host.linkedInferenceDestroy(antfly_node)
-        else
-            linkedInferenceApiInfallible().destroy(antfly_node);
+        if (antfly_node) |node| {
+            embedded_provider_lifetime.?.quiesce();
+            if (comptime inline_inference_codegen)
+                inference_host.linkedInferenceDestroy(node)
+            else
+                linkedInferenceApiInfallible().destroy(node);
+        }
     }
 
     // Health, metrics, and watchdog supervision share the isolated control
@@ -8849,21 +8866,23 @@ pub fn runFromIterator(
         .observe_prompt_cache = observeInferencePromptCache,
         .observe_tokenizer_cache = observeInferenceTokenizerCache,
     };
-    const configure_context = inference_bridge.ConfigureContext{
-        .abi_version = inference_bridge.abi_version,
-        .handle = antfly_node,
-        .resource_budget = &inference_resource_budget,
-    };
-    if (comptime inline_inference_codegen) {
-        try inference_host.linkedInferenceConfigure(&configure_context);
-    } else {
-        const configure_status = (try linkedInferenceApi(
-            inference_bridge.Capability.resource_budget,
-        )).configure(&configure_context);
-        if (!configure_status.isOk()) return inference_bridge.errorFromStatus(configure_status);
+    if (antfly_node) |node| {
+        const configure_context = inference_bridge.ConfigureContext{
+            .abi_version = inference_bridge.abi_version,
+            .handle = node,
+            .resource_budget = &inference_resource_budget,
+        };
+        if (comptime inline_inference_codegen) {
+            try inference_host.linkedInferenceConfigure(&configure_context);
+        } else {
+            const configure_status = (try linkedInferenceApi(
+                inference_bridge.Capability.resource_budget,
+            )).configure(&configure_context);
+            if (!configure_status.isOk()) return inference_bridge.errorFromStatus(configure_status);
+        }
     }
     data_server.setAntflyProvider(if (embedded_inference_enabled)
-        inferenceBoundaryProvider(&embedded_provider_lifetime)
+        inferenceBoundaryProvider(&embedded_provider_lifetime.?)
     else
         null);
 
@@ -9032,8 +9051,7 @@ pub fn runFromIterator(
             public_http_config,
             cors_config,
             &handler,
-            antfly_node,
-            embedded_inference_enabled,
+            if (embedded_inference_enabled) antfly_node else null,
             api_server,
             &local_metadata,
             &unified_api_ready,
@@ -9047,8 +9065,7 @@ pub fn runFromIterator(
             public_http_config,
             cors_config,
             &handler,
-            antfly_node,
-            embedded_inference_enabled,
+            if (embedded_inference_enabled) antfly_node else null,
             api_server,
             &local_metadata,
             &unified_api_ready,
@@ -9198,15 +9215,14 @@ fn serveUnifiedWithInference(
     public_http_config: httpx.ServerConfig,
     cors_config: ?*const antfly.common.config.Config.CorsConfig,
     handler: *ApiKernelHandler,
-    antfly_node: *anyopaque,
-    register_inference_routes: bool,
+    inference_handle: ?*anyopaque,
     api_server: *ApiHttpServer,
     local_metadata: *LocalStandaloneMetadata,
     unified_api_ready: *std.atomic.Value(bool),
     lifecycle: *UnifiedServerLifecycle,
     http_runtime: *httpx.HttpRuntime,
 ) void {
-    serveUnifiedInner(true, alloc, io, public_http_config, cors_config, handler, antfly_node, register_inference_routes, api_server, local_metadata, unified_api_ready, lifecycle, http_runtime) catch |err| {
+    serveUnifiedInner(true, alloc, io, public_http_config, cors_config, handler, inference_handle, api_server, local_metadata, unified_api_ready, lifecycle, http_runtime) catch |err| {
         unified_api_ready.store(false, .release);
         lifecycle.publishFailure(err);
         std.debug.print("unified server error: {}\n", .{err});
@@ -9222,15 +9238,14 @@ fn serveUnifiedWithLinkedInference(
     public_http_config: httpx.ServerConfig,
     cors_config: ?*const antfly.common.config.Config.CorsConfig,
     handler: *ApiKernelHandler,
-    inference_handle: *anyopaque,
-    register_inference_routes: bool,
+    inference_handle: ?*anyopaque,
     api_server: *ApiHttpServer,
     local_metadata: *LocalStandaloneMetadata,
     unified_api_ready: *std.atomic.Value(bool),
     lifecycle: *UnifiedServerLifecycle,
     http_runtime: *httpx.HttpRuntime,
 ) void {
-    serveUnifiedInner(false, alloc, io, public_http_config, cors_config, handler, inference_handle, register_inference_routes, api_server, local_metadata, unified_api_ready, lifecycle, http_runtime) catch |err| {
+    serveUnifiedInner(false, alloc, io, public_http_config, cors_config, handler, inference_handle, api_server, local_metadata, unified_api_ready, lifecycle, http_runtime) catch |err| {
         unified_api_ready.store(false, .release);
         lifecycle.publishFailure(err);
         std.debug.print("unified server error: {}\n", .{err});
@@ -9247,8 +9262,7 @@ fn serveUnifiedInner(
     public_http_config: httpx.ServerConfig,
     cors_config: ?*const antfly.common.config.Config.CorsConfig,
     handler: *ApiKernelHandler,
-    antfly_node: *anyopaque,
-    register_inference_routes: bool,
+    inference_handle: ?*anyopaque,
     api_server: *ApiHttpServer,
     local_metadata: *LocalStandaloneMetadata,
     unified_api_ready: *std.atomic.Value(bool),
@@ -9276,7 +9290,7 @@ fn serveUnifiedInner(
         for (linked_inference_routes.items) |route| alloc.destroy(route);
         linked_inference_routes.deinit(alloc);
     }
-    if (register_inference_routes) {
+    if (inference_handle) |antfly_node| {
         if (comptime inline_inference) {
             try inference_host.linkedInferenceRegisterRoutesOnExcept(antfly_node, &server, @import("../api/inference_gateway.zig").public_paths);
         } else {
@@ -12143,17 +12157,8 @@ fn printUsage() void {
         \\  --ard-display-name <name>             ARD catalog host display name (default: Antfly)
         \\  --ard-public-catalog <bool>           Publish anonymous /.well-known ARD bootstrap when auth is enabled
         \\  --control-tick-ms <ms>                Control scheduling interval, 1-60000 (default: 100)
-        \\  --models-dir <path>                   Embedded AI models directory (default: ~/.antfly/inference/models)
-        \\  --ml-dir <path>                       Embedded Traditional ML directory (default: ~/.antfly/inference/ml)
-        \\  --inference-host-budget-mb <n>        Embedded inference native generation host budget override
-        \\  --inference-backend-budget-mb <n>     Embedded inference native generation backend budget override
-        \\  --inference-combined-budget-mb <n>    Embedded inference native generation combined budget override
         \\  --process-memory-budget-mb <n>        Whole-process host-memory envelope (0: auto-detect)
-        \\  --inference-kv-budget-mb <n>          Embedded inference native generation KV cache budget override
-        \\  --inference-scratch-budget-mb <n>     Embedded inference native generation scratch budget override
-        \\  --kernel-jit-mode <off|shadow|on|required> Embedded inference runtime JIT mode override
-        \\  --preload-model <kind:name|kind:backend:name> Preload and warm an embedded model before serving
-        \\  --data-dir <path>                     Local Antfly data directory root
+        \\{s}  --data-dir <path>                     Local Antfly data directory root
         \\  --storage-engine lite                 Use the single-file Lite engine
         \\  --storage-path <path.aflite>          Lite database path (required with Lite)
         \\  --file-keyring <file>                 Wrapping keyring for the encrypted Lite database
@@ -12204,7 +12209,19 @@ fn printUsage() void {
         \\  --hot-standby-epoch <id>              Hot-standby primary epoch
         \\  -h, --help                            Show this help
         \\
-    , .{});
+    , .{if (local_inference)
+        \\  --models-dir <path>                   Embedded AI models directory (default: ~/.antfly/inference/models)
+        \\  --ml-dir <path>                       Embedded Traditional ML directory (default: ~/.antfly/inference/ml)
+        \\  --inference-host-budget-mb <n>        Embedded inference native generation host budget override
+        \\  --inference-backend-budget-mb <n>     Embedded inference native generation backend budget override
+        \\  --inference-combined-budget-mb <n>    Embedded inference native generation combined budget override
+        \\  --inference-kv-budget-mb <n>          Embedded inference native generation KV cache budget override
+        \\  --inference-scratch-budget-mb <n>     Embedded inference native generation scratch budget override
+        \\  --kernel-jit-mode <off|shadow|on|required> Embedded inference runtime JIT mode override
+        \\  --preload-model <kind:name|kind:backend:name> Preload and warm an embedded model before serving
+        \\
+    else
+        ""});
 }
 
 fn parseBoolFlag(raw: []const u8) ?bool {

@@ -1403,7 +1403,7 @@ jobs:
           # The following test step retains its 25-minute execution bound.
           cd zig
           python3 tools/run_bounded_zig_build.py build capi \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
           cd ..
           python3 scripts/ci/prepare_lite_previous_reader.py --strip
 
@@ -1417,7 +1417,7 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
           python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
@@ -1674,7 +1674,7 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
           python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
@@ -1905,7 +1905,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [runtime-1, runtime-2, runtime-3, runtime-4, storage, storage-ownership]
+        shard: [runtime-1, runtime-2, runtime-3, runtime-4, storage, storage-ownership, remote-only]
     env:
       ANTFLY_ZIG_MAX_RSS: "21474836480"
       ZIG_LOCAL_CACHE_DIR: /mnt/cache/antfly/zig/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}/zig-local
@@ -1984,6 +1984,23 @@ jobs:
         if: matrix.shard == 'storage'
         working-directory: zig
         run: python3 -u -m tools.run_build_cache_contracts storage
+
+      - name: Build and exercise the server and C library without local inference
+        if: matrix.shard == 'remote-only'
+        working-directory: zig
+        shell: bash
+        run: |
+          python3 tools/run_bounded_zig_build.py -- build antfly capi capi-smoke cli-smoke-test storage-boundary-bench \
+            -Dlocal-inference=false -Dstrip=true --summary all 2>&1 | tee "$RUNNER_TEMP/remote-only.log"
+          if grep -E 'compile lib antfly-(runtime-inference|inference-core) ' "$RUNNER_TEMP/remote-only.log"; then
+            echo "Unexpected local inference archive in the build graph" >&2
+            exit 1
+          fi
+          # A remote-only server must ignore local engine settings inherited from its host.
+          export ANTFLY_INFERENCE_KERNEL_JIT_MODE=invalid-for-local-inference
+          export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+          export ANTFLY_E2E_QUEPAXA=1
+          uv run --locked --project e2e/antfly python -m pytest -q e2e/antfly/test_shared_inference_credentials.py
 
       - name: Verify physical storage compilation ownership
         if: matrix.shard == 'storage-ownership'

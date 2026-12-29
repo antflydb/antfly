@@ -17,6 +17,7 @@ const std = @import("std");
 const structlog = @import("structlog");
 const build_info = @import("build_info");
 const completion = @import("completion.zig");
+const local_inference = @import("antfly_build_capabilities").local_inference_runtime;
 const runtime_bridge = @import("runtime_bridge.zig");
 const inference_process_supervisor = @import("antfly_platform").inference_process_supervisor;
 
@@ -91,6 +92,10 @@ fn mainImpl(init: std.process.Init) !void {
         // was invoked.
         .standby => return runRuntimeUnit(.standby, subcommand, init, &args),
         .inference => {
+            if (!local_inference) {
+                std.debug.print("Local inference is unavailable in this build. Rebuild with -Dlocal-inference=true.\n", .{});
+                return error.UnsupportedOperation;
+            }
             var worker_lifetime = inference_process_supervisor.WorkerLifetime{};
             defer worker_lifetime.deinit(init.io);
             if (!invocation.has_global_prefix and try inference_process_supervisor.runIfNeeded(init, 2, &worker_lifetime)) return;
@@ -254,7 +259,7 @@ fn runCompletion(io: std.Io, args: *std.process.Args.Iterator) !void {
     };
     var buffer: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
-    try completion.write(shell, &stdout_writer.interface);
+    try completion.writeForBuild(shell, &stdout_writer.interface, local_inference);
     try stdout_writer.flush();
 }
 
@@ -266,8 +271,7 @@ fn printUsage(argv0: []const u8) void {
         \\  data
         \\  metadata
         \\  standalone
-        \\  inference
-        \\  serverless
+        \\{s}  serverless
         \\  lite           Embedded Antfly Lite databases (*.aflite)
         \\  ha             Local hot-standby HA administration
         \\
@@ -314,7 +318,7 @@ fn printUsage(argv0: []const u8) void {
         \\  ANTFLY_AGENT_MODE=1|0         Overrides piped agent-environment detection
         \\  Retrieve omitted read data with --output json; reconcile mutation receipts first.
         \\
-    , .{argv0});
+    , .{ argv0, if (local_inference) "  inference\n" else "" });
 }
 
 fn printVersion() void {
