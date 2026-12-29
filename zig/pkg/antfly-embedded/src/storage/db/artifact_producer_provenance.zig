@@ -1170,6 +1170,102 @@ pub fn referenceKey(command: publication.Command, source: publication.Source) [r
     return result;
 }
 
+/// A restarted timeline copy deletes rows in the still-inactive donor range.
+/// A row omitted from the new cut will never get a replacement publication.
+/// Prepare only the previous attempt's one-source, one-output adoptions. Leave
+/// ordinary publications, absent outputs, and shared proof graphs alone.
+pub const TimelineDelete = struct {
+    const hooks = @import("../commit_participant.zig");
+    const Entry = struct {
+        document: []const u8,
+        artifact: []const u8,
+        certificate: ArtifactCertificate,
+        source_ref: [reference_prefix.len + 24 + 8 + 32]u8,
+        document_ref: []const u8,
+        receipt: publication.ReceiptKey,
+    };
+
+    alloc: std.mem.Allocator,
+    authority: publication.Authority,
+    entries: []const Entry,
+
+    /// The caller owns the preparation arena and the borrowed delete keys.
+    pub fn prepare(arena: std.mem.Allocator, txn: anytype, namespace: publication.Namespace, documents: []const []const u8, artifacts: []const []u8) !?TimelineDelete {
+        const current = (try publication.authority(txn)) orelse return null;
+        if (!std.meta.eql(current.namespace, namespace)) return error.ArtifactCatalogDrift;
+        const alloc = @import("antfly_platform").allocator.reclaimingScratch(arena);
+        var entries: std.ArrayListUnmanaged(Entry) = .empty;
+        for (artifacts) |artifact| {
+            if (!internal_keys.isEmbeddingArtifactKey(artifact)) continue;
+            var owned = (readCurrentArtifactMetadata(alloc, txn, artifact) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => continue,
+                else => return err,
+            }) orelse continue;
+            defer owned.deinit();
+            const proof = owned.proof;
+            if (proof.origin == null or proof.producer_kind != .index or proof.producer_scope_key.len != 0 or
+                proof.sources.len != 1 or proof.artifact_sources.len != 0 or proof.effects.len != 1 or
+                proof.effects[0].family != .base_vector or proof.effects[0].value_digest == null or
+                !proof.sources[0].exists) continue;
+            try proof.validatePortableShape(alloc);
+            const source = proof.sources[0];
+            const document = for (documents) |candidate| {
+                if (std.mem.eql(u8, candidate, source.document_key)) break candidate;
+            } else return error.InvalidMergePage;
+            const command = proof.inputCommand();
+            const reference = referenceKey(command, source);
+            try entries.append(arena, .{
+                .document = document,
+                .artifact = artifact,
+                .certificate = try captureCurrentArtifactCertificate(txn, current, artifact, proof),
+                .source_ref = reference,
+                .document_ref = try documentReferenceKeyAlloc(arena, namespace, current.epoch, document, reference[reference.len - 32 ..]),
+                .receipt = publication.receiptKey(command, source),
+            });
+        }
+        if (entries.items.len == 0) return null;
+        return .{ .alloc = alloc, .authority = current, .entries = entries.items };
+    }
+
+    pub fn participant(self: *TimelineDelete) hooks.Participant {
+        return .{ .ptr = self, .reset = reset, .observe = observe, .stage = retire };
+    }
+
+    fn reset(_: *anyopaque) void {}
+    fn observe(_: *anyopaque, _: []const u8, _: ?[]const u8) void {}
+
+    /// Both postimages must be absent at this exact ordered position. Keep
+    /// the tombstone revisions and any work obligations for future writers.
+    fn retire(ptr: *anyopaque, view: hooks.View, encoded: []const u8) !void {
+        const self: *TimelineDelete = @ptrCast(@alignCast(ptr));
+        const current = (try publication.authority(view)) orelse return error.ArtifactCatalogDrift;
+        if (!std.meta.eql(current, self.authority)) return error.ArtifactCatalogDrift;
+        const position: ?publication.Position = try publication.Position.decode(encoded);
+        for (self.entries) |entry| {
+            const tombstone = try publication.capturePrimaryTombstoneSource(self.alloc, view, current.namespace, entry.document);
+            defer self.alloc.free(tombstone.document_key);
+            if (!std.meta.eql(tombstone.input_position, position) or
+                !std.meta.eql(try publication.artifactRevision(view, current.namespace, entry.artifact), position))
+                return error.EnrichmentSourceChanged;
+            if (view.get(entry.artifact)) |_| {
+                return error.EnrichmentSourceChanged;
+            } else |err| if (err != error.NotFound) return err;
+            try entry.certificate.requireCurrent(view);
+            const digest: publication.Digest = entry.certificate.value[0..32].*;
+            const receipt = (try publication.receiptAt(view, entry.receipt)) orelse return error.ArtifactCatalogCorrupt;
+            if (!std.meta.eql(receipt.publication_digest, digest) or
+                !std.mem.eql(u8, try view.get(&entry.source_ref), &digest) or
+                !std.mem.eql(u8, try view.get(entry.document_ref), &digest)) return error.EnrichmentSourceChanged;
+            try view.delete(&entry.receipt);
+            try view.delete(entry.document_ref);
+            try view.delete(&entry.source_ref);
+            try changeReferences(view, current.namespace, digest, false);
+            try view.delete(&entry.certificate.reference);
+            try changeReferences(view, current.namespace, digest, false);
+        }
+    }
+};
+
 /// One bounded maintenance page can release old-epoch references independently
 /// of proof size. The caller supplies a key obtained from the private prefix
 /// scan and must prove that epoch is no longer the active producer authority.

@@ -137,6 +137,21 @@ Indexed writes wait for each required projection after delivery. Recovery
 uses the original durable decision and rechecks each destination before
 delivery. A missing BEGIN permits only an abort certified by the coordinator.
 
+The append path binds the collected votes to the participant roster already
+held by the writer. It compares that binding again before copying the groups
+and lineages into the command. Only a missing participant needs the full
+abort roster in the proposal plan. A replacement reads durable roster data
+without the original writer's in-memory binding.
+
+If a QuePaxa mount moves, a local leader hint cannot stand in for a vote.
+Consult the current serving members under the original route fence,
+deadline and cancellation signal. A partial or mixed roster cannot certify
+membership. Only a refused admission or a conditional proposal known to
+have lost its slot permits the next candidate to try BEGIN. After an
+uncertain dispatch, resolve the original identity before attempting a new
+write. Resolution installs commit observers before writing visibility,
+receipt or outbox data so all evidence and the postimage commit together.
+
 ## Replicated storage owner boundary
 
 A prepared range identifies both a physical root and its logical namespace.
@@ -1933,6 +1948,14 @@ consensus engines use this protocol and check their own leadership or
 quorum prefix. A fresh metadata leader recovers the work from the
 replicated transition, freeze, decision and per-owner progress.
 
+Under the same catalog fence, replay the receiver's mapping over each
+incoming row, even when its sidecar list is empty. Active authored fields
+and external vectors must reproduce the exact set of artifact keys and
+bytes. Where the store issues publication receipts, require a positive
+source version for those outputs. Preserve historical artifacts outside
+the active plan. A replica that has yet to open its ordered index plan
+cannot attest that the donor is incompatible.
+
 Each row carries the exact authored vector bytes and, for a generated
 base vector, a producer proof bound to that source revision, definition,
 generation and output. Vector bytes contribute to the same ordered image
@@ -1964,7 +1987,10 @@ before the donor resumes. After the decision only forward recovery is
 legal. Publication requires receipts for the exact successor cover.
 It retires the old donor placement and publishes the enlarged receiver
 atomically. A cold metadata install must validate both parents, including
-the donor absent from the successor cover.
+the donor absent from the successor cover. Reconciliation reads public
+and staged placements, split records and merge records from a single
+metadata transaction. Combining an old transition with the new cover
+could otherwise reject a completed move during restart.
 
 The delivery RPC addresses the retained parent first. The receiver
 maps that identity and the donor to their original positions before

@@ -187120,7 +187120,7 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
     const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
     const Case = struct {
         // Use the receiver's real ordered definition and a separate donor
-        // namespace. Only the second row of the first cut names a different
+        // namespace. Only the final row of the first cut names a different
         // generator. Its source, effect and APF3 checksum remain valid.
         fn row(alloc: Allocator, donor: doc_identity.Namespace, catalog: TimelineProducer.Catalog, doc: []const u8, body: []const u8, version: u64, incompatible: bool) !TimelineDocument {
             const target = catalog.targets.get("vectors") orelse return error.TestExpectedVectorProducer;
@@ -187225,6 +187225,10 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
     var replacement: TimelineDocument = undefined;
     var corrected: TimelineDocument = undefined;
     var abandoned: publication.Digest = undefined;
+    var discarded: TimelineDocument = undefined;
+    var omitted: publication.Digest = undefined;
+    var omitted_receipt: publication.ReceiptKey = undefined;
+    var omitted_ref: []const u8 = undefined;
     {
         var db = try DB.open(a, dir.path(), F.options);
         defer db.close();
@@ -187245,11 +187249,13 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
             defer read.abort();
             break :blk try TimelineProducer.Catalog.capture(scratch, db.core.index_manager, &read, ordered.namespace, null);
         };
+        discarded = try Case.row(scratch, f.source, catalog, "a", "{\"body\":\"dropped\"}", 6, false);
         first = try Case.row(scratch, f.source, catalog, f.doc, "{\"body\":\"old\"}", 7, false);
         refused = try Case.row(scratch, f.source, catalog, "c", "{\"body\":\"second\"}", 8, true);
         replacement = try Case.row(scratch, f.source, catalog, f.doc, "{\"body\":\"new\"}", 9, false);
         corrected = try Case.row(scratch, f.source, catalog, "c", refused.value, 8, false);
         var hash = contract.CopyHasher.init();
+        hash.update(discarded);
         hash.update(first);
         hash.update(refused);
         f.proof = hash.final(f.version_floor);
@@ -187260,9 +187266,24 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
         try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
         unversioned.timestamp = contract.TimelineTimestamp.init(0, 0);
         try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
-        try db.checkTimelineMergeVectors(a, group, &.{first});
-        try Case.apply(&db, f, 4, first);
+        try db.checkTimelineMergeVectors(a, group, &.{ discarded, first });
+        try F.apply(&db, 4, .{
+            .sync_level = .write,
+            .timestamp_ns = 1,
+            .document_version_scheme = .revision_v1,
+            .merge_replication = f.context,
+            .writes = &.{ .{ .key = discarded.key, .value = discarded.value }, .{ .key = first.key, .value = first.value } },
+            .timeline_merge_timestamps = &.{ discarded.timestamp, first.timestamp },
+            .timeline_merge_vectors = &.{ discarded.vectors, first.vectors },
+        });
         abandoned = try Case.verify(&db, f, first, 4);
+        omitted = try Case.verify(&db, f, discarded, 4);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        var selected = (try provenance.readCurrentArtifactMetadata(a, &read, discarded.vectors[1].key)).?;
+        defer selected.deinit();
+        omitted_receipt = publication.receiptKey(selected.proof.inputCommand(), selected.proof.sources[0]);
+        omitted_ref = try scratch.dupe(u8, &provenance.referenceKey(selected.proof.inputCommand(), selected.proof.sources[0]));
     }
     {
         var db = try DB.open(a, dir.path(), F.options);
@@ -187293,10 +187314,17 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
         f.proof = hash.final(f.version_floor);
         try F.apply(&db, 6, f.control(.begin_copy));
         const stale = try db.timelineMergeDocumentsPage(scratch, group, f.donor, null);
-        try std.testing.expectEqual(@as(usize, 1), stale.rows.len);
-        try std.testing.expectEqualStrings(first.key, stale.rows[0].key);
-        try F.apply(&db, 7, .{ .sync_level = .write, .timestamp_ns = 1, .merge_replication = f.context, .deletes = &.{stale.rows[0].key} });
-        for (first.vectors) |sidecar| try std.testing.expectError(error.NotFound, db.core.store.get(a, sidecar.key));
+        try std.testing.expectEqual(@as(usize, 2), stale.rows.len);
+        try std.testing.expectEqualStrings(discarded.key, stale.rows[0].key);
+        try std.testing.expectEqualStrings(first.key, stale.rows[1].key);
+        // The retry omits "a" and replaces "b". Both proofs must be reclaimed
+        // by cleanup itself, even without a subsequent producer publication.
+        try F.apply(&db, 7, .{ .sync_level = .write, .timestamp_ns = 1, .merge_replication = f.context, .deletes = &.{ stale.rows[0].key, stale.rows[1].key } });
+        for ([_]TimelineDocument{ discarded, first }) |row| for (row.vectors) |sidecar| {
+            try std.testing.expectError(error.NotFound, db.core.store.get(a, sidecar.key));
+        };
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, &provenance.key(namespaceBytes(F.namespace), omitted)));
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, &provenance.key(namespaceBytes(F.namespace), abandoned)));
         try Case.apply(&db, f, 8, replacement);
         try Case.apply(&db, f, 9, corrected);
         try F.apply(&db, 10, f.control(.bootstrap_complete));
@@ -187312,6 +187340,22 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
         try std.testing.expect(!std.meta.eql(abandoned, installed));
         _ = try Case.verify(&db, f, corrected, 9);
         try std.testing.expectError(error.NotFound, db.core.store.get(a, &provenance.key(namespaceBytes(F.namespace), abandoned)));
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, &provenance.key(namespaceBytes(F.namespace), omitted)));
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, &omitted_receipt));
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, omitted_ref));
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const authority = (try publication.authority(&read)).?;
+        var page = try provenance.readDocumentProofPage(a, &read, authority, f.donor, null, 8, 4096);
+        defer page.deinit();
+        try std.testing.expect(page.next_cursor == null);
+        try std.testing.expectEqual(@as(usize, 2), page.entries.len);
+        try std.testing.expectEqualStrings(replacement.key, page.entries[0].document_key);
+        try std.testing.expectEqualStrings(corrected.key, page.entries[1].document_key);
+        try std.testing.expect((try provenance.readCurrentArtifactMetadata(a, &read, discarded.vectors[1].key)) == null);
+        const deleted = try publication.capturePrimaryTombstoneSource(scratch, &read, authority.namespace, discarded.key);
+        try std.testing.expectEqual(@as(u64, 7), deleted.input_position.?.raft.index);
+        try std.testing.expectEqualDeep(deleted.input_position, try publication.artifactRevision(&read, authority.namespace, discarded.vectors[1].key));
     }
 }
 

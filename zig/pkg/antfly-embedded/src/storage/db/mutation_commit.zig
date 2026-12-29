@@ -3094,6 +3094,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 &write_buffers.owned_delete_keys,
             );
             defer S.ownerField(self, "alloc").*.free(deleted_artifact_keys);
+            const TimelineDelete = @import("artifact_producer_provenance.zig").TimelineDelete;
+            var timeline_delete: ?TimelineDelete = null;
+            if (timeline_merge and incoming_req.deletes.len != 0 and deleted_artifact_keys.len != 0) {
+                // advancePageAlloc already fenced this delete-only cleanup to
+                // the hidden donor interval, before the first copied row.
+                const namespace = @import("online_source_contract.zig").namespaceBytes(S.ownerField(self, "core").*.identity_namespace);
+                const read = try batchProbe(&batch_probe, self);
+                timeline_delete = try TimelineDelete.prepare(preparation.effects_arena.allocator(), read, namespace, incoming_req.deletes, deleted_artifact_keys);
+            }
             // Native transfer pages can delete relationship artifacts without a
             // document or tuple delete. Classify their prepared effects too, so
             // every retirement receives this commit's nonzero lifecycle stamp.
@@ -4874,6 +4883,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};
             if (timeline_producers.records.items.len != 0) try commit_participants.append(timeline_producers.participant());
+            if (timeline_delete) |*cleanup| try commit_participants.append(cleanup.participant());
             if (coverage_rollback) |*rollback| try commit_participants.append(rollback.participant());
             // `generated_acceptance` wraps `authored_acceptance` as its inner
             // participant, so append whichever is outermost.
@@ -6031,7 +6041,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// the receiver's catalog before it enters the replicated log.
         pub fn checkMergeAuthoredVectors(
             a: std.mem.Allocator,
-            manager: *const index_manager_mod.IndexManager,
+            manager: *index_manager_mod.IndexManager,
             plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
             catalog: merge_contract.TimelineVectorCatalog,
             require_receipts: bool,

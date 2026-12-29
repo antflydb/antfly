@@ -7,6 +7,34 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m69
+
+On b06fd1042a, both split partition simulations, remote median selection,
+three merge recovery cases, all 71 mounted QuePaxa checks and the
+transaction history suites passed. A fresh Raft coordinator completed
+a cross-table decision and retired it before its predecessor returned.
+The single-table participant loss test also passed. Encrypted Raft and
+QuePaxa clusters rejected an incompatible generated page and completed
+a fresh attempt.
+Both direct-vector restart and both source-grant cases passed.
+
+Three distinct failures require reruns on the corrected candidate.
+
+- The ranked test detected excess proposal storage for a full roster and
+  votes. The append plan can bind to the roster in the writer's existing
+  observation. The wire command still needs every group and lineage.
+- The storage suite passed 267 of 268 cases. Seed capture requires the
+  leader's runtime. Suppress its workers, give the follower no runtime
+  and require zero inference calls while replaying the accepted vector.
+- Both direct-enrichment variants rejected the observer after the first
+  timeline mutation. Check the failure paths for both charging and final
+  staging, including the original participant state after abort.
+
+A separate QuePaxa sparse run stopped at producer BEGIN during setup.
+The log reported temporary storage unavailability without distinguishing
+a lost conditional proposal from missing admission evidence. Exercise
+both refusal paths while keeping uncertain delivery non-retryable.
+
 ## Main runs 2127m67 and 2127m68
 
 - The m66 stripped local server passed all 12 cases in
@@ -27,8 +55,8 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
   during capture, no rejection receipt while the voter plan is behind,
   then identical seeded vectors on leader and follower after refresh.
 - The same m68 build passed both ranked suites (22 and 143), six
-  public lifecycle and split simulations, four merge recovery simulations
-  and two split partition cases. The stripped server passed the sparse
+  public lifecycle and split simulations, remote median selection, three merge
+  recovery simulations and two split partition cases. The stripped server passed the sparse
   producer and encrypted generated-page rollback tests on Raft and
   QuePaxa, both direct-vector restart cases, the protected adoption
   restart, and both live source-grant checks. The earlier Raft restarts

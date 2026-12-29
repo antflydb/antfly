@@ -307,7 +307,13 @@ pub fn inspect(a: Allocator, reader: anytype, catalog: Catalog, cut: ?Cut, key: 
     const prefix = try keys.documentExactPrefixAlloc(a, document);
     defer a.free(prefix);
     var txn = BoundedReader(@TypeOf(reader)){ .txn = reader, .document_prefix = prefix };
-    var owned = (try provenance.readCurrentForArtifact(a, &txn, key, value)) orelse return error.UnsupportedTimelineEffect;
+    // This lookup runs entirely inside the signed copy's read transaction.
+    // A mismatched artifact stamp or dependency cannot become current in
+    // this image. A newer parent prefix must still invalidate the refusal.
+    var owned = (provenance.readCurrentForArtifact(a, &txn, key, value) catch |err| switch (err) {
+        error.EnrichmentSourceChanged => return error.UnsupportedTimelineEffect,
+        else => return err,
+    }) orelse return error.UnsupportedTimelineEffect;
     defer owned.deinit();
     const proof = owned.proof;
     try requireProof(a, proof, key, value, document, source, version);
@@ -646,6 +652,15 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
     try testing.expectEqualDeep(witness.checksum, adopted.proof.origin.?.proof_checksum);
     const verified = (try inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7)).?;
     try testing.expectEqualDeep(witness, verified.witness);
+    // Both the source and receiver inspect an immutable prefix. The same
+    // discrepancy during an in-flight apply is still an ordinary conflict.
+    const moved_stamp = try (publication.Position{ .raft = .{ .term = 3, .index = 12 } }).encode();
+    inline for (.{ publication.artifactRevisionKey(receiver, key), publication.inputRevisionKey(receiver, document) }) |stamp| {
+        try store.put(&stamp, &moved_stamp);
+        try testing.expectError(error.UnsupportedTimelineEffect, inspect(a, &store, prepared.catalog, null, key, value, document, digest(json), 7));
+        try testing.expectError(error.UnsupportedTimelineEffect, inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7));
+        try store.put(&stamp, &encoded);
+    }
     var other = prepared.cut.?;
     other.pin[0] ^= 1;
     try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, other, key, value, document, digest(json), 7));
