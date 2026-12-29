@@ -44140,6 +44140,73 @@ test "time series exact keyword filters admit empty shards without accepting mis
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
 }
 
+test "optional numeric range disjunction compiles one scan and preserves scoped membership" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "rank", .source_field = "rank", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "a", .value = "{\"rank\":1}" },
+        .{ .key = "gap", .value = "{\"rank\":2}" },
+        .{ .key = "b", .value = "{\"rank\":3.5}" },
+        .{ .key = "missing", .value = "{\"body\":\"page\"}" },
+        .{ .key = "large", .value = "{\"rank\":9007199254740993}" },
+        .{ .key = "neighbor", .value = "{\"rank\":9007199254740992}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    var clauses: [40]search_mod.SearchQuery = undefined;
+    for (&clauses, 0..) |*clause, i| {
+        const point: f64 = switch (i) {
+            0, 2 => 3.5,
+            1 => 1,
+            else => @floatFromInt(i + 10),
+        };
+        clause.* = .{ .numeric_range = .{ .field = "rank", .min = point, .max = point, .inclusive_max = true } };
+    }
+    var boolean: search_mod.BoolQuery = .{ .should = &clauses, .min_should = 1 };
+    const compiled = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 1), compiled.bool_filter.should.len);
+    try std.testing.expectEqual(@as(usize, 39), compiled.bool_filter.should[0].range.points.len);
+    const hits = try snapshot.executeFilter(a, compiled);
+    defer a.free(hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, hits);
+    var scope = roaring.RoaringBitmap.init(a);
+    defer scope.deinit();
+    try scope.addRange(1, 4);
+    var limited = try compiled.executeWithinScope(a, &snapshot.segments[0], 0, &scope, .{});
+    defer limited.deinit();
+    try std.testing.expect(limited.cardinality() == 1 and limited.contains(2));
+
+    boolean.min_should = 2;
+    const threshold = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    const duplicate = try snapshot.executeFilter(a, threshold);
+    defer a.free(duplicate);
+    try std.testing.expectEqualSlices(u32, &.{2}, duplicate);
+    boolean.min_should = 1;
+    boolean.should = clauses[0..2];
+    clauses[0].numeric_range.inclusive_max = false;
+    const open = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 2), open.bool_filter.should.len);
+    clauses[0].numeric_range.inclusive_max = true;
+    const large: typed_dv.NumericValue = .{ .u64_val = 9007199254740993 };
+    const small: typed_dv.NumericValue = .{ .i64_val = 1 };
+    clauses[0].numeric_range.exact_bounds = .{ .min = large, .max = large };
+    clauses[1].numeric_range.exact_bounds = .{ .min = small, .max = small };
+    const exact = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 1), exact.bool_filter.should.len);
+    const exact_hits = try snapshot.executeFilter(a, exact);
+    defer a.free(exact_hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 4 }, exact_hits);
+}
+
 test "cold numeric range proof contention preserves filtered ANN eligibility" {
     const a = std.testing.allocator;
     const schema: runtime_schema_mod.TableSchema = .{
