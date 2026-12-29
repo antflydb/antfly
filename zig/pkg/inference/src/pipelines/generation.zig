@@ -5240,18 +5240,21 @@ pub const NativeGenerationPipeline = struct {
                 const planned_chunk = attempt.chunk;
                 const total_chunk_end = attempt.total_end;
                 const route = prompt_plan.bindChunk(request, &cursor, attempt, prompt_ids, self.execution_lock, select_v1_gpu_oracle, &exact_prefill_calls);
+                // A planned chunk runs in this request's turn, as its planned
+                // decode steps do, rather than in the scheduler's batch.
+                const planned_prefill = self.plannedPrefillServes(decode_state, route.request);
                 const chunk = route.request.token_ids;
                 const known_tokens = if (route.request.kv_backing_tokens > total_chunk_end and self.cb.kind() == .metal) route.request.kv_backing_tokens else 0;
                 if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, known_tokens);
                 defer if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, 0);
                 debugGenerationStage(
-                    "executePrefill chunk start processed={d} chunk_len={d} total_chunk_end={d} current_chunk_size={d} output={s} weight_route_hint={s}",
-                    .{ attempt.start, chunk.len, total_chunk_end, cursor.current_chunk_size, @tagName(attempt.output_intent), @tagName(planned_chunk.weight_route_hint) },
+                    "executePrefill chunk start processed={d} chunk_len={d} total_chunk_end={d} current_chunk_size={d} output={s} weight_route_hint={s} planned={}",
+                    .{ attempt.start, chunk.len, total_chunk_end, cursor.current_chunk_size, @tagName(attempt.output_intent), @tagName(planned_chunk.weight_route_hint), planned_prefill },
                 );
                 if (self.scheduler) |scheduler| {
                     if (self.scheduler_lease) |lease| {
                         if (self.io) |io| {
-                            if (route.scheduler_eligible) {
+                            if (route.scheduler_eligible and !planned_prefill) {
                                 prefill_last_logits = self.runScheduledPrefillBatch(scheduler, lease, io, decode_state, chunk, total_chunk_end, total_chunk_end == seq_len, allow_shared_kv_prefill) catch |err| {
                                     if (try cursor.retryMemoryBudgetExceeded(attempt, err)) continue;
                                     return err;
@@ -5273,8 +5276,12 @@ pub const NativeGenerationPipeline = struct {
                         }
                     }
                 }
-                var numerical = self.prefillRuntime(decode_state, route.execution_mutex);
-                const outcome = try numerical.runChunk(route.request);
+                const outcome: decoder_prefill.ChunkOutcome = if (planned_prefill)
+                    .{ .complete = try self.plannedPrefillChunk(route.request, decode_state, route.execution_mutex) }
+                else blk: {
+                    var numerical = self.prefillRuntime(decode_state, route.execution_mutex);
+                    break :blk try numerical.runChunk(route.request);
+                };
                 switch (outcome) {
                     .retry_chunk_size => |smaller| {
                         try cursor.retry(attempt, smaller);
@@ -6836,6 +6843,82 @@ pub const NativeGenerationPipeline = struct {
     /// would answer and it declined; each rerun asks the entries that
     /// declined so far.
     const plain_kv_assumed_retries = 8;
+
+    /// Whether a prompt chunk runs as a planned forward over the sequence's
+    /// paged KV views (`plannedPrefillChunk`): where its decode steps will be
+    /// planned, for chunks whose output is the KV, the last row's logits or
+    /// its greedy token. Metal by default; `ANTFLY_GPT_PLANNED_PREFILL=0`
+    /// turns it off and `=1` asks for it on other backends.
+    fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest) bool {
+        const choice = platform.env.getenv("ANTFLY_GPT_PLANNED_PREFILL");
+        if (choice) |value| {
+            if (std.mem.eql(u8, value, "0")) return false;
+        } else if (self.cb.kind() != .metal) return false;
+        if (!self.plainKvEnabled() or self.compiledWholeModel() or self.draft_cb != null) return false;
+        // A recurrent model's slots would advance over a chunk's rerun.
+        if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
+        // The first chunk's append attaches the sequence.
+        if (decode_state.kv_manager == null or decode_state.pool_id == null or (decode_state.sequence_id == null and decode_state.total_tokens != 0)) return false;
+        // A sequence's view exists from its first chunk on: the first one
+        // starts the sequence at position zero.
+        if (decode_state.kvView()) |view| {
+            if (view.position_offset != 0) return false;
+        } else if (decode_state.total_tokens != 0) return false;
+        if (decode_state.selection_capture_enabled or (decode_state.qwen3vl_mrope_position_delta orelse 0) != 0) return false;
+        if (request.capture_hidden or request.compact_selected or request.exact_repeat_probe or request.already_prefilled != 0) return false;
+        return switch (request.output_intent) {
+            .kv_only, .last_logits, .greedy_token => true,
+            else => false,
+        };
+    }
+
+    /// One prompt chunk as a planned forward over views of the sequence's
+    /// paged KV, under the plan its decode steps then take. Chunks of one
+    /// row count share a recording, so the prompt's equal chunks after the
+    /// first are guided. A model whose later layers read an earlier layer's
+    /// KV runs them for the last row only, and not at all for a chunk whose
+    /// output is the KV.
+    fn plannedPrefillChunk(self: *NativeGenerationPipeline, request: decoder_prefill.ChunkRequest, decode_state: *NativeDecodeState, mutex: ?*std.atomic.Mutex) !decoder_prefill.Output {
+        var access: execution_control_mod.ExecutionAccess = if (mutex) |lock| self.executionAccess(lock) else .{ .io = self.io, .control = self.execution_control };
+        var scope = try access.acquireScope();
+        defer if (scope) |*value| value.deinit();
+        const chunk = request.token_ids;
+        const end = request.total_chunk_end;
+        if (chunk.len == 0 or chunk.len > end) return error.InvalidPrefillChunk;
+        try decode_state.appendPrefillChunkWithCleanup(chunk.len, .{ .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null, .operation = self.cb.operationToken() });
+        const plain = try self.plainKvState(decode_state, end);
+        plain.drain(&self.cb);
+        try plain.plan.setPipelined(false);
+        const start = end - chunk.len;
+        plain.cache.positions = start;
+        defer plain.cache.positions = decode_state.total_tokens;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = end, .query_sequence_len = chunk.len, .kv_sequence_len = end, .plain_kv = &plain.cache, .position_delta = plain.position_delta };
+        const plan = plain.plan;
+        // A chunk's first recording asks each optional entry: assuming the
+        // answer would rerun the whole chunk for each entry that declines.
+        const assumed = plan.options.assume_optional_answers;
+        plan.options.assume_optional_answers = false;
+        defer plan.options.assume_optional_answers = assumed;
+        var forward = plan.backend();
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent) }), start, end, plain.position_delta);
+            const failure: anyerror = blk: {
+                const out = gpt_arch.plainKvPrefill(&forward, self.allocator, self.gpt_config, chunk, &ctx, request.output_intent) catch |err| break :blk err;
+                plan.end() catch |err| {
+                    if (out.last_logits) |values| self.allocator.free(values);
+                    break :blk err;
+                };
+                if (plan_mod.stats_requested()) plan_mod.logStats(plan);
+                debugGenerationStage("executePrefill planned rows={d} end={d} output={s}", .{ chunk.len, end, @tagName(request.output_intent) });
+                return .{ .last_logits = out.last_logits, .greedy_token = out.greedy_token };
+            };
+            plan.abandon();
+            if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+            if (failure == error.PlanDiverged and attempt < plain_kv_assumed_retries) continue;
+            return failure;
+        }
+    }
 
     /// The logits for the last of `ids`, from a planned step over views of
     /// the sequence's paged KV.

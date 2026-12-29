@@ -26903,6 +26903,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         kv_out_dim: usize,
     ) anyerror!?ops.LinearNoBiasTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        // A prompt chunk's projections run apart, each on the tiled kernel
+        // where it serves the shape; the fused Q/K/V kernel reads each
+        // weight row once per four input rows.
+        if (rows >= 128) return null;
         const input_buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(input_buf)) return null;
         const input_metal = if (input_buf.metal_tensor) |*tensor| tensor else return null;
@@ -27887,8 +27891,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         // The fused kernel sums a head's squares in a different order than
         // the row norm. Outside the A4B fast path only a frame that asked
-        // for the parallel row kernels takes it, and only for a single row.
-        const parallel_row = self.frame_parallel_row_kernels and rows == 1 and
+        // for the parallel row kernels (a plan's) takes it: a decode step's
+        // row, or a planned prompt chunk's rows, as the whole-model and
+        // eager prefill routes run them.
+        const parallel_row = self.frame_parallel_row_kernels and
             !@import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion");
         if (!parallel_row and !residentExpertsFeatureEnabled(
             self,
@@ -34852,6 +34858,49 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return denseBuf(std.heap.c_allocator, output, true, &shape);
     }
 
+    /// A prompt chunk's gated FFN over Q4_0 weights: gate, up and the
+    /// activation in the runtime's pair-activation kernel, then the down
+    /// projection. Null where that kernel does not take the shape, before
+    /// anything runs.
+    fn multiRowQ4GatedFfn(self: *MetalCompute, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
+        for ([_]CT{ request.gate_weight, request.up_weight, request.down_weight }) |weight| {
+            const buf = toBuf(weight);
+            const storage = buf.quantized_storage orelse buf.runtime_quantized_storage orelse return null;
+            if (!storage.tensor_type.eql(.{ .known = .Q4_0 })) return null;
+        }
+        if (bufHasAnyQuantizedStorage(toBuf(request.input))) return null;
+        var gate_zero_bias_view: Buf = undefined;
+        var gate_zero_bias_shape: [1]i64 = undefined;
+        const gate_zero_bias = try self.borrowedZeroBiasBuf(&gate_zero_bias_view, &gate_zero_bias_shape, request.intermediate_size);
+        var output_zero_bias_view: Buf = undefined;
+        var output_zero_bias_shape: [1]i64 = undefined;
+        const output_zero_bias = try self.borrowedZeroBiasBuf(&output_zero_bias_view, &output_zero_bias_shape, request.hidden_size);
+        const gate_slot = (try self.ensureDynamicLinearSlot(request.gate_weight, gate_zero_bias, request.hidden_size, request.intermediate_size)) orelse return null;
+        const up_slot = (try self.ensureDynamicLinearSlot(request.up_weight, gate_zero_bias, request.hidden_size, request.intermediate_size)) orelse return null;
+        const down_slot = (try self.ensureDynamicLinearSlot(request.down_weight, output_zero_bias, request.intermediate_size, request.hidden_size)) orelse return null;
+        var input = try self.ownedMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        if (!input.isDevice() or input.ndim() != 2 or @as(usize, @intCast(input.dim(0))) != request.rows or @as(usize, @intCast(input.dim(1))) != request.hidden_size) return null;
+        var gated = (try metal_runtime.tryApplyQuantizedRuntimeLinearPairActivation(
+            self.provider_impl,
+            gate_slot,
+            up_slot,
+            input,
+            request.rows,
+            request.hidden_size,
+            request.intermediate_size,
+            @backingInt(request.activation),
+        )) orelse return null;
+        defer self.retireTemporaryWorkspaceValue(&gated);
+        const output = (try metal_runtime.decoderRuntimeApplyLinear(self.provider_impl, .{
+            .slot = down_slot,
+            .input = gated,
+            .in_dim = request.intermediate_size,
+            .out_dim = request.hidden_size,
+        })) orelse return error.MetalDispatchFailed;
+        return self.takeTensor(output);
+    }
+
     fn gatedFfnNoBiasOp(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
         if (request.pre_norm_weight != null) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -34865,6 +34914,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // decoder whose three weights are Q4_0 (`tryDeviceQuantizedGatedFfn`
         // declines the rest); the runtime's pair-activation policy decides
         // whether the kernel is on.
+        if (!lighton and !lighton_prefill and request.rows > 1) return self.multiRowQ4GatedFfn(request);
         if (!lighton and !lighton_prefill) {
             if (request.rows != 1) return null;
             for ([_]CT{ request.gate_weight, request.up_weight, request.down_weight }) |weight| {
