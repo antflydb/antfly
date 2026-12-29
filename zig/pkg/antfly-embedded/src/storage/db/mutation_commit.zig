@@ -3483,14 +3483,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 ));
             // Hidden pages never append replay. A reservation (including a
             // gap left by a failed write) can disappear on cold reopen, so
-            // it cannot date their ordinal creation. Use the first possible
-            // replay after the durable cut. Cleanup or successor publication
-            // will be at this generation or later, even after a restart.
+            // it cannot date their ordinal creation. The durable cut owns
+            // the staged identity. Range publication controls visibility.
+            // Leave the next generation to the first real replay, even if
+            // no index exists at cutover and that replay is a deletion.
             const hidden_merge_rows = timeline_merge and req.writes.len != 0;
             const sequence = if (hidden_merge_rows) blk: {
                 const store = S.ownerField(self, "core").*.store;
-                const last = try store.lastReplaySequenceFromTxn(try batchProbe(&batch_probe, self), 0);
-                break :blk try std.math.add(u64, last, 1);
+                break :blk try store.lastReplaySequenceFromTxn(try batchProbe(&batch_probe, self), 0);
             } else if (elide_semantic_noop_replay)
                 S.ownerField(self, "core").*.nextDerivedSequence()
             else if (opts.dag_source_preview != null)

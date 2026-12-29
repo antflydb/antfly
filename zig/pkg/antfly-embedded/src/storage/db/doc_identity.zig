@@ -3119,7 +3119,7 @@ fn writeOrdinalDocMappingTxn(txn: anytype, ordinal: DocOrdinal, doc_id: []const 
 fn writeOrdinalStateTxn(alloc: Allocator, txn: anytype, ordinal: DocOrdinal, state: OrdinalState) !void {
     const mutable_txn = txn;
     const key = internal_keys.identityOrdinalStateKey(ordinal);
-    const encoded = encodeOrdinalState(state);
+    const encoded = try encodeOrdinalState(state);
     try mutable_txn.put(key[0..], encoded[0..]);
     const doc_id = (try lookupDocIdTxn(alloc, mutable_txn, ordinal)) orelse return error.InvalidDocIdentity;
     defer alloc.free(doc_id);
@@ -3225,10 +3225,8 @@ fn appendOrdinalStateWrite(
     ordinal: DocOrdinal,
     state: OrdinalState,
 ) !void {
-    // Never commit an ordinal that the next reader cannot decode.
-    try state.validate();
     const state_key = internal_keys.identityOrdinalStateKey(ordinal);
-    const encoded_state = encodeOrdinalState(state);
+    const encoded_state = try encodeOrdinalState(state);
     try writes.append(alloc, .{
         .key = try alloc.dupe(u8, state_key[0..]),
         .value = try alloc.dupe(u8, encoded_state[0..]),
@@ -3301,7 +3299,9 @@ fn appendNamespaceWrite(
     try writes.append(alloc, .{ .key = key, .value = value });
 }
 
-fn encodeOrdinalState(state: OrdinalState) [25]u8 {
+fn encodeOrdinalState(state: OrdinalState) ![25]u8 {
+    // Transactional and batched writes must obey the same rules as readers.
+    try state.validate();
     var out: [25]u8 = undefined;
     std.mem.writeInt(u64, out[0..8], state.canonical_doc_id, .big);
     std.mem.writeInt(u64, out[8..16], state.created_generation, .big);
@@ -3653,7 +3653,7 @@ test "ordinal state round trip" {
         .created_generation = 22,
         .deleted_generation = 33,
     };
-    const encoded = encodeOrdinalState(state);
+    const encoded = try encodeOrdinalState(state);
     const decoded = try decodeOrdinalState(&encoded);
     try std.testing.expectEqual(state.canonical_doc_id, decoded.canonical_doc_id);
     try std.testing.expectEqual(state.created_generation, decoded.created_generation);
@@ -4062,11 +4062,16 @@ test "validate store rejects invalid ordinal generation history" {
     );
     try store.putBatchWithReplay(null, writes.items, &.{}, null);
 
-    const invalid_state = encodeOrdinalState(.{
+    var bad = OrdinalState{
         .canonical_doc_id = canonicalDocId(0, 0, "doc:a"),
         .created_generation = 10,
         .deleted_generation = 9,
-    });
+    };
+    try std.testing.expectError(error.InvalidDocIdentity, encodeOrdinalState(bad));
+    // Corrupt an otherwise well-formed tombstone on disk.
+    bad.deleted_generation = 10;
+    var invalid_state = try encodeOrdinalState(bad);
+    std.mem.writeInt(u64, invalid_state[17..25], 9, .big);
     const state_key = internal_keys.identityOrdinalStateKey(1);
     try store.putBatchWithReplay(null, &.{.{
         .key = state_key[0..],

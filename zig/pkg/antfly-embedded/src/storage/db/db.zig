@@ -186654,6 +186654,31 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
         try std.testing.expectEqual(F.stamp.sourceNs(), (try ttl_mod.readSourceTimestamp(db.core.store, a, f.doc)).?);
         try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
         try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 8, page));
+        if (!indexed) {
+            // No consumer advanced the journal at cutover. Build a reader
+            // over the new range and use its token through the next mutation.
+            try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+            try f.expectDonorIndexed(&db);
+            try std.testing.expectEqual(committed, db.core.nextDerivedSequence());
+            const captured = (try db.searchRequestAtCurrentIdentityGeneration(.{})).identity_read_generation.?;
+            try db.applyOrderedTimelineMutation(.{
+                .source_producer = .ordinary,
+                .deletes = &.{f.doc},
+                .timestamp_ns = F.source_floor + 1,
+                .document_version_scheme = .revision_v1,
+                .sync_level = .write,
+            }, .{ .term = entry.term, .index = 8 }, .{ .lineage = baseline.owner.lineage, .physical = 100 }, false);
+            try std.testing.expectEqual(committed + 1, db.core.nextDerivedSequence());
+            try std.testing.expectError(error.IdentityReadGenerationChanged, db.searchRequestAtCurrentIdentityGeneration(.{
+                .identity_read_generation = captured,
+            }));
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const ordinal = (try doc_identity.lookupOrdinalTxn(a, &read, f.doc)).?;
+            const state = (try doc_identity.lookupStateTxn(&read, ordinal)).?;
+            try std.testing.expect(!state.isLive());
+            try std.testing.expect(state.isVisibleAt(captured));
+        }
     }
 }
 
