@@ -12816,8 +12816,9 @@ over).
   TF32 projections. `ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION=0`
   and `ANTFLY_INFERENCE_CUDA_GLINER_TF32=0` restore F32. Debug build at
   4,096 words: 2,680 → 340 ms (attention) → 297 (with TF32), F1 1.000
-  against PyTorch f32 on every row. The SM89 F32 GEMM attention still runs
-  first where it applies (up to 512 tokens on SM89).
+  against PyTorch f32 on every row. The F32 GEMM attention (formerly
+  SM89-only) now serves only the FP32 Decide and specialty DeBERTa
+  profiles, on every GPU; boundary models no longer take it.
 - **EmbeddingGemma 2 images.** The register-output BF16 prefix-key program
   (`antfly_attention_bf16_bshd_prefix_rf_q64_k64_hd64`, already in the
   image as an opt-in) is the default where its native code exists; it

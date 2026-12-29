@@ -387,7 +387,7 @@ pub fn debertaDisentangledAttentionCompact(ctx: *anyopaque, q_ct: CT, k_ct: CT, 
     var device = try allocDeviceBuffer(self, count * 4);
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     const buffers = [7]buffer_mod.DeviceBuffer{ q.buffer, k.buffer, v.buffer, qr.buffer, kr.buffer, ids_device, mask_device };
-    if (!try tryGliner25GemmAttention(self, device, buffers, batch, sequence, heads, relative, false)) {
+    if (!try tryGliner25GemmAttention(self, device, buffers, batch, sequence, heads, relative)) {
         releaseDeviceBuffer(self, &device);
         self.allocator.free(shape);
         return null;
@@ -430,7 +430,7 @@ pub fn debertaDisentangledAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: C
     // attention: the 128-token transition can change Decide classifications.
     const attention_mode = debertaAttentionExecutionMode(self.qualified_span_fp32, self.qualified_decide_fp32 or self.qualified_decide_q8, cudaDebertaAttentionMode());
     if ((self.qualified_span_fp32 or self.qualified_decide_fp32) and head_dim == 64) {
-        if (try tryGliner25GemmAttention(self, device, .{ q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, q_r_tensor.buffer, k_r_tensor.buffer, .{}, mask_device }, batch, seq_len, num_heads, rel_positions, false)) {
+        if (try tryGliner25GemmAttention(self, device, .{ q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, q_r_tensor.buffer, k_r_tensor.buffer, .{}, mask_device }, batch, seq_len, num_heads, rel_positions)) {
             self.stats.launch_attention += 1;
             return output.intoTensor();
         }

@@ -1377,7 +1377,6 @@ pub const RuntimeStats = struct {
     gliner25_compact_fp32_attention_calls: usize = 0,
     gliner25_pointer_fp32_attention_calls: usize = 0,
     gliner25_fused_fp32_bias_calls: usize = 0,
-    gliner25_compact_boundary_attention_calls: usize = 0,
     deberta_stream_f16_attention_calls: usize = 0,
     deberta_stream_f16_attention_fallbacks: usize = 0,
     deberta_stream_f16_staging_calls: usize = 0,
@@ -5027,10 +5026,6 @@ pub const CudaCompute = struct {
         else
             null;
         defer if (profile) |*scope| scope.end();
-        if (self.gliner.boundary_inference and !self.gliner.mixed_attention and descriptor.kind == 30 and descriptor.dims[3] == 64) {
-            if (descriptor.dims[5] != 0) return error.UnsupportedTensorType;
-            if (try tryGliner25GemmAttention(self, output, inputs[0..7].*, descriptor.dims[0], descriptor.dims[1], descriptor.dims[2], descriptor.dims[4], true)) return;
-        }
         try self.kernels.launchGliner25Boundary(&self.ctx, inputs, output, descriptor, work, self.gliner.boundary_inference, self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention);
         const tensor_core_attention = self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention;
         if (self.gliner.boundary_inference and tensor_core_attention and descriptor.kind == 30 and
@@ -37028,7 +37023,7 @@ test "GLiNER BF16 encoder upload map failure releases the owned key" {
     try std.testing.expectEqual(failing.allocated_bytes + weight.name.len, failing.freed_bytes);
 }
 
-pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool) !bool {
+pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize) !bool {
     const attention = @import("families/gliner/gliner25_fp32_attention.zig");
     if (!gliner25CompactAttentionAvailable(self)) return false;
     _ = attention.plan(batch, sequence, heads, 64, relative) orelse return false;
@@ -37038,22 +37033,23 @@ pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuf
     const blas = trainingBlas(self) catch return false;
     if (!blas.supportsWorkspace()) return false;
     const workspace = self.cublaslt_workspace_scratch.acquire(&self.ctx, attention.workspace_limit) catch return false;
-    if (try attention.run(&self.ctx, blas, &self.kernels, workspace, output, inputs, batch, sequence, heads, relative, boundary)) self.stats.gliner25_pointer_fp32_attention_calls += 1;
+    if (try attention.run(&self.ctx, blas, &self.kernels, workspace, output, inputs, batch, sequence, heads, relative, false)) self.stats.gliner25_pointer_fp32_attention_calls += 1;
     self.stats.gliner25_gemm_fp32_attention_calls += 1;
-    if (boundary and relative < 512) self.stats.gliner25_compact_boundary_attention_calls += 1;
     return true;
 }
 
+/// GEMM attention for the FP32 DeBERTa span and Decide profiles on every
+/// GPU. GLiNER2.5 boundary attention keeps its fused kernels: on GB10 the
+/// GEMM route lost its 8 x 384-word cohort and cost 190 MiB more.
 pub fn gliner25CompactAttentionAvailable(self: *const CudaCompute) bool {
-    return self.ctx.info.compute_major == 8 and self.ctx.info.compute_minor == 9 and
-        self.kernels.gliner25_attention_softmax_f32 != null and
+    return self.kernels.gliner25_attention_softmax_f32 != null and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FP32_ATTENTION");
 }
 
 pub fn compactDebertaRelativeProjectionEnabled(ctx: *anyopaque, sequence: usize) bool {
     const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
-    return (self.qualified_decide_fp32 or self.gliner.boundary_inference) and sequence > 0 and sequence <= 512 and
+    return self.qualified_decide_fp32 and sequence > 0 and sequence <= 512 and
         gliner25CompactAttentionAvailable(self);
 }
 
