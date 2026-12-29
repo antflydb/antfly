@@ -4199,6 +4199,36 @@ fn runPrepareFanout(
     }
 }
 
+// A sealed predecessor and a not-yet-serving successor can both refuse
+// phase two. Re-resolve the same group and physical table at each step.
+// A missing transaction, a conflicting decision, and a generic gateway
+// response provide no evidence of a handoff.
+fn decisionPlacementUnavailable(err: anyerror) bool {
+    return switch (err) {
+        error.TopologyChanged,
+        error.ConfigurationSealed,
+        error.DecisionNotProposed,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.NotLeader,
+        error.MetadataSnapshotUnavailable,
+        error.CatalogRoutingUnavailable,
+        error.CatalogRoutingSnapshotTimeout,
+        error.StorageReadTemporarilyUnavailable,
+        error.ReadUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+fn waitForDecisionPlacement(deadline: u64, delay: *u64) bool {
+    const remaining = deadline -| platform_time.monotonicNs();
+    if (remaining <= delay.*) return false;
+    sleepNs(delay.*);
+    delay.* = @min(250 * std.time.ns_per_ms, delay.* * 2);
+    return platform_time.monotonicNs() < deadline;
+}
+
 /// Only followers of an established decision reach this path. A hidden
 /// restore participant is outside ordinary serving routes. Redeliver the
 /// identical decision while the plan's scoped router is still attached.
@@ -4208,7 +4238,25 @@ fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64
     var retries: usize = 0;
     while (true) {
         worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation) catch |err| {
-            if (!scoped) return err;
+            if (!scoped) {
+                if (!decisionPlacementUnavailable(err)) return err;
+                const deadline = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+                var delay: u64 = coordinator_resolution_retry_ns;
+                var failure = err;
+                while (!cancellation.isCancelled() and waitForDecisionPlacement(deadline, &delay)) {
+                    try cancellation.check();
+                    // Preserve every fence and the original decision. A
+                    // failed delivery leaves the follower enlisted for
+                    // recovery and cannot authorize an acknowledgement.
+                    worker.resolveGroupUntil(alloc, group, table, req, deadline) catch |retry_err| {
+                        if (!decisionPlacementUnavailable(retry_err)) return retry_err;
+                        failure = retry_err;
+                        continue;
+                    };
+                    return;
+                }
+                return failure;
+            }
             // A cancelled validation slice can leave a committed coordinator
             // and a prepared hidden participant. The next activation page
             // cannot acquire that intent, even under a fresh attempt. Use
@@ -6526,24 +6574,29 @@ fn confirmCoordinatorAbort(
         else
             worker.vtable.status_group_until != null;
         const deadline = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
-        const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch
-            return error.AbortDecisionNotDurable;
-        switch (status) {
-            .aborted => return,
-            .committed => return error.AbortDecisionNotDurable,
-            .pending => {},
-        }
-        // Legacy workers can still confirm a lost reply. Only transports
-        // enforcing the shared deadline can issue another decision.
-        if (!bounded or worker.vtable.resolve_group_until == null) return error.AbortDecisionNotDurable;
-        if (!HostedParticipantWorker.decisionRouteUnavailable(err) and err != error.Timeout and
-            err != error.DeadlineExceeded and err != error.RaftBatchWriteOutcomeUnknown)
-            return error.AbortDecisionNotDurable;
-        worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch {
-            const final = worker.statusGroupWithRequest(alloc, group, table, probe, deadline) catch
+        var delay: u64 = coordinator_resolution_retry_ns;
+        var retry = decisionPlacementUnavailable(err) or HostedParticipantWorker.decisionRouteUnavailable(err) or
+            err == error.Timeout or err == error.DeadlineExceeded or err == error.RaftBatchWriteOutcomeUnknown;
+        while (true) {
+            const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch |status_err| {
+                if (bounded and decisionPlacementUnavailable(status_err) and waitForDecisionPlacement(deadline, &delay)) continue;
                 return error.AbortDecisionNotDurable;
-            if (final != .aborted) return error.AbortDecisionNotDurable;
-        };
+            };
+            switch (status) {
+                .aborted => return,
+                .committed => return error.AbortDecisionNotDurable,
+                .pending => {},
+            }
+            // Only a fresh pending proof permits another abort. A lost
+            // retry reply still gets a final status check. Keep probing
+            // through placement refusals within the same absolute budget.
+            if (!bounded or worker.vtable.resolve_group_until == null or !retry) return error.AbortDecisionNotDurable;
+            worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch |retry_err| {
+                retry = decisionPlacementUnavailable(retry_err) and waitForDecisionPlacement(deadline, &delay);
+                continue;
+            };
+            return;
+        }
     };
 }
 
@@ -6712,29 +6765,29 @@ fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConfl
         .reason = reason,
         .retryable = reason == null,
     };
+    // A predicate can share a read intent with another transaction even
+    // when its version matches. Only a failed version check should trigger
+    // version enrichment and a non-retryable stale read response.
+    if (cause == error.IntentConflict) return .{
+        .table_name = participant.table_name,
+        .key = if (participant.writes.items.len != 0)
+            participant.writes.items[0].key
+        else if (participant.deletes.items.len != 0)
+            participant.deletes.items[0]
+        else if (participant.predicates.items.len != 0)
+            participant.predicates.items[0].key
+        else
+            "",
+        .message = "intent conflict",
+        .group_id = participant.group_id,
+        .phase = .prepare,
+        .retryable = true,
+    };
     if (participant.predicates.items.len > 0) {
         return .{
             .table_name = participant.table_name,
             .key = participant.predicates.items[0].key,
             .message = "version conflict",
-            .group_id = participant.group_id,
-            .phase = .prepare,
-        };
-    }
-    if (participant.writes.items.len > 0) {
-        return .{
-            .table_name = participant.table_name,
-            .key = participant.writes.items[0].key,
-            .message = "intent conflict",
-            .group_id = participant.group_id,
-            .phase = .prepare,
-        };
-    }
-    if (participant.deletes.items.len > 0) {
-        return .{
-            .table_name = participant.table_name,
-            .key = participant.deletes.items[0],
-            .message = "intent conflict",
             .group_id = participant.group_id,
             .phase = .prepare,
         };
@@ -8367,6 +8420,7 @@ fn consumerTests() type {
                 first_code: u16 = 504,
                 first_body: []const u8 = "request deadline exceeded",
                 unavailable: bool = false,
+                moving: bool = false,
                 lose_retry: bool = false,
                 calls: usize = 0,
                 remaining: u32 = 5000,
@@ -8391,7 +8445,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    const probe = self.calls % 2 == 0;
+                    const probe = if (self.moving) self.calls == 2 or self.calls == 3 or self.calls == 5 else self.calls % 2 == 0;
                     const expected = if (probe)
                         try encodeTxnStatusRequestWithScope(alloc, .{
                             .txn_id = @splat(3),
@@ -8417,6 +8471,8 @@ fn consumerTests() type {
                         self.remaining = remaining;
                     }
                     if (self.calls == 1) return .{ .status = self.first_code, .body = try alloc.dupe(u8, self.first_body) };
+                    if (self.moving and (self.calls == 2 or self.calls == 4))
+                        return .{ .status = 503, .body = try alloc.dupe(u8, "group leader unavailable") };
                     if (probe) {
                         if (self.unavailable) return error.Timeout;
                         return .{ .status = 200, .body = try encodeTxnStatusResponse(alloc, .{ .status = if (self.calls == 2) self.first else self.last }) };
@@ -8438,6 +8494,14 @@ fn consumerTests() type {
             var aborted: Recorder = .{ .first = .aborted };
             try aborted.run();
             try std.testing.expectEqual(@as(usize, 2), aborted.calls);
+            // Both the initial status route and the first redelivery can
+            // race placement activation. Each retry requires pending proof.
+            var moving: Recorder = .{ .first_code = 409, .first_body = "topology changed", .last = .pending, .moving = true };
+            try moving.run();
+            try std.testing.expectEqual(@as(usize, 6), moving.calls);
+            var committed: Recorder = .{ .first_code = 409, .first_body = "topology changed", .last = .committed, .moving = true };
+            try std.testing.expectError(error.AbortDecisionNotDurable, committed.run());
+            try std.testing.expectEqual(@as(usize, 3), committed.calls);
             var failures = [_]Recorder{
                 .{ .first = .committed },
                 .{ .unavailable = true },
@@ -8508,6 +8572,29 @@ fn consumerTests() type {
             fixture.failure = error.ConnectionResetByPeer;
             try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.failure = error.TopologyChanged;
+            fixture.recovery_failure = null;
+            for ([_]db_mod.types.TxnStatus{ .aborted, .committed }) |status| {
+                fixture.expected.status = status;
+                try fixture.deliver();
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            }
+            fixture.recovery_failure = error.DecisionConflict;
+            try std.testing.expectError(error.DecisionConflict, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+        }
+
+        test "distributed txn placement handoff keeps read set contention distinct from a stale version" {
+            var participant: ParticipantTxn = .{ .table_name = "docs", .group_id = 7, .topology_epoch = 1 };
+            defer participant.deinit(std.testing.allocator);
+            try participant.predicates.append(std.testing.allocator, .{ .key = "first", .expected_version = 42 });
+            const locks = participantConflict(participant, error.IntentConflict);
+            try std.testing.expectEqualStrings("intent conflict", locks.message);
+            try std.testing.expect(locks.retryable);
+            const stale = participantConflict(participant, error.VersionConflict);
+            try std.testing.expectEqualStrings("version conflict", stale.message);
+            try std.testing.expectEqualStrings("first", stale.key);
+            try std.testing.expect(!stale.retryable);
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {

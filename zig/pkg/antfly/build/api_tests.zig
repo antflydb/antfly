@@ -1762,6 +1762,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator aborts only participants that may have begun",
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator abort retries only",
+            "distributed txn scoped follower redelivery",
+            "distributed txn placement handoff",
             "distributed txn abort fanout preserves",
             "distributed txn acknowledgement windows",
             "hosted participant bulk acknowledgements",
@@ -1770,9 +1772,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn retries an ambiguous coordinator decision",
             "distributed txn bounds unresolved coordinator decision",
             "distributed txn propagates one absolute deadline",
-            "distributed txn retries an ambiguous coordinator decision under the same id",
-            "distributed txn bounds unresolved coordinator decision retries",
-            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

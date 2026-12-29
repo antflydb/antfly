@@ -850,7 +850,14 @@ def submit_relocation_transaction(
 
 
 def exercise_cross_shard_relocation(
-    writer, reader, tables, relocate, *, round_number=1, first_counts=(1, 1)
+    writer,
+    reader,
+    tables,
+    begin_drain,
+    await_cutover,
+    *,
+    round_number=1,
+    first_counts=(1, 1),
 ):
     read_set = []
     for table, count in zip(tables, first_counts, strict=True):
@@ -867,14 +874,13 @@ def exercise_cross_shard_relocation(
         assert version, (table, headers)
         read_set.append({"table": table, "key": "first", "version": version})
 
-    started = Barrier(2)
+    first_commit = Event()
     moved = Event()
     stop = Event()
 
     def run_client():
         attempts = []
         deadline = time.monotonic() + 40
-        started.wait(timeout=15)
         while not stop.is_set():
             assert time.monotonic() < deadline, attempts[-5:]
             after_activation = moved.is_set()
@@ -887,17 +893,27 @@ def exercise_cross_shard_relocation(
             # Each stateless request owns a different key pair. Resolve its
             # outcome by checking both shards after recovery, without replay.
             attempts.append((key, document, outcome, sent))
-            if after_activation and outcome == "committed":
-                return attempts
-            if outcome != "committed":
+            if outcome == "committed":
+                first_commit.set()
+                if after_activation:
+                    return attempts
+            else:
                 time.sleep(0.05)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        client = pool.submit(run_client)
         try:
-            started.wait(timeout=15)
-            start = time.monotonic_ns()
-            active = relocate()
+            # Start after the shutdown request is durable. Hold the new
+            # learner through the first acknowledgement so a fast seal
+            # cannot race the client thread out of the drain window.
+            with begin_drain:
+                start = time.monotonic_ns()
+                client = pool.submit(run_client)
+                if not first_commit.wait(timeout=15):
+                    if client.done():
+                        client.result()
+                    raise AssertionError("No transaction committed while draining")
+                first_ack = time.monotonic_ns()
+            active = await_cutover()
             activated = time.monotonic_ns()
             moved.set()
             attempts = client.result()
@@ -914,6 +930,9 @@ def exercise_cross_shard_relocation(
             {
                 "phase": "cross_shard_relocation",
                 "round": round_number,
+                "first_commit_before_learner_resume_ms": round(
+                    (first_ack - start) / 1e6, 3
+                ),
                 "cutover_observed_ms": round((activated - start) / 1e6, 3),
                 "outcomes": dict(outcomes),
                 "outcomes_of_requests_started_during_drain": dict(during_drain),
@@ -9584,14 +9603,24 @@ def assert_initial_placement(
         relocation_transactions = []
         relocation_read_set = []
 
-        def request_live_drain(voter=retired, *, epoch=1):
+        @contextmanager
+        def begin_live_drain(voter, learner=None):
             path = f"/internal/v1/nodes/{voter}/shutdown"
-            status, body = request(cluster, node, "PUT", path, {"type": "remove"})
-            assert status == 202, (status, body)
+            with paused_voters((learner,) if learner is not None else ()):
+                status, body = request(cluster, node, "PUT", path, {"type": "remove"})
+                assert status == 202, (status, body)
+                yield
+
+        def await_live_cutover(epoch=1):
             first = await_activation(node, epoch=epoch)
             if cross_shard:
                 await_activation(node, companion_group, epoch=epoch)
             return first
+
+        def request_live_drain():
+            with begin_live_drain(retired):
+                pass
+            return await_live_cutover()
 
         def await_drain_completion(voter):
             path = f"/internal/v1/nodes/{voter}/shutdown"
@@ -9643,7 +9672,8 @@ def assert_initial_placement(
                         stores[donor]["api_url"],
                         stores[witness]["api_url"],
                         tables,
-                        request_live_drain,
+                        begin_live_drain(retired, replacement),
+                        await_live_cutover,
                     )
                 )
             else:
@@ -10950,7 +10980,8 @@ def assert_initial_placement(
                 stores[donor]["api_url"],
                 stores[replacement]["api_url"],
                 tables,
-                lambda: request_live_drain(replacement, epoch=2),
+                begin_live_drain(replacement, fresh_joiner),
+                lambda: await_live_cutover(epoch=2),
                 round_number=2,
                 first_counts=(1, 2),
             )
