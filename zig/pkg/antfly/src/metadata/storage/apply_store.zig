@@ -19942,7 +19942,17 @@ fn checkStatementColdOpen(marked: bool) !void {
         defer a.free(request_bytes);
         const recovered_request = try migration.Split.Freeze.read(restart.allocator(), request_bytes);
         try std.testing.expectEqualDeep(freeze, recovered_request);
-        try std.testing.expectEqual(request_bytes.len + 112 * owners.len, bytes_decision.len);
+        try std.testing.expectEqualStrings("SSF2", request_bytes[0..4]);
+        try std.testing.expectEqualStrings("SSD2", bytes_decision[0..4]);
+        try std.testing.expectEqual(request_bytes.len + 144 * owners.len, bytes_decision.len);
+        // Even an all-Raft cover requires the explicit zero configuration and
+        // prefix slots. Downgrading a header cannot change the record layout.
+        request_bytes[3] = '1';
+        bytes_decision[3] = '1';
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Freeze.read(restart.allocator(), request_bytes));
+        try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(restart.allocator(), bytes_decision));
+        request_bytes[3] = '2';
+        bytes_decision[3] = '2';
         try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(restart.allocator(), request_bytes));
         try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Freeze.read(restart.allocator(), bytes_decision));
         try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Freeze.read(restart.allocator(), request_bytes[0 .. request_bytes.len - 1]));
@@ -20363,8 +20373,8 @@ fn checkStatementColdOpen(marked: bool) !void {
                 try std.testing.expect(try lagging.snapshotBuilder().installSnapshot(a, group, 20, published_snapshot));
                 try lagging.requireStatementActivation(group, plan.next, .{});
                 try std.testing.expectError(error.InvalidMetadataSnapshot, lagging.snapshotBuilder().installSnapshot(a, group, 21, committed_snapshot));
-                // Also exercise a receiver which has SSF1 but never
-                // received SSD1. Its first birth must bind this request.
+                // Also exercise a receiver which has SSF2 but never
+                // received SSD2. Its first birth must bind this request.
                 const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/skipped", .{tmp.sub_path});
                 defer a.free(path);
                 var skipped = try ApplyStore.init(a, .{ .root_dir = path });
@@ -44400,9 +44410,8 @@ pub const ApplyStore = struct {
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group_id, .meta = meta } };
         validateCatalogTopology(command) catch return .{ .rejected = .CatalogGenerationChanged };
         if (command.topology) |topology| {
-            if (topology == .create and command.mutation.sql_owner == null and
-                command.mutation.sql_temporary_owner == null and command.mutation.native_service == null and
-                try self.invalidCreateTimeline(topology.create.table)) return .{ .rejected = .CatalogGenerationChanged };
+            if (topology == .create and try self.invalidCreateTimeline(topology.create.table))
+                return .{ .rejected = .CatalogGenerationChanged };
         }
         validateSqlDropNameMutation(reader, command) catch |err| switch (err) {
             error.TableTransitionActive, error.SqlDatabaseInUse => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
@@ -47566,7 +47575,7 @@ pub const ApplyStore = struct {
         if (!try self.statementActivationMatches(group, intent.table, StatementActivationReceipt.from(intent).encode(), budget)) return error.InvalidTableTransitionFence;
     }
 
-    // SSF1 must freeze every parent, including non-source siblings. Reject
+    // SSF2 must freeze every parent, including non-source siblings. Reject
     // an unsupported cover before proposing a reservation. This is a local
     // preflight only: replicated apply must never depend on a derived index.
     fn statementSplitParentsReadyTxn(
@@ -81711,7 +81720,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         }
     };
     // The decoder floor is group-wide. A V3 pending transition on a
-    // different table may predate SSF1. Its unextended fence cannot
+    // different table may predate SSF2. Its unextended fence cannot
     // authorize a V4 decision. For V4, check the per-table digest in both
     // directions above, including during rollback.
     var reference_reader: ReferenceReader = .{ .values = &seen };
@@ -87912,7 +87921,7 @@ fn encodeTableTransitionFence(
     );
 }
 
-// Only an undecided SSF1 extends the table fence. The extra digest
+// Only an undecided SSF2 extends the table fence. The extra digest
 // survives rollback initiation. Terminal retirement increments the
 // generation and writes a normal fence, consuming the marker.
 const frozen_fence_len = table_transition_fence_encoded_len + 32;
@@ -99721,6 +99730,52 @@ test "metadata raft apply store query definition validates the physical record a
     try std.testing.expectError(error.SyntaxError, store.queryTableDefinitionTxn(a, &txn, group, "events"));
 }
 
+test "system catalog SQL ownership preserves the physical schema's visibility protocol" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sql-owner-timeline", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const group = 21;
+    const seed = "0123456789abcdef0123456789abcdef".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = seed });
+    const floor = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
+        .version = topology_protocol.sql_authorization_version,
+        .incarnation = seed,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    defer a.free(floor);
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = floor });
+
+    var command: SystemCatalogCommand = .{
+        .expected_revision = 0,
+        .mutation = .{ .action = .create, .kind = .table, .name = "items", .sql_owner = .bootstrap, .table_id = 42, .storage_name = "table:42" },
+        .topology = .{ .create = .{
+            .expected_transition_generation = 0,
+            .table = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 },
+            .ranges = &.{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }},
+        } },
+    };
+    // An owner does not turn an implicit document schema into a relation.
+    try applySystemCatalogTestCommand(&store, 1, command);
+    try std.testing.expectEqual(0, (try store.systemCatalogMeta(a, group)).revision);
+    try std.testing.expectEqual(null, try store.getTable(a, group, 42));
+    try std.testing.expectEqual(null, try store.getRange(a, group, 301));
+
+    command.topology.?.create.table.schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    try applySystemCatalogTestCommand(&store, 2, command);
+    const table = (try store.getTable(a, group, 42)) orelse return error.MissingTable;
+    defer metadata_table_manager.freeTable(a, table);
+    try std.testing.expect(!table.requires_statement_timeline and table.statement_timeline == null);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(null, try store.nextFreshStatement(group, &cursor, .{}));
+}
+
 test "system catalog native memory ownership survives raft replay and reopen" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -99730,12 +99785,33 @@ test "system catalog native memory ownership survives raft replay and reopen" {
     {
         var store = try ApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
-        const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 };
-        const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
-        try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .table, .name = "memory_team", .native_service = .memory, .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
+        try store.applyStandaloneCommand(21, .{ .initialize_metadata_incarnation = "0123456789abcdef0123456789abcdef".* });
+        var command: SystemCatalogCommand = .{
+            .expected_revision = 0,
+            .mutation = .{ .action = .create, .kind = .table, .name = "memory_team", .native_service = .memory, .table_id = 42, .storage_name = "table:42" },
+            .topology = .{ .create = .{
+                .expected_transition_generation = 0,
+                .table = .{ .table_id = 42, .name = "table:42", .min_ranges = 1, .schema_json = @import("../../api/tables.zig").default_schema_json },
+                .ranges = &.{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }},
+            } },
+        };
+        try applySystemCatalogTestCommand(&store, 1, command);
+        try std.testing.expectEqual(0, (try store.systemCatalogMeta(a, 21)).revision);
+        try std.testing.expectEqual(null, try store.getTable(a, 21, 42));
+        try std.testing.expectEqual(null, try store.getRange(a, 21, 301));
+        const table = &command.topology.?.create.table;
+        table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(a, table.*);
+        try applySystemCatalogTestCommand(&store, 2, command);
     }
     var reopened = try ApplyStore.init(a, .{ .root_dir = root });
     defer reopened.deinit();
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 42), try reopened.nextFreshStatement(21, &cursor, .{}));
+    try std.testing.expectEqual(null, try reopened.nextFreshStatement(21, &cursor, .{}));
+    const table = (try reopened.resolveSystemCatalogTable(a, 21, .{ .table = "memory_team" })) orelse return error.MissingTable;
+    defer metadata_table_manager.freeTable(a, table);
+    try std.testing.expect(table.awaitingStatementTimeline());
+    try std.testing.expectEqual(.native, (try reopened.statementProtocol(21, .{})).format);
     const identity = (try reopened.resolveSystemCatalogIdentity(a, 21, .{ .table = "memory_team" })).?;
     defer identity.deinit(a);
     try std.testing.expectEqual(system_catalog.ServiceOwner.memory, identity.native_service.?);

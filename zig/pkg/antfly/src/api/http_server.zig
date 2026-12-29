@@ -29686,7 +29686,13 @@ pub const ApiHttpServer = struct {
                 error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => return error.MemoryCommitPending,
                 else => return err,
             };
-            _ = self.materializeCommittedTableCreate(a, table, create);
+            // Wait for the routed document timeline before writing the first
+            // memory control row. A pending CREATE already owns its binding.
+            if (self.cfg.deployment_mode.isStandalone()) {
+                _ = self.materializeCommittedTableCreate(a, table, create);
+            } else if (self.finishCommittedTableCreate(a, table, create, .write_quorum, request) != null) {
+                return error.MemoryCommitPending;
+            }
             const bound = try self.resolveCatalogKeyAlloc(a, request, logical, &identity, &table_id);
             if (!std.mem.eql(u8, table, bound)) return error.MemorySpaceBindingChanged;
             service.context.table_id = table_id orelse return error.MemorySpaceBindingChanged;

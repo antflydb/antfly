@@ -26982,16 +26982,29 @@ pub const DataServer = struct {
 
     // Only a validated PREPARE can raise the floor. Serialize against the
     // existing batch protocol owner and never wait with the Raft lock held.
-    fn raiseStatementFloor(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, preflight: DataRaftBatchProtocolPreflight, deadline: u64) !void {
+    // Carry a live roster observation over *our own* ordered barrier only.
+    // All owner fields and the mount must survive. The append still verifies
+    // the configuration fingerprint and exact next log slot under the lock.
+    fn sameStatementFloorOwner(before: antfly.raft.ReadSafetyBarrier.FrozenProof, slot: ?u64, after: antfly.raft.ReadSafetyBarrier.FrozenProof) bool {
+        const accepted = slot orelse return false;
+        if (before.local_mount == null or before.applied_index == std.math.maxInt(u64) or
+            accepted != before.applied_index + 1) return false;
+        var expected = before;
+        expected.applied_index = accepted;
+        return std.meta.eql(expected, after);
+    }
+
+    fn raiseStatementFloor(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, preflight: DataRaftBatchProtocolPreflight, deadline: u64) !?u64 {
         const required = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
         const activation = try self.dataRaftProtocolActivationEntry(group);
         defer activation.release(self.alloc);
         if (!activation.activation_mutex.tryLock()) return error.StorageBusy;
         defer activation.activation_mutex.unlock();
-        if (try self.durableDataRaftBatchProtocolVersion(group) >= required) return;
+        if (try self.durableDataRaftBatchProtocolVersion(group) >= required) return null;
         const wire = try data_raft_batch.encodeProtocolBarrier(a, table, required);
         const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
         const apply = self.data_raft_apply orelse return error.NotLeader;
+        var accepted: ?u64 = null;
         const token = proposed: {
             if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
@@ -27001,7 +27014,6 @@ pub const DataServer = struct {
             if (status.last_index != proof.applied_index or apply != self.data_raft_apply) return error.ReadUnavailable;
             if (!preflight.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state))) return error.UnsupportedRaftBatchProtocolVersion;
             if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-            var accepted: ?u64 = null;
             raft.host.http_host.proposeWithReceipt(group, wire, &accepted) catch |err| {
                 if (accepted == null) return err;
             };
@@ -27014,6 +27026,7 @@ pub const DataServer = struct {
         try self.waitForLocalRaftBatchApply(token, local_deadline, null);
         if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
         if (try self.durableDataRaftBatchProtocolVersion(group) < required) return error.NativeSnapshotRequired;
+        return accepted;
     }
 
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool) anyerror!ActivationControl.OwnerProof {
@@ -27506,13 +27519,16 @@ pub const DataServer = struct {
         // The durable decoder floor belongs to the group. A new group
         // starts without one, even though all voters speak the current
         // protocol. Recapture the apply proof after its ordered barrier.
+        var observed: ?DataRaftBatchProtocolPreflight = null;
         if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor) {
             const selected = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
             if (!std.meta.eql(selected, range.placement)) return error.InvalidTimelineOwner;
             const preflight = try self.preflightStatementInstall(alloc, group, deadline);
-            try self.raiseStatementFloor(alloc, group, table, before, preflight, deadline);
-            before = try self.captureStatementProof(group, deadline);
+            const slot = try self.raiseStatementFloor(alloc, group, table, before, preflight, deadline);
+            const after = try self.captureStatementProof(group, deadline);
             if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
+            if (sameStatementFloorOwner(before, slot, after)) observed = preflight;
+            before = after;
         }
         const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(placement, range.placement)) return error.InvalidTimelineOwner;
@@ -27535,7 +27551,7 @@ pub const DataServer = struct {
             phase = .encode;
             const predecessor = try verifier.predecessor();
             const bytes = try @import("statement_route.zig").encodeInstall(alloc, intent, digest, target, predecessor);
-            const preflight = try self.preflightStatementInstall(alloc, group, deadline);
+            const preflight = observed orelse try self.preflightStatementInstall(alloc, group, deadline);
             const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
             const current = try reader.load(reader.ptr, alloc, table_id, deadline);
             if (!std.meta.eql(try current.digest(alloc), digest)) return error.InvalidTableTransitionFence;
@@ -80294,6 +80310,21 @@ fn consumerTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, work.requireCurrent(.{ .term = 6, .replica_epoch = 8 }));
             try std.testing.expectError(error.GroupLeaderUnavailable, work.requireCurrent(null));
             try std.testing.expectError(error.NotLeader, RaftLocalWork.fromProof(.{ .term = 5 }));
+        }
+
+        test "statement protocol preflight reuses only the exact ordered floor on the same owner" {
+            const Proof = antfly.raft.ReadSafetyBarrier.FrozenProof;
+            const before = Proof{ .term = 4, .incarnation = 8, .applied_index = 17, .local_mount = 9, .local_catalog = 3 };
+            var after = before;
+            after.applied_index = 18;
+            try std.testing.expect(DataServer.sameStatementFloorOwner(before, 18, after));
+            try std.testing.expect(!DataServer.sameStatementFloorOwner(before, null, after));
+            try std.testing.expect(!DataServer.sameStatementFloorOwner(before, 19, after));
+            inline for (.{ "term", "incarnation", "applied_index", "local_mount", "local_catalog" }) |field| {
+                var changed = after;
+                @field(changed, field) = 99;
+                try std.testing.expect(!DataServer.sameStatementFloorOwner(before, 18, changed));
+            }
         }
 
         test "statement protocol preflight distinguishes busy frozen captures from bounded maintenance" {

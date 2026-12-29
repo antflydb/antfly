@@ -5757,7 +5757,7 @@ test "metadata table topology protocol requires live statement votes except for 
     for ([_]Command{
         .{ .activate_statement_timeline = "" },
         .{ .prepare_statement_timeline = "" },
-        .{ .decide_statement_split = "SSD1" },
+        .{ .decide_statement_split = "SSD2" },
     }) |command| {
         const batch = try DecoderProbe.inspect(a, &.{ ordinary, command, ordinary });
         try std.testing.expect(batch != .topology and !batch.mayReuse());
@@ -5768,14 +5768,13 @@ test "metadata table topology protocol requires live statement votes except for 
         .generation = 4,
         .previous = .replay_deltas,
         .record = .{ .transition_id = 1, .attempt_epoch = 1, .source_group_id = 2, .destination_group_id = 3, .phase = .cutover_pending },
-        .freeze = "SSF1",
+        .freeze = "SSF2",
     } };
     const raft = try DecoderProbe.inspect(a, &.{freeze});
     try std.testing.expect(raft == .statement and !raft.mayReuse());
     try std.testing.expectEqual(metadata_topology_protocol.statement_version, raft.minimumVersion());
-    freeze.advance_statement_split.freeze = "SSF2";
-    for ([_]Command{ freeze, .{ .decide_statement_split = "SSD2" } }) |command| {
-        const batch = try DecoderProbe.inspect(a, &.{ command, .{ .decide_statement_split = "SSD1" } });
+    for ([_]Command{ freeze, .{ .decide_statement_split = "SMD1" } }) |command| {
+        const batch = try DecoderProbe.inspect(a, &.{ command, .{ .decide_statement_split = "SSD2" } });
         try std.testing.expect(batch != .topology and !batch.mayReuse());
         try std.testing.expectEqual(metadata_topology_protocol.statement_version, batch.minimumVersion());
     }
@@ -12724,7 +12723,7 @@ pub const MetadataHttpService = struct {
         // The apply transaction compares the exact transition, active cover
         // and generation. On loss of the reply the next pass rereads that
         // state. Never start the copy on proposal acknowledgement alone.
-        try self.submitStatement(term, command, request);
+        try submitSuccessorStep(self, term, command, request);
     }
 
     fn selectMergeFreeze(self: anytype, a: std.mem.Allocator, term: u64, row: transition_state.MergeTransitionRecord, prior: TimelineActivation.Intent, generation: u64, request: api_operation.RequestContext) !void {
@@ -12782,9 +12781,6 @@ pub const MetadataHttpService = struct {
             .end = merged.end_key orelse "",
         } };
         const encoded = try freeze.encode(a);
-        if (comptime @TypeOf(self.*) == MetadataHttpService) {
-            _ = try self.statementSplitReadiness(term, freeze, request, false);
-        } else try self.checkMountedSuccessorActivation(term, request);
         try advanceStatementMerge(self, term, row, generation, .freeze, encoded, request);
     }
 
@@ -12862,9 +12858,6 @@ pub const MetadataHttpService = struct {
         } };
         const encoded = try freeze.encode(a);
         try driver.checkpoint();
-        if (comptime @TypeOf(self.*) == MetadataHttpService) {
-            _ = try self.statementSplitReadiness(term, freeze, driver.request, false);
-        } else try self.checkMountedSuccessorActivation(term, driver.request);
         var pending = row;
         pending.phase = .cutover_pending;
         try advanceStatementSplit(self, term, .{ .activation = activation, .generation = captured.generation, .previous = .replay_deltas, .record = pending, .freeze = encoded }, context);
@@ -13066,7 +13059,7 @@ pub const MetadataHttpService = struct {
             var parents = std.heap.ArenaAllocator.init(self.alloc);
             defer parents.deinit();
             const bound = try bindSplitParents(self, parents.allocator(), .{ .advance_statement_split = advance }, request);
-            try self.submitStatement(term, bound, request);
+            try submitSuccessorStep(self, term, bound, request);
             if (!try store.statementSplitMatches(group, expected, budget)) return error.InvalidTableTransitionFence;
         }
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
@@ -13074,16 +13067,35 @@ pub const MetadataHttpService = struct {
 
     // Seal only after every protected voter has demonstrated support.
     // The same roster can complete the frozen split after losing its leader.
-    fn statementSplitReadiness(self: *MetadataHttpService, term: u64, freeze: TimelineActivation.Split.Freeze, request: api_operation.RequestContext, recovering: bool) !TableTopologyProtocolReadiness {
+    // Bind the decoder proof to the actual freeze being proposed. Skip the
+    // probe completely when the linearizable read already found the receipt.
+    fn submitSuccessorStep(self: anytype, term: u64, command: metadata_storage.TransitionCommand, request: api_operation.RequestContext) !void {
+        const bytes = switch (command) {
+            .advance_statement_split => |step| if (step.freeze.len == 0) return self.submitStatement(term, command, request) else step.freeze,
+            .advance_statement_merge => |step| if (step.action != .freeze) return self.submitStatement(term, command, request) else step.evidence,
+            else => unreachable,
+        };
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const freeze = try TimelineActivation.Split.Freeze.read(arena.allocator(), bytes);
+        if ((freeze.split.kind == .merge) != (command == .advance_statement_merge)) return error.InvalidTableTransitionFence;
+        return submitSuccessorProof(self, term, command, freeze.prior.incarnation, request);
+    }
+
+    fn submitSuccessorProof(self: anytype, term: u64, command: metadata_storage.TransitionCommand, incarnation: [32]u8, request: api_operation.RequestContext) !void {
+        if (comptime @TypeOf(self.*) != MetadataHttpService) {
+            try self.checkMountedSuccessorActivation(term, request);
+            return self.submitStatement(term, command, request);
+        }
+        const recovering = command == .decide_statement_split;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const group = self.metadata_group_id;
-        const prior = freeze.prior;
         var admission = try self.probeTopologyDecoders(request, metadata_topology_protocol.durable_activation_version, false, true, if (recovering) .recovery else .statement);
         if (admission.term != term) return error.NotLeader;
         const durable = try store.topologyActivation(group) orelse return error.TableTopologyProtocolUpgradeRequired;
         if (!durable.satisfies(.{
             .version = admission.required_version,
-            .incarnation = prior.incarnation,
+            .incarnation = incarnation,
             .member_count = admission.protected_member_count,
             .membership_fingerprint = admission.protected_membership_fingerprint,
             .statement_decoder_v1 = true,
@@ -13091,7 +13103,10 @@ pub const MetadataHttpService = struct {
         // Activation can itself raise the numeric schema floor.
         // Carry the version actually committed for this exact roster.
         admission.required_version = durable.version;
-        return admission;
+        // The proposal validates term, incarnation and protected membership
+        // again under the runtime lock using this exact readiness proof.
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(command, term, .{ .readiness = admission, .source_mutation = false }, null, request, true, null);
+        try self.waitForTransitionAppliedWithContext(receipt, request);
     }
 
     /// The controller passes the term under which it gathered the sealed
@@ -13118,14 +13133,7 @@ pub const MetadataHttpService = struct {
             const expected = try decision.freezeRequest().encode(self.alloc);
             defer self.alloc.free(expected);
             if (!std.mem.eql(u8, frozen, expected)) return error.InvalidTableTransitionFence;
-            if (comptime @TypeOf(self.*) == MetadataHttpService) {
-                const admission = try self.statementSplitReadiness(term, decision.freezeRequest(), request, true);
-                const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .decide_statement_split = encoded }, term, .{ .readiness = admission, .source_mutation = false }, null, request, true, null);
-                try self.waitForTransitionAppliedWithContext(receipt, request);
-            } else {
-                try self.checkMountedSuccessorActivation(term, request);
-                try self.submitStatement(term, .{ .decide_statement_split = encoded }, request);
-            }
+            try submitSuccessorProof(self, term, .{ .decide_statement_split = encoded }, decision.prior.incarnation, request);
             const committed = try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget) orelse return error.InvalidTableTransitionFence;
             defer self.alloc.free(committed);
             if (!std.mem.eql(u8, committed, encoded)) return error.InvalidTableTransitionFence;

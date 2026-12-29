@@ -320,6 +320,7 @@ for required in \
     "metadata raft apply store query definition validates the physical record and releases failed projections" \
     "metadata raft apply store catalog projection uses storage snapshot independently from apply mutex" \
     "system catalog native memory ownership survives raft replay and reopen" \
+    "system catalog SQL ownership preserves the physical schema's visibility protocol" \
     "remote routing point reads reuse a generation published while waiting for refresh" \
     "privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     "remote graph cold snapshot affinity wait honors cancellation and deadline" \
@@ -498,6 +499,7 @@ for required in \
     "distributed txn acknowledgement windows keep terminal lease checks on the submitting task" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
+    "distributed txn acknowledgement windows release parallel delivery slots after a lost reply" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
     "retained read client search cohort intersects native primary pins after coordinator loss" \
@@ -564,6 +566,7 @@ for required in \
     "retained read client admission retries require an exact unpublished owner rejection" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
     "frozen proof never waits for apply owner" \
+    "statement protocol preflight reuses only the exact ordered floor on the same owner" \
     "statement protocol preflight binds recovery to the participant's exact owner" \
     "statement protocol preflight rejects a borrowed participant route split during vote collection" \
     "statement protocol preflight shares one authoritative route per roster" \

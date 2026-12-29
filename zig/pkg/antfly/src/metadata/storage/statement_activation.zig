@@ -304,8 +304,7 @@ pub const Intent = struct {
         var domains: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
         defer domains.deinit(a);
         var hash = std.crypto.hash.Blake3.init(.{});
-        const tagged = self.usesQuePaxa();
-        hash.update(if (tagged) "antfly/statement-prepare/v2" else "antfly/statement-prepare/v1");
+        hash.update("antfly/statement-prepare/v2");
         hash.update(&self.incarnation);
         hash.update(&self.definition);
         if ((self.placement_epoch == 0) != (self.previous == null)) return error.InvalidTableTransitionFence;
@@ -317,10 +316,8 @@ pub const Intent = struct {
             if ((try groups.getOrPut(a, r.group)).found_existing or
                 (try domains.getOrPut(a, try r.domain(self.table))).found_existing)
                 return error.InvalidTableTransitionFence;
-            if (tagged) {
-                number(&hash, @intFromBool(r.quepaxa != null));
-                if (r.quepaxa) |config| try config.bind(&hash);
-            }
+            number(&hash, @intFromBool(r.quepaxa != null));
+            if (r.quepaxa) |config| try config.bind(&hash);
             hash.update(&r.bounds);
             for ([_]u64{ r.group, r.shard, r.range, p.node, p.store, p.replica, p.version }) |n| {
                 if (n == 0) return error.InvalidTableTransitionFence;
@@ -915,7 +912,7 @@ pub const Split = struct {
 
     pub const Freeze = struct {
         pub fn hasHeader(bytes: []const u8) bool {
-            return std.mem.startsWith(u8, bytes, "SSF1") or std.mem.startsWith(u8, bytes, "SSF2") or std.mem.startsWith(u8, bytes, "SMF1");
+            return std.mem.startsWith(u8, bytes, "SSF2") or std.mem.startsWith(u8, bytes, "SMF1");
         }
 
         prior: Intent,
@@ -928,13 +925,9 @@ pub const Split = struct {
             return out;
         }
 
-        // Merge has one encoding even for all-Raft covers. Each tagged
-        // range has a configuration and each proof a prefix hash.
-        // Raft fields must be zero.
-        fn taggedRanges(self: Freeze) bool {
-            return self.split.kind == .merge or self.prior.usesQuePaxa() or self.split.destination.quepaxa != null;
-        }
-
+        // Every cover uses the same owner record. Raft leaves the
+        // configuration and frozen prefix fields zero. A QuePaxa owner
+        // must supply the whole configuration and its committed prefix.
         fn writeHeader(self: Freeze, a: std.mem.Allocator, w: *std.Io.Writer, magic: *const [4]u8) !Prepared {
             const prior = self.prior;
             const cut = self.split;
@@ -950,7 +943,7 @@ pub const Split = struct {
                 try w.writeByte(@intFromBool(cut.donor_left));
                 for ([_]u64{ cut.donor_physical, cut.donor_shard, cut.donor_range }) |n| try w.writeInt(u64, n, .big);
             }
-            try Decision.writeRange(w, cut.destination, self.taggedRanges());
+            try Decision.writeRange(w, cut.destination);
             for ([_][]const u8{ cut.start, cut.boundary, cut.end }) |key| {
                 if (key.len > Decision.limit or w.end + key.len > Decision.limit) return error.InvalidTableTransitionFence;
                 try w.writeInt(u32, @intCast(key.len), .big);
@@ -958,7 +951,7 @@ pub const Split = struct {
             }
             try w.writeInt(u32, @intCast(prior.ranges.len), .big);
             // Reserve room for every signature, position and clock pair.
-            if (w.end + prior.ranges.len * Decision.recordSize(self.taggedRanges(), true) + Decision.copySize(cut.kind) > Decision.limit) return error.InvalidTableTransitionFence;
+            if (w.end + prior.ranges.len * Decision.recordSize(true) + Decision.copySize(cut.kind) > Decision.limit) return error.InvalidTableTransitionFence;
             return plan;
         }
 
@@ -966,14 +959,13 @@ pub const Split = struct {
             var buf: std.Io.Writer.Allocating = .init(a);
             defer buf.deinit();
             if (self.split.kind == .merge and self.sequence != 0) return error.InvalidTableTransitionFence;
-            const tagged = self.taggedRanges();
-            const plan = try self.writeHeader(a, &buf.writer, if (self.split.kind == .merge) "SMF1" else if (tagged) "SSF2" else "SSF1");
+            const plan = try self.writeHeader(a, &buf.writer, if (self.split.kind == .merge) "SMF1" else "SSF2");
             defer a.free(plan.next.ranges);
-            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route, tagged);
+            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route);
             return buf.toOwnedSlice();
         }
 
-        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool, tagged: bool, merge: bool) !struct { request: Freeze, ranges: []Range } {
+        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool, merge: bool) !struct { request: Freeze, ranges: []Range } {
             var prior: Intent = undefined;
             prior.incarnation = (try r.take(32))[0..32].*;
             prior.definition = (try r.take(32))[0..32].*;
@@ -1006,7 +998,7 @@ pub const Split = struct {
                 cut.donor_shard = try r.takeInt(u64, .big);
                 cut.donor_range = try r.takeInt(u64, .big);
             }
-            cut.destination = try Decision.readRange(r, tagged);
+            cut.destination = try Decision.readRange(r);
             inline for (.{ "start", "boundary", "end" }) |field| {
                 const len = try r.takeInt(u32, .big);
                 if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;
@@ -1014,7 +1006,7 @@ pub const Split = struct {
             }
             const count = try r.takeInt(u32, .big);
             const extra = if (signed) Decision.copySize(cut.kind) else 0;
-            if (count == 0 or count > 4096 or r.bufferedLen() != @as(usize, count) * Decision.recordSize(tagged, signed) + extra)
+            if (count == 0 or count > 4096 or r.bufferedLen() != @as(usize, count) * Decision.recordSize(signed) + extra)
                 return error.InvalidTableTransitionFence;
             const ranges = try a.alloc(Range, count);
             prior.ranges = ranges;
@@ -1024,18 +1016,16 @@ pub const Split = struct {
         /// Arena owned. This checks framing, not metadata authority.
         pub fn read(a: std.mem.Allocator, bytes: []const u8) !Freeze {
             const merge = std.mem.startsWith(u8, bytes, "SMF1");
-            const tagged = merge or std.mem.startsWith(u8, bytes, "SSF2");
             if (bytes.len > Decision.limit or !hasHeader(bytes)) return error.InvalidTableTransitionFence;
             var r: std.Io.Reader = .fixed(bytes[4..]);
-            const header = parseHeader(a, &r, false, tagged, merge) catch |err| switch (err) {
+            const header = parseHeader(a, &r, false, merge) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidTableTransitionFence,
             };
             const freeze = header.request;
-            if (bytes.len + freeze.prior.ranges.len * (Decision.recordSize(tagged, true) - Decision.recordSize(tagged, false)) + Decision.copySize(freeze.split.kind) > Decision.limit)
+            if (bytes.len + freeze.prior.ranges.len * (Decision.recordSize(true) - Decision.recordSize(false)) + Decision.copySize(freeze.split.kind) > Decision.limit)
                 return error.InvalidTableTransitionFence;
-            for (header.ranges) |*route| route.* = try Decision.readRange(&r, tagged);
-            if (freeze.taggedRanges() != tagged) return error.InvalidTableTransitionFence;
+            for (header.ranges) |*route| route.* = try Decision.readRange(&r);
             const plan = try freeze.split.prepare(a, Receipt.from(freeze.prior), freeze.prior);
             defer a.free(plan.next.ranges);
             return freeze;
@@ -1047,7 +1037,7 @@ pub const Split = struct {
     /// Neither a derived next cover nor a peer-selected signer is authority.
     pub const Decision = struct {
         pub fn hasHeader(bytes: []const u8) bool {
-            return std.mem.startsWith(u8, bytes, "SSD1") or std.mem.startsWith(u8, bytes, "SSD2") or std.mem.startsWith(u8, bytes, "SMD1");
+            return std.mem.startsWith(u8, bytes, "SSD2") or std.mem.startsWith(u8, bytes, "SMD1");
         }
 
         prior: Intent,
@@ -1060,28 +1050,24 @@ pub const Split = struct {
             return if (kind == .merge) 32 else 0;
         }
 
-        fn recordSize(tagged: bool, comptime signed: bool) usize {
-            const range_bytes: usize = if (tagged) 168 else 120;
-            return if (signed) range_bytes + @as(usize, if (tagged) 144 else 112) else range_bytes;
+        fn recordSize(comptime signed: bool) usize {
+            return if (signed) 168 + 144 else 168;
         }
 
-        fn writeRange(w: *std.Io.Writer, route: Range, tagged: bool) !void {
-            if (!tagged and route.quepaxa != null) return error.InvalidTimelineOwner;
+        fn writeRange(w: *std.Io.Writer, route: Range) !void {
             const p = route.placement;
             for ([_]u64{ route.group, route.shard, route.range, p.node, p.store, p.replica, p.version }) |n| try w.writeInt(u64, n, .big);
             try w.writeInt(u128, route.primary_root, .big);
             try w.writeInt(u128, p.root, .big);
             try w.writeAll(&route.bounds);
-            if (tagged) {
-                if (route.quepaxa) |config| {
-                    try w.writeInt(u64, config.epoch, .big);
-                    try w.writeInt(u64, config.application, .big);
-                    try w.writeAll(&config.roster);
-                } else try w.writeAll(&@as([48]u8, @splat(0)));
-            }
+            if (route.quepaxa) |config| {
+                try w.writeInt(u64, config.epoch, .big);
+                try w.writeInt(u64, config.application, .big);
+                try w.writeAll(&config.roster);
+            } else try w.writeAll(&@as([48]u8, @splat(0)));
         }
 
-        fn readRange(r: *std.Io.Reader, tagged: bool) !Range {
+        fn readRange(r: *std.Io.Reader) !Range {
             const group = try r.takeInt(u64, .big);
             const shard = try r.takeInt(u64, .big);
             const range = try r.takeInt(u64, .big);
@@ -1093,14 +1079,12 @@ pub const Split = struct {
             const root = try r.takeInt(u128, .big);
             const bounds = (try r.take(32))[0..32].*;
             var config: ?QuePaxaConfig = null;
-            if (tagged) {
-                const epoch = try r.takeInt(u64, .big);
-                const application = try r.takeInt(u64, .big);
-                const roster = (try r.take(32))[0..32].*;
-                if (epoch != 0 or application != 0 or !std.mem.allEqual(u8, &roster, 0)) {
-                    if (epoch == 0 or application == 0 or std.mem.allEqual(u8, &roster, 0)) return error.InvalidTableTransitionFence;
-                    config = .{ .epoch = epoch, .application = application, .roster = roster };
-                }
+            const epoch = try r.takeInt(u64, .big);
+            const application = try r.takeInt(u64, .big);
+            const roster = (try r.take(32))[0..32].*;
+            if (epoch != 0 or application != 0 or !std.mem.allEqual(u8, &roster, 0)) {
+                if (epoch == 0 or application == 0 or std.mem.allEqual(u8, &roster, 0)) return error.InvalidTableTransitionFence;
+                config = .{ .epoch = epoch, .application = application, .roster = roster };
             }
             return .{ .group = group, .shard = shard, .range = range, .primary_root = primary_root, .bounds = bounds, .quepaxa = config, .placement = .{ .node = node, .store = store, .replica = replica, .version = version, .root = root } };
         }
@@ -1116,8 +1100,7 @@ pub const Split = struct {
             defer buf.deinit();
             const w = &buf.writer;
             const header = Freeze{ .prior = prior, .split = self.split, .sequence = self.sequence };
-            const tagged = header.taggedRanges();
-            const plan = try header.writeHeader(a, w, if (self.split.kind == .merge) "SMD1" else if (tagged) "SSD2" else "SSD1");
+            const plan = try header.writeHeader(a, w, if (self.split.kind == .merge) "SMD1" else "SSD2");
             defer a.free(plan.next.ranges);
             if (plan.kind == .merge) {
                 // Only one image digest. The receiver signs its derivation
@@ -1128,8 +1111,8 @@ pub const Split = struct {
             for (prior.ranges, self.proofs, 0..) |route, proof, i| {
                 const point = proof.progress;
                 _ = try Frozen.message(&plan, i, point, self.sequence, proof.prefix_hash);
-                try writeRange(w, route, tagged);
-                if (tagged) try w.writeAll(&(proof.prefix_hash orelse @as([32]u8, @splat(0))));
+                try writeRange(w, route);
+                try w.writeAll(&(proof.prefix_hash orelse @as([32]u8, @splat(0))));
                 try w.writeInt(u64, point.position.term, .big);
                 try w.writeInt(u64, point.position.index, .big);
                 try w.writeInt(u128, @backingInt(point.last), .big);
@@ -1145,17 +1128,16 @@ pub const Split = struct {
         /// signature against the enrolled placement in its metadata txn.
         pub fn read(a: std.mem.Allocator, bytes: []const u8) !Decision {
             const merge = std.mem.startsWith(u8, bytes, "SMD1");
-            const tagged = merge or std.mem.startsWith(u8, bytes, "SSD2");
             if (bytes.len > limit or !hasHeader(bytes)) return error.InvalidTableTransitionFence;
             var r: std.Io.Reader = .fixed(bytes[4..]);
-            return parse(a, &r, tagged, merge) catch |err| switch (err) {
+            return parse(a, &r, merge) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidTableTransitionFence,
             };
         }
 
-        fn parse(a: std.mem.Allocator, r: *std.Io.Reader, tagged: bool, merge: bool) !Decision {
-            const header = try Freeze.parseHeader(a, r, true, tagged, merge);
+        fn parse(a: std.mem.Allocator, r: *std.Io.Reader, merge: bool) !Decision {
+            const header = try Freeze.parseHeader(a, r, true, merge);
             const freeze = header.request;
             const prior = freeze.prior;
             const sequence = freeze.sequence;
@@ -1165,19 +1147,17 @@ pub const Split = struct {
             const donor_copy: [32]u8 = if (merge) (try r.take(32))[0..32].* else @splat(0);
             const proofs = try a.alloc(Frozen, count);
             for (ranges, proofs) |*route, *proof| {
-                route.* = try readRange(r, tagged);
+                route.* = try readRange(r);
                 proof.prefix_hash = null;
-                if (tagged) {
-                    const hash = (try r.take(32))[0..32].*;
-                    if (!std.mem.allEqual(u8, &hash, 0)) proof.prefix_hash = hash;
-                }
+                const hash = (try r.take(32))[0..32].*;
+                if (!std.mem.allEqual(u8, &hash, 0)) proof.prefix_hash = hash;
                 proof.progress.position.term = try r.takeInt(u64, .big);
                 proof.progress.position.index = try r.takeInt(u64, .big);
                 proof.progress.last = @fromBackingInt(try r.takeInt(u128, .big));
                 proof.progress.closed = @fromBackingInt(try r.takeInt(u128, .big));
                 proof.signature = (try r.take(64))[0..64].*;
             }
-            if (freeze.taggedRanges() != tagged or r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
+            if (r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
             const plan = try cut.prepare(a, Receipt.from(prior), prior);
             defer a.free(plan.next.ranges);
             for (proofs, 0..) |*proof, i| {
@@ -1320,7 +1300,7 @@ pub const Split = struct {
     // nor the prefix index (in the ordered position). Only the hash is
     // additional. Raft positions always carry a zero hash.
     const ReceiptWire = struct {
-        const record_bytes = Decision.recordSize(true, false) + 8 + 8 + 64 + 32;
+        const record_bytes = Decision.recordSize(false) + 8 + 8 + 64 + 32;
 
         fn writeAck(w: *std.Io.Writer, route: Range, ack: Ack) !void {
             try ack.validatePosition(route);
@@ -1384,7 +1364,7 @@ pub const Split = struct {
             try w.writeInt(u32, @intCast(evidence.len), .big);
             var mounted = false;
             for (self.owners) |owner| {
-                try Decision.writeRange(&w, owner.mounted, true);
+                try Decision.writeRange(&w, owner.mounted);
                 try w.writeInt(u64, owner.copy_predecessor, .big);
                 try ReceiptWire.writeAck(&w, owner.mounted, owner.ack);
                 if (owner.mounted.quepaxa != null) mounted = true;
@@ -1406,7 +1386,7 @@ pub const Split = struct {
             errdefer a.free(owners);
             var mounted = false;
             for (owners) |*owner| {
-                owner.mounted = try Decision.readRange(r, true);
+                owner.mounted = try Decision.readRange(r);
                 owner.copy_predecessor = try r.takeInt(u64, .big);
                 owner.ack = try ReceiptWire.readAck(r, owner.mounted);
                 if (owner.mounted.quepaxa != null) mounted = true;
@@ -1574,7 +1554,7 @@ pub const Split = struct {
             if (prior.previous) |previous| try w.writeAll(&previous);
             try w.writeInt(u32, @intCast(prior.ranges.len), .big);
             for (prior.ranges, self.acknowledgments) |route, ack| {
-                try Decision.writeRange(&w, route, true);
+                try Decision.writeRange(&w, route);
                 try ReceiptWire.writeAck(&w, route, ack);
             }
             std.debug.assert(w.end == bytes.len);
@@ -1599,7 +1579,7 @@ pub const Split = struct {
             const acks = try a.alloc(Ack, count);
             errdefer a.free(acks);
             for (ranges, acks) |*route, *ack| {
-                route.* = try Decision.readRange(r, true);
+                route.* = try Decision.readRange(r);
                 ack.* = try ReceiptWire.readAck(r, route.*);
             }
             prior.ranges = ranges;
@@ -2478,7 +2458,7 @@ test "metadata raft apply store statement frontier binds one native merge decisi
         std.mem.swap([32]u8, &swapped[1], &swapped[2]);
         try std.testing.expectError(error.InvalidTimelineOwner, Split.Frozen.verifyCover(plan, seq, read.proofs, &swapped));
         // Editing the sole digest reconstructs a consistent pair but invalidates both signatures.
-        const image = bytes.len - read.proofs.len * Split.Decision.recordSize(true, true) - 32;
+        const image = bytes.len - read.proofs.len * Split.Decision.recordSize(true) - 32;
         bytes[image] ^= 1;
         const forged = try Split.Decision.read(a, bytes);
         try std.testing.expectError(error.InvalidTimelineOwner, Split.Frozen.verifyCover(plan, seq, forged.proofs, &f.keys));

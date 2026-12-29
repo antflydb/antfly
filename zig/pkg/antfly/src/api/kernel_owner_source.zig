@@ -12251,7 +12251,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn acquireOwnerControlled(self: StatementVerifier, cancellation: ?db_types.CancellationToken) !Lease {
             const controls = ReadControls{ .execution_deadline_ns = self.deadline, .recovery = .join, .cancellation = cancellation };
             try controls.check();
-            // A committed SSD1 describes the successor before it appears
+            // A committed SSD2 describes the successor before it appears
             // in the public catalog. Never replace that descriptor with
             // the old source bounds or discover a daughter through reads.
             if (self.split_io) |io| {

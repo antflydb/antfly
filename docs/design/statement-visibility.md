@@ -29,8 +29,12 @@ reservation. Apply checks the same invariant for new tables submitted
 through the system catalog, raw upsert and extension commands. DROP
 attests to the exact range membership with a fixed-size digest and count.
 The retired unfenced CREATE and explicit-list DROP encodings are invalid.
-Standalone databases keep their native ownership. Object storage and SQL
-use their own visibility rules.
+Storage and schema determine this requirement. A document table owned by
+the memory service or a SQL principal has the same visibility rules as
+any other document table. A new memory binding waits for write readiness
+before initializing its control row. Relational storage, persisted SQL
+relations, materialized SQL views and object storage use their native
+visibility rules. Standalone databases keep their existing ownership.
 
 Admission waits until the initial timeline is installed before starting
 a split. Replicated apply also rejects an obsolete split plan that arrives
@@ -1827,7 +1831,13 @@ A complete frozen cover is necessary for preparing successors. Publication
 also needs evidence of their installation and a committed metadata decision.
 
 Store one decision per table while a split is committed and unpublished.
-The SSD1 command binds the old activation, ordered placements, copied
+Both engines use SSF2 for a split freeze and SSD2 for the decision.
+Merges use SMF1 and SMD1 with the same per-range representation. Each
+range carries a configuration slot and each frozen proof a prefix slot.
+Raft leaves those slots zero. QuePaxa requires the matching configuration
+and prefix. Untagged split envelopes are rejected at the decoder.
+
+The SSD2 command binds the old activation, ordered placements, copied
 sequence, transition boundaries and signed parent positions. Decode keys
 as bytes. Recompute ownership, seals and the successor from those inputs.
 Resolve live placement keys on admission and immutable root enrollments
@@ -2028,12 +2038,12 @@ support. This also applies with a separate storage process. A stale or
 empty local projection cannot establish the cluster's current floor.
 Require a rejoin test against the persisted decoder floor before release.
 
-Entering pending cutover stores a canonical SSF1 request and its digest
+Entering pending cutover stores a canonical SSF2 request and its digest
 on the table fence atomically. It records the exact prior placement,
 destination, epochs, binary bounds and acknowledged copy sequence. It
 authorizes collecting seals while the transition remains pending. Only
-the matching signed SSD1 can consume it for installation. Rolling back
-keeps SSF1 until every prior owner has retired the request. A replacement
+the matching signed SSD2 can consume it for installation. Rolling back
+keeps SSF2 until every prior owner has retired the request. A replacement
 leader reads the descriptor from Raft state even before a decision exists.
 
 Snapshot installation checks the descriptor against the fence, transition
@@ -2050,7 +2060,7 @@ pending cutover under a linearizable metadata read. A freeze proposal
 can consume only the next position on that unchanged prefix. Require
 an empty speculative suffix. Discard authorization on a retry.
 
-The coordinator sends the table, group, SSF1 digest and requested action
+The coordinator sends the table, group, SSF2 digest and requested action
 over the authenticated installation RPC. Each recipient independently
 resolves that descriptor at the current metadata leader after capturing
 its own applied prefix. It verifies the table identity, phase, descriptor
@@ -2059,7 +2069,7 @@ signing key or purported applied position. The owner checks authority
 again before replying. A lost response can be reconstructed from the
 exact seal under the same plan.
 
-A data election can replace the physical signer before SSD1. The new
+A data election can replace the physical signer before SSD2. The new
 leader may attest the change against the request digest, table and group.
 The controller verifies its store root, voter placement, membership
 version and signature before requesting rollback. An unreachable peer
@@ -2068,7 +2078,7 @@ plan. Release checks the original seal and copy sequence with the current
 mount's native owner domain. Each changed signer's acknowledgment also
 binds the actual store, replica, placement version and primary root. The
 terminal metadata check verifies those mounts under the unchanged logical
-cut. A committed SSD1 continues through successor installation instead.
+cut. A committed SSD2 continues through successor installation instead.
 
 Rollback can start before any parent received a freeze. In this case
 the leader recovers the logical cut from the activation receipt, ordered
@@ -2102,7 +2112,7 @@ Compare them with the native head after apply. A no-op can advance
 the watermark without changing the effect position.
 
 Sign the unsealed position against the physical cover digest, fence
-generation, exact rolling-back row digest and any retained SSF1. A later
+generation, exact rolling-back row digest and any retained SSF2. A later
 unsealed write at the same owner and term can satisfy readback when both
 heads agree. Resample lagging heads within the original deadline without
 reproposing. Apply verifies every
@@ -2239,7 +2249,7 @@ full restored bounds. Other parent groups need only their ordinary
 release or close.
 
 A delivery request names a table, group and decision digest. The data
-leader resolves the committed SSD1 and historical parent key together
+leader resolves the committed SSD2 and historical parent key together
 under a metadata read barrier. The daughter uses its source's signer.
 The current receiving owner signs its own acknowledgment. Project the
 new bounds and descriptor from the old authoritative route and the

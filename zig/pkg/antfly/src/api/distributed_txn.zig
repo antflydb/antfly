@@ -9936,7 +9936,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(1, g.refs.load(.acquire));
         }
 
-        test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
+        test "distributed txn acknowledgement windows release parallel delivery slots after a lost reply" {
             const Parallel = struct {
                 io: std.Io,
                 lose_reply: bool,

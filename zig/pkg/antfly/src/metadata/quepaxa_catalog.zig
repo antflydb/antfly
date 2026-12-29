@@ -1500,11 +1500,12 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.ApplicationDecoderUnavailable;
                 const ready = if (is_successor) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
                 if (!ready) return error.ApplicationDecoderUnavailable;
-                try self.requireProofDecoders(version, .quorum);
-            }
-            if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
-                if (command.advance_statement_split.parents.len == 0) return error.InvalidSplitAdmission;
-                try self.peer.requireDecoderVersion(topology_protocol.statement_version);
+                // A new split binds every parent. One successful full-roster
+                // probe also proves quorum. Recovery uses its durable activation.
+                if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
+                    if (command.advance_statement_split.parents.len == 0) return error.InvalidSplitAdmission;
+                    try self.requireProofDecoders(version, .every);
+                } else try self.requireProofDecoders(version, .quorum);
             }
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);

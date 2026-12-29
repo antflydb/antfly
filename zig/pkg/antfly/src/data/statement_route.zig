@@ -290,7 +290,7 @@ pub const Replacement = struct {
     parents: Split.Parents,
 };
 
-/// Only the data leader may propose these bytes after matching SSD1 and
+/// Only the data leader may propose these bytes after matching SSD2 and
 /// the enrolled parent key under a linearizable metadata read. Replicas
 /// use the committed copy, including arbitrary binary partition keys.
 pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, other_parent_key: ?[32]u8, target: Target, copy_predecessor: u64) ![]u8 {

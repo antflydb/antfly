@@ -1345,6 +1345,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn scoped follower redelivery",
+            "distributed txn acknowledgement windows release parallel delivery slots after a lost reply",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
             "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts",
             "hosted participant bulk acknowledgements",
