@@ -269,6 +269,10 @@ def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch
 
     def inspect(command, **_):
         copies = json.loads(command[3].read_bytes())["copies"]
+        # A set of members alone would hide repeated WAL receipts, which
+        # the retention verifier must reject even if the digests agree.
+        assert len({row["ref"] for row in copies}) == len(copies)
+        assert len({row["path"] for row in copies}) == len(copies)
         for store in (live, retired):
             key = next(
                 row for row in copies if Path(row["path"]) == store / "directory.key"
