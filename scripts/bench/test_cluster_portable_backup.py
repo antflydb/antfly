@@ -372,6 +372,10 @@ def restore(tmp_path, receipt, backend="quepaxa"):
     )
 
 
+# Pin the catalog middleware's wire response independently of the matcher.
+WORKER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
+
+
 def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch):
     calls = []
 
@@ -381,7 +385,7 @@ def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch):
             {"cpu_seconds": 1, "peak_rss_bytes": 10 if len(calls) == 1 else 5}
         )
         if len(calls) == 1:
-            stderr.write(bench.OWNER_REJECTION + b"\n")
+            stderr.write(WORKER_REJECTION + b"\n")
             raise subprocess.CalledProcessError(1, binary)
         stdout.write(b'{"job_id":"12"}')
         return attempts[-1]
@@ -403,22 +407,47 @@ def test_restore_owner_handoff_reuses_staged_input(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "message,receipt,backend,count",
+    "message,receipt,backend,exit_code,count",
     [
-        (bench.OWNER_REJECTION, b'{"job_id":"42"}', "quepaxa", 1),
-        (bench.OWNER_REJECTION, b"", "raft", 1),
-        (b"API error 503: unavailable", b"", "quepaxa", 1),
-        (b"connection reset", b"", "quepaxa", 1),
-        (bench.OWNER_REJECTION, b"", "quepaxa", 3),
+        (WORKER_REJECTION, b'{"job_id":"42"}', "quepaxa", 1, 1),
+        (WORKER_REJECTION, b'{"job_id":', "quepaxa", 1, 1),
+        (WORKER_REJECTION, b"", "raft", 1, 1),
+        (WORKER_REJECTION, b"", "quepaxa", 2, 1),
+        (
+            b'API error 503: {"error":"metadata restore owner unavailable"}',
+            b"",
+            "quepaxa",
+            1,
+            1,
+        ),
+        (
+            b'API error 503: {"error":"metadata authority unavailable"}',
+            b"",
+            "quepaxa",
+            1,
+            1,
+        ),
+        (
+            b'error: request failed with HTTP 503: {"error":"metadata worker unavailable"}',
+            b"",
+            "quepaxa",
+            1,
+            1,
+        ),
+        (b'API error 503: {"admission_outcome":"unknown"}', b"", "quepaxa", 1, 1),
+        (b"error: RestoreWaitTimeout", b'{"job_id":"42"}', "quepaxa", 1, 1),
+        (b"API error 503: unavailable", b"", "quepaxa", 1, 1),
+        (b"connection reset", b"", "quepaxa", 1, 1),
+        (WORKER_REJECTION, b"", "quepaxa", 1, 3),
     ],
 )
 def test_restore_owner_handoff_is_bounded(
-    tmp_path, monkeypatch, message, receipt, backend, count
+    tmp_path, monkeypatch, message, receipt, backend, exit_code, count
 ):
     def reject(binary, *args, stdout, stderr, attempts):
         stderr.write(message)
         stdout.write(receipt)
-        raise subprocess.CalledProcessError(1, binary)
+        raise subprocess.CalledProcessError(exit_code, binary)
 
     run = Mock(side_effect=reject)
     monkeypatch.setattr(bench, "measure_cli", run)

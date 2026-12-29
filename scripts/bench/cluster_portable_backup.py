@@ -64,7 +64,7 @@ from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 BACKUP_ID = "paired"
 ARCHIVE_KEY_ID = "wrapping"
-OWNER_REJECTION = b'API error 503: {"error":"metadata restore owner unavailable"}'
+OWNER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
 SERVER_RSS_INTERVAL_SECONDS = 0.25
 VERIFY_BATCH_BYTES = 4 * 1024 * 1024
 
@@ -296,9 +296,9 @@ def measure_restore(
             except subprocess.CalledProcessError as exc:
                 diagnostics.seek(0)
                 first_line = diagnostics.readline(1024).rstrip(b"\r\n")
-                # QuePaxa's service middleware returns this exact error before
-                # calling the admission handler. Never resubmit a polling error
-                # or a request whose outcome is unknown.
+                # metadata/catalog_admission.zig rejects before dispatch. Only
+                # the submission CLI prints "API error" here. Job polling
+                # preserves HTTP statuses and writes the receipt on failure.
                 if (
                     cluster.backend != "quepaxa"
                     or exc.returncode != 1
