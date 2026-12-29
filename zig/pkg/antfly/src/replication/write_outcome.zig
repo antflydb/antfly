@@ -79,6 +79,8 @@ pub fn classifyBatchFailure(err: anyerror) ?Outcome {
         // reported a prior commit. Neither case permits stateless replay.
         error.AbortDecisionNotDurable,
         error.CommitDecisionUnknown,
+        // Readiness alone does not identify the phase of a failed write.
+        error.CatalogOccupancyNotReady,
         error.ReadUnavailable,
         error.RaftBatchWriteOutcomeUnknown,
         error.RaftBatchWritePartialOutcome,
@@ -105,6 +107,7 @@ pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
         error.CatalogRoutingSnapshotTimeout,
         error.CatalogRoutingUnavailable,
         error.CatalogProjectionRefreshRequired,
+        error.CatalogOccupancyNotReady,
         error.MetadataSnapshotHeadMismatch,
         error.ReadUnavailable,
         error.StorageReadTemporarilyUnavailable,
@@ -117,14 +120,14 @@ pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
 }
 
 test "stateless retry requires evidence of rejection" {
-    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable }) |err| {
+    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.CatalogOccupancyNotReady }) |err| {
         try std.testing.expect(batchFailure(preDispatchRoutingError(err, true)).mayResubmit());
         try std.testing.expect(!batchFailure(preDispatchRoutingError(err, false)).mayResubmit());
         try std.testing.expect(!batchFailure(err).mayResubmit());
     }
     try std.testing.expectEqual(Outcome.committed, batchFailure(error.CommitVisibilityNotSatisfied));
     try std.testing.expectEqual(Outcome.applied, batchFailure(error.HASyncCommitWaitLimitExceeded));
-    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown }) |err|
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown, error.CatalogOccupancyNotReady }) |err|
         try std.testing.expectEqual(Outcome.unknown, classifyBatchFailure(err).?);
     for ([_]Outcome{ .committed, .applied, .unknown }) |stage| try std.testing.expect(!stage.mayResubmit());
 }

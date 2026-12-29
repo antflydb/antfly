@@ -17716,6 +17716,7 @@ pub const ApiHttpServer = struct {
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
         defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
         self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
+            error.CatalogOccupancyNotReady => return error.WritePrecommitReadUnavailable,
             error.InvalidBatchRequest => return error.InvalidBatchRequest,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.TableNotFound => return error.NotFound,
@@ -53103,6 +53104,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const Fake = struct {
         db: *db_mod.DB,
         committed: bool = false,
+        bindings_pending: bool = false,
         snapshot_failure: ?anyerror = null,
         read_failure: ?anyerror = null,
         commit_failure: ?anyerror = null,
@@ -53112,6 +53114,15 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 701, .name = "lifetime_rows", .placement_role = "data", .schema_json = public_schema }},
         ranges: [1]metadata_table_manager.RangeRecord = .{.{ .table_id = 701, .group_id = 702, .start_key = "" }},
 
+        fn pendingCatalog(ptr: *anyopaque, allocator: std.mem.Allocator, _: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (call) {
+                .write_validation => if (self.bindings_pending) return std.json.Stringify.valueAlloc(allocator, .{ .schema_json = "" }, .{}),
+                .resolve_many => try std.testing.expect(self.bindings_pending),
+                else => return error.UnexpectedCall,
+            }
+            return error.CatalogOccupancyNotReady;
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -53188,9 +53199,24 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     }
     try std.testing.expectEqual(@as(usize, 2), fake.snapshots_released);
     const calls = fake.commit_calls;
+    {
+        // Either read can encounter an unpublished catalog directory just
+        // after table creation. Neither has reached the batch writer.
+        var callbacks = server.source.vtable.*;
+        callbacks.system_catalog = Fake.pendingCatalog;
+        const original = server.source.vtable;
+        server.source.vtable = &callbacks;
+        defer server.source.vtable = original;
+        const batch: db_mod.types.BatchRequest = .{ .writes = &.{.{ .key = "new-row", .value = "{}" }} };
+        for ([_]bool{ false, true }) |pending| {
+            fake.bindings_pending = pending;
+            try std.testing.expectError(error.WritePrecommitReadUnavailable, ApiHttpServer.executePublicTableBatch(&server, alloc, "lifetime_rows", batch, .{}));
+            try std.testing.expectEqual(calls, fake.commit_calls);
+        }
+    }
     var retained: ?integrity.Prepared = null;
     defer if (retained) |*prepared| prepared.deinit();
-    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired }) |snapshot_failure| {
+    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired, error.CatalogOccupancyNotReady }) |snapshot_failure| {
         fake.snapshot_failure = snapshot_failure;
         try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
         try std.testing.expect(retained == null);
@@ -53204,9 +53230,14 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         try std.testing.expectEqual(calls, fake.commit_calls);
     }
     fake.read_failure = null;
-    fake.commit_failure = error.CommitDecisionUnknown;
-    try std.testing.expectError(error.CommitDecisionUnknown, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
-    try std.testing.expectEqual(calls + 1, fake.commit_calls);
+    // A catalog error from the writer cannot prove pre-admission rejection.
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.CatalogOccupancyNotReady }, 1..) |failure, attempted| {
+        fake.commit_failure = failure;
+        try std.testing.expectError(failure, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expectEqual(calls + attempted, fake.commit_calls);
+        if (retained) |*prepared| prepared.deinit();
+        retained = null;
+    }
 }
 
 test "api http server stale no-FK catalog cannot take uncoordinated batch path" {
@@ -53513,7 +53544,7 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(expired.header("Retry-After") == null);
         try std.testing.expectEqual(@as(usize, 2), writes.batch_commit_calls);
     }
-    const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.CatalogOccupancyNotReady, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
