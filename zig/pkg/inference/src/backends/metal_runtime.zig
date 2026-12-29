@@ -501,7 +501,7 @@ pub const MetalJitRouteScope = struct {
                 (self.quant_format_mask & bit) != 0 and self.observedShapes(op.format).len != 0
             else
                 false,
-            .microkernel, .attention => false,
+            .attention => false,
         };
     }
 
@@ -572,7 +572,6 @@ fn metalJitRuntimeIdentity(
                 artifact.runtime_shape.min_in_dim,
             },
         ),
-        .microkernel => |op| std.fmt.bufPrint(buffer, "op=microkernel,kind={s}", .{@tagName(op.kind)}),
         .attention => |op| std.fmt.bufPrint(
             buffer,
             "op=attention,kind={s},head_dim={d}",
@@ -594,7 +593,6 @@ fn metalJitScheduleIdentity(
                 quant_kernel_compiler.metalGeneratedColsPerThreadgroup(op.format, op.row_bucket, op.epilogue),
             },
         ),
-        .microkernel => |op| op.schedule,
         .attention => |op| op.schedule,
     };
     return std.fmt.bufPrint(
@@ -621,7 +619,6 @@ fn metalJitScheduleIdentity(
 fn metalJitRequiredThreads(artifact: quant_kernel_compiler.GeneratedArtifact) usize {
     return switch (artifact.op) {
         .small_batch_matmul => |op| quant_kernel_compiler.metalGeneratedThreadsPerThreadgroup(op.format, op.row_bucket, op.epilogue),
-        .microkernel => |op| op.schedule.threads_per_threadgroup,
         .attention => |op| op.schedule.threads_per_threadgroup,
     };
 }
@@ -18688,7 +18685,6 @@ test "metal runtime JIT route scope is model and operation specific" {
                 try std.testing.expectEqual(expected, included);
                 if (included and artifact.production_enabled) included_production += 1;
             },
-            .microkernel => try std.testing.expect(!included),
             .attention => try std.testing.expect(!included),
         }
     }

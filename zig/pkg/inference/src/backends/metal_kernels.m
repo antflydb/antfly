@@ -6780,97 +6780,6 @@ int antfly_metal_run_generated_quant_kernel_check(
     }
 }
 
-// Sister on-device conformance runner for generated fused microkernels (non
-// matmul). Compiles the standalone MSL source, binds the microkernel buffer
-// order (input, weight, output, rows, hidden_size, eps), dispatches one
-// threadgroup per row, and returns the output for host comparison against the
-// CPU reference. Modeled on antfly_metal_run_generated_quant_kernel_check but
-// with the pure-f32 RMSNorm layout instead of the quantized matmul layout.
-int antfly_metal_run_generated_microkernel_check(
-    const char *source,
-    size_t source_len,
-    const char *kernel_name,
-    const float *input,
-    size_t input_count,
-    const float *weight,
-    size_t weight_count,
-    float *output,
-    size_t output_count,
-    int rows,
-    int hidden_size,
-    float eps,
-    uint32_t threads_per_threadgroup,
-    uint32_t warmup_iters,
-    uint32_t measure_iters,
-    uint64_t *elapsed_nanos
-) {
-    if (source == NULL || source_len == 0 || kernel_name == NULL || input == NULL || weight == NULL || output == NULL) return -1;
-    if (rows < 1 || hidden_size < 1) return -2;
-    if (input_count != (size_t)rows * (size_t)hidden_size || output_count != input_count) return -3;
-    if (weight_count != (size_t)hidden_size) return -4;
-    if (threads_per_threadgroup == 0) return -16;
-    if (measure_iters == 0) return -15;
-
-    @autoreleasepool {
-        id<MTLDevice> device = antfly_metal_shared_device();
-        if (device == nil) return -5;
-
-        NSString *source_string = [[NSString alloc] initWithBytes:source length:source_len encoding:NSUTF8StringEncoding];
-        if (source_string == nil) return -6;
-        NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:source_string options:nil error:&error];
-        if (library == nil) {
-            fprintf(stderr, "generated Metal microkernel library compile failed for %s: %s\n", kernel_name, error.localizedDescription.UTF8String ?: "unknown");
-            return -7;
-        }
-        NSString *kernel = [NSString stringWithUTF8String:kernel_name];
-        id<MTLFunction> function = kernel == nil ? nil : [library newFunctionWithName:kernel];
-        if (function == nil) return -8;
-        id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-        if (pipeline == nil) {
-            fprintf(stderr, "generated Metal microkernel pipeline compile failed for %s: %s\n", kernel_name, error.localizedDescription.UTF8String ?: "unknown");
-            return -9;
-        }
-        const NSUInteger threads_per_threadgroup_size = (NSUInteger)threads_per_threadgroup;
-        if (pipeline.maxTotalThreadsPerThreadgroup < threads_per_threadgroup_size) return -10;
-
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (queue == nil) return -11;
-        id<MTLBuffer> input_buffer = antfly_observe_metal_buffer([device newBufferWithBytes:input length:input_count * sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> weight_buffer = antfly_observe_metal_buffer([device newBufferWithBytes:weight length:weight_count * sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([device newBufferWithLength:output_count * sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-        if (input_buffer == nil || weight_buffer == nil || output_buffer == nil) return -12;
-        memset(output_buffer.contents, 0, output_count * sizeof(float));
-
-        const int rows_i = rows;
-        const int hidden_size_i = hidden_size;
-        const float eps_f = eps;
-        uint64_t start_nanos = 0;
-        const uint32_t total_iters = warmup_iters + measure_iters;
-        for (uint32_t iter = 0; iter < total_iters; ++iter) {
-            if (iter == warmup_iters) start_nanos = antfly_metal_clock_monotonic_nanos();
-            id<MTLCommandBuffer> command_buffer = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
-            if (command_buffer == nil || encoder == nil) return -13;
-            antfly_metal_set_compute_pipeline(encoder, (pipeline));
-            antfly_metal_bind_three_buffers(encoder, input_buffer, 0, weight_buffer, 0, output_buffer, 0, &rows_i, sizeof(rows_i));
-            [encoder setBytes:&hidden_size_i length:sizeof(hidden_size_i) atIndex:4];
-            [encoder setBytes:&eps_f length:sizeof(eps_f) atIndex:5];
-            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((NSUInteger)rows, 1, 1), MTLSizeMake(threads_per_threadgroup_size, 1, 1));
-            [encoder endEncoding];
-            antfly_metal_commit(command_buffer);
-            antfly_metal_wait(command_buffer);
-            if (command_buffer.status == MTLCommandBufferStatusError) {
-                fprintf(stderr, "generated Metal microkernel command failed for %s: %s\n", kernel_name, command_buffer.error.localizedDescription.UTF8String ?: "unknown");
-                return -14;
-            }
-        }
-        if (elapsed_nanos != NULL) *elapsed_nanos = antfly_metal_clock_monotonic_nanos() - start_nanos;
-        memcpy(output, output_buffer.contents, output_count * sizeof(float));
-        return 0;
-    }
-}
-
 // Native and runtime MSL spellings share these ordinary C field lists. Offsets
 // are checked against the native compiler; device fixtures consume the bytes.
 #define ANTFLY_METAL_PARAM_C(Record, CType, MType, Name, Offset) CType Name;
@@ -7653,7 +7562,7 @@ _Static_assert(offsetof(antfly_metal_decode_gqa_split_params, reduce_simdgroups)
 // struct for the simplest case (f16 KV / format==3, no sinks, softcap 0, single
 // contiguous block), dispatches grid (q_len, num_heads), and returns the output
 // for host comparison against the CPU oracle. Modeled on
-// antfly_metal_run_generated_microkernel_check. f16 key/value are passed as raw
+// antfly_metal_run_generated_quant_kernel_check. f16 key/value are passed as raw
 // uint16 half bits so host and GPU read identical values. Isolated float parity
 // is a compile/dispatch sanity check only; the real gate is bit-identical model
 // tokens (this is why the runner deliberately covers only the simplest case).

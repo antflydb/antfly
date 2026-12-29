@@ -42,7 +42,6 @@ const OpKind = quant_kernel_op.OpKind;
 const kernel_math = @import("native_math.zig");
 const quant_recipe = @import("quant_recipe.zig");
 
-pub const MicrokernelKind = quant_kernel_op.MicrokernelKind;
 pub const AttentionKind = quant_kernel_op.AttentionKind;
 
 const small_batch = @import("quant_metal_small_batch.zig");
@@ -65,14 +64,12 @@ pub const helper_qk_gelu = small_batch.helper_gelu;
 // params struct + paging helper rather than referencing the hand-written
 // `antfly_metal_paged_attention_params` / `antfly_attention_page_token` in
 // metal_kernels.m. This is mandatory, not stylistic — the runtime region
-// (`quant-kernel-codegen:begin..end`) and the hand-written attention kernels
+// (tile region `quant_metal.runtime_region`) and the hand-written attention kernels
 // compile into the SAME Metal library, and the hand-written `page_token` is
 // defined *after* the region, so a runtime-region body referencing it would be
 // a use-before-declaration error. Renaming (`antfly_paged_attention_1x_*`) also
-// avoids redefining the struct that is declared before the region. Both copies
-// (checked-in `.metal` and runtime region) emit these fragments identically, so
-// the generated kernel stays byte-identical across the two, exactly like the
-// RMSNorm microkernel.
+// avoids redefining the struct that is declared before the region. The runtime
+// region and the in-memory artifact render emit these fragments identically.
 //
 // The typed parameter schema supplies C, runtime MSL and this standalone
 // view. The external-helper guard also checks native declaration placement.
@@ -214,85 +211,6 @@ pub fn renderQkvKernel(
     return out.toOwnedSlice(allocator);
 }
 
-// ---- Microkernels (non-matmul fused ops) ---------------------------------
-
-/// Renders the full standalone MSL for a fused microkernel. Microkernels are
-/// pure-f32 (no dequant decoder, no epilogue, no shared vocabulary today), so
-/// this is just the kernel body — the same bytes emitted into the runtime
-/// region, so the checked-in `.metal` and the runtime-embedded copy stay
-/// single-sourced.
-pub fn renderMicrokernel(
-    allocator: std.mem.Allocator,
-    kernel_id: []const u8,
-    kind: MicrokernelKind,
-    schedule: KernelSchedule,
-) ![]u8 {
-    try validateMicrokernelSchedule(kind, schedule);
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try renderMicrokernelBody(allocator, &out, kernel_id, kind, schedule);
-    return out.toOwnedSlice(allocator);
-}
-
-/// Convenience wrapper for the RMSNorm microkernel.
-pub fn renderRmsNormKernel(
-    allocator: std.mem.Allocator,
-    kernel_id: []const u8,
-    schedule: KernelSchedule,
-) ![]u8 {
-    return renderMicrokernel(allocator, kernel_id, .rms_norm, schedule);
-}
-
-fn validateMicrokernelSchedule(kind: MicrokernelKind, schedule: KernelSchedule) !void {
-    switch (kind) {
-        // RMSNorm parallelises the per-row `d` reduction with a threadgroup
-        // tree, so it needs a power-of-two thread count of at least 2 (the
-        // reduction halves each step). One threadgroup handles one row.
-        .rms_norm => {
-            const t = schedule.threads_per_threadgroup;
-            if (t == 0 or (t & (t - 1)) != 0) return error.MicrokernelThreadsNotPowerOfTwo;
-            if (t < 2) return error.MicrokernelThreadsTooFew;
-            if (schedule.cols_per_threadgroup != 1) return error.MicrokernelColsMustBeOne;
-        },
-    }
-}
-
-fn renderMicrokernelBody(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    kernel_id: []const u8,
-    kind: MicrokernelKind,
-    schedule: KernelSchedule,
-) !void {
-    try validateMicrokernelSchedule(kind, schedule);
-    switch (kind) {
-        .rms_norm => try renderRmsNormBody(allocator, out, kernel_id, schedule),
-    }
-}
-
-/// RMSNorm: `out[r,i] = in[r,i] * rsqrt(mean_r(in^2) + eps) * weight[i]`.
-/// One threadgroup per row; `threads` threads cooperatively sum the squares
-/// with a strided lane loop, reduce with a threadgroup tree, then rescale.
-/// Self-contained scalar params (input=0, weight=1, output=2, rows=3,
-/// hidden_size=4, eps=5) so the source compiles standalone and inside the
-/// precise runtime library alike. Matches `activations.rmsNorm` (the CPU
-/// oracle) up to f32 summation order.
-fn renderRmsNormBody(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    kernel_id: []const u8,
-    schedule: KernelSchedule,
-) !void {
-    const threads = schedule.threads_per_threadgroup;
-    try appendFmt(allocator, out, "kernel void {s}(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &hidden_size [[buffer(4)]], constant float &eps [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {{\n", .{kernel_id});
-    try appendFmt(allocator, out, "    uint tid = thread_pos.x; int row = int(group_pos.x); if (row >= rows || hidden_size < 1) return; device const float *row_input = input + row * hidden_size; float sq = 0.0f;\n", .{});
-    try appendFmt(allocator, out, "    for (int i = int(tid); i < hidden_size; i += {d}) {{ float x = row_input[i]; sq += x * x; }}\n", .{threads});
-    try appendFmt(allocator, out, "    threadgroup float partial[{d}]; partial[tid] = sq; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = {d}u; stride > 0u; stride >>= 1) {{ if (tid < stride) partial[tid] += partial[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); }}\n", .{ threads, threads / 2 });
-    try appendFmt(allocator, out, "    float inv_rms = rsqrt(partial[0] / float(hidden_size) + eps);\n", .{});
-    try appendFmt(allocator, out, "    for (int i = int(tid); i < hidden_size; i += {d}) output[row * hidden_size + i] = row_input[i] * inv_rms * weight[i];\n", .{threads});
-    try out.appendSlice(allocator, "}\n");
-}
-
 // ---- Attention (paged decode) --------------------------------------------
 
 /// Renders the full standalone MSL for a paged-attention kernel: the
@@ -314,15 +232,6 @@ pub fn renderAttention(
     for (attentionHelpers(kind)) |helper| try emitHelper(allocator, &out, &emitted_names, helper);
     try renderAttentionBody(allocator, &out, kernel_id, kind, schedule);
     return out.toOwnedSlice(allocator);
-}
-
-/// Convenience wrapper for the scalar decode-1x paged-attention kernel.
-pub fn renderPagedAttention1xKernel(
-    allocator: std.mem.Allocator,
-    kernel_id: []const u8,
-    schedule: KernelSchedule,
-) ![]u8 {
-    return renderAttention(allocator, kernel_id, .decode_1x, schedule);
 }
 
 /// Convenience wrapper for the flash-prefill paged-attention kernel.
@@ -817,8 +726,7 @@ fn renderPrefillFlashPairedHeads(
 ///
 /// `op_kind` selects which body renderer runs. The matmul fields
 /// (`decoder`/`epilogue`) are only read for `.small_batch_matmul`; the
-/// `microkernel` field only for `.microkernel`; the `attention` field only for
-/// `.attention`. All carry inert defaults so a caller only fills the ones its
+/// `attention` field only for `.attention`. All carry inert defaults so a caller only fills the ones its
 /// op-kind needs — existing matmul construction sites (which set
 /// `decoder`/`schedule`/`epilogue`) stay byte-identical.
 pub const RegionKernel = struct {
@@ -827,7 +735,6 @@ pub const RegionKernel = struct {
     decoder: FormatDecoder = decoder_q4_0,
     schedule: KernelSchedule,
     epilogue: Epilogue = .none,
-    microkernel: MicrokernelKind = .rms_norm,
     attention: AttentionKind = .decode_1x,
 };
 
@@ -945,9 +852,7 @@ pub fn renderRuntimeRegion(
     errdefer out.deinit(allocator);
 
     // Pass 1: emit the deduped helper vocabulary + dequant fragments once each,
-    // in the order they are first referenced across the routes. Microkernels
-    // carry no dequant decoder; they share the same dedup set so any future
-    // microkernel helper joins the matmul vocabulary without duplication.
+    // in the order they are first referenced across the routes.
     var emitted_names = skip;
     for (kernels) |k| {
         switch (k.op_kind) {
@@ -964,7 +869,6 @@ pub fn renderRuntimeRegion(
                     emitted_names.add(k.decoder.weight_param);
                 }
             },
-            .microkernel => try validateMicrokernelSchedule(k.microkernel, k.schedule),
             // Attention kernels are self-contained: their params struct + paging
             // helper join the shared dedup set (emitted once each), so the
             // runtime region and the standalone `.metal` carry identical bytes.
@@ -990,7 +894,6 @@ pub fn renderRuntimeRegion(
                 const block_bytes = k.decoder.format.bytesPerBlock() orelse return error.MissingBlockBytes;
                 try renderBody(allocator, &out, k.kernel_id, k.decoder, k.schedule, k.epilogue, block_values, block_bytes);
             },
-            .microkernel => try renderMicrokernelBody(allocator, &out, k.kernel_id, k.microkernel, k.schedule),
             .attention => try renderAttentionBody(allocator, &out, k.kernel_id, k.attention, k.schedule),
         }
     }
@@ -1295,40 +1198,10 @@ fn epilogueSuffixForTest(epilogue: Epilogue) []const u8 {
     };
 }
 
-test "metal renderer renders the RMSNorm microkernel with a balanced parallel reduction" {
-    const allocator = std.testing.allocator;
-    const schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-    const source = try renderRmsNormKernel(allocator, "antfly_rms_norm_generated_msl_v1", schedule);
-    defer allocator.free(source);
-
-    // Entrypoint + self-contained scalar params (no dequant decoder, no epilogue).
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_rms_norm_generated_msl_v1("));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "constant float &eps [[buffer(5)]]"));
-    // rsqrt(mean(x^2)+eps) rescale, matching activations.rmsNorm.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "rsqrt(partial[0] / float(hidden_size) + eps)"));
-    // Reduction sized/strided to the schedule's thread count.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "threadgroup float partial[256]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (uint stride = 128u"));
-    // No matmul artefacts leak into the microkernel.
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "weight_q4_0"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "out_dim"));
-    // Balanced braces.
-    var depth: i32 = 0;
-    for (source) |c| {
-        if (c == '{') depth += 1 else if (c == '}') depth -= 1;
-    }
-    try std.testing.expectEqual(@as(i32, 0), depth);
-}
-
-test "metal renderer rejects invalid microkernel schedules" {
-    try std.testing.expectError(error.MicrokernelThreadsNotPowerOfTwo, validateMicrokernelSchedule(.rms_norm, .{ .threads_per_threadgroup = 96, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }));
-    try std.testing.expectError(error.MicrokernelColsMustBeOne, validateMicrokernelSchedule(.rms_norm, .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 2, .reduction = .threadgroup_tree }));
-}
-
 test "metal renderer renders the decode-1x paged attention kernel self-contained" {
     const allocator = std.testing.allocator;
     const schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-    const source = try renderPagedAttention1xKernel(allocator, "antfly_paged_attention_1x_generated_msl_v1", schedule);
+    const source = try renderAttention(allocator, "antfly_paged_attention_1x_generated_msl_v1", .decode_1x, schedule);
     defer allocator.free(source);
 
     // Entrypoint + the shared attention buffer layout (q/key/v/block_table/sinks/output/params).
@@ -1367,7 +1240,7 @@ test "metal renderer renders the decode-1x paged attention kernel self-contained
 test "metal renderer parametrizes the decode-1x attention NSG from the thread count" {
     const allocator = std.testing.allocator;
     const schedule = KernelSchedule{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-    const source = try renderPagedAttention1xKernel(allocator, "antfly_attn_test", schedule);
+    const source = try renderAttention(allocator, "antfly_attn_test", .decode_1x, schedule);
     defer allocator.free(source);
     // 128 threads -> 4 simdgroups, partials array sized to NT.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 128u>"));

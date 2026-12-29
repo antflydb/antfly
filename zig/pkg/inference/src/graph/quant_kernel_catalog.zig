@@ -766,7 +766,6 @@ fn validateEntryAgainstArtifact(
             try validateCudaLaunchSchedule(entry, plan);
         },
         .attention => |signature| try validateAttentionSemanticAndSchedule(entry, signature, artifact),
-        .microkernel => return error.CatalogArtifactOperationKindMismatch,
     }
 
     if (!entry.production_enabled) return;
@@ -938,10 +937,12 @@ test "catalog enforces production evidence and runtime wiring policy" {
         validateEntryAgainstArtifact(entry, missing_promotion_evidence),
     );
 
+    // Promotion is production_enabled; an artifact no benchmark record
+    // matches has no attested target and is still rejected.
     var rejected_evidence = artifact;
     rejected_evidence.source_path = "src/ops/cuda/generated/not_the_promoted_source.cu";
     try std.testing.expectError(
-        error.ProductionCatalogArtifactPromotionEvidenceRejected,
+        error.ProductionCatalogArtifactMissingTargetEvidence,
         validateEntryAgainstArtifact(entry, rejected_evidence),
     );
 
@@ -1326,8 +1327,9 @@ test "catalog inventories tiled64 score-prework consumers as composite candidate
 }
 
 test "CUDA catalog separates portable matmul execution from immutable benchmark evidence" {
+    // entries[0] is the portable Q4_K mmv at 2560 -> 2048.
     const baseline = entries[0];
-    const shape = op.RuntimeShape{ .rows = 1, .input_dim = 256, .output_dim = 1536 };
+    const shape = op.RuntimeShape{ .rows = 1, .input_dim = 2560, .output_dim = 2048 };
     for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 8, 6 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 1 } }) |cc| {
         const selected = (try resolve(baseline.signature, shape, cc[0], cc[1])) orelse return error.ExpectedPortableMatmul;
         try std.testing.expectEqualStrings(baseline.kernel_id, selected.kernel_id);
@@ -1336,7 +1338,7 @@ test "CUDA catalog separates portable matmul execution from immutable benchmark 
         try validateEntryAgainstRegistry(selected);
     }
     try std.testing.expect((try resolve(baseline.signature, shape, 7, 0)) == null);
-    try std.testing.expect((try resolve(baseline.signature, .{ .rows = 2, .input_dim = 256, .output_dim = 1536 }, 8, 0)) == null);
+    try std.testing.expect((try resolve(baseline.signature, .{ .rows = 2, .input_dim = 2560, .output_dim = 2048 }, 8, 0)) == null);
     var excessive = baseline;
     excessive.schedule.resources.static_shared_memory_bytes = 49 * 1024;
     try std.testing.expect(!executionSupported(excessive, 8, 0));

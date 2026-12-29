@@ -4,9 +4,11 @@
 > the one kernel generator and owns every native region; generated artifacts
 > have no checked-in `.cu`/`.metal` copies or `quant_kernel_*.json` manifests.
 > Tests, tools and the runtime JIT render each artifact in memory
-> (`quant_kernel_compiler.renderArtifactSource`). Older sections below that
-> mention checked-in copies, manifests or `quant-kernel-codegen` describe that
-> history.
+> (`quant_kernel_compiler.renderArtifactSource`). The microkernel op kind and
+> its RMSNorm renderer are deleted (no artifact used them); `OpKind` is
+> `small_batch_matmul` or `attention`. Older sections below that mention
+> checked-in copies, manifests, microkernels or `quant-kernel-codegen` describe
+> that history.
 
 ## Scope
 

@@ -74,7 +74,7 @@ pub const KernelSchedule = struct {
     rows_per_threadgroup: u8 = 1,
 
     /// Attention-only schedule knobs (`op_kind == .attention`). Defaulted so
-    /// every matmul/microkernel `KernelSchedule` literal (which omits them) stays
+    /// every matmul `KernelSchedule` literal (which omits them) stays
     /// byte-identical and the matmul renderer/validate/fingerprint paths ignore
     /// them entirely. Read only by the flash-prefill attention body:
     ///  - `key_chunk`: KV tokens staged + scored per flash chunk (32 or 64). The
