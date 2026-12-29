@@ -1400,7 +1400,9 @@ class HybridProofPolicy(unittest.TestCase):
             ],
             meta + "storage/apply_store.zig": [
                 # Signed loss, origin binding, enrollment, and a changed cut.
-                ("exerciseNativeReturnCutover", "ReadyReceipt", 4, 1),
+                # The repair fixture also signs the same cut with a different
+                # ML-DSA enrollment to exercise live and archived admission.
+                ("exerciseNativeReturnCutover", "ReadyReceipt", 4, 2),
                 ("exerciseNativeReturnCutover", "Receipt", 4, 1),
                 ("exerciseNativeSettlement", "SignedBinding", 2, 1),
                 ("exerciseNativeSettlement", "Request", 2, 1),
@@ -3226,6 +3228,14 @@ class HybridProofPolicy(unittest.TestCase):
             "proofs.Family.cohort.bind(public,&self.mldsa87)",
             function_flow(records, "verifyPq"),
         )
+        for name, arguments in (
+            ("sign", "identity,pq.key_id"),
+            ("verify", "self.identity,self.activation_key_id"),
+            ("verifyPq", "self.identity,self.activation_key_id"),
+        ):
+            self.assertIn(
+                f"tryrequireActivationPin({arguments});", function_flow(records, name)
+            )
         reads = (root / "managed_table_file.zig").read_text()
         self.assertIn(
             "proofs.Family.read.require(public,&request.mldsa87)",

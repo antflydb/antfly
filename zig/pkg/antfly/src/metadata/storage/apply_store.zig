@@ -7591,6 +7591,15 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         defer historical.deinit(alloc);
         try t.expectEqual(receipt.checksum.?, historical.checksum);
         try t.expectEqual(installations[2].recipient(), historical.plan.recipients[2]);
+        // Rejoining slot three cannot change the verifier of a survivor.
+        // Keep the complete signed archive and the handoff request untouched.
+        const prior_keys = try alloc.dupe(StoreRootSigning.PqPublicKey, selection.previous_keys);
+        defer alloc.free(prior_keys);
+        try t.expectEqual(try pq[1].verifier(), prior_keys[1]);
+        prior_keys[1] = selection.keys[2];
+        var wrong_survivor = selection;
+        wrong_survivor.previous_keys = prior_keys;
+        try t.expectError(error.CheckpointActivationChanged, wrong_survivor.openHistory(alloc, earlier, historical_bytes));
         try t.expectError(error.StoreRootEnrollmentChanged, selection.history(bootstrap));
         var unrelated = earlier;
         unrelated.handoff.?.terminal.checksum[0] ^= 1;
@@ -73757,6 +73766,8 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
     defer a.free(activation_bytes);
     const evidence = @import("../consensus_proof_fixture.zig");
     const application = try identity.routed(metadata_group, incarnation, table_id, "docs");
+    var mismatched_readiness: ?[]const u8 = null;
+    defer if (mismatched_readiness) |bytes| a.free(bytes);
     if (after_repair) {
         try store.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = activation_bytes });
         const genesis = (try store.quepaxaPlacementGenesis(a, metadata_group, group)) orelse return error.InvalidInitialPlacement;
@@ -73814,9 +73825,34 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
         }
         const proof = try std.json.Stringify.valueAlloc(a, successor_plan.Readiness{ .ready = parent, .receipts = &approvals }, .{});
         defer a.free(proof);
-        try store.applyStandaloneCommand(metadata_group, .{ .record_quepaxa_successor_readiness = proof });
         const activated = try std.json.Stringify.valueAlloc(a, parent, .{});
         defer a.free(activated);
+
+        // The two survivors already form a quorum. The incoming voter's
+        // additional proof must also match its own ML-DSA enrollment, even
+        // when both signatures verify for the same node and cut.
+        const incoming = roots[members[2].node_id - 1];
+        var other_pq = try evidence.signer(roots[original_voters[2] - 1]);
+        other_pq.root_incarnation = incoming.root_incarnation;
+        approvals[2] = try successor_plan.ReadyReceipt.sign(parent, members[2], incoming, &other_pq);
+        mismatched_readiness = try std.json.Stringify.valueAlloc(a, successor_plan.Readiness{ .ready = parent, .receipts = &approvals }, .{});
+        {
+            const submitted = try successor_plan.Readiness.decode(a, mismatched_readiness.?);
+            defer submitted.deinit();
+            try submitted.value.verify(repair);
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var key: [192]u8 = undefined;
+            const ready_key = try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1);
+            try store.recordQuePaxaSuccessorReadinessTxn(&txn, metadata_group, mismatched_readiness.?);
+            try std.testing.expect(try ApplyStore.stagingGet(&txn, ready_key) == null);
+            // Exercise activation independently of admission.
+            try txn.put(ready_key, mismatched_readiness.?);
+            try std.testing.expectEqualStrings(mismatched_readiness.?, (try ApplyStore.stagingGet(&txn, ready_key)).?);
+            try store.activateQuePaxaSuccessorTxn(&txn, metadata_group, activated);
+            try std.testing.expect(try ApplyStore.stagingGet(&txn, try quepaxaSuccessorActiveKey(&key, metadata_group, group, 1)) == null);
+        }
+        try store.applyStandaloneCommand(metadata_group, .{ .record_quepaxa_successor_readiness = proof });
         try store.applyStandaloneCommand(metadata_group, .{ .activate_quepaxa_successor = activated });
         try std.testing.expectEqualDeep(parent, (try store.quepaxaSuccessorActiveCut(metadata_group, group, 1)).?);
     }
@@ -74067,7 +74103,7 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
         // activation, a conflicting reservation, or a changed source fence.
         const encoded = try std.json.Stringify.valueAlloc(a, command, .{});
         defer a.free(encoded);
-        const Conflict = enum { inactive, unsigned, reserved, stale_source, reused_target };
+        const Conflict = enum { inactive, unsigned, mismatched_verifier, reserved, stale_source, reused_target };
         for (std.enums.values(Conflict)) |conflict| {
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
@@ -74075,6 +74111,7 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
             switch (conflict) {
                 .inactive => try txn.delete(try quepaxaSuccessorActiveKey(&key, metadata_group, group, 1)),
                 .unsigned => try txn.delete(try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1)),
+                .mismatched_verifier => try txn.put(try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1), mismatched_readiness.?),
                 .reserved => try txn.put(try quepaxaSuccessorPlanKey(&key, metadata_group, group, 2), "pending"),
                 .stale_source => try store.writePlacementVersionFenceTxn(&txn, metadata_group, group, source_voters[0], 9),
                 .reused_target => try store.writePlacementVersionFenceTxn(&txn, metadata_group, group, target_voters[0], 1),
@@ -74118,7 +74155,11 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
         const retained = try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1);
         for (rows) |*row| {
             if (!std.mem.eql(u8, row.key, retained)) continue;
-            const proof = try successor_plan.Readiness.decode(a, row.value);
+            const original = row.value;
+            defer row.value = original;
+            row.value = mismatched_readiness.?;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, metadata_group, rows));
+            const proof = try successor_plan.Readiness.decode(a, original);
             defer proof.deinit();
             const receipts = try a.dupe(successor_plan.ReadyReceipt, proof.value.receipts);
             defer a.free(receipts);
