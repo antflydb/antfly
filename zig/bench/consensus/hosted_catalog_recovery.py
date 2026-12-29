@@ -797,6 +797,14 @@ def exercise_public_cutover_traffic(
     return active, counts
 
 
+RELOCATION_DECISIONS = (
+    "committed",
+    "committed_visibility_pending",
+    "committed_recovery_pending",
+    "committed_repair_required",
+)
+
+
 def submit_relocation_transaction(
     writer, tables, read_set, key, document, *, require_preflight_proof=False
 ):
@@ -825,14 +833,11 @@ def submit_relocation_transaction(
         )
     if status in (200, 202):
         result = json.loads(body)
-        assert result["status"] in (
-            "committed",
-            "committed_visibility_pending",
-            "committed_recovery_pending",
-            "committed_repair_required",
-        ), result
+        assert result["status"] in RELOCATION_DECISIONS, result
         assert all(result["tables"][table]["inserted"] == 1 for table in tables), result
-        return "committed"
+        # Only completed delivery qualifies as progress during the drain.
+        # Preserve pending decisions for the cold recovery check below.
+        return result["status"]
     if status == 409:
         assert json.loads(body)["status"] == "aborted", (status, body)
         return "aborted"
@@ -968,11 +973,12 @@ def verify_relocated_transactions(api_url, tables, attempts):
         accepted = [document] * len(tables)
         aborted = [None] * len(tables)
         expected = {
-            "committed": (accepted,),
+            **dict.fromkeys(RELOCATION_DECISIONS, (accepted,)),
             "aborted": (aborted,),
             "not_proposed": (aborted,),
+            "unknown": (accepted, aborted),
         }
-        assert read_rows in expected.get(outcome, (accepted, aborted)), (
+        assert read_rows in expected[outcome], (
             api_url,
             key,
             outcome,

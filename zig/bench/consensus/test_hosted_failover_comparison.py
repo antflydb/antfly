@@ -37,6 +37,8 @@ from hosted_catalog_recovery import (
     recovery_snapshot,
     restart_catalog_majority,
     request,
+    submit_relocation_transaction,
+    verify_relocated_transactions,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
@@ -157,6 +159,42 @@ class RecoverySnapshotTests(unittest.TestCase):
         self.assertEqual(result, self.unavailable[:2])
         self.json_response.assert_called_once()
         self.sleep.assert_not_called()
+
+
+class RelocationOutcomeTests(unittest.TestCase):
+    def test_pending_decisions_require_recovery_on_every_shard(self):
+        tables = ("left", "right")
+        doc = {"count": 4}
+        found = (200, json.dumps(doc).encode())
+        missing = (404, b"")
+        for status in (
+            "committed_recovery_pending",
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            with self.subTest(status=status):
+                reply = {
+                    "status": status,
+                    "tables": {table: {"inserted": 1} for table in tables},
+                }
+                with patch(
+                    "hosted_catalog_recovery.json_response",
+                    return_value=(202, json.dumps(reply), {}),
+                ) as post:
+                    result = submit_relocation_transaction("api", tables, [], "k", doc)
+                post.assert_called_once()
+                self.assertEqual(result, status)
+                attempts = [("k", doc, result, None)]
+                for pair in ((found, missing), (missing, missing)):
+                    with (
+                        patch("hosted_catalog_recovery.json_request", side_effect=pair),
+                        self.assertRaises(AssertionError),
+                    ):
+                        verify_relocated_transactions("api", tables, attempts)
+                with patch("hosted_catalog_recovery.json_request", return_value=found):
+                    self.assertEqual(
+                        verify_relocated_transactions("api", tables, attempts), {"k"}
+                    )
 
 
 class ComparisonTests(unittest.TestCase):
