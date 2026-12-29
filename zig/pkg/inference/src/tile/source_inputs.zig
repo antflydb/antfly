@@ -84,6 +84,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/quant_matmul.zig",
     "../../lib/tile/src/quant_metal_small_batch.zig",
     "../../lib/tile/src/quant_recipe.zig",
+    "../../lib/tile/src/quant_wgsl.zig",
     "../../lib/tile/src/residual.zig",
     "../../lib/tile/src/rms_q8_1.zig",
     "../../lib/tile/src/route_select.zig",

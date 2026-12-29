@@ -246,7 +246,11 @@ pub fn main(init: std.process.Init) !void {
             stale += 1;
         }
     }
-    for (files) |f| {
+    const quant_shaders = try @import("antfly_tile").quant_wgsl.renderAll(allocator);
+    const all_files = try allocator.alloc(File, files.len + quant_shaders.len);
+    @memcpy(all_files[0..files.len], &files);
+    for (quant_shaders, all_files[files.len..]) |shader, *file| file.* = .{ .path = shader.path, .data = shader.data };
+    for (all_files) |f| {
         if (write) {
             try cwd.writeFile(io, .{ .sub_path = f.path, .data = f.data });
             std.debug.print("wrote {s}\n", .{f.path});

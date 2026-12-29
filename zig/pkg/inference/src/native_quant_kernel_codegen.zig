@@ -240,6 +240,16 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
         errdefer allocator.free(hash);
         try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
     }
+    const quant_shaders = try @import("antfly_tile").quant_wgsl.renderAll(allocator);
+    defer for (quant_shaders) |file| allocator.free(file.data);
+    for (quant_shaders) |file| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        const hash = try allocator.dupe(u8, &hex);
+        errdefer allocator.free(hash);
+        try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
+    }
     const tile_regions = try @import("tile/families.zig").allRegions(allocator);
     defer @import("tile/families.zig").freeRegions(allocator, tile_regions);
     return inventory.render(allocator, tile_regions, entries.items);
@@ -386,8 +396,7 @@ fn printUsage() void {
 fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
     try quant_kernel_compiler.validateGeneratedArtifactRegistry();
     const source_count = generatedSourceFileCount();
-    const wgsl_count = wgsl_renderer.formats.len * 2;
-    const files = try allocator.alloc(GeneratedFile, source_count + 5 + wgsl_count);
+    const files = try allocator.alloc(GeneratedFile, source_count + 5);
     @memset(files, .{ .path = "", .data = "" });
     errdefer freeGeneratedFiles(allocator, files);
     var index: usize = 0;
@@ -427,12 +436,6 @@ fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
         .owned = true,
     };
     manifest_index += 1;
-    inline for (wgsl_renderer.formats) |format| {
-        inline for (.{ wgsl_renderer.Kind.gemm, .mmv }) |kind| {
-            files[manifest_index] = .{ .path = wgsl_renderer.path(format, kind), .data = try wgsl_renderer.render(allocator, format, kind), .owned = true };
-            manifest_index += 1;
-        }
-    }
     return files;
 }
 
@@ -817,7 +820,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
     defer freeGeneratedFiles(std.testing.allocator, sources);
 
     // The header and four manifests follow the sources; the WGSL kernels trail them.
-    try std.testing.expectEqual(generatedSourceFileCount() + 5 + wgsl_renderer.formats.len * 2, sources.len);
+    try std.testing.expectEqual(generatedSourceFileCount() + 5, sources.len);
     const manifests = sources[generatedSourceFileCount() + 1 ..][0..4];
     for (quant_kernel_compiler.first_generated_artifacts, sources[0..quant_kernel_compiler.first_generated_artifacts.len]) |artifact, source| {
         try std.testing.expectEqualStrings(artifact.source_path, source.path);
