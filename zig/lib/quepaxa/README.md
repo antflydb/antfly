@@ -1884,6 +1884,24 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC partition recovery across gateways
+
+The [paired partition tests](../../e2e/antfly/test_relational_integrity_recovery.py)
+passed all ten cases on the stripped macOS arm64 Debug server with local
+inference disabled, SHA-256
+`00bd638488b36a752b49dd2c8508026a09ebca62678a1f9b6a54841fe0437b1c`.
+Each engine ran one replicated partition case and four UNLOGGED child
+cases covering native and replicated parents, with and without an
+interrupted provisioning receipt.
+
+In the interrupted cases the proxy withheld the child's receipt until
+two metadata voters reopened on their original disks. Recovery finished
+the reservation under its original table ID without another CREATE.
+After a further catalog restart, a second gateway checked constraint
+readiness, rejected a missing reference with SQLSTATE `23503`, accepted
+a valid row and read both expected rows through the parent. The UNLOGGED
+owner stayed online throughout. Owner loss has a separate reset contract.
+
 ### December 29 UTC managed checkpoint publication
 
 Opening a SQL session can advance the catalog between checkpoint approval
