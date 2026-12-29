@@ -60,7 +60,20 @@ pub const max_rows = 17;
 pub fn maxDrafts(target: gpt_mod.Config) usize {
     // The row check (diagnosis) looks for the cause at five rows and more.
     if (@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS")) return max_rows - 1;
-    return if (target.usesMoe()) 3 else max_rows - 1;
+    return if (target.usesMoe()) 3 else row_invariant_rows - 1;
+}
+
+/// Most rows whose products are row-invariant on every backend a round runs
+/// on (each row's sums equal its one-row step's): CUDA's BF16 projections
+/// keep their reduction order for one to eight rows (`bf16_rows_projection`,
+/// cuBLASLt above it), and Metal's row-invariant Q4_0 and split attention row
+/// forms are verified bit for bit for one to eight rows.
+pub const row_invariant_rows = 8;
+
+test "a round's verify never takes more rows than its products are row-invariant for" {
+    const dense: gpt_mod.Config = .{};
+    try std.testing.expect(!dense.usesMoe());
+    try std.testing.expect(maxDrafts(dense) + 1 <= row_invariant_rows);
 }
 
 /// Roles of a round's inputs, which are new tensors every round.
