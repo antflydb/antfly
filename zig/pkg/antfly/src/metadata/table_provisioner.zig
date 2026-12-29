@@ -1955,6 +1955,69 @@ fn implementationTests() type {
             try testProvisionedFullTextBackfill(true);
         }
 
+        fn drainRetiredIndex(db: *db_mod.DB, name: []const u8) !void {
+            var cleanup_io = std.Io.Threaded.init(std.testing.allocator, .{});
+            defer cleanup_io.deinit();
+            var cleanup_pages: usize = 0;
+            var cleanup_attempts: usize = 0;
+            while (true) {
+                cleanup_attempts += 1;
+                try std.testing.expect(cleanup_attempts < 5_000);
+                switch (try db.advanceGeneratedArtifactCleanupPage(name)) {
+                    .idle => break,
+                    .progressed => {
+                        cleanup_pages += 1;
+                        try std.testing.expect(cleanup_pages < 32);
+                    },
+                    .busy => cleanup_io.io().sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
+                }
+            }
+        }
+
+        test "table provisioner replaces full text index when metadata incarnation changes" {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/text-incarnation", .{tmp.sub_path});
+            defer alloc.free(path);
+            var db = try db_mod.DB.open(alloc, path, .{
+                .start_index_workers = false,
+                .ttl_cleanup = .{ .enabled = false },
+            });
+            defer db.close();
+
+            const initial =
+                \\{"text":{"type":"full_text","_index_incarnation":41},"enrichments":[{"kind":"chunk","name":"parts","field":"body","chunk_size":64,"full_text_index":true}]}
+            ;
+            const recreated =
+                \\{"text":{"type":"full_text","_index_incarnation":42}}
+            ;
+            _ = try reconcileDbIndexesWithOptions(alloc, &db, initial, .{});
+            const stable = try reconcileDbIndexesWithOptions(alloc, &db, initial, .{});
+            try std.testing.expectEqual(0, stable.indexes_removed);
+            // A replica may observe the replacement directly. No intermediate
+            // snapshot tells it to retire the old producer's member postings.
+            const retired = try reconcileDbIndexesWithOptions(alloc, &db, recreated, .{});
+            try std.testing.expectEqual(1, retired.indexes_removed);
+            try std.testing.expectEqual(1, retired.indexes_pending);
+            try std.testing.expectEqual(0, retired.indexes_added);
+
+            try drainRetiredIndex(&db, "text");
+            const admitted = try reconcileDbIndexesWithOptions(alloc, &db, recreated, .{});
+            try std.testing.expectEqual(1, admitted.indexes_added);
+            const configs = try db.listIndexes(alloc);
+            defer db_mod.types.freeIndexConfigs(alloc, configs);
+            try std.testing.expectEqual(@as(u64, 42), findIndexConfig(configs, "text").?.coverage_generation);
+
+            // Legacy catalogs did not carry a stable incarnation. Formatting
+            // alone must never force a rebuild when the marker is absent.
+            const legacy =
+                \\{"text":{"type":"full_text"}}
+            ;
+            const retained = try reconcileDbIndexesWithOptions(alloc, &db, legacy, .{});
+            try std.testing.expectEqual(0, retained.indexes_removed);
+        }
+
         test "table provisioner replaces embedding index when metadata incarnation changes" {
             const path = "/tmp/antfly-metadata-table-provisioner-coverage-incarnation";
             var io_impl = std.Io.Threaded.init(std.testing.allocator, .{});
@@ -1985,22 +2048,7 @@ fn implementationTests() type {
             // Replacement is intentionally a multi-pass desired-state transition:
             // the durable owner retires the old artifact namespace before a later
             // reconcile admits the new coverage incarnation.
-            var cleanup_io = std.Io.Threaded.init(std.testing.allocator, .{});
-            defer cleanup_io.deinit();
-            var cleanup_pages: usize = 0;
-            var cleanup_attempts: usize = 0;
-            while (true) {
-                cleanup_attempts += 1;
-                try std.testing.expect(cleanup_attempts < 5_000);
-                switch (try db.advanceGeneratedArtifactCleanupPage("semantic_idx")) {
-                    .idle => break,
-                    .progressed => {
-                        cleanup_pages += 1;
-                        try std.testing.expect(cleanup_pages < 32);
-                    },
-                    .busy => cleanup_io.io().sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {},
-                }
-            }
+            try drainRetiredIndex(&db, "semantic_idx");
             const admitted = try reconcileDbIndexesWithOptions(std.testing.allocator, &db, second, .{});
             try std.testing.expectEqual(@as(usize, 0), admitted.indexes_removed);
             try std.testing.expectEqual(@as(usize, 1), admitted.indexes_added);

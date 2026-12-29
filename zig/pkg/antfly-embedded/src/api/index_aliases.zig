@@ -328,6 +328,161 @@ pub fn configurationEqual(a: A, left: []const u8, right: []const u8) !bool {
     return std.mem.eql(u8, try std.json.Stringify.valueAlloc(s, l.value, .{}), try std.json.Stringify.valueAlloc(s, r.value, .{}));
 }
 
+/// A default text index can contain postings for an opted-in producer
+/// without naming it. Withdrawing that routing leaves no stream to retire
+/// those members on future source updates. Check the exact expected catalog
+/// before admission only. Older committed transitions must still replay.
+pub fn validateDefaultTextMutation(out: A, before: []const u8, after: []const u8) !void {
+    if (std.mem.eql(u8, before, after) or after.len == 0) return;
+    // Avoid parsing ordinary catalogs containing only full_text_index_v0.
+    // Escaped field names and legacy stringified chunkers need decoding.
+    if (std.mem.indexOfScalar(u8, before, '\\') == null and
+        std.mem.indexOf(u8, before, "\"full_text_index\"") == null) return;
+    var arena = std.heap.ArenaAllocator.init(out);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try std.json.parseFromSliceLeaky(V, a, before, .{});
+    if (old != .object) return error.InvalidTableIndexMetadata;
+    var active: DefaultTextRoutes = .{};
+    try active.visitCatalog(a, old, .collect);
+    if (active.routes.count() == 0) return;
+    const next = try std.json.parseFromSliceLeaky(V, a, after, .{});
+    if (next != .object) return error.InvalidTableIndexMetadata;
+    try active.visitCatalog(a, next, .retain);
+    if (active.routes.count() == 0) return;
+
+    // A consumer must survive with the same physical incarnation. A map
+    // keeps this linear even across list-to-map catalog upgrades.
+    const metadata = @import("index_metadata.zig");
+    const incarnation = @import("index_incarnation.zig");
+    var consumers: std.StringHashMapUnmanaged(?u64) = .empty;
+    var previous = try metadata.PhysicalIndexes.init(old.object);
+    while (try previous.next()) |entry| {
+        if (defaultTextConsumer(entry)) try consumers.put(a, entry.name, incarnation.get(entry.config));
+    }
+    if (consumers.count() == 0) return;
+    var current = try metadata.PhysicalIndexes.init(next.object);
+    while (try current.next()) |entry| {
+        const prior = consumers.getPtr(entry.name) orelse continue;
+        if (!defaultTextConsumer(entry)) continue;
+        if (incarnation.get(entry.config)) |fresh| if (prior.* != fresh) continue;
+        return error.EnrichmentInUse;
+    }
+}
+
+/// Only retain the names of enabled producers. Follow nested declarations
+/// just as provisioning does, excluding opaque evidence and provider data
+/// inside each enrichment declaration.
+const DefaultTextRoutes = struct {
+    routes: std.StringHashMapUnmanaged(DefaultTextProducer) = .empty,
+
+    const Action = enum { collect, retain };
+
+    fn visitCatalog(self: *DefaultTextRoutes, a: A, value: V, comptime action: Action) !void {
+        try self.visit(a, value, action);
+        if (action == .retain and self.routes.count() == 0) return;
+        // Embedding shorthand is lowered into a generated chunk enrichment
+        // by storage. It has no separate declaration in the public catalog.
+        var indexes = try @import("index_metadata.zig").PhysicalIndexes.init(value.object);
+        while (try indexes.next()) |entry| {
+            const name = try defaultEmbeddingChunks(a, entry) orelse continue;
+            if (action == .collect) {
+                try self.routes.put(a, name, .chunk);
+            } else if (self.routes.get(name) == .chunk) {
+                _ = self.routes.remove(name);
+            }
+        }
+    }
+
+    fn visit(self: *DefaultTextRoutes, a: A, value: V, comptime action: Action) !void {
+        if (action == .retain and self.routes.count() == 0) return;
+        switch (value) {
+            .object => |object| {
+                if (object.get("enrichments")) |entries| if (entries == .array) {
+                    for (entries.array.items) |config| {
+                        if (config != .object) continue;
+                        const name = config.object.get("name") orelse continue;
+                        if (name != .string) continue;
+                        if (action == .collect) {
+                            const kind = try defaultTextProducer(a, config) orelse continue;
+                            try self.routes.put(a, name.string, kind);
+                        } else {
+                            const prior = self.routes.get(name.string) orelse continue;
+                            if (try defaultTextProducer(a, config) == prior) _ = self.routes.remove(name.string);
+                        }
+                    }
+                };
+                for (object.keys(), object.values()) |name, child| {
+                    if (child != .object and child != .array) continue;
+                    if (std.mem.eql(u8, name, "enrichments") or @import("index_metadata.zig").isOpaqueEntry(name)) continue;
+                    try self.visit(a, child, action);
+                }
+            },
+            .array => |array| for (array.items) |child| try self.visit(a, child, action),
+            else => {},
+        }
+    }
+};
+
+fn defaultTextConsumer(entry: @import("index_metadata.zig").PhysicalIndexes.Entry) bool {
+    const definition = entry.definition;
+    if (definition == .object) {
+        if (definition.object.get("type")) |kind| {
+            if (kind != .string or !std.mem.eql(u8, kind.string, "full_text")) return false;
+        } else if (@import("index_metadata.zig").looksLikeStoredAlgebraicIndexConfig(definition)) return false;
+    }
+    const config = entry.config;
+    if (config != .object) return true;
+    for ([_][]const u8{ "artifact_name", "chunk_name" }) |field| {
+        if (config.object.get(field)) |source| if (source != .null) return false;
+    }
+    if (config.object.get("sources")) |sources| if (sources == .array and sources.array.items.len != 0) return false;
+    return true;
+}
+
+fn chunkerFeedsDefaultText(chunker: V) bool {
+    if (chunker != .object) return false;
+    const route = chunker.object.get("full_text_index") orelse return false;
+    return route != .null;
+}
+
+fn defaultEmbeddingChunks(a: A, entry: @import("index_metadata.zig").PhysicalIndexes.Entry) !?[]const u8 {
+    if (entry.definition != .object or entry.config != .object) return null;
+    const kind = entry.definition.object.get("type") orelse return null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "embeddings")) return null;
+    const config = entry.config.object;
+    if (entry.stored) {
+        const generator = config.get("generator") orelse return null;
+        if (generator != .object) return null;
+        const fields = generator.object;
+        if (!chunkerFeedsDefaultText(fields.get("chunker") orelse return null)) return null;
+        const name = fields.get("chunk_name") orelse fields.get("artifact_name") orelse fields.get("source_field") orelse return null;
+        return if (name == .string) name.string else null;
+    }
+    if (config.get("external")) |external| if (external == .bool and external.bool) return null;
+    if (!chunkerFeedsDefaultText(config.get("chunker") orelse return null)) return null;
+    return try @import("index_metadata.zig").embeddingChunkNameAlloc(a, entry.name);
+}
+
+const DefaultTextProducer = enum { chunk, asset, group };
+
+fn defaultTextProducer(a: A, config: V) !?DefaultTextProducer {
+    const value = config.object.get("kind") orelse return null;
+    if (value != .string) return null;
+    const kind = std.meta.stringToEnum(DefaultTextProducer, value.string) orelse return null;
+    if (config.object.get("full_text_index")) |flag| if (flag == .bool and flag.bool) return kind;
+    if (kind != .chunk) return null;
+    const chunker = config.object.get("chunker") orelse blk: {
+        const encoded = config.object.get("chunker_json") orelse return null;
+        if (encoded != .string or encoded.string.len == 0) return null;
+        break :blk std.json.parseFromSliceLeaky(V, a, encoded.string, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return null;
+        };
+    };
+    return if (chunkerFeedsDefaultText(chunker)) kind else null;
+}
+
 /// A physical consumer's incarnation covers its entire artifact recipe. Reject
 /// upstream changes while that incarnation survives, including after an alias
 /// has moved away: already-bound requests can still carry its old fence. Rebuild
@@ -1080,6 +1235,159 @@ test "index alias classification propagates allocation failures without changing
     try std.testing.expect(!try uses(failing.allocator(), "{\"a\":{\"type\":\"full_text\"}}"));
     try std.testing.expectError(error.OutOfMemory, uses(failing.allocator(), plain));
     try std.testing.expectError(error.OutOfMemory, usesEnvelope(failing.allocator(), encoded));
+}
+
+test "index alias admission distinguishes physical and reserved default text names" {
+    const a = std.testing.allocator;
+    const chunks =
+        \\,"enrichments":[{"kind":"chunk","name":"parts","full_text_index":true}]}
+    ;
+    inline for (.{
+        \\{"_text":{"type":"full_text"}
+        ,
+        \\{"legacy":{}
+        ,
+    }) |prefix| {
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, prefix ++ chunks, prefix ++ "}"));
+    }
+    inline for (.{
+        \\{"_privacy":{"type":"full_text"}
+        ,
+        \\{"_index_aliases":{}
+        ,
+        \\{"rollup":{"schema_version":1,"group_fields":["id"]}
+        ,
+    }) |prefix| {
+        try validateDefaultTextMutation(a, prefix ++ chunks, prefix ++ "}");
+    }
+}
+
+test "index alias admission follows stored index lists and nested source selection" {
+    const a = std.testing.allocator;
+    const list =
+        \\{"indexes":[{"name":"text","type":"full_text","config":{"_index_incarnation":1}}],"enrichments":[{"kind":"chunk","name":"parts","full_text_index":true}]}
+    ;
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, list,
+        \\{"indexes":[{"name":"text","type":"full_text","config":{"_index_incarnation":1}}]}
+    ));
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, list,
+        \\{"text":{"type":"full_text","_index_incarnation":1}}
+    ));
+    try validateDefaultTextMutation(a, list,
+        \\{"indexes":[{"name":"text","type":"full_text","config":{"_index_incarnation":2}}]}
+    );
+    try validateDefaultTextMutation(a,
+        \\{"indexes":[{"name":"selected","type":"full_text","config":{"sources":[{"artifact":"other"}]}}],"enrichments":[{"kind":"chunk","name":"parts","full_text_index":true}]}
+    ,
+        \\{"indexes":[{"name":"selected","type":"full_text","config":{"sources":[{"artifact":"other"}]}}]}
+    );
+}
+
+test "index alias admission tracks embedding chunk producers in public and stored catalogs" {
+    const a = std.testing.allocator;
+    const plain =
+        \\{"text":{"type":"full_text"}}
+    ;
+    const dense =
+        \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","template":"{{title}}","chunker":{"provider":"antfly","full_text_index":{}}}}
+    ;
+    const sparse =
+        \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","sparse":true,"field":"body","chunker":{"full_text_index":{}}}}
+    ;
+    const stored =
+        \\{"indexes":[{"name":"text","type":"full_text","config":{}},{"name":"semantic","type":"embeddings","config":{"generator":{"kind":"dense_embedding","source_field":"body","artifact_name":"semantic_chunks","chunker":{"full_text_index":{}}}}}]}
+    ;
+    const explicit =
+        \\{"text":{"type":"full_text"},"enrichments":[{"name":"semantic_chunks","kind":"chunk","full_text_index":true}]}
+    ;
+    const disabled =
+        \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","field":"body","chunker":{"provider":"antfly"}}}
+    ;
+    for ([_][]const u8{ dense, sparse, stored }) |before| {
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, plain));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, disabled));
+        try validateDefaultTextMutation(a, before, explicit);
+        try validateDefaultTextMutation(a, explicit, before);
+        try validateDefaultTextMutation(a, before, "{}");
+    }
+    try validateDefaultTextMutation(a, disabled, plain);
+    try validateDefaultTextMutation(a,
+        \\{"text":{"type":"full_text"},"semantic":{"type":"embeddings","external":true,"chunker":{"full_text_index":{}}}}
+    , plain);
+    const Check = struct {
+        fn run(alloc: A) !void {
+            try validateDefaultTextMutation(alloc, dense, stored);
+            try validateDefaultTextMutation(alloc, stored, sparse);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{});
+}
+
+test "index alias admission protects implicit group and legacy inline producer routes" {
+    const a = std.testing.allocator;
+    const after =
+        \\{"text":{"type":"full_text"}}
+    ;
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
+        \\{"text":{"type":"full_text"},"enrichments":[{"name":"events","kind":"group","full_text_index":true}]}
+    , after));
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
+        \\{"text":{"type":"full_text"},"other":{"enrichments":[{"name":"parts","kind":"chunk","full_text_index":true}]}}
+    , after));
+    try validateDefaultTextMutation(a,
+        \\{"text":{"type":"full_text"},"_privacy":{"type":"full_text","enrichments":[{"name":"parts","kind":"chunk","full_text_index":true}]}}
+    , after);
+}
+
+test "index alias dependency admission protects default text routes without changing replay" {
+    const a = std.testing.allocator;
+    const plain =
+        \\{"text":{"type":"full_text","_index_incarnation":1}}
+    ;
+    const enabled =
+        \\{"text":{"type":"full_text","_index_incarnation":1},"enrichments":[{"name":"parts","kind":"chunk","field":"body","full_text_index":true}]}
+    ;
+    const inline_route =
+        \\{"text":{"type":"full_text","_index_incarnation":1},"enrichments":[{"name":"parts","kind":"chunk","field":"body","chunker":{"full_text_index":{}}}]}
+    ;
+    const legacy =
+        \\{"text":{"type":"full_text","_index_incarnation":1},"enrichments":[{"name":"parts","kind":"chunk","chunker_json":"{\"full_text_index\":{}}"}]}
+    ;
+    try validateDefaultTextMutation(a, plain, enabled);
+    try validateDefaultTextMutation(a, enabled, inline_route);
+    try validateDefaultTextMutation(a, inline_route, legacy);
+    const Check = struct {
+        fn run(alloc: A) !void {
+            try validateDefaultTextMutation(alloc, legacy, inline_route);
+            validateDefaultTextMutation(alloc, legacy, plain) catch |err| switch (err) {
+                error.EnrichmentInUse => return,
+                else => return err,
+            };
+            return error.TestExpectedError;
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{});
+    for ([_][]const u8{ enabled, inline_route, legacy }) |before| {
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before, plain));
+        try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a, before,
+            \\{"text":{"type":"full_text","_index_incarnation":1},"enrichments":[{"name":"parts","kind":"chunk","full_text_index":false}]}
+        ));
+        try validateDefaultTextMutation(a, before, "{}");
+        try validateDefaultTextMutation(a, before,
+            \\{"text":{"type":"full_text","_index_incarnation":2}}
+        );
+        try validateDependencyMutation(a, before, plain);
+    }
+    try std.testing.expectError(error.EnrichmentInUse, validateDefaultTextMutation(a,
+        \\{"full_text_index_v0":{},"enrichments":[{"kind":"asset","name":"pages","full_text_\u0069ndex":true}]}
+    ,
+        \\{"full_text_index_v0":{}}
+    ));
+    try validateDefaultTextMutation(a,
+        \\{"selected":{"type":"full_text","sources":[{"artifact":"other"}]},"enrichments":[{"kind":"asset","name":"pages","full_text_index":true}]}
+    ,
+        \\{"selected":{"type":"full_text","sources":[{"artifact":"other"}]}}
+    );
 }
 
 test "index alias legacy incarnation canonicalization retains fences and explicit replacement retires implicit generations" {

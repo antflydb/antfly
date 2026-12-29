@@ -272,6 +272,29 @@ readers request bounded startup waits during activation. A retryable
 `INFERENCE_STARTING` response carries a capacity delay, separate from time
 spent executing a read.
 
+For background PDF extraction, a typed capacity refusal, rate limit or
+model-load timeout on a grounded review crop can defer publication. The
+existing scoped retry scheduler owns the deadline and honors provider
+delays. A private checkpoint caps this optional work at five retries per
+document, or fewer if the worker attempt limit is lower. A timeout after
+execution may have started, a malformed response, a canceled operation
+or a quality warning alone cannot schedule this recovery.
+
+Seal the resolved page spool before parking the request. On the next
+attempt, require the same input PDF, producer, execution settings, prior
+publication, review revision and literal witnesses. Validate each page
+against freshly parsed geometry. Carry completed pages and retry only
+interrupted slots, without another primary read. Recheck preservation and
+the normal publication fences. The previous published generation remains
+visible while waiting. An exhausted retry publishes the retained evidence
+and its diagnostic subject to those same checks.
+
+Alternate two private slots so a partial write cannot displace a sealed
+attempt. Retire both slots once the contiguous replay watermark passes the
+request, including when the source was removed or replaced. This state
+belongs to the worker store. It does not schedule previously published
+pages or replicate private results between stores.
+
 For an explicit full content-aware auto OCR refresh of the same PDF, compare
 each candidate to the corresponding stored unit before publication. Require
 the prior page binding, literal tokens in order and unchanged table evidence.
@@ -372,8 +395,8 @@ reference checks for completed crop attempts. Retain the older reading
 only if it covers every existing literal term. Otherwise keep the
 published reading and the alternate evidence for review. Count untouched
 pages in ordinal order without loading their reference bodies.
-An interrupted invocation or preflight leaves the primary available for
-another explicit pass. A warning with prior calls but no receipt cannot
+After bounded automatic recovery, an interrupted invocation or preflight
+leaves the primary available for another explicit pass. A warning with prior calls but no receipt cannot
 prove completion. Digest repairs never consult the reference.
 
 Use this snapshot for sealed migrations. Changes to the baseline do not
@@ -381,21 +404,66 @@ trigger a background refresh.
 
 On evidence loss, only a completed plain OCR transcript with usable quality
 can be retained. Never combine table cells across readers. Generated figures,
-failed reads, conflicting identifiers, visual producers and human fragments
-are ineligible. Keep reading order, text regions and reader attribution from
-the selected transcript. Recompute byte offsets, fingerprints and chunks
-after selection. Preserve the candidate's separate grounded descriptions,
-candidate geometry and recovery receipt. The `ocr_retained` method records
-the baseline name, generation, fingerprint and displaced reading under
+conflicting identifiers, visual producers and human fragments are ineligible.
+Keep reading order, text regions and reader attribution from the selected
+transcript. Recompute byte offsets, fingerprints and chunks after selection.
+Preserve the candidate's separate grounded descriptions, geometry and
+recovery receipt. The `ocr_retained` method records the baseline name,
+generation, fingerprint and displaced reading under
 `ocr_output_quality.retained_literal`. No review decision is synthesized.
 
-For completed plain OCR only, exclude lines containing only legacy
-attachment placeholders such as `![image](image_1.png)` separated by spaces
-or tabs. Keep image references inside table cells and mixed lines. Preserve all
-other bytes, including line breaks and adjacent identifiers. Never rewrite
-native text or candidate markup. Decline retention if offsets would be
-invalid or any other image markup remains. A projected reading always
-requires review.
+A failed primary normally remains failed. For a terminal `DocumentUnresolved`
+with native PDF fallback, one independent, attributable whole-page recovery
+may corroborate an accepted frozen transcript byte for byte. Reject crops,
+detail renders, ambiguous geometry, unresolved detections, markup projections
+and retryable failures. Keep the original failure and fallback in the
+receipt. The retained result is partial and requires review. Comparison
+producers cannot supply text.
+
+For completed plain OCR, exclude lines containing only legacy attachment
+placeholders such as `![image](image_1.png)` separated by spaces or tabs.
+A contact sheet can also have alternating rows of placeholders and
+numbered filenames. On a fresh migration between accepted readings, allow
+removing a placeholder that fills an entire cell only if the grid is
+complete, at least four labels are present, the grounded output contains
+a nonempty ordered strict subset of them and the page number and stamp
+agree. Keep empty cells, reading order and all other bytes. Never rewrite
+native text, candidate markup or mixed cells. Decline retention if offsets
+would be invalid or any other image markup remains. A projected reading
+always requires review. When fewer labels survive but the old grid is
+unsafe to retain, record the bound disagreement and keep the candidate.
+
+The heading is literal evidence too. Require the same ordered heading
+tokens, including case, spelling and punctuation. Ignore only separating
+whitespace. Never replace a heading to recover more filenames.
+
+On fresh, complete grounded reads, look for contact sheets with four or
+more visual regions, a terminal stamp and only some numbered filenames,
+or a sparse hidden fragment beside that stamp. Record the gap on the
+current read. Do not reinterpret old receipts or expand the retry queue
+during index attachment. An eligible alternate may supply a private
+whole-page suggestion under the existing recovery budget. Require its
+stamp to match. Keep the original literal partial until verification.
+An equipment code, a numbered filename or route details in a description
+may also point to a region to inspect. One visual box can contain an
+entire sheet. In automatic mode with a pinned grounded reader and no
+detector, request plain transcription of a crop only when the primary
+text already contains at least two numbered photo labels. Preserve
+grounding for other crops, where it separates descriptions from visible
+text. Keep the existing detail limit. Never copy a description into literal text.
+
+On alternate page and crop reads, keep numbered filename tables available
+for private comparison when the model inserts synthetic attachment lines
+in cells. Remove only isolated placeholders inside cells and keep all
+other bytes, including line breaks and cell boundaries. Reject remaining
+image markup. This review projection neither authorizes publication nor
+clears a failure. A short hidden label with a line of stray marks can
+qualify a malformed grounding for the same stamp-checked alternate.
+
+A proxy deadline (including HTTP 524) is a request timeout. It consumes
+the bounded request retry budget. Only a structured origin response can
+distinguish model loading from execution. A warmup timeout alone cannot
+identify an image defect or prove the reader ran.
 
 During initial migration, if the selected prior text cannot account for
 the full new reading, mark the page partial with `literal_disagreement`.
@@ -552,9 +620,13 @@ Ordinary corrections require a complete published window and a changed
 transcript. To resolve a terminal `failed_ocr` page with retained PDF text,
 include `disposition` in that page's `transcript` object and bind the choice
 in the journal event. Use `corrected` for a changed literal transcript.
-Use `obscured` or `redacted` only after inspecting the original and only with
-the exact retained text, including whitespace. Neither a solid panel nor
-a detector result establishes why content is hidden.
+After inspecting the entire original, use `complete` when the retained
+text covers every visible word on a fully legible page. Use `obscured`
+or `redacted` only when the source shows why the remainder cannot be
+read. All three choices require the exact retained text, including
+whitespace, and a subsequent verification of the new generation.
+The disposition describes a reviewer's decision about one failed page.
+It cannot be inferred from a caption, a solid panel or detector output.
 
 The generation must be settled. Pending work, missing evidence or a stale
 binding blocks repair. Sibling failures keep their page numbers and failure
@@ -617,6 +689,15 @@ frame. The receipt does not store another transcript. A match retains
 redactions, conflicting witnesses and other quality checks remain in force.
 This is machine evidence and cannot set human verification.
 
+On replay, check the saved frame version, reader and rendered dimensions
+against the receipt and unit. Reject unresolved detections, ambiguous
+tables, recovery outputs and rejected visual results even when the frame
+digest matches. The consumer also checks extraction completeness, run
+counts, glyphs, positioning, ordering and unrendered annotations before
+accepting this proof. A private review screen can use detector boxes to
+direct attention above a footer. A clean margin or a matching identifier
+alone cannot establish complete transcription.
+
 An attempted read without matching proof leaves the retained text under
 review with partial OCR. Disagreement alone cannot trigger crop recovery
 or substitute a prior transcript. A native-only page keeps its OCR task
@@ -639,6 +720,24 @@ The application must authenticate the event and separately verify the result aga
 before promotion. Antfly cannot attest to a reviewer identity supplied by
 a source document. Keep the journal, reviewer authorization, comparison
 policy and serving alias in the application.
+
+Grepstein separates machine quality from search migration. Its default
+`complete` check requires resolution of literal review findings. For
+`v3_preserved` with `--coverage available`, compare against serving v1.
+Keep v2 in the evidence bound to review decisions. A warning or a difference
+from v2 alone does not prevent a page that preserves v1 from remaining
+searchable. New failures, unverifiable comparisons, missing identifiers,
+lost evidence and invalid decisions still block an unattended cutover.
+Validate existing corrections against their sources and journal events.
+Keep the quality flags, provenance, review queue and human attribution
+unchanged across either migration path.
+
+A reviewer can verify or revoke a completed page in a partially failed
+window when every failed page was already terminal in v1 and still has
+identical, comparable native text with no review markers. Inspect the whole
+window before issuing the binding, including failures after the selected
+page. Keep edits restricted to failed pages until repair completes.
+Verifying one page never clears another failure or relaxes migration checks.
 
 ### Retiring a reader without rewriting accepted OCR
 

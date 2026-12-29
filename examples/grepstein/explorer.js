@@ -196,7 +196,8 @@ function pageView(info, url, offset, transcript, version, evidenceMarks) {
             evidence.recovery_reader + " · " + evidence.width + " × " + evidence.height + " pixels, measured from the top left."));
           for (const candidate of evidence.candidates) {
             const [x, y, right, bottom] = candidate.box;
-            const full = x === 0 && y === 0 && right === evidence.width && bottom === evidence.height;
+            const full = evidence.whole_page === true && evidence.candidates.length === 1 && !candidate.detail &&
+              x === 0 && y === 0 && right === evidence.width && bottom === evidence.height;
             more.append(element("small", full ? "Full-page transcription" : "Crop [" + candidate.box.join(", ") + "]"));
             if (candidate.detail) {
               const d = candidate.detail;
