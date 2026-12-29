@@ -9194,6 +9194,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db sparse vector index routes knn search",
             "LEANN statement reader ",
             "statement reader ordered context work ",
+            "stamped context effects ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
             "cold algebraic schema reconciliation shares unchanged catalog",
             "db query capture yields ",

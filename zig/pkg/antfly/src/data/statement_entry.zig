@@ -2553,6 +2553,9 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var injected = plan;
         injected.writes = req.writes;
         try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        injected = plan;
+        injected.context_dependency.?.deletes = &.{"01"};
+        try std.testing.expectError(error.InvalidContextDependencyCommand, encode(a, target, payload, injected));
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, plan));
     }
     {

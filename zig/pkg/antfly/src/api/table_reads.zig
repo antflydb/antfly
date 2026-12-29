@@ -4159,7 +4159,7 @@ pub const ProvisionedTableReadSource = struct {
                     // A poll started before the admission clock expired can
                     // cross it inside the owner RPC. Preserve only a known
                     // initial build, never a live RPC or caller timeout.
-                    if (last_retry == error.IndexRebuilding and
+                    if (last_retry != null and last_retry.? == error.IndexRebuilding and
                         try finalAdmissionWait(req, deadline, deadline -| platform_time.monotonicNs(), 0))
                         return error.IndexRebuilding;
                     return error.Timeout;

@@ -362,7 +362,8 @@ pub fn sparseComponent(req: types.SearchRequest) ?SparseComponent {
 /// text owner. Preserve explicit text and graph bindings.
 pub fn singleSparseStatement(req: types.SearchRequest) bool {
     const single = sparseComponent(req) orelse return false;
-    return (single.name orelse "").len != 0 and req.primary_text_index_name == null and
+    const selected = single.name orelse return false;
+    return selected.len != 0 and req.primary_text_index_name == null and
         req.filter_text == null and req.exclusion_text == null and
         req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and
         req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and

@@ -12473,13 +12473,18 @@ pub const MetadataHttpService = struct {
                         ack.* = slot.result catch |err| switch (err) {
                             error.Canceled, error.Cancelled, error.OutOfMemory => return err,
                             else => {
-                                if (failure == null) failure = err;
+                                // Preserve placement failures even when another
+                                // member was still applying its prefix.
+                                if (failure == null or failure.? == error.StorageBusy) failure = err;
                                 continue;
                             },
                         };
                         try ack.validatePosition(route);
                     }
                     if (failure) |err| {
+                        // Leave a busy installation to the next reconciliation.
+                        // There is no evidence for rediscovering every owner.
+                        if (err == error.StorageBusy) return err;
                         if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
                         return err;
                     }
@@ -24268,6 +24273,8 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
             signer: local.storage_db_root_signing_identity.State,
             stop: std.atomic.Value(bool) = .init(false),
             attempts: usize = 0,
+            busy: bool = false,
+            inspections: usize = 0,
 
             active: [32]u8 = @splat(0),
             fn barrier(ptr: *anyopaque, node: u64, group_id: u64, name: []const u8, table_id: u64, nonce: [32]u8, until: MetadataHttpService.StatementBudget) !?activation.OwnerProof {
@@ -24277,6 +24284,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
 
             fn inspect(ptr: *anyopaque, node: u64, group_id: u64, _: []const u8, table_id: u64, challenge: [32]u8, _: MetadataHttpService.StatementBudget, drain: bool) !?activation.OwnerProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.inspections += 1;
                 if (node != 1 or group_id != 100 or table_id != 99) return error.InvalidTimelineOwner;
                 if (drain and std.mem.allEqual(u8, &self.active, 0)) return error.UnexpectedEnrollmentRound;
                 return try activation.OwnerProof.signPhase(challenge, table_id, group_id, .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 }, 42, 3, self.signer, drain);
@@ -24290,6 +24298,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
                 const instant = @FieldType(visibility.Progress, "closed").tick(intent.baseline);
                 const progress = visibility.Progress{ .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? }, .position = .{ .term = 3, .index = 8 }, .closed = instant, .last = instant };
                 const ack = try activation.Ack.sign(alloc, intent, 0, .{ .binding = binding, .progress = progress }, self.signer);
+                if (self.busy) return error.StorageBusy;
                 self.attempts += 1;
                 if (self.attempts == 1) return error.Timeout;
                 if (self.attempts == 2) self.stop.store(true, .release);
@@ -24320,6 +24329,16 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const prior_cover = try Receiver.activation.decode(recovery.allocator(), Receiver.activation.Intent, prepared_bytes);
         try std.testing.expectEqual(basis.generation, prior_cover.generation);
         try std.testing.expectEqual(basis.definition, prior_cover.definition);
+        // The signed placement is already durable. Contention while
+        // verifying it must leave both the intent and the route intact.
+        const probes_before = receiver.inspections;
+        receiver.busy = true;
+        var contention: MetadataHttpService.ActivationCursor = .{};
+        try std.testing.expectError(error.StorageBusy, MetadataHttpService.resumeOneStatementFor(&svc, &contention, transport, .none));
+        receiver.busy = false;
+        try std.testing.expectEqual(probes_before, receiver.inspections);
+        const still_prepared = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
+        try std.testing.expectEqualSlices(u8, prepared_bytes, still_prepared);
         var split_after: u64 = 0;
         try svc.resumeStatementSplit(&split_after, .{ .ptr = &svc, .deliver = struct {
             fn unexpected(_: *anyopaque, _: u64, _: u64, _: []const u8, _: u64, _: u64, _: [32]u8, _: api_operation.RequestContext) anyerror!?Receiver.activation.Split.Installed {

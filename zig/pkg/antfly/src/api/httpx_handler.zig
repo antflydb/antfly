@@ -7437,6 +7437,7 @@ pub const AntflyApiHandler = struct {
                 std.log.warn("statement installation deferred group={d} deadline={?d} err={s}", .{ params.group_id, request.deadline_ns, @errorName(err) });
             switch (err) {
                 error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.StorageBusy, error.RaftApplyWriterUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_install_busy),
                 error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
                 else => return textResponse(ctx, 503, "installation unavailable"),
             }

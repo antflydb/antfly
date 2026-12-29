@@ -250,7 +250,10 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null or req.dag_source_fence != null)
             return error.UnsupportedTimelineEffect;
-        if (req.context_dependency != null) return @import("db/types.zig").validateContextDependencyCommand(req);
+        if (req.context_dependency) |command| {
+            try @import("db/types.zig").validateContextDependencyCommand(req);
+            return command.validateStampedEffects(alloc);
+        }
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
         if (req.artifact_catalog != null) return @import("db/artifact_inventory.zig").validateRequest(req);

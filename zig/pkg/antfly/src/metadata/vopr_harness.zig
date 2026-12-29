@@ -16262,8 +16262,8 @@ const PublicDocumentScenario = struct {
             try raft.host.http_host.transferLeader(self.receiver, status.id);
             for (0..128) |_| {
                 if (scenario.groupLeader(self.receiver, 3) == successor) {
-                    const leader = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
-                    if (leader.applied_index >= first.ack.index) break;
+                    const receiver_status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+                    if (receiver_status.applied_index >= first.ack.index) break;
                 }
                 try fixture.sim.io().sleep(.fromMilliseconds(10), .awake);
             } else return error.MergeReceiverTransferTimeout;

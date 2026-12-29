@@ -5622,6 +5622,7 @@ pub const ApiHttpClient = struct {
     }
 
     pub const statement_participant_busy = "statement participant busy";
+    pub const statement_install_busy = "statement install busy";
     pub const statement_participant_header = "X-Antfly-Statement-Participant";
 
     pub fn fetchGroupStatementParticipant(
@@ -5746,11 +5747,15 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => {},
             409 => return remoteGroupConflictError(resp.body),
-            // Only a read-only participant probe can ask for a fresh sample.
-            503 => return if (operation == .participant and std.mem.eql(u8, resp.body, statement_participant_busy))
-                error.ReadUnavailable
-            else
-                error.GroupLeaderUnavailable,
+            // A busy native owner conveys no change in leadership. Only
+            // classify the exact response for the operation that issued it.
+            503 => {
+                if (operation == .participant and std.mem.eql(u8, resp.body, statement_participant_busy))
+                    return error.ReadUnavailable;
+                if ((operation == .install or operation == .merge_page) and std.mem.eql(u8, resp.body, statement_install_busy))
+                    return error.StorageBusy;
+                return error.GroupLeaderUnavailable;
+            },
             else => return error.UnexpectedHttpStatus,
         }
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
@@ -7093,6 +7098,11 @@ pub fn expectStatementParticipantBusyForTest() !void {
     try std.testing.expectError(error.ReadUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
     try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .status));
     try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    busy.body = ApiHttpClient.statement_install_busy;
+    try std.testing.expectError(error.StorageBusy, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    try std.testing.expectError(error.StorageBusy, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .status));
     busy.body = "statement participant unavailable";
     try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
 }
