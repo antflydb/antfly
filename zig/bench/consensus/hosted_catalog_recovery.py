@@ -5891,6 +5891,14 @@ def assert_initial_placement(
         assert len(tables) == 1 and tables[0]["name"] == "placed", tables
         return json.loads(tables[0]["indexes_json"])
 
+    def run_worker_probe(stores):
+        worker_probe.run(
+            processes,
+            {i: stores[i]["api_url"] for i in ids},
+            authoritative_indexes,
+        )
+        require_live_catalog_voters(cluster)
+
     def assert_sql_read(api, count):
         deadline = time.monotonic() + 15
         while True:
@@ -12631,11 +12639,7 @@ def assert_initial_placement(
                             require_live_catalog_voters(cluster)
                             return intents
                         if worker_probe is not None:
-                            worker_probe.run(
-                                processes,
-                                {i: stores[i]["api_url"] for i in ids},
-                                authoritative_indexes,
-                            )
+                            run_worker_probe(stores)
                             return intents
                         writer = stores[100]["api_url"]
                         batch = {
@@ -12821,6 +12825,9 @@ def assert_initial_placement(
                     if report and report["local_leader"]
                 ]
                 if all(members.values()) and len(leaders) == 1:
+                    if worker_probe is not None:
+                        run_worker_probe(stores)
+                        return intents
                     if voter_rejoin:
                         assert_voter_rejoin(stores, next(iter(groups)), leaders[0])
                         return intents
@@ -12994,7 +13001,6 @@ def exercise(
     root,
     data_binary=None,
     quepaxa_data=False,
-    worker_probe=None,
     *,
     mixed_rows=None,
     mixed_profile="custom_schema",
@@ -13177,7 +13183,6 @@ def exercise(
                 2,
                 admin_route,
                 quepaxa_data,
-                worker_probe,
                 mixed_rows=mixed_rows,
                 mixed_profile=mixed_profile,
                 mixed_row_lifecycle=mixed_row_lifecycle,

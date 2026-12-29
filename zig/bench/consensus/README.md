@@ -564,17 +564,34 @@ acknowledged value even when the original proposer never announces it.
 
 ### Production shard worker handoff
 
-Run `python3 bench/consensus/hosted_worker_failover.py zig-out/bin/antfly-metadata zig-out/bin/antfly-data`
-from `zig/` with the matching production runtime binaries. The test holds an
-embedding response and suspends the requesting data voter. It checks that a
-surviving voter publishes its replacement vector while clients send a bounded
-write workload through the surviving voters. After the old voter resumes, the test checks vector
-visibility on every voter and reads back each acknowledged write. It then
-deletes the vector index through the public API and checks a linearizable
-metadata snapshot for its removal. It retries the deletion only after a
-response proving the mutation never applied. The report includes HTTP 503
-responses encountered while the worker was suspended. Pass
-`--root` with an empty directory to retain the replica files and process logs.
+Run from `zig/` with a combined server binary. Each run uses the selected
+backend for both metadata and data. The provider runs on loopback.
+
+```sh
+for engine in raft quepaxa; do
+  python3 bench/consensus/hosted_worker_failover.py \
+    zig-out/bin/antfly zig-out/bin/antfly --backend "$engine"
+done
+```
+
+The test holds an embedding response and suspends the requesting voter.
+A survivor must publish the replacement vector before the old voter
+resumes. Each remaining gateway must acknowledge eight writes during
+the suspension. A proven rejection permits resubmission. An uncertain
+response leaves that key pending and the next insert uses a fresh key.
+After resume, the test verifies the replacement vector and absence of the
+stale vector on every voter, reads back the acknowledged rows, and checks
+each uncertain key with strong reads. An absent row can still commit
+later. The probe deletes the vector index through the public API, retrying
+only proven rejections, and verifies removal in a linearizable catalog
+snapshot. Use `--root` with an empty directory to retain logs and replica
+files.
+
+Two stripped Debug runs per engine on December 29 UTC passed all four
+handoffs. All 64 acknowledged writes survived. The two Raft runs also
+recorded four and two uncertain writes respectively. None was visible
+during the post-resume checks. Both QuePaxa runs completed without an
+uncertain write. The workload ran on a shared host to verify correctness.
 
 ### Production SQL reads
 
@@ -2556,11 +2573,25 @@ marker 26. Raft recovered register value 26 and QuePaxa recovered value
 read and write ordering.
 [December 18 histories](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-register-lost-replies-2026-12-18-macos-arm64.jsonl)
 
+On December 29 UTC, both backends passed with one and two writers on
+arm64 macOS. Each of the four histories included 63 reads, 25 acknowledged
+writes and two lost replies. All 12 strong reads attempted during the
+partitions failed with HTTP 504. The surviving voters agreed on the
+register and preserved marker 26 after each cold restart.
+
+In the two-writer QuePaxa run, the second dropped response was HTTP 409
+with an unknown outcome. Both survivors recovered value 27. Raft returned
+the same response class in both runs and recovered value 26. A client
+cannot safely replay the write or conclude it committed from that status.
+These runs used the same stripped Debug binary with local inference off
+(`e53d990205ae5305ad2736d70a1a972c0f80d11e78755872ed812cc45b64dd72`).
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting
-`engine` to `raft` or `quepaxa`. Build both server roles with `-Dstrip=true`
-and run from `zig/`.
+`engine` to `raft` or `quepaxa`. Build both server roles with
+`-Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false` and run
+from `zig/`.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
