@@ -23,7 +23,42 @@ pub const Identity = struct {
     artifact_ref: ?types.ArtifactRef,
 
     pub fn fromHit(hit: types.SearchHit) Identity {
-        return .{ .source_table = hit.source_table, .id = hit.id, .artifact_ref = hit.artifact_ref };
+        return .{ .source_table = hit.source_table, .id = hit.id, .artifact_ref = reportedArtifact(hit) };
+    }
+
+    // A vector posting retains its embedding reference for presence checks.
+    // When the returned key is the source chunk or page, it is that source
+    // which externalization reports. Match the text arm on the same member
+    // before ranking. Whole-document embeddings retain their own identity.
+    fn reportedArtifact(hit: types.SearchHit) ?types.ArtifactRef {
+        const ref = hit.artifact_ref orelse return null;
+        if (ref.kind != .embedding) return ref;
+        const source = ref.source orelse return ref;
+        const keys = @import("../../internal_keys.zig");
+        const reports_source = switch (source.kind) {
+            .chunk => keys.isChunkArtifactRecordKey(hit.id),
+            .asset => keys.isDocumentUnitArtifactRecordKey(hit.id) or keys.isAssetArtifactKey(hit.id),
+            .embedding => false,
+        };
+        if (!reports_source) return ref;
+        return .{
+            .kind = source.kind,
+            .document_id = ref.document_id,
+            .name = source.name,
+            .chunk_id = source.chunk_id,
+            .unit_id = source.unit_id,
+            .window_index = source.window_index,
+        };
+    }
+};
+
+/// References into stable, borrowed hit lists keep the identity map compact.
+pub const HitContext = struct {
+    pub fn hash(_: @This(), hit: *const types.SearchHit) u64 {
+        return Context.hash(.{}, Identity.fromHit(hit.*));
+    }
+    pub fn eql(_: @This(), a: *const types.SearchHit, b: *const types.SearchHit) bool {
+        return Context.eql(.{}, Identity.fromHit(a.*), Identity.fromHit(b.*));
     }
 };
 
@@ -49,6 +84,76 @@ pub const Context = struct {
         }
         if (right.artifact_ref != null) return false;
         return std.mem.eql(u8, left.id, right.id);
+    }
+};
+
+/// Native text members have a one-to-one physical key. A primary may also
+/// occur in a historical segment as an encoded document or relational row.
+/// Keep the namespace separate even for literal binary and af1: IDs.
+pub const NativeKey = struct {
+    bytes: []const u8,
+    member: bool,
+
+    pub fn read(alloc: std.mem.Allocator, snapshot: *const Snapshot, doc: u32) !NativeKey {
+        const keys = @import("../../internal_keys.zig");
+        const id = (try snapshot.storedIdScoped(alloc, doc)) orelse return error.StoredDocMissing;
+        if (!keys.isInternalUserKey(id)) return .{ .bytes = id, .member = false };
+        if (keys.isChunkArtifactRecordKey(id) or keys.isAssetArtifactKey(id) or keys.isDocumentUnitArtifactRecordKey(id))
+            return .{ .bytes = id, .member = true };
+        if (try keys.decodeStoredDocumentRowKeyAlloc(alloc, id)) |primary| return .{ .bytes = primary, .member = false };
+        // Preserve the projection path's validation of other internal forms.
+        const ids = @import("../artifact_ids.zig");
+        if (try ids.decodeArtifactRefAlloc(alloc, id)) |value| {
+            var ref = value;
+            defer ref.deinit(alloc);
+            return .{ .bytes = try ids.internalKeyForArtifactRefAlloc(alloc, ref), .member = true };
+        }
+        return .{ .bytes = id, .member = false };
+    }
+};
+
+const Snapshot = @import("../../../index.zig").IndexSnapshot;
+
+/// Count-only requests never need to own the IDs. Keep just a document
+/// number and a fingerprint, with at most 12 bytes per candidate plus
+/// rounding. A matching fingerprint always goes back to the pinned snapshot
+/// for exact equality, including duplicates across segments and batches.
+pub const NativeSet = struct {
+    const Slot = struct { doc: u32 = std.math.maxInt(u32), tag: u32 = 0 };
+    slots: []Slot,
+    snapshot: *const Snapshot,
+    scratch: @import("../../../segment.zig").SegmentReadScratch,
+
+    pub fn init(alloc: std.mem.Allocator, snapshot: *const Snapshot, count: usize) !@This() {
+        const size = std.math.add(usize, count, count / 2 + count % 2) catch return error.OutOfMemory;
+        const slots = try alloc.alloc(Slot, size);
+        @memset(slots, .{});
+        return .{ .slots = slots, .snapshot = snapshot, .scratch = .init(alloc, 64 * 1024) };
+    }
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.scratch.deinit();
+        alloc.free(self.slots);
+    }
+
+    pub fn insert(self: *@This(), doc: u32, key: NativeKey) !bool {
+        const hash = std.hash.Wyhash.hash(@intFromBool(key.member), key.bytes);
+        const tag: u32 = @truncate(hash >> 32);
+        var i: usize = @intCast(hash % self.slots.len);
+        while (true) {
+            const entry = &self.slots[i];
+            if (entry.doc == std.math.maxInt(u32)) {
+                entry.* = .{ .doc = doc, .tag = tag };
+                return true;
+            }
+            if (entry.tag == tag) {
+                self.scratch.reset();
+                const prior = try NativeKey.read(self.scratch.allocator(), self.snapshot, entry.doc);
+                if (prior.member == key.member and std.mem.eql(u8, prior.bytes, key.bytes)) return false;
+            }
+            i += 1;
+            if (i == self.slots.len) i = 0;
+        }
     }
 };
 

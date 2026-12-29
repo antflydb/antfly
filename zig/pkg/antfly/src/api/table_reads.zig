@@ -2136,6 +2136,8 @@ fn ioAsyncLimitCap(io_impl: FanoutIo) usize {
     return @max(@as(usize, 1), raw);
 }
 
+const max_query_fanout: usize = 4;
+
 fn planFanout(kind: ParallelFanoutKind, io_impl: ?FanoutIo, group_count: usize) FanoutPlan {
     const attached_io = io_impl orelse return .{
         .parallel = false,
@@ -2151,7 +2153,7 @@ fn planFanout(kind: ParallelFanoutKind, io_impl: ?FanoutIo, group_count: usize) 
     const width_cap = ioAsyncLimitWidth(attached_io, group_count);
     const target_width = switch (kind) {
         .text_stats, .preflight => @min(width_cap, @min(group_count, @as(usize, 4))),
-        .query => @min(width_cap, @min(group_count, @as(usize, 4))),
+        .query => @min(width_cap, @min(group_count, max_query_fanout)),
     };
     return .{
         .parallel = target_width > 1,
@@ -5235,6 +5237,18 @@ pub const ProvisionedTableReadSource = struct {
         opts: db_mod.types.LookupOptions,
         consistency: raft_mod.ReadConsistency,
     ) !?LookupResponse {
+        return lookupOnRoute(ptr, alloc, table_name, key, key, opts, consistency);
+    }
+
+    fn lookupOnRoute(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route_key: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+    ) !?LookupResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try checkLookupOptionsActive(opts);
         try self.ensureHotStandbyReadAllowed(consistency);
@@ -5242,7 +5256,7 @@ pub const ProvisionedTableReadSource = struct {
             // The standalone restore validator pins the same unpublished
             // catalog as the distributed adapter. Admit only its exact owner
             // scope, never an ordinary named-table open.
-            const routed = try table_catalog.routedGroupSnapshotUntil(alloc, self.catalog, table_name, key, lookupRoutingDeadline(self.catalog, opts));
+            const routed = try table_catalog.routedGroupSnapshotUntil(alloc, self.catalog, table_name, route_key, lookupRoutingDeadline(self.catalog, opts));
             const fence = routed.fence() orelse return lookupWithoutRoute(consistency);
             // Routing views forward this optional capability even for normal
             // published tables. Only a returned scope authorizes staging;
@@ -5256,12 +5270,12 @@ pub const ProvisionedTableReadSource = struct {
         }
         if (self.distributed_router != null) {
             var hosted = self.routedHostedSource();
-            return HostedProvisionedTableReadSource.lookup(&hosted, alloc, table_name, key, opts, consistency);
+            return HostedProvisionedTableReadSource.lookupOnRoute(&hosted, alloc, table_name, route_key, key, opts, consistency);
         }
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
             try checkLookupOptionsActive(opts);
-            var prepared = try self.prepareRoutedKeyRead(alloc, table_name, key, .{ .lookup = .{ .key = key, .opts = opts } }, consistency, .general);
+            var prepared = try self.prepareRoutedKeyRead(alloc, table_name, route_key, .{ .lookup = .{ .key = key, .opts = opts } }, consistency, .general);
             defer prepared.deinit();
             try checkLookupOptionsActive(opts);
             const route = prepared.route orelse return lookupWithoutRoute(consistency);
@@ -7814,13 +7828,25 @@ pub const HostedProvisionedTableReadSource = struct {
         opts: db_mod.types.LookupOptions,
         consistency: raft_mod.ReadConsistency,
     ) !?LookupResponse {
+        return lookupOnRoute(ptr, alloc, table_name, key, key, opts, consistency);
+    }
+
+    fn lookupOnRoute(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route_key: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+    ) !?LookupResponse {
         const hosted: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try checkLookupOptionsActive(opts);
         const routed = try table_catalog.routedGroupSnapshotUntil(
             alloc,
             hosted.catalog,
             table_name,
-            key,
+            route_key,
             lookupRoutingDeadline(hosted.catalog, opts),
         );
         var fence = routed.fence() orelse return lookupWithoutRoute(consistency);
@@ -10477,9 +10503,13 @@ fn distributedSearchShardRequest(
     if (req.hierarchy_group_level == .unit or req.hierarchy_children != null) {
         copy.defer_hierarchy_child_hydration = true;
         if (req.hierarchy_group_level == .unit) {
-            // The internal revision envelope is transported through `_source`
-            // and removed before the public response is encoded.
+            // The shard supplies the revision and selected passages. Only
+            // the coordinator can read both routed ancestors at this cut.
             copy.include_stored = true;
+            copy.hierarchy_include_source = false;
+            copy.hierarchy_include_unit = false;
+            copy.hierarchy_source_fields = &.{};
+            copy.hierarchy_unit_fields = &.{};
         }
     }
     return copy;
@@ -11184,70 +11214,55 @@ fn graphHydrateOnPreparedDb(
 
 const validateGraphHydrateIncomingIndexIdentity = physical_local_query.validateGraphHydrateIncomingIndexIdentity;
 
+const GroupedMatchExpansion = struct {
+    request: db_mod.types.SearchRequest,
+    parent_ids: []const []const u8,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        for (self.request.hierarchy_unit_keys) |key| alloc.free(key);
+        alloc.free(self.request.hierarchy_unit_keys);
+        alloc.free(self.parent_ids);
+    }
+};
+
 fn canonicalGroupedMatchExpansionPlanAlloc(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
     result: db_mod.types.SearchResult,
-) !struct { request: db_mod.types.SearchRequest, parent_ids: []const []const u8, filter_json: ?[]u8 = null } {
+) !GroupedMatchExpansion {
     const parent_ids = try alloc.alloc([]const u8, result.hits.len);
     errdefer alloc.free(parent_ids);
-    for (result.hits, 0..) |hit, i| {
-        parent_ids[i] = if (req.hierarchy_group_level == .unit)
-            (hit.artifact_ref orelse return error.InvalidQueryRequest).document_id
-        else
-            hit.id;
+    const by_unit = req.hierarchy_group_level == .unit;
+    const units = try alloc.alloc([]const u8, if (by_unit) result.hits.len else 0);
+    var initialized: usize = 0;
+    errdefer {
+        for (units[0..initialized]) |key| alloc.free(key);
+        alloc.free(units);
     }
+    for (result.hits, parent_ids) |hit, *parent| {
+        if (!by_unit) {
+            parent.* = hit.id;
+            continue;
+        }
+        // A source may own many unit groups. Public predicates are evaluated
+        // on that source, while expansion must select the exact producer and
+        // unit using member identity, even after externalizing the hit ID.
+        const ref = hit.artifact_ref orelse return error.InvalidQueryRequest;
+        const unit = ref.unit_id orelse return error.InvalidQueryRequest;
+        if (ref.kind != .asset) return error.InvalidQueryRequest;
+        parent.* = ref.document_id;
+        units[initialized] = try internal_keys.documentUnitArtifactKeyAlloc(alloc, ref.document_id, ref.name, unit);
+        initialized += 1;
+    }
+    std.mem.sort([]const u8, units, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
     const snapshot_req = requestWithResultIdentityGeneration(req, result);
     var request = db_mod.types.canonicalGroupedMatchExpansionRequest(snapshot_req, parent_ids);
-    const filter_json = if (req.hierarchy_group_level == .unit)
-        try hierarchyUnitGroupsFilterJsonAlloc(alloc, req.filter_query_json, result.hits)
-    else
-        null;
-    if (filter_json) |value| request.filter_query_json = value;
-    return .{
-        .request = request,
-        .parent_ids = parent_ids,
-        .filter_json = filter_json,
-    };
-}
-
-fn hierarchyUnitGroupsFilterJsonAlloc(
-    alloc: std.mem.Allocator,
-    existing_filter_json: []const u8,
-    hits: []const db_mod.types.SearchHit,
-) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    defer out.deinit(alloc);
-    if (existing_filter_json.len > 0) {
-        try out.appendSlice(alloc, "{\"bool\":{\"must\":[");
-        try out.appendSlice(alloc, existing_filter_json);
-        try out.appendSlice(alloc, ",");
-    }
-    try out.appendSlice(alloc, "{\"bool\":{\"should\":[");
-    for (hits, 0..) |hit, i| {
-        const artifact_ref = hit.artifact_ref orelse return error.InvalidQueryRequest;
-        const unit_id = artifact_ref.unit_id orelse return error.InvalidQueryRequest;
-        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(
-            alloc,
-            artifact_ref.document_id,
-            artifact_ref.name,
-            unit_id,
-        );
-        defer alloc.free(unit_key);
-        if (i > 0) try out.append(alloc, ',');
-        const encoded_doc_id = try std.json.Stringify.valueAlloc(alloc, artifact_ref.document_id, .{});
-        defer alloc.free(encoded_doc_id);
-        const encoded_unit_key = try std.json.Stringify.valueAlloc(alloc, unit_key, .{});
-        defer alloc.free(encoded_unit_key);
-        try out.appendSlice(alloc, "{\"bool\":{\"must\":[{\"term\":{\"path\":\"/_parent_doc_key\",\"value\":");
-        try out.appendSlice(alloc, encoded_doc_id);
-        try out.appendSlice(alloc, "}},{\"term\":{\"path\":\"/_parent_unit_key\",\"value\":");
-        try out.appendSlice(alloc, encoded_unit_key);
-        try out.appendSlice(alloc, "}}]}}");
-    }
-    try out.appendSlice(alloc, "]}}");
-    if (existing_filter_json.len > 0) try out.appendSlice(alloc, "]}}");
-    return try out.toOwnedSlice(alloc);
+    request.hierarchy_unit_keys = units;
+    return .{ .request = request, .parent_ids = parent_ids };
 }
 
 fn applyCanonicalGroupedMatchExpansion(
@@ -11324,6 +11339,13 @@ fn takeGroupedUnitRevisionEnvelopeFingerprintAlloc(
     const fingerprint = try groupedUnitRevisionEnvelopeFingerprintAlloc(alloc, stored);
     alloc.free(stored);
     hit.stored_data = null;
+    // Retire any provisional ancestor sent by an older shard. Neither
+    // its projection nor its revision can stand in for the routed lookup.
+    if (hit.ancestor_unit_data) |bytes| alloc.free(bytes);
+    if (hit.ancestor_source_data) |bytes| alloc.free(bytes);
+    hit.ancestor_unit_data = null;
+    hit.ancestor_source_data = null;
+    hit.projected_ancestors = .{};
     return fingerprint;
 }
 
@@ -11508,37 +11530,66 @@ fn applyHierarchyNavigationLookup(
     hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
 }
 
-const HierarchyNavigationLookupSlot = struct {
+const HierarchyLookupSlot = struct {
     arena: std.heap.ArenaAllocator,
     response: ?LookupResponse = null,
+    unit_response: ?LookupResponse = null,
     err: ?anyerror = null,
 
-    fn init(alloc: std.mem.Allocator) HierarchyNavigationLookupSlot {
-        return .{ .arena = std.heap.ArenaAllocator.init(alloc) };
-    }
-
-    pub fn deinit(self: *HierarchyNavigationLookupSlot) void {
+    fn deinit(self: *@This()) void {
         if (self.response) |*response| response.deinit(self.arena.allocator());
+        if (self.unit_response) |*response| response.deinit(self.arena.allocator());
         self.arena.deinit();
         self.* = undefined;
     }
 };
 
-fn initHierarchyNavigationLookupSlots(
+/// Bound temporary response and transport storage to one wave. Only the
+/// serial apply step may publish bytes to a hit. On errors and cancellation
+/// all workers have joined before their arenas or the allocator go away.
+fn runHierarchyLookups(
     alloc: std.mem.Allocator,
+    io_impl: ?FanoutIo,
+    req: db_mod.types.SearchRequest,
     count: usize,
-) ![]HierarchyNavigationLookupSlot {
-    const slots = try alloc.alloc(HierarchyNavigationLookupSlot, count);
-    for (slots) |*slot| slot.* = HierarchyNavigationLookupSlot.init(alloc);
-    return slots;
-}
-
-fn deinitHierarchyNavigationLookupSlots(
-    alloc: std.mem.Allocator,
-    slots: []HierarchyNavigationLookupSlot,
-) void {
-    for (slots) |*slot| slot.deinit();
-    alloc.free(slots);
+    work: anytype,
+) !void {
+    const Task = struct {
+        fn run(ctx: @TypeOf(work), slot: *HierarchyLookupSlot, index: usize) void {
+            ctx.lookup(slot, index) catch |err| {
+                slot.err = err;
+            };
+        }
+    };
+    const plan = planFanout(.query, io_impl, count);
+    // The allocator under a request arena may be a non-thread-safe quota
+    // tracker. Serialize arena growth only, keeping routed reads concurrent.
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var mutex: std.Io.Mutex = .init;
+    var synchronized = HydrationOutputAllocator{
+        .backing = scratch,
+        .io = if (io_impl) |io| io.io() else undefined,
+        .mutex = &mutex,
+    };
+    const backing = if (plan.parallel) synchronized.allocator() else scratch;
+    var slots: [max_query_fanout]HierarchyLookupSlot = undefined;
+    var start: usize = 0;
+    while (start < count) : (start += plan.width) {
+        try checkQueryDeadline(req);
+        const wave = slots[0..@min(count - start, plan.width)];
+        for (wave) |*slot| slot.* = .{ .arena = std.heap.ArenaAllocator.init(backing) };
+        defer for (wave) |*slot| slot.deinit();
+        if (plan.parallel and wave.len > 1) {
+            const io = io_impl.?.io();
+            var group: std.Io.Group = .init;
+            for (wave, start..) |*slot, i| group.async(io, Task.run, .{ work, slot, i });
+            try group.await(io);
+        } else for (wave, start..) |*slot, i| Task.run(work, slot, i);
+        for (wave) |slot| if (slot.err) |err| return err;
+        try checkQueryDeadline(req);
+        for (wave, start..) |*slot, i| try work.apply(alloc, slot, i);
+    }
+    try checkQueryDeadline(req);
 }
 
 fn sameLookupProjection(
@@ -11582,7 +11633,12 @@ fn hydrateDistributedGroupedUnitHits(
         return;
     }
 
-    const stored_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, req.fields, req.include_all_fields);
+    // An expanded hit projection can include reranker inputs. Keep the
+    // original positions until its final mask runs. Ancestor lookups
+    // request their own exact projections and only need marker removal.
+    var stored = try hierarchy_navigation.DeferredFields.init(alloc, req.fields, req.include_all_fields, req.include_stored and req.defer_stored_projection);
+    defer stored.deinit(alloc);
+    const stored_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, stored.fields, stored.include_all);
     defer alloc.free(stored_fields);
     const unit_fields = try hierarchyNavigationLookupFieldsAlloc(
         alloc,
@@ -11591,7 +11647,7 @@ fn hydrateDistributedGroupedUnitHits(
     );
     defer alloc.free(unit_fields);
     const validation_fields = [_][]const u8{hierarchy_navigation_unit_fingerprint_field};
-    const stored_options = hierarchyNavigationLookupOptions(req, stored_fields, req.include_all_fields);
+    const stored_options = hierarchyNavigationLookupOptions(req, stored_fields, stored.include_all);
     const unit_options = hierarchyNavigationLookupOptions(req, unit_fields, req.hierarchy_unit_include_all_fields);
     const validation_options = hierarchyNavigationLookupOptions(req, &validation_fields, false);
     const source_options = hierarchyNavigationLookupOptions(
@@ -11613,560 +11669,245 @@ fn hydrateDistributedGroupedUnitHits(
         for (expected_fingerprints[0..expected_initialized]) |fingerprint| alloc.free(fingerprint);
         alloc.free(expected_fingerprints);
     }
+    // One routed read per distinct parent. Keep its projected value in
+    // the first matching hit so no lookup arena has to survive a wave.
     var source_indexes = std.StringHashMapUnmanaged(usize).empty;
     defer source_indexes.deinit(alloc);
-    var source_ids = std.ArrayListUnmanaged([]const u8).empty;
-    defer source_ids.deinit(alloc);
-    const hit_source_indexes = try alloc.alloc(?usize, result.hits.len);
-    defer alloc.free(hit_source_indexes);
-    @memset(hit_source_indexes, null);
+    var source_rows = std.ArrayListUnmanaged(usize).empty;
+    defer source_rows.deinit(alloc);
+    const source_owners: []usize = if (req.hierarchy_include_source) try alloc.alloc(usize, result.hits.len) else &.{};
+    defer alloc.free(source_owners);
 
     for (result.hits, 0..) |*hit, hit_index| {
         expected_fingerprints[hit_index] = try takeGroupedUnitRevisionEnvelopeFingerprintAlloc(alloc, hit);
         expected_initialized += 1;
-
         if (req.hierarchy_include_source) {
-            const artifact_ref = hit.artifact_ref.?;
-            const gop = try source_indexes.getOrPut(alloc, artifact_ref.document_id);
+            const gop = try source_indexes.getOrPut(alloc, hit.artifact_ref.?.document_id);
             if (!gop.found_existing) {
-                gop.key_ptr.* = artifact_ref.document_id;
-                gop.value_ptr.* = source_ids.items.len;
-                try source_ids.append(alloc, artifact_ref.document_id);
+                gop.value_ptr.* = hit_index;
+                try source_rows.append(alloc, hit_index);
             }
-            hit_source_indexes[hit_index] = gop.value_ptr.*;
+            source_owners[hit_index] = gop.value_ptr.*;
         }
     }
 
-    const HydrationSlot = struct {
-        arena: std.heap.ArenaAllocator,
-        stored_response: ?LookupResponse = null,
-        unit_response: ?LookupResponse = null,
-        source_response: ?LookupResponse = null,
-        err: ?anyerror = null,
+    const Work = struct {
+        table_source: *Source,
+        table: []const u8,
+        hits: []db_mod.types.SearchHit,
+        parents: []const usize,
+        expected: []const []u8,
+        request: *const db_mod.types.SearchRequest,
+        stored_opts: db_mod.types.LookupOptions,
+        unit_opts: db_mod.types.LookupOptions,
+        validation_opts: db_mod.types.LookupOptions,
+        source_opts: db_mod.types.LookupOptions,
+        shared: bool,
+        shared_projected: bool,
+        source_consistency: raft_mod.ReadConsistency,
 
-        fn init(inner_alloc: std.mem.Allocator) @This() {
-            return .{ .arena = std.heap.ArenaAllocator.init(inner_alloc) };
-        }
-
-        pub fn deinit(self: *@This()) void {
-            const arena = self.arena.allocator();
-            if (self.stored_response) |*response| response.deinit(arena);
-            if (self.unit_response) |*response| response.deinit(arena);
-            if (self.source_response) |*response| response.deinit(arena);
-            self.arena.deinit();
-            self.* = undefined;
-        }
-    };
-    const task_count = result.hits.len + source_ids.items.len;
-    const slots = try alloc.alloc(HydrationSlot, task_count);
-    var slots_initialized: usize = 0;
-    defer {
-        for (slots[0..slots_initialized]) |*slot| slot.deinit();
-        alloc.free(slots);
-    }
-    for (slots) |*slot| {
-        slot.* = HydrationSlot.init(alloc);
-        slots_initialized += 1;
-    }
-
-    const Fiber = struct {
-        fn validateResponse(
-            inner_source: *Source,
+        const UnitRead = struct {
+            table_source: *Source,
             arena: std.mem.Allocator,
-            table_name_inner: []const u8,
+            table: []const u8,
             key: []const u8,
-            response: *?LookupResponse,
-            expected_fingerprint: []const u8,
-            options: db_mod.types.LookupOptions,
-        ) !void {
-            const value = response.* orelse return error.StorageReadTemporarilyUnavailable;
-            switch (try groupedUnitProjectedFingerprintStatus(arena, value.json, expected_fingerprint)) {
-                .matches => return,
-                .mismatch => return error.StorageReadTemporarilyUnavailable,
-                .missing => {},
+            parent: ?[]const u8,
+            expected: []const u8,
+
+            fn lookup(self: *@This(), options: db_mod.types.LookupOptions) !LookupResponse {
+                // Most units are published with their source. The binary
+                // artifact key is the storage address, not that routing key.
+                // A split can move the unit to an independent child range.
+                // Try that range only on absence, and remember the decision
+                // for any second projection or full-payload validation.
+                if (self.parent) |id| {
+                    if (try Source.lookupOnRoute(self.table_source, self.arena, self.table, id, self.key, options, .stale)) |value|
+                        return value;
+                    self.parent = null;
+                }
+                return (try Source.lookupOnRoute(self.table_source, self.arena, self.table, self.key, self.key, options, .stale)) orelse
+                    error.StorageReadTemporarilyUnavailable;
             }
 
-            // A projection can omit the persisted marker (for example, an
-            // explicit exclusion or a legacy unit). Validate against the full
-            // payload only in that uncommon case, then reproject those exact
-            // validated bytes for the caller.
-            if (options.fields.len == 0 and options.include_all_fields) {
-                if (!(try groupedUnitFullPayloadMatchesFingerprint(arena, value.json, expected_fingerprint))) {
+            fn validated(self: *@This(), options: db_mod.types.LookupOptions) !LookupResponse {
+                var response = try self.lookup(options);
+                errdefer response.deinit(self.arena);
+                switch (try groupedUnitProjectedFingerprintStatus(self.arena, response.json, self.expected)) {
+                    .matches => return response,
+                    .mismatch => return error.StorageReadTemporarilyUnavailable,
+                    .missing => {},
+                }
+
+                // A legacy unit or an exclusion can omit the marker. Project
+                // the exact bytes we validate, even across a concurrent split.
+                if (options.fields.len == 0 and options.include_all_fields) {
+                    if (!try groupedUnitFullPayloadMatchesFingerprint(self.arena, response.json, self.expected))
+                        return error.StorageReadTemporarilyUnavailable;
+                    return response;
+                }
+                var authoritative = try authoritativePayloadLookupAlloc(self.arena, options);
+                defer authoritative.deinit(self.arena);
+                var full = try self.lookup(authoritative.options);
+                defer full.deinit(self.arena);
+                if (!try groupedUnitFullPayloadMatchesFingerprint(self.arena, full.json, self.expected))
                     return error.StorageReadTemporarilyUnavailable;
-                }
-                return;
+                try replaceLookupResponseWithProjectedFullPayload(self.arena, &response, &full, options);
+                return response;
             }
-            var authoritative = try authoritativePayloadLookupAlloc(arena, options);
-            defer authoritative.deinit(arena);
-            var full = (try Source.lookup(
-                inner_source,
-                arena,
-                table_name_inner,
-                key,
-                authoritative.options,
-                .stale,
-            )) orelse return error.StorageReadTemporarilyUnavailable;
-            defer full.deinit(arena);
-            if (!(try groupedUnitFullPayloadMatchesFingerprint(arena, full.json, expected_fingerprint))) {
-                return error.StorageReadTemporarilyUnavailable;
-            }
-            if (response.*) |*projected_response| {
-                try replaceLookupResponseWithProjectedFullPayload(arena, projected_response, &full, options);
-            } else unreachable;
-        }
+        };
 
-        fn runUnit(
-            inner_source: *Source,
-            slot: *HydrationSlot,
-            table_name_inner: []const u8,
-            hit: db_mod.types.SearchHit,
-            expected_fingerprint: []const u8,
-            stored_options_inner: db_mod.types.LookupOptions,
-            unit_options_inner: db_mod.types.LookupOptions,
-            validation_options_inner: db_mod.types.LookupOptions,
-            include_stored: bool,
-            include_unit: bool,
-            shared_projection: bool,
-            request: db_mod.types.SearchRequest,
-        ) void {
-            checkQueryDeadline(request) catch |err| {
-                slot.err = err;
-                return;
-            };
+        fn lookup(self: *const @This(), slot: *HierarchyLookupSlot, index: usize) !void {
             const arena = slot.arena.allocator();
-            const key = hierarchyNavigationUnitKeyAlloc(arena, hit) catch |err| {
-                slot.err = err;
+            if (index >= self.hits.len) {
+                const owner = self.parents[index - self.hits.len];
+                const id = self.hits[owner].artifact_ref.?.document_id;
+                slot.response = (try Source.lookupOnRoute(self.table_source, arena, self.table, id, id, self.source_opts, self.source_consistency)) orelse
+                    return error.StorageReadTemporarilyUnavailable;
                 return;
-            };
-            if (shared_projection) {
-                slot.stored_response = Source.lookup(inner_source, arena, table_name_inner, key, stored_options_inner, .stale) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                validateResponse(inner_source, arena, table_name_inner, key, &slot.stored_response, expected_fingerprint, stored_options_inner) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-            } else {
-                if (include_stored) {
-                    slot.stored_response = Source.lookup(inner_source, arena, table_name_inner, key, stored_options_inner, .stale) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                    validateResponse(inner_source, arena, table_name_inner, key, &slot.stored_response, expected_fingerprint, stored_options_inner) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                }
-                if (include_unit) {
-                    slot.unit_response = Source.lookup(inner_source, arena, table_name_inner, key, unit_options_inner, .stale) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                    validateResponse(inner_source, arena, table_name_inner, key, &slot.unit_response, expected_fingerprint, unit_options_inner) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                }
-                if (!include_stored and !include_unit) {
-                    slot.unit_response = Source.lookup(inner_source, arena, table_name_inner, key, validation_options_inner, .stale) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                    validateResponse(inner_source, arena, table_name_inner, key, &slot.unit_response, expected_fingerprint, validation_options_inner) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                }
             }
-            checkQueryDeadline(request) catch |err| {
-                slot.err = err;
+            const hit = &self.hits[index];
+            var read = UnitRead{
+                .table_source = self.table_source,
+                .arena = arena,
+                .table = self.table,
+                .key = try hierarchyNavigationUnitKeyAlloc(arena, hit.*),
+                .parent = hit.artifact_ref.?.document_id,
+                .expected = self.expected[index],
             };
+            if (self.request.include_stored) slot.response = try read.validated(self.stored_opts);
+            if (!self.shared and (self.request.hierarchy_include_unit or !self.request.include_stored)) {
+                slot.unit_response = try read.validated(if (self.request.hierarchy_include_unit) self.unit_opts else self.validation_opts);
+            }
         }
 
-        fn runSource(
-            inner_source: *Source,
-            slot: *HydrationSlot,
-            table_name_inner: []const u8,
-            source_id: []const u8,
-            options: db_mod.types.LookupOptions,
-            consistency_inner: raft_mod.ReadConsistency,
-            request: db_mod.types.SearchRequest,
-        ) void {
-            checkQueryDeadline(request) catch |err| {
-                slot.err = err;
+        fn apply(self: *const @This(), output: std.mem.Allocator, slot: *HierarchyLookupSlot, index: usize) !void {
+            if (index >= self.hits.len) {
+                const owner = self.parents[index - self.hits.len];
+                self.hits[owner].ancestor_source_data = try output.dupe(u8, slot.response.?.json);
                 return;
-            };
-            slot.source_response = Source.lookup(
-                inner_source,
-                slot.arena.allocator(),
-                table_name_inner,
-                source_id,
-                options,
-                consistency_inner,
-            ) catch |err| {
-                slot.err = err;
-                return;
-            };
-            if (slot.source_response == null) slot.err = error.StorageReadTemporarilyUnavailable;
-            checkQueryDeadline(request) catch |err| {
-                slot.err = err;
-            };
+            }
+            const hit = &self.hits[index];
+            if (self.request.include_stored) {
+                hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(output, slot.response.?.json);
+            }
+            if (self.request.hierarchy_include_unit) {
+                hit.ancestor_unit_data = if (self.shared)
+                    try output.dupe(u8, hit.stored_data.?)
+                else
+                    try hierarchy_navigation.stripUnitFingerprintAlloc(output, slot.unit_response.?.json);
+                hit.projected_ancestors.unit = !self.shared or self.shared_projected;
+            }
         }
     };
-
+    const work = Work{
+        .table_source = source,
+        .table = table_name,
+        .hits = result.hits,
+        .parents = source_rows.items,
+        .expected = expected_fingerprints,
+        .request = &req,
+        .stored_opts = stored_options,
+        .unit_opts = unit_options,
+        .validation_opts = validation_options,
+        .source_opts = source_options,
+        .shared = shared_unit_projection,
+        .shared_projected = shared_unit_projection and sameLookupProjection(
+            stored.fields,
+            stored.include_all,
+            req.hierarchy_unit_fields,
+            req.hierarchy_unit_include_all_fields,
+        ),
+        .source_consistency = consistency,
+    };
     const io_impl: ?FanoutIo = if (@hasField(Source, "io_impl")) source.io_impl else null;
-    const plan = planFanout(.query, io_impl, task_count);
-    var task_start: usize = 0;
-    while (task_start < task_count) : (task_start += plan.width) {
-        try checkQueryDeadline(req);
-        const task_end = @min(task_start + plan.width, task_count);
-        if (plan.parallel) {
-            var group: std.Io.Group = .init;
-            for (task_start..task_end) |task_index| {
-                if (task_index < result.hits.len) {
-                    group.async(io_impl.?.io(), Fiber.runUnit, .{
-                        source,
-                        &slots[task_index],
-                        table_name,
-                        result.hits[task_index],
-                        expected_fingerprints[task_index],
-                        stored_options,
-                        unit_options,
-                        validation_options,
-                        req.include_stored,
-                        req.hierarchy_include_unit,
-                        shared_unit_projection,
-                        req,
-                    });
-                } else {
-                    const source_index = task_index - result.hits.len;
-                    group.async(io_impl.?.io(), Fiber.runSource, .{
-                        source,
-                        &slots[task_index],
-                        table_name,
-                        source_ids.items[source_index],
-                        source_options,
-                        consistency,
-                        req,
-                    });
-                }
-            }
-            try group.await(io_impl.?.io());
-        } else {
-            for (task_start..task_end) |task_index| {
-                if (task_index < result.hits.len) {
-                    Fiber.runUnit(
-                        source,
-                        &slots[task_index],
-                        table_name,
-                        result.hits[task_index],
-                        expected_fingerprints[task_index],
-                        stored_options,
-                        unit_options,
-                        validation_options,
-                        req.include_stored,
-                        req.hierarchy_include_unit,
-                        shared_unit_projection,
-                        req,
-                    );
-                } else {
-                    const source_index = task_index - result.hits.len;
-                    Fiber.runSource(
-                        source,
-                        &slots[task_index],
-                        table_name,
-                        source_ids.items[source_index],
-                        source_options,
-                        consistency,
-                        req,
-                    );
-                }
-            }
-        }
-        for (slots[task_start..task_end]) |slot| if (slot.err) |err| return err;
-    }
-
+    try runHierarchyLookups(alloc, io_impl, req, result.hits.len + source_rows.items.len, &work);
     for (result.hits, 0..) |*hit, hit_index| {
-        const slot = &slots[hit_index];
-        if (shared_unit_projection) {
-            const response = slot.stored_response orelse return error.StorageReadTemporarilyUnavailable;
-            const projected = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
-            defer alloc.free(projected);
-            if (req.include_stored) hit.stored_data = try alloc.dupe(u8, projected);
-            if (req.hierarchy_include_unit) hit.ancestor_unit_data = try alloc.dupe(u8, projected);
-        } else {
-            if (req.include_stored) {
-                const response = slot.stored_response orelse return error.StorageReadTemporarilyUnavailable;
-                hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
+        try checkQueryDeadline(req);
+        if (req.hierarchy_include_source) {
+            const first = source_owners[hit_index];
+            if (first != hit_index) {
+                hit.ancestor_source_data = try alloc.dupe(u8, result.hits[first].ancestor_source_data orelse
+                    return error.StorageReadTemporarilyUnavailable);
             }
-            if (req.hierarchy_include_unit) {
-                const response = slot.unit_response orelse return error.StorageReadTemporarilyUnavailable;
-                hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
-            }
-        }
-        if (hit_source_indexes[hit_index]) |source_index| {
-            const source_response = slots[result.hits.len + source_index].source_response orelse
-                return error.StorageReadTemporarilyUnavailable;
-            hit.ancestor_source_data = try alloc.dupe(u8, source_response.json);
+            hit.projected_ancestors.source = true;
         }
 
         // Every bounded match belongs to this unit group, so reuse the routed
         // ancestor payloads instead of issuing per-chunk lookups.
         for (hit.chunk_hits) |*match| {
-            if (req.hierarchy_include_unit and match.ancestor_unit_data == null) {
+            if (req.hierarchy_include_unit) {
+                if (match.ancestor_unit_data) |bytes| alloc.free(bytes);
+                match.ancestor_unit_data = null;
                 match.ancestor_unit_data = try alloc.dupe(u8, hit.ancestor_unit_data orelse
                     return error.StorageReadTemporarilyUnavailable);
+                match.projected_ancestors.unit = hit.projected_ancestors.unit;
             }
-            if (req.hierarchy_include_source and match.ancestor_source_data == null) {
+            if (req.hierarchy_include_source) {
+                if (match.ancestor_source_data) |bytes| alloc.free(bytes);
+                match.ancestor_source_data = null;
                 match.ancestor_source_data = try alloc.dupe(u8, hit.ancestor_source_data orelse
                     return error.StorageReadTemporarilyUnavailable);
+                match.projected_ancestors.source = hit.projected_ancestors.source;
             }
         }
     }
     try checkQueryDeadline(req);
 }
 
-fn hydrateProvisionedHierarchyNavigationHits(
-    self: *ProvisionedTableReadSource,
+fn hydrateHierarchyNavigationHits(
+    source: anytype,
     alloc: std.mem.Allocator,
     table_name: []const u8,
     req: db_mod.types.SearchRequest,
     result: *db_mod.types.SearchResult,
-    _: raft_mod.ReadConsistency,
 ) !void {
     try checkQueryDeadline(req);
     const lookup_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, req.fields, req.include_all_fields);
     defer alloc.free(lookup_fields);
-    const options = hierarchyNavigationLookupOptions(req, lookup_fields, req.include_all_fields);
-    const plan = planFanout(.query, self.io_impl, result.hits.len);
-    if (plan.parallel and result.hits.len > 1) {
-        const slots = try initHierarchyNavigationLookupSlots(alloc, result.hits.len);
-        defer deinitHierarchyNavigationLookupSlots(alloc, slots);
-        const Fiber = struct {
-            fn run(
-                source: *ProvisionedTableReadSource,
-                slot: *HierarchyNavigationLookupSlot,
-                table_name_inner: []const u8,
-                hit: db_mod.types.SearchHit,
-                options_inner: db_mod.types.LookupOptions,
-                request: db_mod.types.SearchRequest,
-            ) void {
-                if (hit.stored_data != null) return;
-                checkQueryDeadline(request) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                const arena = slot.arena.allocator();
-                const key = hierarchyNavigationUnitKeyAlloc(arena, hit) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                // The parent-owned extraction state already fixed the exact
-                // payload fingerprint. A stale hydration read is safe only
-                // when that fingerprint matches, and avoids a second Raft
-                // barrier for every unit on the page.
-                slot.response = ProvisionedTableReadSource.lookup(source, arena, table_name_inner, key, options_inner, .stale) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                if (slot.response == null) slot.err = error.StorageReadTemporarilyUnavailable;
-                if (slot.err != null) return;
-                const artifact_ref = hit.artifact_ref orelse {
-                    slot.err = error.InvalidDocumentExtractionState;
-                    return;
-                };
-                const position = hierarchyNavigationPositionParse(artifact_ref.name, hit.sort_values[0].string) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                if (slot.response) |*response| {
-                    ensureHierarchyNavigationProjectedResponse(
-                        ProvisionedTableReadSource,
-                        source,
-                        arena,
-                        table_name_inner,
-                        key,
-                        response,
-                        artifact_ref.name,
-                        position,
-                        options_inner,
-                    ) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                } else {
-                    slot.err = error.StorageReadTemporarilyUnavailable;
-                    return;
-                }
-                checkQueryDeadline(request) catch |err| {
-                    slot.err = err;
-                };
-            }
-        };
-        var start: usize = 0;
-        while (start < result.hits.len) : (start += plan.width) {
-            try checkQueryDeadline(req);
-            const end = @min(start + plan.width, result.hits.len);
-            var group: std.Io.Group = .init;
-            for (result.hits[start..end], start..end) |hit, i| {
-                group.async(self.io_impl.?.io(), Fiber.run, .{ self, &slots[i], table_name, hit, options, req });
-            }
-            try group.await(self.io_impl.?.io());
-            try checkQueryDeadline(req);
-        }
-        for (result.hits, slots) |*hit, *slot| {
-            if (slot.err) |err| return err;
-            if (hit.stored_data != null) continue;
-            if (slot.response) |*response| {
-                try applyHierarchyNavigationLookup(alloc, hit, response);
-            } else return error.StorageReadTemporarilyUnavailable;
-        }
-        return;
-    }
-    for (result.hits) |*hit| {
-        try checkQueryDeadline(req);
-        if (hit.stored_data != null) continue;
-        const key = try hierarchyNavigationUnitKeyAlloc(alloc, hit.*);
-        defer alloc.free(key);
-        var response = (try ProvisionedTableReadSource.lookup(self, alloc, table_name, key, options, .stale)) orelse
-            return error.StorageReadTemporarilyUnavailable;
-        defer response.deinit(alloc);
-        const artifact_ref = hit.artifact_ref orelse return error.InvalidDocumentExtractionState;
-        const position = try hierarchyNavigationPositionParse(artifact_ref.name, hit.sort_values[0].string);
-        try ensureHierarchyNavigationProjectedResponse(
-            ProvisionedTableReadSource,
-            self,
-            alloc,
-            table_name,
-            key,
-            &response,
-            artifact_ref.name,
-            position,
-            options,
-        );
-        try applyHierarchyNavigationLookup(alloc, hit, &response);
-    }
-    try checkQueryDeadline(req);
-}
+    const Source = @TypeOf(source.*);
+    const Work = struct {
+        table_source: *Source,
+        table: []const u8,
+        hits: []db_mod.types.SearchHit,
+        options: db_mod.types.LookupOptions,
 
-fn hydrateHostedHierarchyNavigationHits(
-    self: *HostedProvisionedTableReadSource,
-    alloc: std.mem.Allocator,
-    table_name: []const u8,
-    req: db_mod.types.SearchRequest,
-    result: *db_mod.types.SearchResult,
-    _: raft_mod.ReadConsistency,
-) !void {
-    try checkQueryDeadline(req);
-    const lookup_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, req.fields, req.include_all_fields);
-    defer alloc.free(lookup_fields);
-    const options = hierarchyNavigationLookupOptions(req, lookup_fields, req.include_all_fields);
-    const plan = planFanout(.query, self.io_impl, result.hits.len);
-    if (plan.parallel and result.hits.len > 1) {
-        const slots = try initHierarchyNavigationLookupSlots(alloc, result.hits.len);
-        defer deinitHierarchyNavigationLookupSlots(alloc, slots);
-        const Fiber = struct {
-            fn run(
-                source: *HostedProvisionedTableReadSource,
-                slot: *HierarchyNavigationLookupSlot,
-                table_name_inner: []const u8,
-                hit: db_mod.types.SearchHit,
-                options_inner: db_mod.types.LookupOptions,
-                request: db_mod.types.SearchRequest,
-            ) void {
-                if (hit.stored_data != null) return;
-                checkQueryDeadline(request) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                const arena = slot.arena.allocator();
-                const key = hierarchyNavigationUnitKeyAlloc(arena, hit) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                slot.response = HostedProvisionedTableReadSource.lookup(source, arena, table_name_inner, key, options_inner, .stale) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                if (slot.response == null) slot.err = error.StorageReadTemporarilyUnavailable;
-                if (slot.err != null) return;
-                const artifact_ref = hit.artifact_ref orelse {
-                    slot.err = error.InvalidDocumentExtractionState;
-                    return;
-                };
-                const position = hierarchyNavigationPositionParse(artifact_ref.name, hit.sort_values[0].string) catch |err| {
-                    slot.err = err;
-                    return;
-                };
-                if (slot.response) |*response| {
-                    ensureHierarchyNavigationProjectedResponse(
-                        HostedProvisionedTableReadSource,
-                        source,
-                        arena,
-                        table_name_inner,
-                        key,
-                        response,
-                        artifact_ref.name,
-                        position,
-                        options_inner,
-                    ) catch |err| {
-                        slot.err = err;
-                        return;
-                    };
-                } else {
-                    slot.err = error.StorageReadTemporarilyUnavailable;
-                    return;
-                }
-                checkQueryDeadline(request) catch |err| {
-                    slot.err = err;
-                };
-            }
-        };
-        var start: usize = 0;
-        while (start < result.hits.len) : (start += plan.width) {
-            try checkQueryDeadline(req);
-            const end = @min(start + plan.width, result.hits.len);
-            var group: std.Io.Group = .init;
-            for (result.hits[start..end], start..end) |hit, i| {
-                group.async(self.io_impl.?.io(), Fiber.run, .{ self, &slots[i], table_name, hit, options, req });
-            }
-            try group.await(self.io_impl.?.io());
-            try checkQueryDeadline(req);
+        fn lookup(self: *const @This(), slot: *HierarchyLookupSlot, index: usize) !void {
+            const hit = &self.hits[index];
+            if (hit.stored_data != null) return;
+            const artifact_ref = hit.artifact_ref orelse return error.InvalidDocumentExtractionState;
+            if (hit.sort_values.len != 2 or hit.sort_values[0] != .string or hit.sort_values[1] != .string)
+                return error.InvalidQueryRequest;
+            const position = try hierarchyNavigationPositionParse(artifact_ref.name, hit.sort_values[0].string);
+            const arena = slot.arena.allocator();
+            const key = try hierarchyNavigationUnitKeyAlloc(arena, hit.*);
+            // Navigation has already tried the parent. Read a remote member
+            // at its own key, accepting only the exact published fingerprint.
+            slot.response = (try Source.lookup(self.table_source, arena, self.table, key, self.options, .stale)) orelse
+                return error.StorageReadTemporarilyUnavailable;
+            try ensureHierarchyNavigationProjectedResponse(
+                Source,
+                self.table_source,
+                arena,
+                self.table,
+                key,
+                &slot.response.?,
+                artifact_ref.name,
+                position,
+                self.options,
+            );
         }
-        for (result.hits, slots) |*hit, *slot| {
-            if (slot.err) |err| return err;
-            if (hit.stored_data != null) continue;
-            if (slot.response) |*response| {
-                try applyHierarchyNavigationLookup(alloc, hit, response);
-            } else return error.StorageReadTemporarilyUnavailable;
+
+        fn apply(self: *const @This(), output: std.mem.Allocator, slot: *HierarchyLookupSlot, index: usize) !void {
+            if (slot.response) |*response| try applyHierarchyNavigationLookup(output, &self.hits[index], response);
         }
-        return;
-    }
-    for (result.hits) |*hit| {
-        try checkQueryDeadline(req);
-        if (hit.stored_data != null) continue;
-        const key = try hierarchyNavigationUnitKeyAlloc(alloc, hit.*);
-        defer alloc.free(key);
-        var response = (try HostedProvisionedTableReadSource.lookup(self, alloc, table_name, key, options, .stale)) orelse
-            return error.StorageReadTemporarilyUnavailable;
-        defer response.deinit(alloc);
-        const artifact_ref = hit.artifact_ref orelse return error.InvalidDocumentExtractionState;
-        const position = try hierarchyNavigationPositionParse(artifact_ref.name, hit.sort_values[0].string);
-        try ensureHierarchyNavigationProjectedResponse(
-            HostedProvisionedTableReadSource,
-            self,
-            alloc,
-            table_name,
-            key,
-            &response,
-            artifact_ref.name,
-            position,
-            options,
-        );
-        try applyHierarchyNavigationLookup(alloc, hit, &response);
-    }
-    try checkQueryDeadline(req);
+    };
+    const work = Work{
+        .table_source = source,
+        .table = table_name,
+        .hits = result.hits,
+        .options = hierarchyNavigationLookupOptions(req, lookup_fields, req.include_all_fields),
+    };
+    try runHierarchyLookups(alloc, source.io_impl, req, result.hits.len, &work);
 }
 
 /// The request that reads published graph metric scores for a window: the
@@ -12386,6 +12127,19 @@ fn admittedMemberRequest(req: db_mod.types.SearchRequest, parents: []const []con
     return member;
 }
 
+// A source group requires an explicit top-level field list even during
+// shard selection. Keep positional selectors for the coordinator so the
+// public mask sees the original array, including any reranker inputs.
+fn groupedWorkerReadRequest(arena: std.mem.Allocator, public: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
+    var req = try groupedRerankerReadRequest(arena, public);
+    if (!req.hierarchy_omit_implicit_source_ancestor_document or !req.include_stored or
+        !req.defer_stored_projection or canDeferDistributedDocuments(req)) return req;
+    const plan = try hierarchy_navigation.DeferredFields.init(arena, req.fields, req.include_all_fields, true);
+    req.fields = if (plan.include_all) &.{"*"} else plan.fields;
+    req.include_all_fields = false;
+    return req;
+}
+
 // A shard may apply its source projection before transporting a group. Fetch
 // the parent input for coordinator-owned reranking alongside the output fields.
 // The caller's original projection still defines the public response.
@@ -12422,7 +12176,7 @@ fn queryProvisionedAcrossGroupsAtGenerations(
 ) !db_mod.types.SearchResult {
     var read_arena = std.heap.ArenaAllocator.init(alloc);
     defer read_arena.deinit();
-    const req = try groupedRerankerReadRequest(read_arena.allocator(), public_req);
+    const req = try groupedWorkerReadRequest(read_arena.allocator(), public_req);
     if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(req)) return error.InvalidQueryRequest;
     try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
     try validateResolvedDocFilterForGroups(alloc, self.catalog, table_name, group_ids, req);
@@ -12461,7 +12215,7 @@ fn queryProvisionedAcrossGroupsAtGenerations(
     } else try queryProvisionedAcrossGroupsPhase(self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
     errdefer selected.deinit();
     if (req.hierarchy_children != null) {
-        if (req.include_stored) try hydrateProvisionedHierarchyNavigationHits(self, alloc, table_name, req, &selected, consistency);
+        if (req.include_stored) try hydrateHierarchyNavigationHits(self, alloc, table_name, req, &selected);
         return selected;
     }
     if (!req.hierarchy_grouped_matches or selected.hits.len == 0) {
@@ -12478,8 +12232,7 @@ fn queryProvisionedAcrossGroupsAtGenerations(
     }
 
     const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-    defer alloc.free(expansion.parent_ids);
-    defer if (expansion.filter_json) |value| alloc.free(value);
+    defer expansion.deinit(alloc);
     const expanded_generations = try alloc.alloc(?u64, group_ids.len);
     defer alloc.free(expanded_generations);
     @memset(expanded_generations, null);
@@ -12589,7 +12342,7 @@ fn queryHostedAcrossGroupsAtGenerations(
 ) !db_mod.types.SearchResult {
     var read_arena = std.heap.ArenaAllocator.init(alloc);
     defer read_arena.deinit();
-    const req = try groupedRerankerReadRequest(read_arena.allocator(), public_req);
+    const req = try groupedWorkerReadRequest(read_arena.allocator(), public_req);
     var route_snapshot = try table_catalog.routedGroupsSnapshotUntil(alloc, self.catalog, table_name, group_ids, queryRoutingDeadline(self.catalog, req));
     defer route_snapshot.deinit(alloc);
     var pinned = RoutePinnedCatalog{
@@ -12644,7 +12397,7 @@ fn queryHostedAcrossGroupsAtGenerations(
         try queryHostedAcrossGroupsPhase(active_self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
     errdefer selected.deinit();
     if (req.hierarchy_children != null) {
-        if (req.include_stored) try hydrateHostedHierarchyNavigationHits(active_self, alloc, table_name, req, &selected, consistency);
+        if (req.include_stored) try hydrateHierarchyNavigationHits(active_self, alloc, table_name, req, &selected);
         return selected;
     }
     if (!req.hierarchy_grouped_matches or selected.hits.len == 0) {
@@ -12661,8 +12414,7 @@ fn queryHostedAcrossGroupsAtGenerations(
     }
 
     const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-    defer alloc.free(expansion.parent_ids);
-    defer if (expansion.filter_json) |value| alloc.free(value);
+    defer expansion.deinit(alloc);
     const expanded_generations = try alloc.alloc(?u64, group_ids.len);
     defer alloc.free(expanded_generations);
     @memset(expanded_generations, null);
@@ -17988,6 +17740,7 @@ fn queryRemoteWithScratch(
     // Its authenticated cut pins those generations; the current carrier has
     // no scalar generation to attest. Ordinary shard reads still require one.
     parsed.identity_read_generation = result.identity_read_generation;
+    db_mod.types.ProjectedAncestors.markWorkerOutput(req, parsed.hits);
     if (parsed.identity_read_generation == null and !usesRetainedQueryCarrier(req)) return error.InvalidQueryRequest;
     if (req.document_authority_mode != .none and req.document_authority_mode != .lookup) {
         if (parsed.document_authority_version != 1) {
@@ -22335,7 +22088,7 @@ fn consumerTests() type {
                 .limit = 10,
             };
             const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-            defer alloc.free(expansion.parent_ids);
+            defer expansion.deinit(alloc);
             try std.testing.expectEqual(@as(u32, 0), expansion.request.offset);
             try std.testing.expectEqual(@as(u32, 2), expansion.request.limit);
             try std.testing.expectEqual(@as(usize, 2), expansion.request.filter_doc_ids.len);
@@ -22455,88 +22208,140 @@ fn consumerTests() type {
         }
 
         test "distributed unit group hydration routes selected units and deduplicates sources" {
-            const alloc = std.testing.allocator;
+            // The page fits when each completed lookup releases its scratch.
+            // Even serial execution would exhaust this budget if scratch lived
+            // until every unit and its source had returned.
+            const work = @import("antfly_local_sources").graph_work_budget;
+            var budget = work.WorkBudget.initWithLimits(.{ .max_retained_state_bytes = 1024 * 1024 });
+            var tracked = work.RetainedAllocator{ .backing = std.testing.allocator, .budget = &budget };
+            const alloc = tracked.allocator();
             const FakeSource = struct {
                 io_impl: ?FanoutIo = null,
-                unit_calls: usize = 0,
-                source_calls: usize = 0,
+                unit_calls: std.atomic.Value(usize) = .init(0),
+                source_calls: std.atomic.Value(usize) = .init(0),
+                stale: bool = false,
 
-                fn lookup(
+                fn lookupOnRoute(
                     ptr: *anyopaque,
                     inner_alloc: std.mem.Allocator,
                     _: []const u8,
+                    route_key: []const u8,
                     key: []const u8,
-                    _: db_mod.types.LookupOptions,
+                    options: db_mod.types.LookupOptions,
                     consistency_inner: raft_mod.ReadConsistency,
                 ) !?LookupResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    const json = if (std.mem.eql(u8, key, "doc:a")) blk: {
+                    try std.testing.expect(std.mem.startsWith(u8, route_key, "doc:"));
+                    const temporary = try inner_alloc.alloc(u8, 128 * 1024);
+                    defer inner_alloc.free(temporary);
+                    const json = if (std.mem.startsWith(u8, key, "doc:")) blk: {
                         try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency_inner);
-                        self.source_calls += 1;
-                        break :blk "{\"title\":\"source\"}";
+                        try std.testing.expect(!options.include_all_fields);
+                        try std.testing.expectEqual(2, options.fields.len);
+                        try std.testing.expectEqualStrings("title", options.fields[0]);
+                        try std.testing.expectEqualStrings("tags.1.name", options.fields[1]);
+                        try std.testing.expectEqualStrings(route_key, key);
+                        _ = self.source_calls.fetchAdd(1, .monotonic);
+                        break :blk if (std.mem.eql(u8, key, "doc:a")) "{\"title\":\"a\"}" else "{\"title\":\"b\"}";
                     } else blk: {
                         try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency_inner);
-                        self.unit_calls += 1;
+                        try std.testing.expectEqual(3, options.fields.len);
+                        try std.testing.expectEqualStrings("text", options.fields[0]);
+                        try std.testing.expectEqualStrings("provenance", options.fields[1]);
+                        try std.testing.expectEqualStrings(hierarchy_navigation_unit_fingerprint_field, options.fields[2]);
+                        _ = self.unit_calls.fetchAdd(1, .monotonic);
+                        if (self.stale and std.mem.indexOf(u8, key, "page:000006") != null)
+                            break :blk "{\"_artifact_unit_fingerprint\":\"replaced\"}";
                         break :blk "{\"text\":\"unit\",\"_artifact_unit_fingerprint\":\"private\"}";
                     };
                     return .{ .json = try inner_alloc.dupe(u8, json), .version = 1 };
                 }
             };
 
-            const hits = try alloc.alloc(db_mod.types.SearchHit, 2);
-            for (hits, 0..) |*hit, i| {
-                const unit_id = if (i == 0) "page:000001" else "page:000002";
-                const matches = try alloc.alloc(db_mod.types.ChunkHit, 1);
-                matches[0] = .{ .id = try std.fmt.allocPrint(alloc, "chunk:{d}", .{i}) };
-                hit.* = .{
-                    .id = try std.fmt.allocPrint(alloc, "unit:{d}", .{i}),
-                    .stored_data = try alloc.dupe(u8, "{\"_hierarchy_unit_revision_token\":\"private\"}"),
-                    .artifact_ref = .{
-                        .document_id = try alloc.dupe(u8, "doc:a"),
-                        .name = try alloc.dupe(u8, "document_units_v1"),
-                        .kind = .asset,
-                        .unit_id = try alloc.dupe(u8, unit_id),
-                    },
-                    .chunk_hits = matches,
+            var io = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .limited(4) });
+            defer io.deinit();
+            const Case = enum { serial, parallel, stale };
+            for ([_]Case{ .serial, .parallel, .stale }) |case| {
+                try std.testing.expectEqual(@as(usize, 0), tracked.live_bytes);
+                const hits = try alloc.alloc(db_mod.types.SearchHit, 12);
+                for (hits, 0..) |*hit, i| {
+                    const unit_id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{i + 1});
+                    const matches = try alloc.alloc(db_mod.types.ChunkHit, 1);
+                    matches[0] = .{
+                        .id = try std.fmt.allocPrint(alloc, "chunk:{d}", .{i}),
+                        .ancestor_unit_data = try alloc.dupe(u8, "{}"),
+                        .ancestor_source_data = try alloc.dupe(u8, "{}"),
+                        .projected_ancestors = .{ .source = true, .unit = true },
+                    };
+                    hit.* = .{
+                        .id = try std.fmt.allocPrint(alloc, "unit:{d}", .{i}),
+                        .ancestor_unit_data = try alloc.dupe(u8, "{}"),
+                        .ancestor_source_data = try alloc.dupe(u8, "{}"),
+                        .stored_data = try alloc.dupe(u8, "{\"_hierarchy_unit_revision_token\":\"private\"}"),
+                        .artifact_ref = .{
+                            .document_id = try alloc.dupe(u8, if (i % 2 == 0) "doc:a" else "doc:b"),
+                            .name = try alloc.dupe(u8, "document_units_v1"),
+                            .kind = .asset,
+                            .unit_id = unit_id,
+                        },
+                        .chunk_hits = matches,
+                    };
+                }
+                var result = db_mod.types.SearchResult{
+                    .alloc = alloc,
+                    .hits = hits,
+                    .total_hits = @intCast(hits.len),
                 };
-            }
-            var result = db_mod.types.SearchResult{
-                .alloc = alloc,
-                .hits = hits,
-                .total_hits = 2,
-            };
-            defer result.deinit();
-            var source = FakeSource{};
-            try hydrateDistributedGroupedUnitHits(
-                FakeSource,
-                &source,
-                alloc,
-                "docs",
-                .{
-                    .hierarchy_group_level = .unit,
-                    .include_stored = true,
-                    .include_all_fields = false,
-                    .fields = &.{"text"},
-                    .hierarchy_include_unit = true,
-                    .hierarchy_unit_include_all_fields = false,
-                    .hierarchy_unit_fields = &.{"text"},
-                    .hierarchy_include_source = true,
-                    .hierarchy_source_include_all_fields = false,
-                    .hierarchy_source_fields = &.{"title"},
-                },
-                &result,
-                .read_index,
-            );
+                defer result.deinit();
+                var source = FakeSource{
+                    .io_impl = if (case == .serial) null else .fromThreaded(&io),
+                    .stale = case == .stale,
+                };
+                const hydrated = hydrateDistributedGroupedUnitHits(
+                    FakeSource,
+                    &source,
+                    alloc,
+                    "docs",
+                    .{
+                        .hierarchy_group_level = .unit,
+                        .include_stored = true,
+                        .defer_stored_projection = true,
+                        .include_all_fields = false,
+                        .fields = &.{ "text", "provenance.page_bbox.2" },
+                        .hierarchy_include_unit = true,
+                        .hierarchy_unit_include_all_fields = false,
+                        .hierarchy_unit_fields = &.{ "text", "provenance.page_bbox.2" },
+                        .hierarchy_include_source = true,
+                        .hierarchy_source_include_all_fields = false,
+                        .hierarchy_source_fields = &.{ "title", "tags.1.name" },
+                    },
+                    &result,
+                    .read_index,
+                );
 
-            try std.testing.expectEqual(@as(usize, 2), source.unit_calls);
-            try std.testing.expectEqual(@as(usize, 1), source.source_calls);
-            for (result.hits) |hit| {
-                try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "private") == null);
-                try std.testing.expect(std.mem.indexOf(u8, hit.ancestor_unit_data.?, "private") == null);
-                try std.testing.expectEqualStrings("{\"title\":\"source\"}", hit.ancestor_source_data.?);
-                try std.testing.expectEqualStrings(hit.ancestor_unit_data.?, hit.chunk_hits[0].ancestor_unit_data.?);
-                try std.testing.expectEqualStrings(hit.ancestor_source_data.?, hit.chunk_hits[0].ancestor_source_data.?);
+                if (case == .stale) {
+                    // The first wave has already produced owned output. Every job
+                    // in the failed wave must finish before cleanup and no more
+                    // lookups should start.
+                    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hydrated);
+                    try std.testing.expectEqual(@as(usize, 8), source.unit_calls.load(.monotonic));
+                    try std.testing.expectEqual(@as(usize, 0), source.source_calls.load(.monotonic));
+                    continue;
+                }
+                try hydrated;
+                try std.testing.expectEqual(hits.len, source.unit_calls.load(.monotonic));
+                try std.testing.expectEqual(@as(usize, 2), source.source_calls.load(.monotonic));
+                for (result.hits, 0..) |hit, i| {
+                    try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "private") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, hit.ancestor_unit_data.?, "private") == null);
+                    try std.testing.expectEqualStrings(if (i % 2 == 0) "{\"title\":\"a\"}" else "{\"title\":\"b\"}", hit.ancestor_source_data.?);
+                    try std.testing.expectEqualStrings(hit.ancestor_unit_data.?, hit.chunk_hits[0].ancestor_unit_data.?);
+                    try std.testing.expectEqualStrings(hit.ancestor_source_data.?, hit.chunk_hits[0].ancestor_source_data.?);
+                    try std.testing.expect(!hit.chunk_hits[0].projected_ancestors.unit);
+                    try std.testing.expect(hit.chunk_hits[0].projected_ancestors.source);
+                }
             }
+            try std.testing.expectEqual(@as(usize, 0), tracked.live_bytes);
         }
 
         test "distributed unit hydration preserves exclusion-only projections" {
@@ -22545,9 +22350,10 @@ fn consumerTests() type {
                 io_impl: ?FanoutIo = null,
                 calls: usize = 0,
 
-                fn lookup(
+                fn lookupOnRoute(
                     ptr: *anyopaque,
                     inner_alloc: std.mem.Allocator,
+                    _: []const u8,
                     _: []const u8,
                     _: []const u8,
                     opts: db_mod.types.LookupOptions,
@@ -22631,9 +22437,10 @@ fn consumerTests() type {
             const FakeSource = struct {
                 io_impl: ?FanoutIo = null,
 
-                fn lookup(
+                fn lookupOnRoute(
                     _: *anyopaque,
                     inner_alloc: std.mem.Allocator,
+                    _: []const u8,
                     _: []const u8,
                     _: []const u8,
                     _: db_mod.types.LookupOptions,
@@ -24720,10 +24527,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.ArtifactKind.asset, match.artifact_ref.?.source.?.kind);
         }
 
-        test "storage-kernel search result preserves sort and hierarchy identity" {
+        test "parseRemoteSearchResult preserves storage kernel sort and hierarchy identity" {
             const alloc = std.testing.allocator;
             var result = try parseStorageKernelSearchResult(alloc,
-                \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"doc:a","_score":0.8,"_sort":[42,"doc:a"],"_source":{"title":"source"},"hierarchy":{"level":"source","parent_doc_key":"doc:a","ancestors":{"source":{"id":"doc:a","document":{"title":"source"}}},"matches":[{"_id":"chunk:a:1","_score":0.7,"_source":{"text":"alpha"},"hierarchy":{"level":"chunk","parent_doc_key":"doc:a","parent_unit_id":"page:1","artifact":{"name":"chunks","kind":"chunk","chunk_id":1,"unit_id":"page:1","source":{"name":"pages","kind":"asset","unit_id":"page:1"}},"ancestors":{"source":{"id":"doc:a","document":{"title":"source"}},"unit":{"id":"page:1","document":{"page":1}}}}}]}}],"max_score":0.8},"took":1,"status":200,"table":"docs"}]}
+                \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"doc:a","_score":0.8,"_sort":[42,"doc:a"],"_source":{"title":"source"},"hierarchy":{"level":"source","parent_doc_key":"doc:a","ancestors":{"source":{"id":"doc:a","document":{"title":"source"}}},"matches":[{"_id":"chunk:a:1","_score":0.7,"_source":{"text":"alpha"},"hierarchy":{"level":"chunk","parent_doc_key":"doc:a","parent_unit_id":"page:1","artifact":{"name":"chunks","kind":"chunk","chunk_id":1,"unit_id":"page:1","source":{"name":"pages","kind":"asset","unit_id":"page:1"}},"ancestors":{"source":{"id":"doc:a","document":{"title":"source"}},"unit":{"id":"page:1","artifact_name":"pages","provenance":{"bbox":[0,2]},"document":{"page":1}}}}}]}}],"max_score":0.8},"took":1,"status":200,"table":"docs"}]}
             );
             defer result.deinit();
 
@@ -24742,6 +24549,31 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("page:1", chunk.artifact_ref.?.unit_id.?);
             try std.testing.expectEqualStrings("pages", chunk.artifact_ref.?.source.?.name);
             try std.testing.expectEqualStrings("page:1", chunk.artifact_ref.?.source.?.unit_id.?);
+
+            // Only the requesting adapter can mark projected bodies. The
+            // worker returned a unit for the child, not for the parent.
+            try std.testing.expect(!chunk.projected_ancestors.source);
+            try std.testing.expect(!chunk.projected_match);
+            db_mod.types.ProjectedAncestors.markWorkerOutput(.{
+                .hierarchy_grouped_matches = true,
+                .hierarchy_match_include_all_fields = false,
+                .hierarchy_match_fields = &.{"text"},
+                .hierarchy_include_source = true,
+                .hierarchy_source_include_all_fields = false,
+                .hierarchy_source_fields = &.{"title"},
+                .hierarchy_include_unit = true,
+                .hierarchy_unit_include_all_fields = false,
+                .hierarchy_unit_fields = &.{"page"},
+            }, result.hits);
+            var copy = try result.hits[0].clone(alloc);
+            defer copy.deinit(alloc);
+            try std.testing.expect(copy.projected_ancestors.source);
+            try std.testing.expect(!copy.projected_ancestors.unit);
+            const projected = copy.chunk_hits[0].projected_ancestors;
+            try std.testing.expect(projected.source and projected.unit);
+            try std.testing.expect(copy.chunk_hits[0].projected_match);
+            try std.testing.expectEqualStrings("{\"artifact_name\":\"pages\",\"provenance\":{\"bbox\":[0,2]}}", copy.chunk_hits[0].unit_metadata_json);
+            try std.testing.expect(copy.chunk_hits[0].unit_metadata_json.ptr != chunk.unit_metadata_json.ptr);
         }
 
         test "parseRemoteSearchResult preserves typed graph rows and hydrated documents" {
@@ -26137,6 +25969,8 @@ fn consumerTests() type {
                 positions: [2][]const u8,
                 query_calls: usize = 0,
                 lookup_calls: usize = 0,
+                source_reads: usize = 0,
+                unit_moved: bool = false,
                 selected_page: usize = 0,
                 all_missing: bool = false,
 
@@ -26208,6 +26042,15 @@ fn consumerTests() type {
                                 "{{\"responses\":[{{\"hits\":{{\"total\":{{\"value\":2,\"relation\":\"exact\"}},\"hits\":[{{\"_id\":\"{s}\",\"_score\":1,\"_sort\":[\"{s}\",\"{s}\"],\"hierarchy\":{{\"level\":\"unit\",\"parent_doc_key\":\"doc:a\",\"parent_unit_id\":\"page:00000{d}\",\"artifact\":{{\"name\":\"document_units_v1\",\"kind\":\"asset\",\"unit_id\":\"page:00000{d}\"}}}}}}]}},\"took\":0,\"status\":200,\"table\":\"docs\"}}]}}",
                                 .{ public_ids[self.selected_page], self.positions[self.selected_page], public_ids[self.selected_page], self.selected_page + 1, self.selected_page + 1 },
                             ),
+                        };
+                    }
+                    if (request.method == .GET and std.mem.indexOf(u8, request.uri, "/internal/v1/groups/8/tables/docs/documents/") != null) {
+                        self.source_reads += 1;
+                        try std.testing.expect(std.mem.indexOf(u8, request.uri, "document_units_v1") != null);
+                        return .{
+                            .status = if (self.unit_moved) 404 else 200,
+                            .headers = try ownedHeader(inner_alloc, "X-Antfly-Version", "9"),
+                            .body = try inner_alloc.dupe(u8, if (self.unit_moved) "{}" else "{\"_artifact_unit_fingerprint\":\"fingerprint-2\",\"text\":\"local\"}"),
                         };
                     }
                     if (request.method == .GET and std.mem.indexOf(u8, request.uri, "/internal/v1/groups/7/tables/docs/documents/") != null) {
@@ -26300,6 +26143,34 @@ fn consumerTests() type {
             );
             try std.testing.expectEqual(@as(usize, 7), executor.query_calls);
             try std.testing.expectEqual(@as(usize, 2), executor.lookup_calls);
+
+            // "z" routes to group 8, while the binary unit key routes to 7.
+            // Publication starts on 8. A split may move this unit to 7.
+            for ([_]bool{ false, true }) |moved| {
+                executor.unit_moved = moved;
+                const hits = try alloc.alloc(db_mod.types.SearchHit, 1);
+                hits[0] = .{
+                    .id = try alloc.dupe(u8, "unit"),
+                    .artifact_ref = .{
+                        .document_id = try alloc.dupe(u8, "z"),
+                        .name = try alloc.dupe(u8, "document_units_v1"),
+                        .kind = .asset,
+                        .unit_id = try alloc.dupe(u8, "page:000002"),
+                    },
+                    .stored_data = try alloc.dupe(u8, "{\"_hierarchy_unit_revision_token\":\"fingerprint-2\"}"),
+                };
+                var page = db_mod.types.SearchResult{ .alloc = alloc, .hits = hits, .total_hits = 1 };
+                defer page.deinit();
+                try hydrateDistributedGroupedUnitHits(HostedProvisionedTableReadSource, &hosted, alloc, "docs", .{
+                    .hierarchy_group_level = .unit,
+                    .include_stored = true,
+                    .include_all_fields = false,
+                    .fields = &.{"text"},
+                }, &page, .read_index);
+                try std.testing.expectEqualStrings(if (moved) "{}" else "{\"text\":\"local\"}", page.hits[0].stored_data.?);
+                try std.testing.expectEqual(@as(usize, if (moved) 2 else 1), executor.source_reads);
+                try std.testing.expectEqual(@as(usize, if (moved) 3 else 2), executor.lookup_calls);
+            }
         }
 
         test "encode query request preserves unit grouping ancestor projections" {
@@ -26351,10 +26222,24 @@ fn consumerTests() type {
                     .unit_id = @constCast("page:000001"),
                 },
             }};
-            const exact_filter = try hierarchyUnitGroupsFilterJsonAlloc(alloc, "", &selected);
-            defer alloc.free(exact_filter);
-            try std.testing.expect(std.mem.indexOf(u8, exact_filter, "_parent_unit_key") != null);
-            try std.testing.expect(std.mem.indexOf(u8, exact_filter, "_parent_unit_id") == null);
+            var expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, round_trip.req, .{
+                .alloc = alloc,
+                .hits = @constCast(&selected),
+                .total_hits = 1,
+            });
+            defer expansion.deinit(alloc);
+            try std.testing.expectEqual(0, expansion.request.filter_query_json.len);
+            try std.testing.expectEqualStrings("doc:a", expansion.parent_ids[0]);
+            const key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "page:000001");
+            defer alloc.free(key);
+            expansion.request.defer_hierarchy_child_hydration = true;
+            const wire = try encodeQueryRequest(alloc, expansion.request);
+            defer alloc.free(wire);
+            var worker = try query_api.parseQueryRequest(alloc, null, "docs", wire);
+            defer worker.deinit(alloc);
+            try std.testing.expectEqual(1, worker.req.hierarchy_unit_keys.len);
+            try std.testing.expectEqualStrings(key, worker.req.hierarchy_unit_keys[0]);
+            try std.testing.expectEqualStrings("doc:a", worker.req.filter_doc_ids[0]);
         }
 
         test "encode query request round-trips composed bleve full_text queries" {
@@ -28383,9 +28268,10 @@ fn consumerTests() type {
                 io_impl: ?FanoutIo = null,
                 calls: usize = 0,
 
-                fn lookup(
+                fn lookupOnRoute(
                     ptr: *anyopaque,
                     _: std.mem.Allocator,
+                    _: []const u8,
                     _: []const u8,
                     _: []const u8,
                     _: db_mod.types.LookupOptions,

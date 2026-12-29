@@ -148,10 +148,30 @@ pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u6
     return admission;
 }
 
+/// A transport deadline carries no evidence of model execution. Owners
+/// still check the inherited cancellation/deadline when the call unwinds.
+pub fn readTransportError(err: anyerror) anyerror {
+    return switch (err) {
+        error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded => error.ReadRequestTimeout,
+        else => err,
+    };
+}
+
+pub const proxy_timeout_status = 524;
+
+/// Hosted readers have no Antfly phase envelope. Use the same
+/// deadline statuses as native reads without inferring a model phase.
+pub fn isRequestTimeoutStatus(status: i32) bool {
+    return status == 408 or status == 504 or status == proxy_timeout_status;
+}
+
 /// A gateway deadline cannot establish whether the model ran. Trust only
 /// the phase on a bounded, unambiguous native timeout response.
 pub fn readTimeout(a: A, status: i32, body: []const u8) ?anyerror {
-    if (status != 408 and status != 504) return null;
+    // A proxy's 524 is a request deadline, even if the origin was
+    // starting a GPU. It cannot authenticate an inference phase.
+    if (status == proxy_timeout_status) return error.ReadRequestTimeout;
+    if (!isRequestTimeoutStatus(status)) return null;
     if (body.len > max_envelope_bytes) return error.ReadRequestTimeout;
     const Envelope = struct { @"error": []const u8, phase: []const u8 = "", retryable: bool };
     var parsed = std.json.parseFromSlice(Envelope, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return error.ReadRequestTimeout;
@@ -181,11 +201,19 @@ pub fn legacyImageGeometryError(a: A, status: u16, body: []const u8) ?anyerror {
     return null;
 }
 
+/// Framed document errors may carry a native error name across a
+/// generic status. A proxy deadline never carries a trusted peer body.
+pub fn documentResponseError(a: A, status: i32, body: []const u8) ?anyerror {
+    if (status != proxy_timeout_status) {
+        if (recognized(a, body)) |failure| return failure.cause;
+    }
+    return readTimeout(a, status, body);
+}
+
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
     if (legacyImageGeometryError(a, status, body)) |err| return fromError(err);
     if (capacityRefusal(a, status, body)) return fromError(error.InferenceCapacityUnavailable);
-    if (recognized(a, body)) |failure| return failure;
-    if (readTimeout(a, status, body)) |err| return fromError(err);
+    if (documentResponseError(a, status, body)) |err| return fromError(err);
     return switch (status) {
         425, 429 => .{ .retryable = true, .code = "InferenceUpstreamTemporarilyUnavailable" },
         400...407, 409...424, 426...428, 430...499 => .{ .retryable = false, .code = "DocumentRequestRejected" },
@@ -267,6 +295,14 @@ test "reader deadlines and Cloud capacity have distinct retry ownership" {
     try std.testing.expectEqual(error.ReadExecutionTimeout, fromResponse(a, 504, active).cause.?);
     try std.testing.expect(readTimeout(a, 403, active) == null);
     try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 408, active).?);
+    try std.testing.expectEqual(fromError(error.ReadRequestTimeout), fromResponse(a, 524, "<html>gateway timeout</html>"));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 524, active).?);
+    // A proxy timeout cannot authenticate a phase or a terminal refusal.
+    for ([_][]const u8{ "{\"error\":\"ReadExecutionTimeout\"}", "{\"error\":\"DocumentBudgetExhausted\"}" }) |body| {
+        const failure = fromResponse(a, 524, body);
+        try std.testing.expect(failure.retryable);
+        try std.testing.expectEqual(error.ReadRequestTimeout, failure.cause.?);
+    }
     try std.testing.expect(!fromResponse(a, 408,
         \\{"error":"INFERENCE_CANCELLED","retryable":false}
     ).retryable);

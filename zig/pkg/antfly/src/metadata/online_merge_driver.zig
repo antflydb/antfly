@@ -1147,7 +1147,14 @@ test "metadata transition driver online snapshot recovery retains donor choices 
             var adapter: Adapter = .{
                 .alloc = a,
                 .executor = .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } },
-                .catalog = .{ .ptr = &probe, .vtable = undefined, .internal_service_secret = null, .internal_service_issuer = null, .artifact_peers = &peers },
+                .catalog = .{
+                    .ptr = &probe,
+                    .routing = @import("../api/table_catalog.zig").emptyCatalogSource(),
+                    .vtable = undefined,
+                    .internal_service_secret = null,
+                    .internal_service_issuer = null,
+                    .artifact_peers = &peers,
+                },
             };
             const owned: Adapter.Owned = .{
                 .arena = &arena,

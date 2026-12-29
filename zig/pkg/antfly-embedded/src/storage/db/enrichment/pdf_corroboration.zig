@@ -73,6 +73,7 @@ const LeafRegions = struct {
             findings: [0][]const u8 = .{},
             completion: Complete = .{},
             confidence: ?CheckedConfidence = null,
+            response_model_mismatch: bool = false,
             validated: bool = false,
             warning: ?[]const u8 = null,
             extraction_warning: ?[]const u8 = null,
@@ -85,7 +86,7 @@ const LeafRegions = struct {
         var leaves: LeafRegions = .{};
         while (try source.peekNextTokenType() != .array_end) {
             const item = try std.json.innerParse(Region, a, source, options);
-            if (!std.mem.eql(u8, item.origin, "transcription") or item.validated or item.warning != null or item.extraction_warning != null or
+            if (!std.mem.eql(u8, item.origin, "transcription") or item.response_model_mismatch or item.validated or item.warning != null or item.extraction_warning != null or
                 item.base_reader_attribution != null or item.reader_attribution != null) return error.UnexpectedToken;
             // A region can echo a bare name or a pin. Retain the most
             // specific echo for the final comparison with the request.
@@ -123,7 +124,9 @@ fn credibleLeaf(value: std.json.ObjectMap, reference: []const u8) bool {
     for ([_][]const u8{ "reader_evidence", "children", "findings" }) |name| {
         if (value.get(name)) |v| if (v != .array or v.array.items.len != 0) return false;
     }
-    if (value.get("validated")) |v| if (v != .bool or v.bool) return false;
+    for ([_][]const u8{ "validated", "response_model_mismatch" }) |name| {
+        if (value.get(name)) |v| if (v != .bool or v.bool) return false;
+    }
     return true;
 }
 
@@ -295,8 +298,31 @@ pub fn record(a: std.mem.Allocator, unit: doc.Unit, reader: []const u8, literal:
     return try std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], ",\"embedded_text_proof\":", raw, "}" });
 }
 
+// A digest binds the bytes of the saved frame, but not the reader or
+// dimensions on the surrounding receipt and unit. Check those bindings
+// independently. Skip generated content and detection arrays in place.
+fn matchesFrame(unit: doc.Unit, reader: []const u8) bool {
+    const Frame = struct {
+        version: u8,
+        width: u32,
+        height: u32,
+        reader: []const u8,
+        recovery_reader: []const u8 = "",
+        rejected_visual: bool = false,
+        missing: [0][4]f64 = .{},
+        ambiguous_table: [0]u16 = .{},
+        candidates: [0]struct {} = .{},
+    };
+    var storage: [2048]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    const frame = std.json.parseFromSliceLeaky(Frame, bounded.allocator(), unit.grounded_page_json.?, .{ .ignore_unknown_fields = true }) catch return false;
+    return frame.version == 1 and !frame.rejected_visual and frame.recovery_reader.len == 0 and
+        frame.width == unit.ocr_rendered_width.? and frame.height == unit.ocr_rendered_height.? and
+        std.mem.eql(u8, frame.reader, reader);
+}
+
 pub fn confirmed(unit: doc.Unit) bool {
-    if (!unit.ocr_attempted or unit.ocr_used or !intact(unit) or
+    if (!unit.ocr_attempted or unit.ocr_used or !std.mem.eql(u8, unit.method, "pdf_text") or !intact(unit) or
         !std.mem.eql(u8, unit.extraction_status orelse "", "completed_embedded_preferred")) return false;
     const raw = unit.ocr_output_quality orelse return false;
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"embedded_text_proof\"") == null) return false;
@@ -306,7 +332,8 @@ pub fn confirmed(unit: doc.Unit) bool {
     const proof = envelope.embedded_text_proof;
     return proof.version == 1 and proof.page == unit.page_number.? and readerPin(proof.reader) != null and
         std.mem.eql(u8, proof.pdf_sha256, unit.source_sha256.?) and doc.isValidSha256Hex(proof.reading_sha256) and
-        std.mem.eql(u8, proof.text_sha256, &digest(unit.text)) and std.mem.eql(u8, proof.grounding_sha256, &digest(unit.grounded_page_json.?));
+        std.mem.eql(u8, proof.text_sha256, &digest(unit.text)) and matchesFrame(unit, proof.reader) and
+        std.mem.eql(u8, proof.grounding_sha256, &digest(unit.grounded_page_json.?));
 }
 
 test "content aware OCR corroboration keeps digits, punctuation, rows and cell boundaries" {
@@ -336,6 +363,7 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         prefix ++ "\"validated\":true}",
         prefix ++ "\"children\":[{}]}",
         prefix ++ "\"response_model_mismatch\":true}",
+        prefix ++ "\"regions\":[{\"response_model_mismatch\":true}]}",
         prefix ++ "\"origin\":\"interpretation\"}",
         prefix ++ "\"regions\":[{\"origin\":\"estimated\"}]}",
         prefix ++ "\"findings\":[\"partial_content\"]}",
@@ -350,6 +378,9 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         defer envelope.deinit(a);
         try envelope.put(a, "completion", .{ .string = "complete" });
         try envelope.put(a, "document_json", .{ .string = raw });
+        try envelope.put(a, "response_model_mismatch", .{ .bool = true });
+        try std.testing.expect(!try completeRead(a, envelope, model, "text"));
+        _ = envelope.swapRemove("response_model_mismatch");
         try std.testing.expectEqual(i == 0, try completeRead(a, envelope, model, "text"));
         try std.testing.expectEqual(i == 0, try completeRead(a, envelope, "connections/vision/models/hf:" ++ model, "text"));
         try std.testing.expect(!try completeRead(a, envelope, "connections/vision/models/org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "text"));
@@ -365,6 +396,7 @@ test "content aware OCR refuses weak and composite standalone regions with or wi
         "{\"model\":\"org/other\"}",
         "{\"model\":\"org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
         "{\"origin\":\"derived\"}",
+        "{\"response_model_mismatch\":true}",
         "{\"findings\":[\"not_a_transcription\"]}",
         "{\"confidence\":0.699}",
         "{\"confidence\":1.2}",
