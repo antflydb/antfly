@@ -247,8 +247,8 @@ pub const SearchTextQueryExecutor = struct {
     /// An authenticated provider ordinal map can project identity without
     /// fetching a stored-key page. Null preserves ordinary key hydration.
     project_doc_num: ?*const fn (?*anyopaque, Allocator, *const index_mod.IndexSnapshot, u32) anyerror!?[]u8 = null,
-    /// Mixed embedded indexes admit both literal document keys and public
-    /// aliases for binary artifact keys. Provider keys are one-to-one.
+    /// Embedded indexes may contain physical members and both raw and
+    /// encoded primary IDs. Only direct member modes expand public aliases.
     native_artifact_ids: bool = false,
     /// Embedded direct-member counts still owe distinctness and physical
     /// visibility. This callback consumes native identities without projecting
@@ -402,6 +402,9 @@ pub const GraphIndexEstimate = runtime_preflight.GraphIndexEstimate;
 pub const RuntimePreflightSummary = runtime_preflight.RuntimePreflightSummary;
 
 pub const DenseSearchExecutor = struct {
+    /// Native providers can page groups in the shaper and defer direct
+    /// member bodies until the visible candidate window is final.
+    native_member_loader: ?result_shape.DirectMemberLoader = null,
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     /// The provider maps public document IDs exactly into its native identity space.
@@ -529,6 +532,9 @@ pub const ProfiledDenseSearchResult = struct {
 };
 
 pub const SparseSearchExecutor = struct {
+    /// Native providers can page groups in the shaper and defer direct
+    /// member bodies until the visible candidate window is final.
+    native_member_loader: ?result_shape.DirectMemberLoader = null,
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
     load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     score_spill: ?@import("../../../spill_sort.zig").Options = null,
@@ -17746,9 +17752,9 @@ fn searchTextQueryScoped(
         .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         .ctx = executor.ctx,
         .provider = executor.native_key,
-        .artifacts = executor.native_artifact_ids,
+        .artifacts = executor.native_artifact_ids and member_mode_for_filter,
     };
-    if (keys.active()) base_search_query = try keys.projectQuery(base_search_query);
+    if (executor.native_artifact_ids or keys.provider != null) base_search_query = try keys.projectQuery(base_search_query);
     // Full-text projection publishes replacement snapshots independently of
     // query execution. Pin this generation for the entire request: a borrowed
     // snapshot can otherwise reach refcount zero while a concurrent write is
@@ -18064,7 +18070,7 @@ fn searchTextQueryScoped(
         if (!field_sort_plan.native_member_ids and activeSortCursor(effective_req).len > effective_req.order_by.len)
             return error.InvalidQueryRequest;
     }
-    if (doc_predicate == null and requires_field_sort and executor.project_key != null and field_sort_plan.sorted_segment_executor_available) {
+    if (doc_predicate == null and requires_field_sort and (executor.project_key != null or field_sort_plan.native_member_ids) and field_sort_plan.sorted_segment_executor_available) {
         field_sort_plan = docValuesCollectorPlanForSelectiveFilter(field_sort_plan);
         // Public-ID projection requires the exact tie-aware collector. Its
         // native primary stream remains available; this is not selectivity.
@@ -18400,40 +18406,20 @@ fn searchTextQueryScoped(
                 initialized += 1;
                 continue;
             };
-            const id = hit.id orelse {
+            const id = hit.id orelse blk: {
                 identity_scratch.reset();
-                const stored = .{ .id = (try snapshot.storedIdScoped(identity_scratch.allocator(), hit.doc_id)) orelse return error.StoredDocMissing };
-                var materialized = types.SearchHit{
-                    .id = if (executor.project_key) |project_key| try project_key(executor.ctx, alloc, stored.id) else try alloc.dupe(u8, stored.id),
-                    .doc_ordinal = doc_ordinal,
-                    .native_text_doc_id = hit.doc_id,
-                    .score = hit.score,
-                    .stored_data = null,
-                };
-                var assigned = false;
-                errdefer if (!assigned) materialized.deinit(alloc);
-                if (chunk_backed) {
-                    materialized.artifact_ref = try artifact_ids.decodeArtifactRefAlloc(alloc, stored.id);
-                }
-                materialized.index_scores = try types.cloneIndexScores(alloc, hit.index_scores);
-                hits[i] = materialized;
-                assigned = true;
-                initialized += 1;
-                continue;
+                break :blk (try snapshot.storedIdScoped(identity_scratch.allocator(), hit.doc_id)) orelse return error.StoredDocMissing;
             };
-
+            const identity = try textHitIdentity(alloc, &executor, id, chunk_backed, group_chunk_parents);
             var materialized = types.SearchHit{
-                .id = if (executor.project_key) |project_key| try project_key(executor.ctx, alloc, id) else try alloc.dupe(u8, id),
+                .id = identity.id,
+                .artifact_ref = identity.artifact_ref,
                 .doc_ordinal = doc_ordinal,
                 .native_text_doc_id = hit.doc_id,
                 .score = hit.score,
-                .stored_data = null,
             };
             var assigned = false;
             errdefer if (!assigned) materialized.deinit(alloc);
-            if (chunk_backed) {
-                materialized.artifact_ref = try artifact_ids.decodeArtifactRefAlloc(alloc, id);
-            }
             materialized.index_scores = try types.cloneIndexScores(alloc, hit.index_scores);
             materialized.stored_data = if (load_stored_in_search_engine and hit.stored_data != null)
                 try executor.project_stored_search(executor.ctx, alloc, effective_req, id, hit.stored_data.?)
@@ -18578,6 +18564,7 @@ fn searchTextQueryScoped(
         if (hydrate_member_page) {
             try result_shape.hydrateDirectMemberPage(effective_req, &out, .{
                 .ctx = executor.ctx,
+                .project = executor.project_stored_search,
                 .worker_stop = executor.worker_stop,
                 .load_stored = executor.load_stored,
                 .load_many_stored = executor.load_many_stored_values,
@@ -18676,6 +18663,20 @@ fn textSearchQueryWithNativeDocIdsAlloc(
     } };
 }
 
+/// Normalize embedded primary IDs before checking visibility or grouping.
+/// Direct members need the public spelling for sorting and the typed
+/// reference for physical reads. Decode it once. Nested hits retain their
+/// physical keys until the hierarchy pass has resolved their ancestors.
+fn textHitIdentity(alloc: Allocator, executor: *const SearchTextQueryExecutor, key: []const u8, chunk_backed: bool, grouped: bool) !artifact_ids.PublicIdentity {
+    if (executor.native_artifact_ids) {
+        if (!grouped) return artifact_ids.resolvePublicHitIdentityAlloc(alloc, key);
+        if (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, key)) |id| return .{ .id = id };
+    }
+    const id = if (executor.project_key) |project| try project(executor.ctx, alloc, key) else try alloc.dupe(u8, key);
+    errdefer alloc.free(id);
+    return .{ .id = id, .artifact_ref = if (chunk_backed) try artifact_ids.decodeArtifactRefAlloc(alloc, key) else null };
+}
+
 const TextKeyProjection = struct {
     arena: Allocator,
     scratch: Allocator,
@@ -18728,7 +18729,7 @@ const TextKeyProjection = struct {
         var mapped = query;
         switch (query) {
             .doc_id => |ids| {
-                if (self.artifacts and self.provider == null) {
+                if (self.provider == null) {
                     // This is an exact scoring clause, even inside a Boolean
                     // query. Keep the boost and the clause's own membership.
                     mapped = .{ .doc_num = .{ .ids = &.{}, .bitmap = try self.exactMembership(ids.ids), .boost = ids.boost } };
@@ -18964,6 +18965,55 @@ test "text doc id conversion keeps dense parent filters compact through search" 
         try std.testing.expectEqual(0, constraints.exclude_doc_nums.len);
         try std.testing.expect(constraints.text_exclude.?.contains(0));
         try std.testing.expectEqual(i == 2, constraints.text_exclude.?.contains(1));
+    }
+}
+
+test "text doc id conversion finds encoded primary and relational rows without changing graph keys" {
+    const a = std.testing.allocator;
+    const source = "legacy\x00row";
+    const primary = try internal_keys.documentKeyAlloc(a, source);
+    defer a.free(primary);
+    const relational = try internal_keys.relationalRowKeyAlloc(a, source);
+    defer a.free(relational);
+    const child = try internal_keys.chunkArtifactKeyAlloc(a, source, "parts", 1);
+    defer a.free(child);
+    // A projected parent is already a document ID. It must not be
+    // decoded a second time, even when its bytes look like a row key.
+    const other = try internal_keys.chunkArtifactKeyAlloc(a, primary, "parts", 1);
+    defer a.free(other);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    // Force a cached directory in one segment and a scan in the other.
+    for ([_]usize{ 32, 0 }) |padding| {
+        var segment = segment_mod.SegmentWriter.init(a);
+        defer segment.deinit();
+        for ([_][]const u8{ primary, relational, child, other }) |key| try segment.addStoredDoc(key, "{}");
+        for (0..padding) |i| {
+            var buf: [16]u8 = undefined;
+            try segment.addStoredDoc(try std.fmt.bufPrint(&buf, "other-{d}", .{i}), "{}");
+        }
+        const bytes = try segment.build();
+        defer a.free(bytes);
+        try writer.addSegment(bytes);
+    }
+    const snapshot = writer.snapshot();
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(a);
+    try frontier.put(a, 7, primary);
+    try frontier.put(a, 11, relational);
+    for (0..2) |_| {
+        // The same directory serves physical-key joins and document filters.
+        var graph = try snapshot.collectGraphKeyFrontierDocNumsAlloc(a, frontier, .{});
+        defer graph.deinit();
+        try expectTextMembers(&graph.bitmap, &.{ 0, 1, 36, 37 });
+        try std.testing.expectEqual(7, graph.ordinals.get(0).?);
+        try std.testing.expectEqual(11, graph.ordinals.get(1).?);
+        var exact = try textKeyMembershipAlloc(a, a, snapshot, &.{source}, .{}, false);
+        defer exact.deinit();
+        try expectTextMembers(&exact, &.{ 0, 1, 36, 37 });
+        var parent = try textKeyMembershipAlloc(a, a, snapshot, &.{source}, .{}, true);
+        defer parent.deinit();
+        try expectTextMembers(&parent, &.{ 0, 1, 2, 36, 37, 38 });
     }
 }
 
@@ -19992,6 +20042,70 @@ pub const DenseCandidateScope = struct {
     }
 };
 
+/// Both vector scorers rank a prefix that can be wider than the page.
+/// Visibility, residual filters and deduplication need that prefix. Only
+/// the selected page needs to own payloads, ancestors or nested hits.
+const VectorPage = struct {
+    paging: ComponentPaging,
+    grouped: bool,
+    direct_members: bool,
+    loader: ?result_shape.DirectMemberLoader,
+    grow_by_visibility: bool,
+    full_window: bool,
+
+    fn pageInShaper(self: *const @This()) bool {
+        return self.grouped and self.loader != null;
+    }
+
+    fn deferMembers(self: *const @This()) bool {
+        return self.direct_members and self.loader != null;
+    }
+
+    fn prepare(self: *const @This(), req: *types.SearchRequest, window: u32) void {
+        if (self.deferMembers()) {
+            req.include_stored = false;
+            req.hierarchy_include_source = false;
+            req.hierarchy_include_unit = false;
+        }
+        if (self.pageInShaper()) {
+            req.offset = self.paging.offset;
+            req.limit = self.paging.limit;
+        } else if (self.full_window) {
+            req.offset = 0;
+            req.limit = window;
+        }
+    }
+
+    /// A grouped page already starts at index zero. Its total still
+    /// counts all visible groups in this prefix, including earlier pages.
+    fn nextWindow(self: *const @This(), result: *const types.SearchResult, tail: ?f32, incomplete: bool, window: u32, ceiling: u32) !?u32 {
+        if (!self.full_window or !incomplete) return null;
+        const boundary = if (self.pageInShaper()) ComponentPaging{ .offset = 0, .limit = self.paging.limit } else self.paging;
+        if (window >= ceiling) {
+            if (self.grouped) try enforceGroupedPageBoundaryAtCandidateCeiling(boundary, result.*, tail, false, true);
+            return null;
+        }
+        const available = if (self.pageInShaper()) result.total_hits else boundedU32(result.hits.len);
+        const needed = pagingCandidateWindow(self.paging);
+        if (available >= needed and (!self.grouped or groupedResultHasStableRequestedPage(boundary, result.*, tail, false))) return null;
+        const grown = if (self.grow_by_visibility)
+            growVisibleCandidateWindow(window, ceiling, needed, available)
+        else
+            growAdaptiveCandidateWindow(window, ceiling, needed);
+        if (grown == window) return error.InvalidQueryRequest;
+        return grown;
+    }
+
+    fn select(self: *const @This(), req: types.SearchRequest, result: *types.SearchResult) !void {
+        if (self.full_window and !self.pageInShaper()) result.* = try pageSearchResultInPlace(result.alloc, result.*, self.paging);
+        if (!self.direct_members) return;
+        // Presence used the physical vector key. A singleton sparse
+        // producer needs its source reference before revision hashing.
+        try attachMemberArtifactRefs(result.alloc, result.hits);
+        if (self.loader) |loader| try result_shape.hydrateDirectMemberPage(req, result, loader);
+    }
+};
+
 pub fn searchDense(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -20168,7 +20282,14 @@ fn searchDenseInternalScoped(
     }
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
-    const page_candidate_window = pagingCandidateWindow(paging);
+    const page = VectorPage{
+        .paging = paging,
+        .grouped = group_chunk_parents,
+        .direct_members = chunk_backed and raw_member_mode,
+        .loader = if (chunk_backed) executor.native_member_loader else null,
+        .grow_by_visibility = multi_source_members and raw_member_mode,
+        .full_window = full_candidate_window,
+    };
     const score_order_k = scoreOrderCandidateWindowK(dense.k, paging);
     const effort = resolvedSearchEffort(req.search_effort);
     const resolved_epsilon = resolveSearchEpsilon(effort);
@@ -20594,12 +20715,11 @@ fn searchDenseInternalScoped(
             raw_hits.len,
             route.exact_native_filter or entry.index.leann != null,
         );
-        const candidate_ceiling_reached = candidate_window >= candidate_ceiling;
         if (!candidate_window_incomplete and exhaustive_broad_live_window) {
             score_exactness = .exact;
         }
         const start: u32 = if (full_candidate_window) 0 else @min(paging.offset, @as(u32, @intCast(raw_hits.len)));
-        const end: u32 = if (full_candidate_window) @intCast(raw_hits.len) else @min(start + paging.limit, @as(u32, @intCast(raw_hits.len)));
+        const end: u32 = if (full_candidate_window) @intCast(raw_hits.len) else @min(start +| paging.limit, @as(u32, @intCast(raw_hits.len)));
 
         var hits = std.ArrayListUnmanaged(types.SearchHit).empty;
         var hit_vector_ids = std.ArrayListUnmanaged(u64).empty;
@@ -20655,7 +20775,7 @@ fn searchDenseInternalScoped(
                 if (stored_data) |data| alloc.free(data);
             };
             const load_stored_before_postprocess = stored_data == null and postprocess_req.include_stored and
-                !(chunk_backed and group_chunk_parents) and
+                !group_chunk_parents and !page.deferMembers() and
                 !unresolved_stored_filters;
             if (load_stored_before_postprocess and executor.load_projected_documents == null) {
                 const load_profile_total_before = projected_source_profile.total_ns;
@@ -20699,10 +20819,7 @@ fn searchDenseInternalScoped(
         // Postprocessing must retain the selected physical index even when
         // the caller relied on the singleton-index default.
         candidate_postprocess_req.index_name = entry.config.name;
-        if (full_candidate_window) {
-            candidate_postprocess_req.offset = 0;
-            candidate_postprocess_req.limit = candidate_window;
-        }
+        page.prepare(&candidate_postprocess_req, candidate_window);
         const dense_hits_total: u32 = @intCast(@min(raw_hits.len, @as(usize, std.math.maxInt(u32))));
         const dense_hits = try hits.toOwnedSlice(alloc);
         const candidates = blk: {
@@ -20714,7 +20831,7 @@ fn searchDenseInternalScoped(
                 .graph_results = &.{},
             };
             errdefer owned.deinit();
-            if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !(chunk_backed and group_chunk_parents) and !unresolved_stored_filters) {
+            if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !group_chunk_parents and !unresolved_stored_filters) {
                 const projection_stage = stage_io.enter(.projection);
                 defer _ = stage_io.enter(projection_stage);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
@@ -20731,49 +20848,21 @@ fn searchDenseInternalScoped(
         };
         var result = try executor.postprocess(executor.ctx, alloc, candidate_postprocess_req, candidates, chunk_backed);
         errdefer result.deinit();
-        if (chunk_backed and raw_member_mode) try attachMemberArtifactRefs(alloc, result.hits);
-
-        const visible_candidate_count: u32 = @intCast(@min(result.hits.len, @as(usize, std.math.maxInt(u32))));
-        const needs_more_grouped_candidates = group_chunk_parents and !groupedResultHasStableRequestedPage(
-            paging,
-            result,
-            candidate_tail_score,
-            !candidate_window_incomplete,
-        );
-        const needs_more_visible_candidates = (unresolved_stored_filters or executor.filter_candidate_presence) and visible_candidate_count < page_candidate_window;
-        const needs_more_multi_source_candidates = multi_source_members and visible_candidate_count < page_candidate_window;
-        if (full_candidate_window and
-            candidate_window_incomplete and
-            !candidate_ceiling_reached and
-            (needs_more_grouped_candidates or needs_more_visible_candidates or needs_more_multi_source_candidates))
-        {
+        if (try page.nextWindow(&result, candidate_tail_score, candidate_window_incomplete, candidate_window, candidate_ceiling)) |next| {
             result.deinit();
-            const grown_window = if (needs_more_multi_source_candidates and raw_member_mode)
-                growVisibleCandidateWindow(candidate_window, candidate_ceiling, page_candidate_window, visible_candidate_count)
-            else
-                growAdaptiveCandidateWindow(candidate_window, candidate_ceiling, page_candidate_window);
-            if (grown_window == candidate_window) return error.InvalidQueryRequest;
-            candidate_window = grown_window;
+            candidate_window = next;
             continue;
         }
-        if (group_chunk_parents) {
-            try enforceGroupedPageBoundaryAtCandidateCeiling(
-                paging,
-                result,
-                candidate_tail_score,
-                !candidate_window_incomplete,
-                candidate_ceiling_reached,
-            );
-        }
         if (candidate_window_incomplete) result.total_hits_relation = .gte;
-        if (full_candidate_window) {
-            result = try pageSearchResultInPlace(alloc, result, paging);
-        }
+        try page.select(postprocess_req, &result);
         profile.postprocess_ns += platform_time.monotonicNs() - postprocess_start;
-        if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
+        if (postprocess_req.include_stored and !group_chunk_parents) {
             const projection_stage = stage_io.enter(.projection);
             defer _ = stage_io.enter(projection_stage);
-            const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
+            const source_profile = if (page.deferMembers())
+                try loadMissingProjectedHitDocuments(.primaries, alloc, postprocess_req, executor, result.hits)
+            else
+                try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
             profile.load_projected_document_ns += source_profile.total_ns;
             projected_source_profile.requested_count += source_profile.requested_count;
             projected_source_profile.loaded_count += source_profile.loaded_count;
@@ -21583,6 +21672,24 @@ test "grouped result page satisfaction treats nested match count as a maximum" {
     ));
     try enforceGroupedPageBoundaryAtCandidateCeiling(.{ .offset = 0, .limit = 2 }, result, 0.5, false, true);
     try enforceGroupedPageBoundaryAtCandidateCeiling(.{ .offset = 0, .limit = 2 }, result, 1, true, true);
+
+    // Once the shaper owns the offset, compare the last selected group
+    // with the candidate tail at index zero, even on a deep page.
+    const plan = VectorPage{
+        .paging = .{ .offset = 100, .limit = 1 },
+        .grouped = true,
+        .direct_members = false,
+        .loader = .{ .ctx = null, .load_stored = null, .load_many_stored = null },
+        .full_window = true,
+        .grow_by_visibility = false,
+    };
+    var page = result;
+    page.hits = hits[1..];
+    page.total_hits = 101;
+    try std.testing.expectEqual(null, try plan.nextWindow(&page, 0.5, true, 128, 512));
+    try std.testing.expectEqual(@as(?u32, 256), try plan.nextWindow(&page, 1, true, 128, 512));
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, plan.nextWindow(&page, 1, true, 512, 512));
+    try std.testing.expectEqual(null, try plan.nextWindow(&page, 1, false, 512, 512));
 }
 
 fn exactScoreNativeDenseFilter(
@@ -22720,6 +22827,14 @@ pub fn searchSparse(
     }
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
+    const page = VectorPage{
+        .paging = paging,
+        .grouped = group_chunk_parents,
+        .direct_members = chunk_backed and raw_member_mode,
+        .loader = if (chunk_backed) executor.native_member_loader else null,
+        .grow_by_visibility = multi_source_members and raw_member_mode,
+        .full_window = full_candidate_window,
+    };
     const bounded_sparse_candidate_count: u64 = if (native_constraints.positive_filter)
         @as(u64, native_constraints.filter_doc_ids.len) +| @as(u64, native_constraints.filter_doc_nums.len)
     else
@@ -22774,7 +22889,6 @@ pub fn searchSparse(
 
         const window_relation = scoreOrderWindowTotalHitsRelation(effective_k, bounded_sparse_candidate_count, raw_hits.len);
         const candidate_window_incomplete = window_relation == .gte;
-        const candidate_ceiling_reached = candidate_window >= candidate_ceiling;
         const candidate_tail_score: ?f32 = if (raw_hits.len > 0)
             raw_hits[raw_hits.len - 1].score
         else
@@ -22850,10 +22964,7 @@ pub fn searchSparse(
         // A singleton sparse index and a singleton dense index may both
         // resolve a null name. Carry this executor's actual selection.
         candidate_postprocess_req.index_name = entry.config.name;
-        if (full_candidate_window) {
-            candidate_postprocess_req.offset = 0;
-            candidate_postprocess_req.limit = candidate_window;
-        }
+        page.prepare(&candidate_postprocess_req, candidate_window);
         const postprocess_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         var result = try executor.postprocess(executor.ctx, alloc, candidate_postprocess_req, .{
             .alloc = alloc,
@@ -22864,48 +22975,20 @@ pub fn searchSparse(
         }, chunk_backed);
         if (bench_query_profile) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
         errdefer result.deinit();
-        if (chunk_backed and raw_member_mode) try attachMemberArtifactRefs(alloc, result.hits);
-
-        const visible_candidate_count: u32 = @intCast(@min(result.hits.len, @as(usize, std.math.maxInt(u32))));
-        const needs_more_grouped_candidates = group_chunk_parents and !groupedResultHasStableRequestedPage(
-            paging,
-            result,
-            candidate_tail_score,
-            !candidate_window_incomplete,
-        );
-        const needs_more_visible_candidates = (unresolved_stored_filters or executor.filter_candidate_presence) and visible_candidate_count < pagingCandidateWindow(paging);
-        const needs_more_multi_source_candidates = multi_source_members and visible_candidate_count < pagingCandidateWindow(paging);
-        if (full_candidate_window and
-            candidate_window_incomplete and
-            !candidate_ceiling_reached and
-            (needs_more_grouped_candidates or needs_more_visible_candidates or needs_more_multi_source_candidates))
-        {
+        if (try page.nextWindow(&result, candidate_tail_score, candidate_window_incomplete, candidate_window, candidate_ceiling)) |next| {
             result.deinit();
-            const grown_window = if (needs_more_multi_source_candidates and raw_member_mode)
-                growVisibleCandidateWindow(candidate_window, candidate_ceiling, pagingCandidateWindow(paging), visible_candidate_count)
-            else
-                growAdaptiveCandidateWindow(candidate_window, candidate_ceiling, pagingCandidateWindow(paging));
-            if (grown_window == candidate_window) return error.InvalidQueryRequest;
-            candidate_window = grown_window;
+            candidate_window = next;
             continue;
         }
-        if (group_chunk_parents) {
-            try enforceGroupedPageBoundaryAtCandidateCeiling(
-                paging,
-                result,
-                candidate_tail_score,
-                !candidate_window_incomplete,
-                candidate_ceiling_reached,
-            );
-        }
         if (candidate_window_incomplete) result.total_hits_relation = .gte;
-        if (full_candidate_window) {
-            const page_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-            result = try pageSearchResultInPlace(alloc, result, paging);
-            if (bench_query_profile) page_ns += platform_time.monotonicNs() - page_start_ns;
-        }
-        if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
-            projected_source_profile = try loadMissingProjectedSparseHitDocuments(alloc, postprocess_req, executor, result.hits);
+        const page_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
+        try page.select(postprocess_req, &result);
+        if (bench_query_profile) page_ns += platform_time.monotonicNs() - page_start_ns;
+        if (postprocess_req.include_stored and !group_chunk_parents) {
+            projected_source_profile = if (page.deferMembers())
+                try loadMissingProjectedHitDocuments(.primaries, alloc, postprocess_req, executor, result.hits)
+            else
+                try loadMissingProjectedHitDocuments(.all, alloc, postprocess_req, executor, result.hits);
             if (bench_query_profile) hit_build_ns += projected_source_profile.total_ns;
             if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &result, "sparse");
         }
@@ -22933,81 +23016,6 @@ pub fn searchSparse(
         }
         return result;
     }
-}
-
-fn loadMissingProjectedSparseHitDocuments(
-    alloc: Allocator,
-    req: types.SearchRequest,
-    executor: SparseSearchExecutor,
-    hits: []types.SearchHit,
-) !ProjectedSourceLoadProfile {
-    const start_ns = platform_time.monotonicNs();
-    var profile = ProjectedSourceLoadProfile{};
-    try checkSearchRequestDeadline(req);
-    var missing_count: usize = 0;
-    for (hits) |hit| {
-        if (hit.stored_data == null) missing_count += 1;
-    }
-    profile.requested_count = missing_count;
-    if (missing_count == 0) {
-        profile.total_ns = platform_time.monotonicNs() - start_ns;
-        return profile;
-    }
-
-    if (executor.load_projected_documents) |load_many| {
-        try checkSearchRequestDeadline(req);
-        const keys = try alloc.alloc([]const u8, missing_count);
-        defer alloc.free(keys);
-        var key_count: usize = 0;
-        for (hits) |hit| {
-            if (hit.stored_data != null) continue;
-            keys[key_count] = hit.id;
-            key_count += 1;
-        }
-
-        var loaded = try load_many(executor.ctx, alloc, req, keys);
-        profile.batch_count += 1;
-        defer freeOptionalOwnedBytes(alloc, loaded);
-        if (loaded.len != keys.len) return error.InvalidSearchResult;
-
-        var loaded_index: usize = 0;
-        for (hits, 0..) |*hit, i| {
-            if (hit.stored_data != null) continue;
-            if (i % 1024 == 0) try checkSearchRequestDeadline(req);
-            if (loaded[loaded_index]) |stored| {
-                hit.stored_data = stored;
-                loaded[loaded_index] = null;
-                profile.loaded_count += 1;
-            } else {
-                // Orphaned posting: the sparse index still points at this
-                // doc key but its stored row is gone (issue #929). Leave
-                // stored_data null; the caller drops the hit instead of
-                // failing the whole query.
-                profile.missing_count += 1;
-            }
-            loaded_index += 1;
-        }
-        profile.total_ns = platform_time.monotonicNs() - start_ns;
-        return profile;
-    }
-
-    for (hits, 0..) |*hit, i| {
-        if (hit.stored_data != null) continue;
-        if (i % 1024 == 0) try checkSearchRequestDeadline(req);
-        // Orphaned posting (issue #929): leave stored_data null and let the
-        // caller drop this hit instead of failing the whole query.
-        hit.stored_data = executor.load_projected_document(executor.ctx, alloc, req, hit.id) catch |err| switch (err) {
-            error.StoredDocMissing => {
-                profile.missing_count += 1;
-                continue;
-            },
-            else => return err,
-        };
-        profile.loaded_count += 1;
-        profile.batch_count += 1;
-    }
-    profile.total_ns = platform_time.monotonicNs() - start_ns;
-    return profile;
 }
 
 /// Native providers can own a bounded allocator distinct from the result
@@ -24992,10 +25000,15 @@ fn pageSearchResultInPlace(
     var owned = result;
     const total: u32 = @intCast(owned.hits.len);
     const start = @min(paging.offset, total);
-    const end = @min(start + paging.limit, total);
+    const end = @min(start +| paging.limit, total);
     const start_usize: usize = @intCast(start);
     const end_usize: usize = @intCast(end);
     const page_len = end_usize - start_usize;
+
+    if (page_len == owned.hits.len) {
+        owned.total_hits = total;
+        return owned;
+    }
 
     var paged_hits: []types.SearchHit = if (page_len > 0)
         try alloc.alloc(types.SearchHit, page_len)
