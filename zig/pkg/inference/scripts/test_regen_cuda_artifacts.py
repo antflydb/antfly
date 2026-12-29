@@ -280,7 +280,7 @@ class RegenCudaArtifactsTest(unittest.TestCase):
 
         self.assertEqual(37, completed.returncode)
         self.assertIn(
-            "zig-args:build quant-kernel-codegen tile-kernel-codegen -- --check",
+            "zig-args:build tile-kernel-codegen -- --check",
             completed.stdout,
         )
         self.assertNotIn("nvcc not found", completed.stderr)
