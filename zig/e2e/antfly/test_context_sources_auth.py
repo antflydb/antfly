@@ -2463,6 +2463,211 @@ def _assert_query_withheld(response, markers, statuses=(403,)):
         assert marker not in content
 
 
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
+)
+def test_default_text_rechecks_generated_chunk_source_grants(
+    request,
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("text_inputs", {"num_shards": 1})
+    output = _ProjectionTable(api, "text_outputs", 1, populated=False)
+    private = "celadon " + secrets.token_hex(20)
+    api.batch_write(
+        "text_inputs",
+        {"inserts": {"ref": {"org": "restricted", "title": private}}},
+    )
+    artifacts = "/tables/text_outputs/artifacts"
+    api.put(
+        f"{artifacts}/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "text_inputs", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    # Both the active index and another physical index get these postings
+    # from the producer. Neither consumer names the brief or its chunks.
+    api.put(
+        f"{artifacts}/passages/enrichment",
+        {
+            "kind": "chunk",
+            "field": "statement",
+            "source_artifact_name": "brief",
+            "full_text_index": True,
+            "chunk_size": 512,
+        },
+    )
+    api.put(
+        f"{artifacts}/public_chunks/enrichment",
+        {"kind": "chunk", "field": "text", "chunk_size": 512},
+    )
+    output.create_index("other_text", {"type": "full_text"})
+    output.create_index(
+        "public_text",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "public_chunks", "field": "text"}],
+        },
+    )
+    api.batch_write(
+        "text_outputs",
+        {
+            "inserts": {
+                "owner": {"source": "ref", "body": "public owner", "text": "coast"}
+            },
+            "sync_level": "enrichments",
+        },
+    )
+    reader = "text_reader"
+    _create_user(api, reader, [("text_inputs", "read"), ("text_outputs", "read")])
+    account = f"/auth/v1/users/{reader}"
+    token = api.post(f"{account}/api-keys", {"name": "text-reader"})
+    headers = {"Authorization": f"Bearer {token['encoded']}"}
+    public = {
+        "full_text_index": "public_text",
+        "full_text_search": {"field": "text", "match": "coast"},
+        "fields": ["text"],
+    }
+    ranked = {
+        "full_text_search": {"field": "statement", "match": "celadon"},
+        "fields": ["statement"],
+        "hierarchy": {"ancestors": {"source": {"fields": ["body"]}}},
+    }
+    pages = (ranked, {**ranked, "full_text_index": "other_text"})
+
+    def read(query):
+        return api.request_raw(
+            "POST", "/tables/text_outputs/query", json=query, headers=headers
+        )
+
+    def published(query):
+        response = read(query)
+        if _setup_unavailable(response):
+            return False
+        assert response.status_code == 200, response.status_code
+        return bool(response.json()["responses"][0]["hits"]["hits"])
+
+    def filter_count(step, value, allowed):
+        # A filter-only request searches the mixed default index. Member
+        # predicates use the stored parent, which supports an exact term
+        # but cannot run the analyzed match produced by a query string.
+        response = read(
+            {
+                "filter_query": {"term": {"path": "/text", "value": value}},
+                "count": True,
+                "limit": 0,
+                "fields": [],
+            }
+        )
+        expected = 200 if allowed else 403
+        if response.status_code != expected:
+            # Never emit arbitrary server messages or a returned source row.
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = None
+            code = None
+            if isinstance(detail, dict):
+                code = detail.get("code") or detail.get("error")
+            if code not in (
+                "unsupported_query_request",
+                "invalid_query_request",
+                "query_candidate_budget_exceeded",
+                "value_verification_requires_scan",
+                "value_verification_limit_exceeded",
+                "index_rebuilding",
+                "storage_read_temporarily_unavailable",
+                "distributed_query_unavailable",
+            ):
+                code = "unexpected_response"
+            pytest.fail(
+                f"{step} filter-only count expected HTTP {expected}, "
+                f"received {response.status_code} ({code})"
+            )
+        return response
+
+    def check(step, allowed):
+        # The same bearer can still search an independent producer on the
+        # output table. A blanket denial of all its text indexes is wrong.
+        control = read(public)
+        assert control.status_code == 200, control.status_code
+        (chunk,) = control.json()["responses"][0]["hits"]["hits"]
+        assert (
+            chunk["_id"]
+            == "af1:chunk:" + _artifact_identity("owner", "public_chunks") + ":0"
+        )
+        assert private not in control.text
+        responses = [control]
+        for query in pages:
+            # A count has no document projection to trigger a grant check.
+            count = {**query, "count": True, "limit": 0, "fields": []}
+            del count["hierarchy"]
+            page, total = read(query), read(count)
+            responses.extend((page, total))
+            if not allowed:
+                for response in (page, total):
+                    _assert_query_withheld(
+                        response, (private, "celadon", "af1:chunk:", "public owner")
+                    )
+                continue
+            assert page.status_code == total.status_code == 200
+            (hit,) = page.json()["responses"][0]["hits"]["hits"]
+            assert (
+                hit["_id"]
+                == "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
+            )
+            assert private in hit["_source"]["statement"]
+            assert hit["hierarchy"]["ancestors"]["source"]["document"] == {
+                "body": "public owner"
+            }
+            counted = total.json()["responses"][0]["hits"]
+            assert counted["hits"] == [] and counted["total"]["value"] == 1
+        filtered = filter_count(step, "coast", allowed)
+        if allowed:
+            # One primary and its opted-in passage share the visible parent.
+            # The independently indexed public chunk must not be counted.
+            counted = filtered.json()["responses"][0]["hits"]
+            assert counted["hits"] == [] and counted["total"]["value"] == 2
+        else:
+            _assert_query_withheld(filtered, (private, "celadon", "public owner"))
+        _record_revocation(request, step, *responses, filtered)
+
+    assert _wait_until(lambda: all(published(query) for query in (public, *pages)))
+    check("default-text-initial", True)
+    empty = filter_count("default-text-no-match", "missing", True)
+    counted = empty.json()["responses"][0]["hits"]
+    assert counted["hits"] == [] and counted["total"]["value"] == 0
+    echo_generator.stop()
+    policy = f"{account}/row-filters/text_inputs"
+    api.put(policy, {"term": {"org": "public"}})
+    check("default-text-filtered", False)
+    api.delete(policy)
+    check("default-text-unfiltered", True)
+    permissions = f"{account}/permissions"
+    removed = api.request_raw(
+        "DELETE", f"{permissions}?resource=text_inputs&resourceType=table"
+    )
+    assert removed.status_code == 204, removed.status_code
+    check("default-text-revoked", False)
+    _restart_artifact_cluster(api)
+    assert _wait_until(lambda: published(public))
+    check("default-text-cold-revoked", False)
+    api.post(
+        permissions,
+        {"resource": "text_inputs", "resource_type": "table", "type": "read"},
+    )
+    check("default-text-regranted", True)
+
+
 def _assert_revoked_stream(response, expected_ids):
     # An authorized hit may precede a grant change. The single terminal
     # error must carry no model diagnostics, further data or completion.
@@ -6682,6 +6887,25 @@ def test_quepaxa_retrieval_revocation(
     )
 
 
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
+)
+def test_implicit_asset_rechecks_generated_answer_grants(
+    request,
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    _exercise_retrieval_revocation(
+        derived_artifact_auth_api,
+        regrant=False,
+        ranked=True,
+        generator=echo_generator,
+        request=request,
+        implicit=True,
+    )
+
+
 def _retrieval_ingress(api):
     # Basic accounts and their policies belong to the serving listener.
     # Write the source through voter 4, then exercise voter 5's reader.
@@ -6992,7 +7216,9 @@ def test_shuffle_join_rechecks_right_row_grants(
     _record_revocation(request, "shuffle-key", withdrawn, retry)
 
 
-def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
+def _exercise_retrieval_revocation(
+    api, regrant, ranked, generator, request, *, implicit=False
+):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("answers", {"num_shards": 1})
     marker = "restricted nebula"
@@ -7014,34 +7240,35 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
             resource,
             {"inserts": {"origin": {"title": marker}}, "sync_level": "full_index"},
         )
-        api.put(
-            "/tables/answers/artifacts/brief/enrichment",
-            _enrichment(
-                generator,
-                {
-                    "source": {
-                        "document": {"table": resource, "key_from": "/source"},
-                        "fields": ["title"],
-                    }
-                },
-            ),
-        )
-        create_index_with_retry(
-            api,
-            "answers",
-            "brief_search",
+        brief = _enrichment(
+            generator,
             {
-                "type": "full_text",
-                "sources": [{"artifact": "brief", "field": "statement"}],
+                "source": {
+                    "document": {"table": resource, "key_from": "/source"},
+                    "fields": ["title"],
+                }
             },
         )
+        if implicit:
+            brief["full_text_index"] = True
+        api.put("/tables/answers/artifacts/brief/enrichment", brief)
+        if not implicit:
+            create_index_with_retry(
+                api,
+                "answers",
+                "brief_search",
+                {
+                    "type": "full_text",
+                    "sources": [{"artifact": "brief", "field": "statement"}],
+                },
+            )
+            query["full_text_index"] = "brief_search"
         document = {
             "title": "visible result",
             "body": "visible result",
             "source": "origin",
         }
         query.update(
-            full_text_index="brief_search",
             full_text_search={"field": "statement", "match": "nebula"},
             fields=["body"],
         )
@@ -7098,6 +7325,8 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator, request):
                 f"ranked publication unavailable, {readiness}, generator calls={len(generator.inputs)}, worker errors={failures}"
             )
         assert hits and len(hits) == 1, generator.inputs
+        if implicit:
+            assert hits[0]["_id"] == "af1:asset:" + _artifact_identity("doc:a", "brief")
         expected_prompt = "id=" + hits[0]["_id"]
     else:
         expected_prompt = marker

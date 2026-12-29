@@ -487,6 +487,8 @@ def derived_matrix(backend):
     ranked = ("none",)
     if backend in ("encrypted-raft", "encrypted-quepaxa"):
         replicated["shuffle_join_rechecks_right_row_grants"] = (backend,)
+        replicated["default_text_rechecks_generated_chunk_source_grants"] = (backend,)
+        replicated["implicit_asset_rechecks_generated_answer_grants"] = (backend,)
         replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
             f"ranked-graph-{backend}",
         )
@@ -1510,6 +1512,19 @@ def query_revocation_steps(test):
             "selector-restored": ("200:200:200",),
             "selector-cold-restored": ("200:200:200",),
         }
+    if name == "test_default_text_rechecks_generated_chunk_source_grants":
+        # Public control, each implicit consumer's page and count, and
+        # a predicate-only count against the mixed default index.
+        visible = ("200:200:200:200:200:200",)
+        restricted = ("200:403:403:403:403:403",)
+        return {
+            "default-text-initial": visible,
+            "default-text-filtered": restricted,
+            "default-text-unfiltered": visible,
+            "default-text-revoked": restricted,
+            "default-text-cold-revoked": restricted,
+            "default-text-regranted": visible,
+        }
     if name == "test_remote_document_grant_revocation":
         # Each completed owner response is withheld, then the same key
         # must see the narrowed and restored rows on fresh owner reads.
@@ -1551,6 +1566,7 @@ def query_revocation_steps(test):
     if name in (
         "test_retrieval_rechecks_grant_after_model_call",
         "test_quepaxa_retrieval_revocation",
+        "test_implicit_asset_rechecks_generated_answer_grants",
     ):
         steps = {"generation": ("403:200",)}
         if "regranted-" in variant:

@@ -1880,8 +1880,8 @@ def test_sdk_recovery_requires_stable_library(
         ("managed-checkpoints", 18, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 48, {"antfly"}),
-        ("encrypted-raft-derived-grants", 43, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 50, {"antfly"}),
+        ("encrypted-raft-derived-grants", 45, {"antfly"}),
         ("encrypted-derived-grants", 28, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
@@ -3928,6 +3928,43 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "ranked-filter",
             [403, 200, 200],
         ),
+        *(
+            (
+                focus,
+                f"default_text_rechecks_generated_chunk_source_grants[{backend}]",
+                f"default-text-{phase}",
+                statuses,
+            )
+            for focus, backend in (
+                (local.RAFT_DERIVED_FOCUS, "encrypted-raft"),
+                (local.QUEPAXA_DERIVED_FOCUS, "encrypted-quepaxa"),
+            )
+            for phase, statuses in (
+                ("initial", [200] * 6),
+                ("filtered", [200, 403, 403, 403, 403, 403]),
+                ("unfiltered", [200] * 6),
+                ("revoked", [200, 403, 403, 403, 403, 403]),
+                ("cold-revoked", [200, 403, 403, 403, 403, 403]),
+                ("regranted", [200] * 6),
+            )
+        ),
+        *(
+            (
+                focus,
+                f"implicit_asset_rechecks_generated_answer_grants[{backend}]",
+                step,
+                statuses,
+            )
+            for focus, backend in (
+                (local.RAFT_DERIVED_FOCUS, "encrypted-raft"),
+                (local.QUEPAXA_DERIVED_FOCUS, "encrypted-quepaxa"),
+            )
+            for step, statuses in (
+                ("generation", [403, 200]),
+                ("generation-key", [403, 401]),
+                ("generation-stream-key", [200, 401]),
+            )
+        ),
         (
             local.RAFT_DERIVED_FOCUS,
             "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
@@ -4116,6 +4153,25 @@ def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
     props.remove(props.find(f"property[@name='query_revocation.{step}']"))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="missing query revocation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("position", range(6))
+def test_default_text_requires_public_control_pages_counts_and_filter(
+    tmp_path, position
+):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.QUEPAXA_DERIVED_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    case = next(c for c in suite if c.get("name").startswith("test_default_text_"))
+    marker = case.find(
+        "./properties/property[@name='query_revocation.default-text-cold-revoked']"
+    )
+    statuses = ["200", "403", "403", "403", "403", "403"]
+    statuses[position] = "403" if position == 0 else "200"
+    marker.set("value", f"{case.get('name')}:{':'.join(statuses)}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid query revocation"):
         local.verify_results(path, matrix)
 
 

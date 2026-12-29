@@ -6981,11 +6981,29 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         walk = function_flow(scope, "producerScopeAlloc")
         self.assertIn("trywalk.pushGraph(target,source.graph.graph_index)", walk)
         self.assertIn("trywalk.pushRanked(target,source.search)", walk)
+        selection = function_flow(scope, "selectAlloc")
+        self.assertIn("selected_inputs:IndexInputs=", selection)
+        self.assertIn("tryselected_inputs.collect(a,name,config)", selection)
+        inputs = function_flow(
+            scope.split("const IndexInputs = struct", 1)[1], "collect"
+        )
+        self.assertIn("aliases.usesDefaultTextSources(config)", inputs)
+        self.assertIn("tryaliases.addDefaultTextSources(a,self.catalog,names)", inputs)
+        # Query authorization must inherit future changes to default text
+        # routing, including producers synthesized from inline chunkers.
+        aliases = (ROOT / "antfly-embedded/src/api/index_aliases.zig").read_text()
+        self.assertIn(
+            "usesDefaultTextSources(entry.config)",
+            function_flow(aliases, "defaultTextConsumer"),
+        )
+        for operation in ("addDefaultTextSources", "validateDefaultTextMutation"):
+            self.assertIn("tryactive.visitCatalog(", function_flow(aliases, operation))
         for name in ("pushGraph", "pushRanked"):
             with self.subTest(name=name):
                 selector = function_flow(scope, name)
                 self.assertIn("tryself.indexCatalog(table)", selector)
-                self.assertIn("trycollectIndexProducers(", selector)
+                self.assertIn("selected:IndexInputs=", selector)
+                self.assertIn("tryselected.collect(", selector)
                 self.assertIn("tryself.push(table.table_id,name)", selector)
 
         # A new delivery path must account for upstream publications even
