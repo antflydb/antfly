@@ -7326,7 +7326,7 @@ test "quant kernel compiler promoted CUDA artifacts are the lib/tile promoted Q4
         const normalized = try normalizeCudaBundleTypes(std.testing.allocator, body);
         defer std.testing.allocator.free(normalized);
         inline for (promoted) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
-            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel, "unsigned char"), normalized);
+            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel), normalized);
         };
         index += 1;
     }

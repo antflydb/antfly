@@ -373,7 +373,6 @@ test {
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
     _ = @import("q4_0_ordered_pair.zig");
-    _ = @import("q4_0_gated_pair_q8_1.zig");
     _ = @import("q4_0_q8_1_dot.zig");
     _ = @import("q4_0_projection_rows.zig");
     _ = @import("quant_format.zig");

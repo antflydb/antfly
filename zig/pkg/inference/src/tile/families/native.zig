@@ -179,15 +179,6 @@ pub const regions = r.regions(&.{
     r.cudaFamily("quant_cuda.q4_0_q8_1_candidates", struct {
         pub const source_0 = @import("antfly_tile").q4_0_projection_rows.candidate_region;
     }),
-    // Bodies of the five Q4_0 gated pair q8_1 ABI shells (formerly quant-kernel-codegen "cuda e4b ffn").
-    r.cudaFamily("quant_cuda.gated_pair_q8_1", struct {
-        const gated = @import("antfly_tile").q4_0_gated_pair_q8_1;
-        pub const source_0 = gated.body(.single);
-        pub const source_1 = gated.body(.pair);
-        pub const source_2 = gated.body(.columns_first);
-        pub const source_3 = gated.body(.rows_first);
-        pub const source_4 = gated.body(.packed_weights_first);
-    }),
     r.cudaFamily("quant_cuda.tc_hmma", @import("native/cuda_quant_cuda_tc_hmma.zig")),
     r.cudaFamily("quant_cuda.k_quant", @import("native/cuda_quant_cuda_k_quant.zig")),
     r.cudaFamily("quant_cuda.row_gemv", @import("native/cuda_quant_cuda_row_gemv.zig")),

@@ -40,7 +40,7 @@ The dispatch-facing API is still the existing graph planning contract:
   the schedule, with per-format dequant math supplied as `FormatDecoder` leaf
   fragments over a shared `antfly_qk_*` vocabulary. This is what makes a route's
   body a function of its schedule rather than frozen text.
-- `src/graph/quant_kernel_cuda_renderer.zig`: the typed CUDA renderer. Each
+- `zig/lib/tile/src/quant_cuda_renderer.zig`: the typed CUDA renderer. Each
   artifact selects a validated `KernelLowering` and exact launch contract (grid
   mapping, output tile, threads, static/dynamic shared memory, and dimension
   constraints). The Q4_0 MMV/MM/pair family shares one parameterized projection

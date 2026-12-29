@@ -66,7 +66,6 @@ pub const patch_transformer_bf16 = @import("patch_transformer_bf16.zig");
 pub const gated_delta_recurrence = @import("gated_delta_recurrence.zig");
 pub const grouped_q4_0_projection = @import("grouped_q4_0_projection.zig");
 pub const q4_0_ordered_pair = @import("q4_0_ordered_pair.zig");
-pub const q4_0_gated_pair_q8_1 = @import("q4_0_gated_pair_q8_1.zig");
 pub const q4_0_q8_1_dot = @import("q4_0_q8_1_dot.zig");
 pub const q4_0_projection_rows = @import("q4_0_projection_rows.zig");
 pub const quant_format = @import("quant_format.zig");
