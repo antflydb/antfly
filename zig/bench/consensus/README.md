@@ -3809,6 +3809,19 @@ quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
 
+On December 29, a four-client run with `--replacement-count 66` passed
+on a shared macOS arm64 host. Across the 64 live cutovers, the clients
+acknowledged 256 inserts and 952 increments. Both members of each cold
+majority replayed the identified writes with the original responses and
+verified every counter. Voter 100 missed all 64 live cutovers, recovered
+with voter 169, then recovered its next write with voter 168 after 169 went
+offline. The longest gap between acknowledgments during a live cutover
+was 3.884 seconds. This was a recovery test with request tracing enabled.
+
+The stripped Debug executable included the routing fixes in `8e042a6fca`
+and used `-Dlocal-inference=false -Dtest-ttl-handoff=true`. Its SHA-256 was
+`7b5bd1ed38836ff88a376ec615d83a9300265ee0c81af52ec1f56862932fe4f7`.
+
 On December 24, the [extended runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
 passed with 16 and 32 replacements on a shared macOS arm64 machine using
 a stripped Debug server. Four clients issued 56 inserts and 187 increments
