@@ -25922,7 +25922,7 @@ pub const DB = struct {
                     if (cut > build_floor_sequence) {
                         const index_ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = cfg.kind };
                         try checkpointShadowReplacement(&shadow_manager, index_ref, build_floor_sequence);
-                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, build_floor_sequence, cut, effective_options, null, 0, .partial_build);
+                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, build_floor_sequence, cut, effective_options, .partial_build);
                         build_floor_sequence = advanced.applied_sequence;
                         build_cut_moved = true;
                         if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
@@ -26131,15 +26131,14 @@ pub const DB = struct {
         var catch_up_start_sequence = build_floor_sequence;
         var catch_up_start_ns = self.repairPacingNowNs();
         const initial_catch_up_target = self.core.nextDerivedSequence();
-        const initial_catch_up = try self.catchUpShadowReplacementUntil(
+        const initial_catch_up = try self.catchUpShadowReplacement(
             alloc,
             &shadow_manager,
             index_ref,
             build_floor_sequence,
             initial_catch_up_target,
             options,
-            null,
-            0,
+            .complete,
         );
         var converged_sequence = initial_catch_up.applied_sequence;
         if (options.capacity_check) |check| {
@@ -26230,15 +26229,14 @@ pub const DB = struct {
             });
             catch_up_start_sequence = converged_sequence;
             catch_up_start_ns = self.repairPacingNowNs();
-            const convergence_catch_up = try self.catchUpShadowReplacementUntil(
+            const convergence_catch_up = try self.catchUpShadowReplacement(
                 alloc,
                 &shadow_manager,
                 index_ref,
                 converged_sequence,
                 convergence_target,
                 options,
-                null,
-                0,
+                .complete,
             );
             converged_sequence = convergence_catch_up.applied_sequence;
             if (options.capacity_check) |check| {
@@ -26438,15 +26436,17 @@ pub const DB = struct {
             activation_deadline_ns,
             max_activation_pause_ns,
         ) orelse return error.RepairActivationBudgetExhausted;
-        const activation_catch_up = self.catchUpShadowReplacementUntil(
+        const activation_catch_up = self.catchUpShadowReplacement(
             alloc,
             &shadow_manager,
             index_ref,
             converged_sequence,
             final_target,
             options,
-            activation_replay_deadline_ns,
-            observed_ns_per_sequence,
+            .{ .activation = .{
+                .deadline_ns = activation_replay_deadline_ns,
+                .observed_ns_per_sequence = observed_ns_per_sequence,
+            } },
         ) catch |err| switch (err) {
             error.CatchUpDeadlineExceeded => return error.RepairActivationBudgetExhausted,
             else => return err,
@@ -26692,19 +26692,13 @@ pub const DB = struct {
         merge_progress: bool = false,
     };
 
-    fn catchUpShadowReplacementUntil(
-        self: *DB,
-        alloc: Allocator,
-        shadow_manager: *index_manager_mod.IndexManager,
-        index_ref: index_manager_mod.ManagedIndexRef,
-        candidate_sequence: u64,
-        target_sequence: u64,
-        options: types.ArtifactRepairRunOptions,
-        deadline_ns: ?u64,
-        observed_ns_per_sequence: u64,
-    ) !ShadowCatchUpResult {
-        return self.catchUpShadowReplacement(alloc, shadow_manager, index_ref, candidate_sequence, target_sequence, options, deadline_ns, observed_ns_per_sequence, .complete);
-    }
+    const ShadowReplayPhase = union(enum) {
+        partial_build,
+        complete,
+        /// The activating caller owns the exclusive apply lock throughout
+        /// this final, deadline-bounded replay and coverage check.
+        activation: struct { deadline_ns: u64, observed_ns_per_sequence: u64 },
+    };
 
     /// `.partial_build` replays a candidate whose snapshot scan has not
     /// finished. Its cardinality proves nothing yet, so a visited tail with no
@@ -26718,9 +26712,7 @@ pub const DB = struct {
         candidate_sequence: u64,
         target_sequence: u64,
         options: types.ArtifactRepairRunOptions,
-        deadline_ns: ?u64,
-        observed_ns_per_sequence: u64,
-        candidate: enum { complete, partial_build },
+        phase: ShadowReplayPhase,
     ) !ShadowCatchUpResult {
         if (candidate_sequence > target_sequence) return error.RepairSourceChanged;
         // Even an empty tail must observe a pause or cancellation before
@@ -26728,8 +26720,10 @@ pub const DB = struct {
         // Cooperative yielding is only valid before activation fencing. Final
         // replay has its own hard deadline and must either reach that target or
         // abort activation while the write/search barriers remain held.
-        const cooperative = deadline_ns == null and options.yield_check != null;
+        const deadline_ns: ?u64 = if (phase == .activation) phase.activation.deadline_ns else null;
+        const cooperative = phase != .activation and options.yield_check != null;
         var batch_ctx = self.batchContext();
+        batch_ctx.apply_exclusive_held = phase == .activation;
         batch_ctx.index_manager = shadow_manager;
         batch_ctx.async_context = null;
         batch_ctx.dense_bulk_session_scope = .external;
@@ -26773,7 +26767,7 @@ pub const DB = struct {
             if (deadline_ns) |deadline| {
                 const now = self.repairPacingNowNs();
                 if (now >= deadline) return error.CatchUpDeadlineExceeded;
-                const per_sequence_ns = @max(@as(u64, 1), observed_ns_per_sequence);
+                const per_sequence_ns = @max(@as(u64, 1), phase.activation.observed_ns_per_sequence);
                 const affordable_sequences = (deadline - now) / per_sequence_ns;
                 if (affordable_sequences == 0) return error.CatchUpDeadlineExceeded;
                 const bounded_sequences = @min(remaining_sequences, affordable_sequences);
@@ -26814,7 +26808,7 @@ pub const DB = struct {
                 }
             }
             const advanced = catch_up_stats.appliedSequenceAdvance(applied) orelse blk: {
-                if (candidate == .partial_build) {
+                if (phase == .partial_build) {
                     if (!catch_up_stats.shouldTryTargetAdvance(applied, target_sequence)) break :blk applied;
                     // No matching record left means the tail was all visited.
                     if (catch_up_stats.last_sequence <= applied) break :blk target_sequence;
@@ -79224,6 +79218,7 @@ fn canAdvanceDerivedReplayTargetContext(
     }
 
     var async_ctx = AsyncContext{
+        .apply_exclusive_held = ctx.apply_exclusive_held,
         .alloc = ctx.alloc,
         .io = ctx.io,
         .store = ctx.store,
@@ -79249,6 +79244,7 @@ fn applyDerivedBatchToIndexReplayContext(
     const replay_ctx: *ReplayApplyContextBatch = @ptrCast(@alignCast(ctx_ptr));
     const ctx = replay_ctx.batch;
     const async_ctx = AsyncContext{
+        .apply_exclusive_held = ctx.apply_exclusive_held,
         .shared_artifact_repair_issue_mutex = if (ctx.async_context) |owner| owner.artifactRepairIssueMutex() else null,
         .alloc = ctx.alloc,
         .io = ctx.io,
@@ -84388,8 +84384,14 @@ fn canAdvanceFromReplayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod
     if (!ctx.index_manager.indexLoadComplete(index_ref.name)) return false;
     if (index_ref.kind != .dense_vector) return true;
 
-    try lockApplyForPortableRuntimeAsync(ctx);
-    defer ctx.apply_mutex.unlockExclusive();
+    // Final shadow replay already fences writers. Keep the same durable
+    // coverage proof without recursively acquiring the non-reentrant lock.
+    if (ctx.apply_exclusive_held) {
+        try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
+    } else {
+        try lockApplyForPortableRuntimeAsync(ctx);
+    }
+    defer if (!ctx.apply_exclusive_held) ctx.apply_mutex.unlockExclusive();
 
     const entry = ctx.index_manager.denseIndex(index_ref.name) orelse return true;
     if (!denseIndexIsArtifactBacked(entry)) return true;
@@ -143100,6 +143102,60 @@ test "db dense artifact surplus uses quarantined generation replacement" {
     try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
 }
 
+test "db dense shadow activation checks an empty replay tail under the caller's apply lock" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = try TestDirectory.init("dense-activation");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, tmp.path(), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const cfg: types.IndexConfig = .{
+        .name = "dense_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}",
+    };
+    try db.addIndex(cfg);
+    const path = try std.fmt.allocPrint(alloc, "{s}/replacement", .{tmp.path()});
+    defer alloc.free(path);
+    var shadow = try index_manager_mod.IndexManager.initWithOptions(alloc, path, db.index_backends);
+    defer shadow.deinit();
+    shadow.setIo(db.backend_runtime.io());
+    shadow.updateRange(.{ .start = "", .end = "" });
+    try shadow.registerReplacementIndex(db.core.store, cfg);
+    const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = cfg.kind };
+    const floor = db.core.nextDerivedSequence();
+    try DB.checkpointShadowReplacement(&shadow, ref, floor);
+    // The live generation has already reached a newer cut with no dense
+    // records. The candidate must still prove its own cardinality.
+    const target = floor + 1;
+    try db.core.store.ensureReplayNextSequenceAtLeast(target + 1);
+    try db.core.saveAppliedSequence(cfg.name, target);
+    const key = try DB.denseArtifactTargetCounterKeyAlloc(alloc, cfg.name);
+    defer alloc.free(key);
+    db.core.lockApply();
+    defer db.core.unlockApply();
+    const phase: DB.ShadowReplayPhase = .{ .activation = .{
+        .deadline_ns = db.repairPacingNowNs() + 10 * std.time.ns_per_s,
+        .observed_ns_per_sequence = 1,
+    } };
+    var count: [8]u8 = undefined;
+    std.mem.writeInt(u64, &count, 1, .little);
+    try db.core.store.put(key, &count);
+    const incomplete = try db.catchUpShadowReplacement(alloc, &shadow, ref, floor, target, .{}, phase);
+    try t.expectEqual(floor, incomplete.applied_sequence);
+    try t.expect(!db.core.tryLockApplyExclusive());
+
+    std.mem.writeInt(u64, &count, 0, .little);
+    try db.core.store.put(key, &count);
+    const complete = try db.catchUpShadowReplacement(alloc, &shadow, ref, floor, target, .{}, phase);
+    try t.expectEqual(target, complete.applied_sequence);
+    try t.expect(!db.core.tryLockApplyExclusive());
+}
+
 test "db dense shadow activation rejects surplus candidate coverage" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -149101,7 +149157,7 @@ test "db cooperative text repair pauses replay at a durable window when merges c
             return false;
         }
     }.requested };
-    const paused = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, floor, target, options, null, 0);
+    const paused = try db.catchUpShadowReplacement(alloc, &shadow, ref, floor, target, options, .complete);
     try std.testing.expect(paused.yielded and paused.applied_sequence < target);
     try std.testing.expectEqual(floor, try db.core.loadAppliedSequence(alloc, cfg.name));
     try std.testing.expect(shadow.test_repair_max_attempt >= 2);
@@ -149109,7 +149165,7 @@ test "db cooperative text repair pauses replay at a durable window when merges c
     // Each window creates one segment. Keep a tier while replaying even
     // though handoff will require a smaller publication.
     try std.testing.expectEqual(index_manager_mod.default_text_merge_max_segments_per_tier + 1, count);
-    const blocked = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, paused.applied_sequence, target, options, null, 0);
+    const blocked = try db.catchUpShadowReplacement(alloc, &shadow, ref, paused.applied_sequence, target, options, .complete);
     try std.testing.expect(blocked.yielded);
     try std.testing.expectEqual(paused.applied_sequence, blocked.applied_sequence);
     try std.testing.expectEqual(count, shadow.textActiveSegmentCountSnapshot(cfg.name));
@@ -149117,7 +149173,7 @@ test "db cooperative text repair pauses replay at a durable window when merges c
     // checkpoint belongs to a different physical generation of the same name.
     try db.core.saveAppliedSequence(cfg.name, target);
     shadow.test_repair_max_inputs = 2;
-    const resumed = try db.catchUpShadowReplacementUntil(alloc, &shadow, ref, blocked.applied_sequence, target, options, null, 0);
+    const resumed = try db.catchUpShadowReplacement(alloc, &shadow, ref, blocked.applied_sequence, target, options, .complete);
     try std.testing.expectEqual(target, resumed.applied_sequence);
     try std.testing.expect(try shadow.drainTextRepairSegments(cfg.name, options, .handoff) == .ready);
     try std.testing.expect(shadow.textActiveSegmentCountSnapshot(cfg.name) <= shadow.text_repair_segment_limit);

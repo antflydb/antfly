@@ -104,10 +104,10 @@ pub fn Runtime(comptime Group: type) type {
             return self;
         }
 
-        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64, budget: router_mod.RouteBudget) !?[]u8 {
             const issuers: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
             const self: *Self = @alignCast(@fieldParentPtr("issuers", issuers));
-            return hosted_catalog.issuerEndpoint(a, node, self.peers, &self.group.peer.log.config.members, self.router.router());
+            return hosted_catalog.issuerEndpoint(a, node, self.peers, &self.group.peer.log.config.members, self.router.router().withBudget(budget));
         }
 
         pub fn close(self: *Self) void {
@@ -128,8 +128,7 @@ pub fn Runtime(comptime Group: type) type {
             const router: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
             const self: *Self = @alignCast(@fieldParentPtr("router", router));
             try budget.check();
-            var clock = budget.clock;
-            if (budget.cancellation) |token| clock.cancellation = token;
+            const clock = router_mod.catalogBudget(router.catalog, budget);
             var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
             defer router.catalog.freeAdminSnapshot(&snapshot);
             const table_id = for (snapshot.ranges) |range| {

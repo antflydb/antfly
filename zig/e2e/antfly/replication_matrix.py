@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -237,13 +238,25 @@ def catalog_capability_failures(build):
         yield f"Different hosted catalog capabilities: {observations}"
 
 
-def scenarios(include_recovery=False):
+def scenarios(include_recovery=False, include_loopback_s3=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
         cases.extend(
             (ROOT / "replication_recovery_matrix.txt")
             .read_text(encoding="utf-8")
             .splitlines()
+        )
+    if include_loopback_s3:
+        cases.extend(
+            "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
+            f"[{fault}-{backup_format}-{{engine}}]"
+            for fault in (
+                "decision",
+                "aggregate",
+                "unavailable",
+                "decision_unavailable",
+            )
+            for backup_format in ("native", "portable")
         )
     return cases
 
@@ -348,7 +361,14 @@ def main():
         action="store_true",
         help="Also require SQL, integrity and grouped-source recovery pairs (needs ANTFLY_WASMTIME_LIB)",
     )
+    parser.add_argument(
+        "--include-loopback-s3",
+        action="store_true",
+        help="Require interrupted backup publication on private loopback MinIO (needs minio and aws)",
+    )
     args = parser.parse_args()
+    if args.include_loopback_s3 and not (shutil.which("minio") and shutil.which("aws")):
+        parser.error("--include-loopback-s3 requires minio and aws on PATH")
     if args.include_recovery and not os.environ.get("ANTFLY_WASMTIME_LIB"):
         parser.error("--include-recovery requires ANTFLY_WASMTIME_LIB")
     binary = args.binary.resolve(strict=True)
@@ -359,8 +379,12 @@ def main():
         parser.error("The report must be separate from the server executable")
     with binary.open("rb") as executable:
         digest = hashlib.file_digest(executable, "sha256").hexdigest()
-    cases = scenarios(args.include_recovery)
+    cases = scenarios(args.include_recovery, args.include_loopback_s3)
     env = os.environ.copy()
+    if args.include_loopback_s3:
+        env["ANTFLY_E2E_LOOPBACK_S3"] = "1"
+    else:
+        env.pop("ANTFLY_E2E_LOOPBACK_S3", None)
     for name in (
         "ANTFLY_E2E_METADATA_BIN",
         "ANTFLY_E2E_DATA_BIN",
@@ -402,6 +426,7 @@ def main():
             errors = ["No final route observations were recorded"]
         report["matrix"] = {
             "include_recovery": args.include_recovery,
+            "include_loopback_s3": args.include_loopback_s3,
             "binary_sha256": digest,
             "pytest_exit_code": result.returncode,
             "failures": errors,

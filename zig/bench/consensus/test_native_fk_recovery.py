@@ -1,13 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
 """The recovery proxy must leave admission and replay decisions to the voter."""
 
+import hashlib
 import http.client
+import struct
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urlsplit
 
-from hosted_catalog_recovery import NativeFkRecoveryFaults
+from hosted_catalog_recovery import (
+    NativeFkRecoveryFaults,
+    reported_raft_partition_owner,
+    statement_read_unavailable,
+)
+
+
+class PartitionOwnerTest(unittest.TestCase):
+    def test_only_a_definite_read_refusal_permits_retry(self):
+        refusal = {
+            "code": "53300",
+            "message": "A consistent SQL statement read is temporarily unavailable.",
+            "retryable": True,
+        }
+        self.assertTrue(statement_read_unavailable(503, refusal))
+        self.assertFalse(statement_read_unavailable(409, refusal))
+        for override in (
+            {"code": "40003"},
+            {"message": "Unknown outcome"},
+            {"retryable": False},
+            {"transaction_id": "a" * 32},
+        ):
+            self.assertFalse(statement_read_unavailable(503, refusal | override))
+
+    def setUp(self):
+        self.voters = (102, 100, 101)
+        roster = hashlib.sha256(
+            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 100, 101, 102)
+        ).digest()
+        self.stores = [
+            {
+                "node_id": node,
+                "live": True,
+                "group_statuses": [
+                    {
+                        "group_id": 42,
+                        "local_voter": True,
+                        "local_leader": node == 101,
+                        "raft_term": 9,
+                        "voter_count": 3,
+                        "voter_set_known": True,
+                        "voter_set_fingerprint": list(roster),
+                        "joint_consensus": False,
+                        "transition_pending": False,
+                    }
+                ],
+            }
+            for node in self.voters
+        ]
+
+    def owner(self):
+        return reported_raft_partition_owner({"stores": self.stores}, 42, self.voters)
+
+    def test_one_current_leader_with_a_majority_in_its_term(self):
+        self.assertEqual(self.owner(), 101)
+        self.stores[0]["group_statuses"][0]["raft_term"] = 8
+        self.assertEqual(self.owner(), 101)
+        self.stores[1]["group_statuses"][0]["raft_term"] = 8
+        self.assertIsNone(self.owner())
+
+    def test_waits_for_stable_reports_before_injecting_a_fault(self):
+        follower = self.stores[0]["group_statuses"][0]
+        for field, value in (
+            ("local_leader", True),
+            ("local_voter", False),
+            ("group_id", 24),
+            ("raft_term", 10),
+            ("voter_count", 4),
+            ("voter_set_known", False),
+            ("voter_set_fingerprint", [0] * 32),
+            ("joint_consensus", True),
+            ("transition_pending", True),
+        ):
+            with self.subTest(field=field):
+                previous = follower[field]
+                follower[field] = value
+                self.assertIsNone(self.owner())
+                follower[field] = previous
+        self.stores[0]["live"] = False
+        self.assertIsNone(self.owner())
 
 
 class NativeFkRecoveryTest(unittest.TestCase):

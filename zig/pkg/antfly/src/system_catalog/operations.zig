@@ -814,7 +814,7 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         proposals: usize = 0,
         waits: usize = 0,
         wait_failure: bool = false,
-        observation_failure: bool = false,
+        observation_failure: ?anyerror = null,
         observations: usize = 0,
         cancel_on_validate: ?*std.atomic.Value(bool) = null,
         fail_reply: ?*t.FailingAllocator = null,
@@ -835,7 +835,7 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
             try t.expect(!self.locked);
             if (self.waits != 0) {
                 self.observations += 1;
-                if (self.observation_failure) return error.MetadataSnapshotUnavailable;
+                if (self.observation_failure) |err| return err;
             }
         }
         pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, ready: bool) !void {
@@ -919,7 +919,8 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         try t.expectEqual(@as(usize, 1), svc.store.reads);
     }
     for ([_]Svc{
-        .{ .wait_failure = true, .observation_failure = true },
+        .{ .wait_failure = true, .observation_failure = error.MetadataSnapshotUnavailable },
+        .{ .wait_failure = true, .observation_failure = error.ReadUnavailable },
         .{ .wait_failure = true, .store = .{ .missing = true } },
         .{ .wait_failure = true, .store = .{ .unavailable = true } },
     }) |initial| {
@@ -928,7 +929,7 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         try t.expectEqual(@as(usize, 1), svc.proposals);
         try t.expectEqual(@as(usize, 1), svc.waits);
         try t.expectEqual(@as(usize, 1), svc.observations);
-        try t.expectEqual(@as(usize, @intFromBool(!svc.observation_failure)), svc.store.reads);
+        try t.expectEqual(@as(usize, @intFromBool(svc.observation_failure == null)), svc.store.reads);
         try t.expect(!svc.locked);
     }
     svc = .{ .store = .{ .missing = true } };
@@ -2798,7 +2799,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const native_initial = command.requiresNativeChildActivation();
     const proof_minimum = @max(if (command.parent_boot_loss != null) protocol.parent_boot_loss_version else if (command.remote_parent_loss) protocol.remote_parent_loss_version else if (command.lost_native_boot != null) protocol.lost_initial_child_version else @as(u16, 0), if (native_initial) ProofPolicy.native_initial_child.version() else @as(u16, 0), if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);
-    if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);
+    const activation = @max(proof_minimum, command.recoveryDecoderVersion(0));
+    if (activation != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, activation);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

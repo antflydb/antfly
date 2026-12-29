@@ -6598,8 +6598,13 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             // Preserve terminal constraint identity across a public HTTP hop;
             // these failures must never become generic retryable conflicts.
             if (message.len != 0 and message[0] == '{') {
-                if (std.json.parseFromSlice(struct { @"error": ?[]const u8 = null }, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+                const Problem = struct { @"error": ?[]const u8 = null, code: ?[]const u8 = null };
+                if (std.json.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
+                    // Only the original key holder can reconcile this result.
+                    // A retryable flag never licenses a fresh transaction here.
+                    if (std.mem.eql(u8, parsed.value.code orelse "", "transaction_outcome_unknown"))
+                        return error.CommitDecisionUnknown;
                     if (parsed.value.@"error") |name| {
                         inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |constraint| {
                             if (std.mem.eql(u8, name, @errorName(constraint))) return constraint;
@@ -7144,7 +7149,9 @@ fn consumerTests() type {
                 try std.testing.expectEqual(constraint, remotePublicBatchError(alloc, 409, body));
                 try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, body));
             }
-            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"other\",\"retryable\":true}"));
             try std.testing.expectEqual(error.Conflict, remotePublicBatchError(alloc, 409, "batch transaction conflicted"));
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, remotePublicBatchError(alloc, 409, "write outcome unknown"));
             try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(

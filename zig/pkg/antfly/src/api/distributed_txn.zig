@@ -1488,11 +1488,18 @@ const CompletionOwner = @import("completion_plan.zig").completion.RoutedOwner;
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
-    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
+    may_schedule: ?*const fn (*anyopaque, u64, *bool) DagPortStatus = null,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
     release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
+
+    pub fn maySchedule(self: DagSourceResolver, group: u64) !bool {
+        const schedule = self.may_schedule orelse return true;
+        var allowed = false;
+        try checkDagPort(schedule(self.ptr, group, &allowed));
+        return allowed;
+    }
 };
 
 pub const ExecuteOptions = struct {
@@ -2227,6 +2234,21 @@ const ExternalFanoutTask = struct {
     }
 };
 
+pub fn prepareConstraintReason(cause: anyerror) ?contract.CommitConflictReason {
+    return switch (cause) {
+        error.UniqueConstraintViolation => .unique_constraint_violation,
+        error.ForeignKeyParentMissing => .foreign_key_parent_missing,
+        error.ForeignKeyReferenced => .foreign_key_referenced,
+        else => null,
+    };
+}
+
+// Only a participant's explicit rejection can end an in-flight session
+// vote early. Transport loss and missing replies leave its purpose sealed.
+pub fn rejectedSessionVote(err: anyerror) bool {
+    return err == error.VersionConflict or err == error.IntentConflict or prepareConstraintReason(err) != null;
+}
+
 fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: ExternalFanoutTask.Operation, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !void {
     const owner = try record.identity.owner(a);
     const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
@@ -2263,7 +2285,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .visibility => record.visibility,
         else => 0,
     };
-    const abort_on_version_conflict = record.identity.kind == .session_commit and switch (operation) {
+    const session_vote = record.identity.kind == .session_commit and switch (operation) {
         .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => true,
         else => false,
     };
@@ -2286,7 +2308,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             // A definite no vote closes this preparing revision. Publish it
             // before another batch can consume the deadline. Lost replies
             // alone may hide a successful vote.
-            if (abort_on_version_conflict and err == error.VersionConflict) {
+            if (session_vote and rejectedSessionVote(err)) {
                 const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
                 _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
                 return err;
@@ -3352,14 +3374,18 @@ fn executeMultiTableCommitOnce(
         for (participants.items) |participant| if (participant.source_producer != .unlabelled) return error.ChangefeedCapabilityUnsupported;
     }
 
-    // Older leaders cannot validate the decision fence. Reject a fresh
-    // stateless batch before BEGIN, without changing producer or retry identity.
+    // Older leaders cannot validate the decision fence. Check the routed
+    // participants, including those added by cross-table constraints. Routing
+    // has already proved the transaction has one producer. A retained ID can
+    // refer to an existing decision and must still reach the coordinator.
     if (options.transaction_protocol) |protocol| {
-        if (!options.retain_terminal and participants.items.len > 1) {
+        if (!options.retain_terminal and participants.items.len > 1 and participants.items[0].source_producer == .ordinary) {
             for (participants.items) |participant| {
                 try options.completion_context.cancellation.check();
-                if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation))
+                if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation)) {
+                    std.log.debug("transaction decoder unavailable before BEGIN group={} participants={}", .{ participant.group_id, participants.items.len });
                     return error.PreDispatchDecisionAdmissionUnavailable;
+                }
             }
         }
     }
@@ -4192,6 +4218,41 @@ fn runPrepareFanout(
     }
 }
 
+// A sealed predecessor and a not-yet-serving successor can both refuse
+// phase two. Re-resolve the same group and physical table at each step.
+// A missing transaction, a conflicting decision, and a generic gateway
+// response provide no evidence of a handoff.
+fn decisionPlacementUnavailable(err: anyerror) bool {
+    return switch (err) {
+        error.TopologyChanged,
+        error.ConfigurationSealed,
+        error.DecisionNotProposed,
+        // A follower's local admission barrier may decline phase two
+        // while its predecessor is sealed or before it has the new cut.
+        // This says nothing about the coordinator's durable decision.
+        error.PreDispatchDecisionAdmissionUnavailable,
+        error.PreDispatchCatalogGenerationChanged,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.NotLeader,
+        error.MetadataSnapshotUnavailable,
+        error.CatalogRoutingUnavailable,
+        error.CatalogRoutingSnapshotTimeout,
+        error.StorageReadTemporarilyUnavailable,
+        error.ReadUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+fn waitForDecisionPlacement(deadline: u64, delay: *u64) bool {
+    const remaining = deadline -| platform_time.monotonicNs();
+    if (remaining <= delay.*) return false;
+    sleepNs(delay.*);
+    delay.* = @min(250 * std.time.ns_per_ms, delay.* * 2);
+    return platform_time.monotonicNs() < deadline;
+}
+
 /// Only followers of an established decision reach this path. A hidden
 /// restore participant is outside ordinary serving routes. Redeliver the
 /// identical decision while the plan's scoped router is still attached.
@@ -4201,7 +4262,25 @@ fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64
     var retries: usize = 0;
     while (true) {
         worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation) catch |err| {
-            if (!scoped) return err;
+            if (!scoped) {
+                if (!decisionPlacementUnavailable(err)) return err;
+                const deadline = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+                var delay: u64 = coordinator_resolution_retry_ns;
+                var failure = err;
+                while (!cancellation.isCancelled() and waitForDecisionPlacement(deadline, &delay)) {
+                    try cancellation.check();
+                    // Preserve every fence and the original decision. A
+                    // failed delivery leaves the follower enlisted for
+                    // recovery and cannot authorize an acknowledgement.
+                    worker.resolveGroupUntil(alloc, group, table, req, deadline) catch |retry_err| {
+                        if (!decisionPlacementUnavailable(retry_err)) return retry_err;
+                        failure = retry_err;
+                        continue;
+                    };
+                    return;
+                }
+                return failure;
+            }
             // A cancelled validation slice can leave a committed coordinator
             // and a prepared hidden participant. The next activation page
             // cannot acquire that intent, even under a fresh attempt. Use
@@ -6519,24 +6598,29 @@ fn confirmCoordinatorAbort(
         else
             worker.vtable.status_group_until != null;
         const deadline = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
-        const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch
-            return error.AbortDecisionNotDurable;
-        switch (status) {
-            .aborted => return,
-            .committed => return error.AbortDecisionNotDurable,
-            .pending => {},
-        }
-        // Legacy workers can still confirm a lost reply. Only transports
-        // enforcing the shared deadline can issue another decision.
-        if (!bounded or worker.vtable.resolve_group_until == null) return error.AbortDecisionNotDurable;
-        if (!HostedParticipantWorker.decisionRouteUnavailable(err) and err != error.Timeout and
-            err != error.DeadlineExceeded and err != error.RaftBatchWriteOutcomeUnknown)
-            return error.AbortDecisionNotDurable;
-        worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch {
-            const final = worker.statusGroupWithRequest(alloc, group, table, probe, deadline) catch
+        var delay: u64 = coordinator_resolution_retry_ns;
+        var retry = decisionPlacementUnavailable(err) or HostedParticipantWorker.decisionRouteUnavailable(err) or
+            err == error.Timeout or err == error.DeadlineExceeded or err == error.RaftBatchWriteOutcomeUnknown;
+        while (true) {
+            const status = worker.statusGroupWithRequest(alloc, group, table, probe, if (bounded) deadline else null) catch |status_err| {
+                if (bounded and decisionPlacementUnavailable(status_err) and waitForDecisionPlacement(deadline, &delay)) continue;
                 return error.AbortDecisionNotDurable;
-            if (final != .aborted) return error.AbortDecisionNotDurable;
-        };
+            };
+            switch (status) {
+                .aborted => return,
+                .committed => return error.AbortDecisionNotDurable,
+                .pending => {},
+            }
+            // Only a fresh pending proof permits another abort. A lost
+            // retry reply still gets a final status check. Keep probing
+            // through placement refusals within the same absolute budget.
+            if (!bounded or worker.vtable.resolve_group_until == null or !retry) return error.AbortDecisionNotDurable;
+            worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch |retry_err| {
+                retry = decisionPlacementUnavailable(retry_err) and waitForDecisionPlacement(deadline, &delay);
+                continue;
+            };
+            return;
+        }
     };
 }
 
@@ -6686,12 +6770,7 @@ fn runAbortFollowerFanout(
 }
 
 fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConflict {
-    const reason: ?contract.CommitConflictReason = switch (cause) {
-        error.UniqueConstraintViolation => .unique_constraint_violation,
-        error.ForeignKeyParentMissing => .foreign_key_parent_missing,
-        error.ForeignKeyReferenced => .foreign_key_referenced,
-        else => null,
-    };
+    const reason = prepareConstraintReason(cause);
     if (reason != null or participant.integrity.items.len != 0 or participant.integrity_commands.items.len != 0 or participant.relational_activation != null or participant.relational_retirement != null or participant.relational_index_maintenance != null) return .{
         .table_name = participant.table_name,
         .key = "",
@@ -6705,29 +6784,29 @@ fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConfl
         .reason = reason,
         .retryable = reason == null,
     };
+    // A predicate can share a read intent with another transaction even
+    // when its version matches. Only a failed version check should trigger
+    // version enrichment and a non-retryable stale read response.
+    if (cause == error.IntentConflict) return .{
+        .table_name = participant.table_name,
+        .key = if (participant.writes.items.len != 0)
+            participant.writes.items[0].key
+        else if (participant.deletes.items.len != 0)
+            participant.deletes.items[0]
+        else if (participant.predicates.items.len != 0)
+            participant.predicates.items[0].key
+        else
+            "",
+        .message = "intent conflict",
+        .group_id = participant.group_id,
+        .phase = .prepare,
+        .retryable = true,
+    };
     if (participant.predicates.items.len > 0) {
         return .{
             .table_name = participant.table_name,
             .key = participant.predicates.items[0].key,
             .message = "version conflict",
-            .group_id = participant.group_id,
-            .phase = .prepare,
-        };
-    }
-    if (participant.writes.items.len > 0) {
-        return .{
-            .table_name = participant.table_name,
-            .key = participant.writes.items[0].key,
-            .message = "intent conflict",
-            .group_id = participant.group_id,
-            .phase = .prepare,
-        };
-    }
-    if (participant.deletes.items.len > 0) {
-        return .{
-            .table_name = participant.table_name,
-            .key = participant.deletes.items[0],
-            .message = "intent conflict",
             .group_id = participant.group_id,
             .phase = .prepare,
         };
@@ -7170,7 +7249,7 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
@@ -7178,11 +7257,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 1, 2, 3 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id >= 1 and node_id <= 3) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
                 }
             };
@@ -7360,7 +7439,7 @@ fn consumerTests() type {
                 return .absent;
             }
 
-            fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+            fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                 return 1;
             }
 
@@ -7368,11 +7447,11 @@ fn consumerTests() type {
                 return try alloc.dupe(u64, &.{ 1, 2, 3 });
             }
 
-            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                 return if (node_id >= 1 and node_id <= 3) .active else .absent;
             }
 
-            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                 return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
             }
         };
@@ -7800,7 +7879,7 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
@@ -7810,11 +7889,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 1, 2, 3 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id >= 1 and node_id <= 3) .active else .absent;
                 }
 
-                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.fail_node_uri == node_id) return error.TestCandidateRouteFailure;
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
@@ -7910,7 +7989,7 @@ fn consumerTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 99;
                 }
 
@@ -7918,11 +7997,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 99, 2 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id == 2) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
                 }
             };
@@ -8360,6 +8439,7 @@ fn consumerTests() type {
                 first_code: u16 = 504,
                 first_body: []const u8 = "request deadline exceeded",
                 unavailable: bool = false,
+                moving: bool = false,
                 lose_retry: bool = false,
                 calls: usize = 0,
                 remaining: u32 = 5000,
@@ -8384,7 +8464,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    const probe = self.calls % 2 == 0;
+                    const probe = if (self.moving) self.calls == 2 or self.calls == 3 or self.calls == 5 else self.calls % 2 == 0;
                     const expected = if (probe)
                         try encodeTxnStatusRequestWithScope(alloc, .{
                             .txn_id = @splat(3),
@@ -8410,6 +8490,8 @@ fn consumerTests() type {
                         self.remaining = remaining;
                     }
                     if (self.calls == 1) return .{ .status = self.first_code, .body = try alloc.dupe(u8, self.first_body) };
+                    if (self.moving and (self.calls == 2 or self.calls == 4))
+                        return .{ .status = 503, .body = try alloc.dupe(u8, "group leader unavailable") };
                     if (probe) {
                         if (self.unavailable) return error.Timeout;
                         return .{ .status = 200, .body = try encodeTxnStatusResponse(alloc, .{ .status = if (self.calls == 2) self.first else self.last }) };
@@ -8431,6 +8513,14 @@ fn consumerTests() type {
             var aborted: Recorder = .{ .first = .aborted };
             try aborted.run();
             try std.testing.expectEqual(@as(usize, 2), aborted.calls);
+            // Both the initial status route and the first redelivery can
+            // race placement activation. Each retry requires pending proof.
+            var moving: Recorder = .{ .first_code = 409, .first_body = "topology changed", .last = .pending, .moving = true };
+            try moving.run();
+            try std.testing.expectEqual(@as(usize, 6), moving.calls);
+            var committed: Recorder = .{ .first_code = 409, .first_body = "topology changed", .last = .committed, .moving = true };
+            try std.testing.expectError(error.AbortDecisionNotDurable, committed.run());
+            try std.testing.expectEqual(@as(usize, 3), committed.calls);
             var failures = [_]Recorder{
                 .{ .first = .committed },
                 .{ .unavailable = true },
@@ -8501,6 +8591,31 @@ fn consumerTests() type {
             fixture.failure = error.ConnectionResetByPeer;
             try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.recovery_failure = null;
+            for ([_]anyerror{ error.TopologyChanged, error.PreDispatchDecisionAdmissionUnavailable, error.PreDispatchCatalogGenerationChanged }) |refusal| {
+                fixture.failure = refusal;
+                for ([_]db_mod.types.TxnStatus{ .aborted, .committed }) |status| {
+                    fixture.expected.status = status;
+                    try fixture.deliver();
+                    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+                }
+            }
+            fixture.recovery_failure = error.DecisionConflict;
+            try std.testing.expectError(error.DecisionConflict, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+        }
+
+        test "distributed txn placement handoff keeps read set contention distinct from a stale version" {
+            var participant: ParticipantTxn = .{ .table_name = "docs", .group_id = 7, .topology_epoch = 1 };
+            defer participant.deinit(std.testing.allocator);
+            try participant.predicates.append(std.testing.allocator, .{ .key = "first", .expected_version = 42 });
+            const locks = participantConflict(participant, error.IntentConflict);
+            try std.testing.expectEqualStrings("intent conflict", locks.message);
+            try std.testing.expect(locks.retryable);
+            const stale = participantConflict(participant, error.VersionConflict);
+            try std.testing.expectEqualStrings("version conflict", stale.message);
+            try std.testing.expectEqualStrings("first", stale.key);
+            try std.testing.expect(!stale.retryable);
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {
@@ -9221,8 +9336,19 @@ fn consumerTests() type {
                     var options: ExecuteOptions = .{ .transaction_protocol = .{ .ptr = &probe, .probe = Probe.choose } };
                     try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(30), 10, 11, &labelled, .write, null, options));
                     try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    const cross_table = [_]TableCommitRequest{
+                        .{ .table_name = "docs", .source_producer = producer, .writes = &.{.{ .key = "doc:a", .value = "{}" }} },
+                        .{ .table_name = "audit", .source_producer = producer, .writes = &.{.{ .key = "log", .value = "{}" }} },
+                    };
+                    probe.probes = 0;
+                    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(32), 10, 11, &cross_table, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    try std.testing.expectEqual(@as(usize, 0), blocked.status_calls);
+                    try std.testing.expectEqual(@as(usize, 0), blocked.prepares.items.len);
                     options.retain_terminal = true;
                     try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(31), 10, 11, &labelled, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(33), 10, 11, &cross_table, .write, null, options));
                     try std.testing.expectEqual(@as(usize, 2), probe.probes);
                 }
                 var untouched = Recorder{};
@@ -11358,11 +11484,21 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
         try std.testing.expectEqual(.aborted, recovered.decision.?.status);
     }
-    {
-        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.VersionConflict, error.ConnectionResetByPeer } };
-        try std.testing.expectError(error.VersionConflict, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
+    for ([_]anyerror{ error.VersionConflict, error.IntentConflict, error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |failure| {
+        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ failure, error.ConnectionResetByPeer } };
+        try std.testing.expectError(failure, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
         try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+        try std.testing.expect(rejected.record.decision != null);
         try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
+        const recovered = try recoverExternalTransaction(a, rejected.worker(), rejected.authority(), session_identity.operation_id, 0, .{});
+        try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
+        try std.testing.expectEqual(.aborted, recovered.decision.?.status);
+        try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+    }
+    for ([_]anyerror{ error.Timeout, error.RaftBatchWriteOutcomeUnknown, error.ConnectionClosed }) |failure| {
+        var lost: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ null, failure } };
+        try std.testing.expectError(failure, preparation.prepare(a, lost.worker(), lost.authority(), session_identity, .{}));
+        try std.testing.expect(lost.record.decision == null);
     }
     const commit_losses = [_]?ExternalAction{ null, .prepare, .{ .commit = .{ .version = 20 } }, .{ .activate = 3 }, .{ .resolve = 3 }, .{ .visibility = .{ .complete = 3 } }, .handoff };
     for (commit_losses) |loss| {

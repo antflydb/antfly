@@ -711,15 +711,15 @@ test "hosted shard operation adapter uses local shard ops when preferred leader 
             return if (group_id == 77) .active else .absent;
         }
 
-        fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+        fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: api_table_router.RouteBudget) ?u64 {
             return if (group_id == 77) 1 else 2;
         }
 
-        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) @import("host.zig").HostedReplicaStatus {
+        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: api_table_router.RouteBudget) @import("host.zig").HostedReplicaStatus {
             return if (node_id == 1 or node_id == 2) .active else .absent;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: api_table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -876,7 +876,7 @@ test "hosted shard operation adapter rediscovers leader across placed replicas" 
             return .absent;
         }
 
-        fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+        fn groupLeaderNodeId(_: *anyopaque, _: u64, _: api_table_router.RouteBudget) ?u64 {
             return 1;
         }
 
@@ -884,11 +884,11 @@ test "hosted shard operation adapter rediscovers leader across placed replicas" 
             return try alloc.dupe(u64, &.{ 1, 2, 3 });
         }
 
-        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
             return if (node_id >= 1 and node_id <= 3) .active else .absent;
         }
 
-        fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
             return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
         }
     };
@@ -1129,15 +1129,15 @@ fn qualifyRemoteHostedShardOperations() !void {
             return .active;
         }
 
-        fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+        fn groupLeaderNodeId(_: *anyopaque, _: u64, _: api_table_router.RouteBudget) ?u64 {
             return 2;
         }
 
-        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) @import("host.zig").HostedReplicaStatus {
+        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: api_table_router.RouteBudget) @import("host.zig").HostedReplicaStatus {
             return if (node_id == 1 or node_id == 2) .active else .absent;
         }
 
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (node_id != 2) return null;
             return try alloc.dupe(u8, self.remote_base_uri);
@@ -1210,7 +1210,7 @@ test "hosted shard db adapter rediscovers median key after stale leader route" {
             return .absent;
         }
 
-        fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+        fn groupLeaderNodeId(_: *anyopaque, _: u64, _: api_table_router.RouteBudget) ?u64 {
             return 1;
         }
 
@@ -1218,11 +1218,11 @@ test "hosted shard db adapter rediscovers median key after stale leader route" {
             return try alloc.dupe(u64, &.{ 1, 2, 3 });
         }
 
-        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+        fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
             return if (node_id >= 1 and node_id <= 3) .active else .absent;
         }
 
-        fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
             return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
         }
     };

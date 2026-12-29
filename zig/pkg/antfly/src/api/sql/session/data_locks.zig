@@ -27,17 +27,18 @@ const A = std.mem.Allocator;
 pub const FailedRootProof = @import("command_producer.zig").FailedRootProof;
 pub const failed_root_path = @import("../../../internal/routes.zig").base ++ "/sql/failed-root-proof";
 pub const failed_root_max_bytes = 4096;
+pub const failed_root_timeout_ms = 3_000;
 
-pub fn proveLocalFailedRoot(server: *Server, a: A, proof: FailedRootProof) !bool {
+pub fn proveLocalFailedRoot(server: *Server, a: A, context: operation.RequestContext, proof: FailedRootProof) !bool {
     try proof.validate();
     if (proof.registration.lease.node != server.localSessionNodeId()) return false;
     const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-    return proof.read(store, a);
+    return proof.read(store, a, context);
 }
 
 fn proveFailedRoot(server: *Server, a: A, context: operation.RequestContext, proof: FailedRootProof) !bool {
     const origin = proof.registration.lease.node;
-    if (origin == server.localSessionNodeId()) return proveLocalFailedRoot(server, a, proof);
+    if (origin == server.localSessionNodeId()) return proveLocalFailedRoot(server, a, context, proof);
     // The active SQL shell and its control intent may belong to the ingress
     // node's persistent session store. A receiving data leader has a fresh
     // catalog cut, but has to ask that exact issuer for the local half.
@@ -48,8 +49,8 @@ fn proveFailedRoot(server: *Server, a: A, context: operation.RequestContext, pro
     defer a.free(uri);
     var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.Unavailable);
     _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-    var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
-    const timeout = @min((try context.remainingTimeoutMs()) orelse 3_000, 3_000);
+    var cancellation = local.common_http_http_common.RequestCancellation.fromToken(context.cancellation);
+    const timeout = @min((try context.remainingTimeoutMs()) orelse failed_root_timeout_ms, failed_root_timeout_ms);
     return client.fetchInternalControlReceipt(bool, uri, failed_root_path, failed_root_max_bytes, proof, timeout, &cancellation) catch |err| switch (err) {
         error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory, error.Forbidden => return err,
         else => return error.GroupLeaderUnavailable,
@@ -100,14 +101,10 @@ pub fn authorize(server: *Server, a: A, context: operation.RequestContext, group
         result.checked = null;
         return result;
     }
-    var control_context = context;
-    control_context.setting_admin = true;
-    control_context.sql_command_fence = null;
-    control_context.sql_completion = null;
-    control_context.sql_completion_submission = null;
+    const control_context = controlContext(context);
     try control_context.ensureActive();
     const source = input.admission.source;
-    const raw = try server.source.systemCatalog(a, control_context, .{ .sql_lock_read = .{
+    const cut = try readLockSnapshot(server, a, control_context, .{
         .incarnation = source.lease.backend.incarnation,
         .standalone = source.standalone,
         .actor = .{ .session_user = .bootstrap, .credential = "" },
@@ -119,10 +116,7 @@ pub fn authorize(server: *Server, a: A, context: operation.RequestContext, group
             .command = input.admission.parent_command,
             .nonce = input.operation.bound_control.nonce,
         } else null,
-    } });
-    defer a.free(raw);
-    if (raw.len > 32768) return error.InvalidSqlBackendResponse;
-    const cut = try std.json.parseFromSliceLeaky(authority.Snapshot, a, raw, .{ .allocate = .alloc_always });
+    }, 32768);
     result.checked = try checkParticipant(&cut, group, table, input.admission);
     if (input.operation != .close) try result.checked.?.requireExecuting(input.admission);
     if (input.operation == .bound_control and input.operation.bound_control.failed_root) {
@@ -147,14 +141,38 @@ pub fn submit(server: *Server, a: A, context: operation.RequestContext, table: [
     while (true) {
         try context.ensureActive();
         return submitOnce(server, a, context, table, input) catch |err| {
-            // These owner-admission failures precede a proposal. Ambiguous
-            // transport/proposal errors are never replayed here.
-            if (!retryOwnerAdmission(err) or attempt == 8) return err;
+            if (!retryOwnerAdmission(err)) {
+                // BEGIN is bound to one registration, transaction and serial.
+                // A lost reply can leave that command open. Read its owner
+                // before redelivery and never reissue a row or lock effect.
+                if (input.operation != .begin or context.deadline_ns == null or
+                    (!transientLockRead(context, err) and err != error.RaftBatchWriteOutcomeUnknown)) return err;
+                try context.ensureActive();
+                const snapshot = observe(server, a, context, table, .{ .admission = input.admission }) catch return err;
+                if (try observedBegin(input.admission, snapshot.scope)) return;
+            }
+            if (attempt == 8) return err;
             try pauseAdmission(server, context, attempt);
             attempt += 1;
             continue;
         };
     }
+}
+
+fn observedBegin(admission: @FieldType(native.Command, "admission"), scope: ?authority.scopes.Record) !bool {
+    const current = scope orelse return false;
+    try admission.requireRegistration(current.registration);
+    const expected = try admission.command();
+    if (current.state != .active or current.releasing or current.next_command != expected.sequence) return error.LockOwnerChanged;
+    const active = current.command orelse return false;
+    if (!std.meta.eql(active, expected)) return error.LockEffectChanged;
+    return true;
+}
+
+fn transientLockRead(context: operation.RequestContext, err: anyerror) bool {
+    if (err == error.Timeout) return context.deadline_ns != null;
+    return err == error.Unavailable or err == error.MetadataSnapshotUnavailable or err == error.CatalogRoutingSnapshotTimeout or
+        @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err) == error.DistributedQueryUnavailable;
 }
 
 fn retryOwnerAdmission(err: anyerror) bool {
@@ -249,6 +267,19 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
     } else try authorize(server, a, context, group, table, input);
     const request: local.storage_db_types.BatchRequest = .{ .sql_lock = checked, .sync_level = .write };
 
+    if (server.cfg.deployment_mode != .standalone) {
+        // A data gateway can own a replicated batch writer without owning
+        // this native table. Resolve the captured owner just as observe does.
+        // Never submit locally after an uncertain remote delivery.
+        const fence = controlFence(checked.checked, checked.native_control, checked.retirement_control);
+        if (server.cfg.routed_raft_batch_writer == null or (fence != null and fence.?.route.execution == .native_local)) {
+            var route = try controlRoute(server, a, context, group, checked.checked, checked.native_control, checked.retirement_control);
+            defer route.deinit(a);
+            if (route == .remote) return sendRemoteControl(server, a, context, route.remote.base_uri, group, table, request);
+            if (server.cfg.routed_raft_batch_writer == null) return error.GroupLeaderUnavailable;
+        }
+    }
+
     if (server.cfg.routed_raft_batch_writer) |writer| {
         const forwarding = @import("../../internal_batch_forwarding.zig");
         // The data leader independently authorizes this strict private shape.
@@ -259,27 +290,27 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
             .campaign_allowed = false,
             .locally_originated = true,
         }, context)) orelse return error.GroupLeaderUnavailable;
-    } else if (server.cfg.deployment_mode != .standalone) {
-        // Metadata/compute ingress does not own a data Raft writer. Its
-        // group-local kernel cache is not authority to mutate a replica.
-        // Route the strict private control to the accepting data leader,
-        // exactly as observe routes its linearizable readback.
-        var route = try controlRoute(server, a, context, group, checked.checked, checked.native_control, checked.retirement_control);
-        defer route.deinit(a);
-        if (route != .remote) return error.GroupLeaderUnavailable;
-        const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
-        defer a.free(encoded);
-        var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
-        _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-        var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
-        const forwarding = @import("../../internal_batch_forwarding.zig");
-        const remaining = @min((try context.remainingTimeoutMs()) orelse forwarding.max_remaining_ms, forwarding.max_remaining_ms);
-        var response = try client.fetchGroupBatchWithForwarding(route.remote.base_uri, group, table, encoded, remaining, .{ .remaining_ms = remaining, .forwards_remaining = forwarding.max_forwards, .campaign_allowed = false }, &cancellation, null);
-        defer response.deinit(a);
     } else {
         const writes = server.table_writes orelse return error.UnsupportedOperation;
         _ = (try writes.batchGroupLocal(a, group, table, request)) orelse return error.GroupLeaderUnavailable;
     }
+}
+
+fn sendRemoteControl(server: *Server, a: A, context: operation.RequestContext, base_uri: []const u8, group: u64, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
+    const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
+    defer a.free(encoded);
+    var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
+    _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
+    var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
+    const forwarding = @import("../../internal_batch_forwarding.zig");
+    const remaining = @min((try context.remainingTimeoutMs()) orelse forwarding.max_remaining_ms, forwarding.max_remaining_ms);
+    var response = client.fetchGroupBatchWithForwarding(base_uri, group, table, encoded, remaining, .{ .remaining_ms = remaining, .forwards_remaining = forwarding.max_forwards, .campaign_allowed = false }, &cancellation, null) catch |err| switch (err) {
+        // Match the routed writer. Only BEGIN may reconcile this against
+        // its exact registration before trying the same control again.
+        error.RaftBatchWriteTransportOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
+        else => return err,
+    };
+    defer response.deinit(a);
 }
 
 pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query) !native.Snapshot {
@@ -294,11 +325,7 @@ fn observeParticipant(server: *Server, a: A, context: operation.RequestContext, 
             // Resume only the immutable native query, not SQL evaluation or
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
-            const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
-            // A transport timeout can precede the owning deadline. Only a
-            // bounded observation can use the remaining time to read again.
-            const timed_out = err == error.Timeout and context.deadline_ns != null;
-            if ((!timed_out and !retryOwnerAdmission(err) and operational != error.DistributedQueryUnavailable) or attempt == 8) return err;
+            if ((!retryOwnerAdmission(err) and !transientLockRead(context, err)) or attempt == 8) return err;
             try pauseAdmission(server, context, attempt);
             attempt += 1;
             continue;
@@ -401,17 +428,9 @@ fn beforeMetadataMutationAt(server: *Server, backing: A, context: operation.Requ
         else => null,
     };
     if (!finishing and !retiring and control_effect == null) return true;
-    var private = context;
-    private.setting_admin = true;
-    private.sql_command_fence = null;
-    private.sql_completion = null;
-    private.sql_completion_submission = null;
+    const private = controlContext(context);
     const query: authority.Query = .{ .incarnation = request.incarnation, .standalone = request.standalone, .actor = .{ .session_user = .bootstrap, .credential = "" }, .database = request.database, .backend = request.backend };
-    const root = if (observed) |cut| cut.* else blk: {
-        const raw = try server.source.systemCatalog(a, private, .{ .sql_lock_read = query });
-        defer a.free(raw);
-        break :blk try std.json.parseFromSliceLeaky(authority.Snapshot, a, raw, .{ .allocate = .alloc_always });
-    };
+    const root = if (observed) |cut| cut.* else try metadataSnapshot(server, a, private, query);
     const scope = root.scope orelse return true;
     const directory = scope.data orelse return true;
     if (control_effect) |effect| return savepointQuantum(server, a, context, request, query, directory, effect);
@@ -423,9 +442,7 @@ fn beforeMetadataMutationAt(server: *Server, backing: A, context: operation.Requ
         if (generation == 0) continue;
         var selection = query;
         selection.participant = .{ .generation = generation };
-        const part_raw = try server.source.systemCatalog(a, private, .{ .sql_lock_read = selection });
-        defer a.free(part_raw);
-        const selected = try std.json.parseFromSliceLeaky(authority.Snapshot, a, part_raw, .{ .allocate = .alloc_always });
+        const selected = try metadataSnapshot(server, a, private, selection);
         const part = selected.participant orelse return error.InvalidSqlBackendResponse;
         if (finishing and !part.command_open) continue;
         if (finishing and !std.meta.eql(part.admission.parent_command, request.operation.finish)) return error.LockEffectChanged;
@@ -547,8 +564,22 @@ fn controlContext(context: operation.RequestContext) operation.RequestContext {
 fn metadataSnapshot(server: *Server, a: A, context: operation.RequestContext, query: authority.Query) !authority.Snapshot {
     var private = controlContext(context);
     if (query.abandoned_private != null) private.schema_validation_authority = true;
-    const bytes = try server.source.systemCatalog(a, private, .{ .sql_lock_read = query });
+    return readLockSnapshot(server, a, private, query, null);
+}
+
+fn readLockSnapshot(server: *Server, a: A, private: operation.RequestContext, query: authority.Query, max_bytes: ?usize) !authority.Snapshot {
+    var attempt: u4 = 0;
+    const bytes = while (true) {
+        try private.ensureActive();
+        break server.source.systemCatalog(a, private, .{ .sql_lock_read = query }) catch |err| {
+            if (!transientLockRead(private, err) or attempt == 8) return err;
+            try pauseAdmission(server, private, attempt);
+            attempt += 1;
+            continue;
+        };
+    };
     defer a.free(bytes);
+    if (max_bytes) |limit| if (bytes.len > limit) return error.InvalidSqlBackendResponse;
     return std.json.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
 }
 
@@ -1000,8 +1031,29 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     const P = local.common_topology_records.RelationPersistence;
     const Probe = struct {
         deliveries: usize = 0,
+        remote_deliveries: usize = 0,
         metadata_reads: usize = 0,
         expected: native.Command,
+        const http = local.common_http_http_common;
+        fn ownerUri(_: *anyopaque, a: A, node: u64, store: u64, _: operation.RequestContext) !?[]u8 {
+            try std.testing.expectEqual(@as(u64, 9), node);
+            try std.testing.expectEqual(@as(u64, 11), store);
+            return try a.dupe(u8, "http://native-owner");
+        }
+        fn routed(_: *anyopaque, _: A, _: @import("../../internal_group_operations.zig").RoutedBatchAuthority, _: u64, _: []const u8, _: local.storage_db_types.BatchRequest, _: @import("../../internal_batch_forwarding.zig").Context, _: operation.RequestContext) !?void {
+            return error.TestUnexpectedGenericWrite;
+        }
+        fn execute(raw: *anyopaque, a: A, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://native-owner/"));
+            try std.testing.expect(std.mem.indexOf(u8, request.uri, "/72/") != null);
+            const encoded = try local.api_internal_batch.encodeBatchRequest(a, .{ .sql_lock = self.expected, .sync_level = .write });
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, encoded, request.body);
+            self.remote_deliveries += 1;
+            request.delivery_tracker.?.markMayHaveBeenSent();
+            return error.ConnectionResetByPeer;
+        }
         fn batch(_: *anyopaque, _: A, _: []const u8, _: local.storage_db_types.BatchRequest) !?void {
             return error.TestUnexpectedGenericWrite;
         }
@@ -1065,12 +1117,27 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     try std.testing.expectError(error.TestUnexpectedMetadataAuthorization, authorize(&server, std.testing.allocator, .{}, 72, "rows", probe.expected));
     try std.testing.expectEqual(@as(usize, 1), probe.metadata_reads);
     try std.testing.expectEqual(@as(usize, 2), probe.deliveries);
+
+    // A gateway that also serves replicated data must forward this exact
+    // command to the frozen native owner. A lost reply cannot fall through
+    // to either local writer or trigger a second phase-two delivery.
+    server.cfg = .{
+        .deployment_mode = .distributed,
+        .routed_raft_batch_writer = .{ .ptr = &probe, .write_fn = Probe.routed },
+        .session_executor = .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } },
+        .internal_service_secret = "test-internal-service",
+    };
+    server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog, .native_owner_data_uri = Probe.ownerUri } };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, submit(&server, std.testing.allocator, .{}, "rows", probe.expected));
+    try std.testing.expectEqual(@as(usize, 1), probe.remote_deliveries);
+    try std.testing.expectEqual(@as(usize, 1), probe.metadata_reads);
+    try std.testing.expectEqual(@as(usize, 2), probe.deliveries);
 }
 
-test "SQL native lock cleanup rejoins only the exact canonically retired enrollment" {
+fn testLockAdmission() @FieldType(native.Command, "admission") {
     const realm: [16]u8 = @splat(0xaa);
     const registration: authority.scopes.Registration = .{ .group = 1, .lease = .{ .backend = .{ .incarnation = realm, .id = @splat(2), .fence = 1 }, .database = 4, .node = 9, .principal = @splat(6), .expires_at_ms = 60_000 }, .connection = @splat('a'), .nonce = @splat(8), .standalone = false };
-    const admission: @FieldType(native.Command, "admission") = .{
+    return .{
         .purpose = .execution,
         .binding = .{ .namespace = .{ .home = .data, .group = 72, .incarnation = realm }, .identity = .{ .table_id = 7, .shard_id = 172, .range_id = 272 } },
         .source = registration,
@@ -1079,6 +1146,40 @@ test "SQL native lock cleanup rejoins only the exact canonically retired enrollm
         .parent_command = .{ .sequence = 1, .nonce = @splat(10), .executor = @splat(11) },
         .serial = 1,
     };
+}
+
+test "SQL native lock enrollment rejoins a lost BEGIN only on its exact live registration" {
+    const admission = testLockAdmission();
+    var scope: authority.scopes.Record = .{ .registration = try admission.registration() };
+    try std.testing.expect(!try observedBegin(admission, null));
+    try std.testing.expect(!try observedBegin(admission, scope));
+    scope.command = try admission.command();
+    try std.testing.expect(try observedBegin(admission, scope));
+    var changed = scope;
+    changed.command.?.executor[0] ^= 1;
+    try std.testing.expectError(error.LockEffectChanged, observedBegin(admission, changed));
+    changed = scope;
+    changed.registration.lease.backend.fence += 1;
+    try std.testing.expectError(error.LockOwnerChanged, observedBegin(admission, changed));
+    changed = scope;
+    changed.completed = changed.command;
+    changed.command = null;
+    changed.next_command += 1;
+    try std.testing.expectError(error.LockOwnerChanged, observedBegin(admission, changed));
+    scope.releasing = true;
+    try std.testing.expectError(error.LockOwnerChanged, observedBegin(admission, scope));
+    const bounded: operation.RequestContext = .{ .deadline_ns = 1 };
+    try std.testing.expect(transientLockRead(bounded, error.Unavailable));
+    try std.testing.expect(transientLockRead(bounded, error.Timeout));
+    try std.testing.expect(!transientLockRead(.{}, error.Timeout));
+    try std.testing.expect(!transientLockRead(bounded, error.LockOwnerChanged));
+    try std.testing.expect(!transientLockRead(bounded, error.LockEffectChanged));
+}
+
+test "SQL native lock cleanup rejoins only the exact canonically retired enrollment" {
+    const admission = testLockAdmission();
+    const registration = admission.source;
+    const realm = registration.lease.backend.incarnation;
     const part: authority.scopes.Data.Participant = .{ .spec = .{ .table_name = "rows", .route = .{ .metadata_group_id = 1, .metadata_incarnation = std.fmt.bytesToHex(realm, .lower), .catalog_revision = 2, .table_id = 7, .topology_epoch = 3, .route = .{ .group_id = 72, .range_id = 272, .identity_namespace = .{ .table_id = 7, .shard_id = 172, .range_id = 272 } } } }, .admission = admission, .command_open = false };
     var before: authority.scopes.Record = .{ .registration = registration, .data = .{ .next_generation = 2 }, .command = admission.parent_command, .transaction = .{ .id = admission.transaction }, .releasing = true };
     before.data.?.slots[0] = 1;

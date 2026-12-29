@@ -119,11 +119,12 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 pytest.fail("SQL request budget expired before admission")
-            # Safe preparation retries share one outer budget. Leave room
-            # for durable completion and response delivery on every attempt.
+            # One-shot preparation retries share one outer budget. An active
+            # transaction owns its 30s statement deadline and rejects request
+            # overrides. Leave time for the single reply, including ROLLBACK.
             response = post_sql(
                 body,
-                timeout=remaining,
+                timeout=remaining if connection is None else remaining + 5,
                 headers=(
                     {"x-antfly-timeout-ms": str(max(1, int(remaining * 500)))}
                     if connection is None

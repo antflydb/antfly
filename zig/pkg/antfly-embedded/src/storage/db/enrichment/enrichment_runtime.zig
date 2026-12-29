@@ -20430,11 +20430,122 @@ test "privacy independent roots preserve the bounded asset replay lane" {
     try std.testing.expect(assetHasConsumer(plans.items[0].requests[0], &.{consumer}));
 }
 
+/// A merge page can wake both the journal and the durable retry scheduler.
+/// Exclude only the staged donor interval, before priming or prefetch can
+/// issue provider calls. The ordered adoption path still owes every proof
+/// and coverage transition. Keep the receiver's own documents runnable.
+fn eligibleProducerGroups(
+    alloc: Allocator,
+    artifact_store: ?*docstore_mod.DocStore,
+    groups: []const enrichment_worker.PendingDocumentGroup,
+    eligible: *std.ArrayListUnmanaged(enrichment_worker.PendingDocumentGroup),
+    through: *u64,
+) ![]const enrichment_worker.PendingDocumentGroup {
+    if (groups.len == 0) return groups;
+    const store = artifact_store orelse return groups;
+    var fence = blk: {
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        break :blk (try @import("../merge_proof_adoption.zig").pendingProducerFence(alloc, &read)) orelse return groups;
+    };
+    defer fence.deinit(alloc);
+    const donor = try fence.donorRange();
+    for (groups) |group| {
+        if (donor.contains(group.doc_key)) {
+            through.* = @max(through.*, group.sequence);
+        } else {
+            try eligible.append(alloc, group);
+        }
+    }
+    return eligible.items;
+}
+
+test "online direct vector guarded merge defers provider work only for the active donor copy" {
+    const merge = @import("../merge_state.zig");
+    const pages = @import("../merge_page_contract.zig");
+    const alloc = std.testing.allocator;
+    var backend = @import("../../lsm_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(alloc, .{ .name = "docs" });
+    defer store.deinit();
+    var docs = try docstore_mod.DocStore.openRuntime(alloc, &store);
+    defer docs.close();
+    const state: merge.State = .{
+        .transition_id = 100,
+        .donor_group_id = 101,
+        .receiver_group_id = 102,
+        .copy_attempt = .{ .donor_term = 2, .sequence = 1 },
+        .phase = .accepting,
+        .receiver_base_range = .{ .start = "m", .end = "z" },
+        .merged_range = .{ .start = "a", .end = "z" },
+    };
+    var encoded: std.ArrayListUnmanaged(u8) = .empty;
+    defer encoded.deinit(alloc);
+    try merge.encode(&encoded, alloc, state);
+    const progress: pages.Progress = .{
+        .version = 2,
+        .transition_id = state.transition_id,
+        .donor_group_id = state.donor_group_id,
+        .receiver_group_id = state.receiver_group_id,
+        .receiver_namespace = .{ .table_id = 11, .shard_id = 102, .range_id = 102 },
+        .attempt = state.copy_attempt,
+        .source = .{
+            .namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 },
+            .pin_digest = @splat(7),
+            .applied_index = 12,
+            .retention = .{ .epoch = 1, .after_sequence = 7 },
+            .provenance_required = true,
+        },
+        .phase = .rows,
+        .tail_sequence = 7,
+        .provenance_pending = true,
+    };
+    const groups = [_]enrichment_worker.PendingDocumentGroup{
+        .{ .doc_key = "a", .sequence = 10 },
+        .{ .doc_key = "m", .sequence = 11 },
+        .{ .doc_key = "l", .sequence = 12 },
+    };
+    for ([_]enum { pending, stale, complete, ordinary }{ .pending, .stale, .complete, .ordinary }) |phase| {
+        var page = progress;
+        switch (phase) {
+            .pending => {},
+            .stale => page.attempt.sequence += 1,
+            .complete => {
+                page.phase = .complete;
+                page.provenance_pending = false;
+                page.adoption_end = @splat(8);
+                page.final_applied_index = page.source.applied_index;
+                page.final_cut_digest = @splat(9);
+            },
+            .ordinary => {
+                page.source.provenance_required = false;
+                page.provenance_pending = false;
+            },
+        }
+        try page.validate();
+        const value = try pages.encode(alloc, page);
+        defer alloc.free(value);
+        try docs.putBatch(&.{ .{ .key = merge.key, .value = encoded.items }, .{ .key = pages.key, .value = value } }, &.{});
+        var through: u64 = 0;
+        var eligible: std.ArrayListUnmanaged(enrichment_worker.PendingDocumentGroup) = .empty;
+        defer eligible.deinit(alloc);
+        const admitted = try eligibleProducerGroups(alloc, &docs, &groups, &eligible, &through);
+        if (phase == .pending) {
+            try std.testing.expectEqual(1, admitted.len);
+            try std.testing.expectEqualStrings("m", admitted[0].doc_key);
+            try std.testing.expectEqual(12, through);
+        } else {
+            try std.testing.expectEqual(groups.len, admitted.len);
+            try std.testing.expectEqual(0, through);
+        }
+    }
+}
+
 fn runGeneratedCatchUpQuanta(
     runtime: *EnrichmentRuntime,
     replay_applied: u64,
     pass: enum { discovery, due_tickets },
-    pending: []const enrichment_worker.PendingDocumentGroup,
+    groups: []const enrichment_worker.PendingDocumentGroup,
     replay_cursor_assets: ?enrichment_state.ReplayCursor,
     replay_cursor_dense: ?enrichment_state.ReplayCursor,
     guard: ForegroundCatchUpGuard,
@@ -20472,6 +20583,9 @@ fn runGeneratedCatchUpQuanta(
     var primed_through: usize = 0;
     var primed_dependencies = false;
     var max_seen = replay_applied;
+    var eligible: std.ArrayListUnmanaged(enrichment_worker.PendingDocumentGroup) = .empty;
+    defer eligible.deinit(runtime.alloc);
+    const pending = try eligibleProducerGroups(runtime.alloc, runtime.artifact_store, groups, &eligible, &max_seen);
     var last_processed: ?enrichment_worker.PendingDocumentGroup = null;
     for (pending, 0..) |group, group_index| {
         try guard.check();

@@ -31,7 +31,7 @@ pub fn owner(id: []const u8) !u64 {
 }
 const ownership_prefix = "\x00sql-resource-owner-v1/";
 
-fn ownershipKey(kind: Kind, id: []const u8) ![ownership_prefix.len + 1 + 32]u8 {
+pub fn ownershipKey(kind: Kind, id: []const u8) ![ownership_prefix.len + 1 + 32]u8 {
     if (id.len != 32) return error.InvalidArgument;
     var key: [ownership_prefix.len + 1 + 32]u8 = undefined;
     @memcpy(key[0..ownership_prefix.len], ownership_prefix);
