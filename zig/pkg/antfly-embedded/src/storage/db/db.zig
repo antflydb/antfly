@@ -64622,12 +64622,34 @@ pub const DB = struct {
         var result = if (try self.allDocsVisibleSummaryFast(generation))
             try doc_set.cloneAlloc(alloc, set)
         else if (set.* == .all)
-            try self.broadLiveDocSetCachedAllocControlled(alloc, generation, control)
+            (try self.textLiveDocSetCachedAlloc(alloc, generation, control)) orelse
+                try self.broadLiveDocSetCachedAllocControlled(alloc, generation, control)
         else
             try doc_identity.visibleFilteredDocSetFromStoreAlloc(alloc, self.core.store, set, generation);
         errdefer result.deinit(alloc);
         try control.check();
         return result;
+    }
+
+    fn textLiveDocSetCachedAlloc(self: *DB, alloc: Allocator, generation: ?u64, control: db_query_search.QueryExecutionControl) !?doc_set.ResolvedDocSet {
+        const cache = &self.core.identity_visibility;
+        if (generation) |gen| {
+            lockAtomic(&cache.live_mutex);
+            defer cache.live_mutex.unlock();
+            if (cache.text_live_generation == gen) return try doc_set.cloneAlloc(alloc, &cache.text_live_set.?);
+        }
+        var computed = (try doc_identity.visibleDocSetFromVisibilityChunksAlloc(alloc, self.core.store, generation, control)) orelse return null;
+        errdefer computed.deinit(alloc);
+        if (generation) |gen| {
+            // Caching is best-effort; the computed set is still returned.
+            const cloned = doc_set.cloneAlloc(self.alloc, &computed) catch return computed;
+            lockAtomic(&cache.live_mutex);
+            defer cache.live_mutex.unlock();
+            if (cache.text_live_set) |*old| old.deinit(self.alloc);
+            cache.text_live_set = cloned;
+            cache.text_live_generation = gen;
+        }
+        return computed;
     }
 
     fn ttlVisibleResolvedDocSetNoLockAlloc(
@@ -99603,6 +99625,46 @@ test "db query capture preserves borrowed statement admission through sealing" {
 // measuring the production visibility callback against real identity rows.
 // ANTFLY_TEXT_VISIBILITY_BENCH=1 zig build antfly-query-capture-test \
 //   -Dtest-filter='db text visibility native rank benchmark' -Doptimize=ReleaseFast
+test "db broad text search after deletions uses visibility chunks" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("text-visibility-chunks");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const count = 6000;
+    const writes = try arena.allocator().alloc(types.BatchWrite, count);
+    for (writes, 0..) |*write, i| write.* = .{ .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d:0>4}", .{i}), .value = "{\"body\":\"harbor\"}" };
+    try db.batch(.{ .writes = writes, .sync_level = .full_index });
+
+    const cache = &db.core.identity_visibility;
+    const request: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "harbor" } },
+        .limit = count + 1,
+        .include_stored = false,
+    };
+    const steps = [_]struct { batch: types.BatchRequest, hits: usize, missing: []const []const u8 }{
+        .{ .batch = .{ .deletes = &.{ "doc:0001", "doc:5999" }, .sync_level = .full_index }, .hits = count - 2, .missing = &.{ "doc:0001", "doc:5999" } },
+        // One deleted document returns and a live one is rewritten.
+        .{ .batch = .{ .writes = &.{ writes[1], writes[2] }, .sync_level = .full_index }, .hits = count - 1, .missing = &.{"doc:5999"} },
+        .{ .batch = .{ .writes = &.{.{ .key = "doc:0003", .value = "{\"body\":\"valley\"}" }}, .sync_level = .full_index }, .hits = count - 2, .missing = &.{ "doc:0003", "doc:5999" } },
+    };
+    for (steps) |step| {
+        try db.batch(step.batch);
+        for (0..2) |_| {
+            var result = try db.search(alloc, request);
+            defer result.deinit();
+            try std.testing.expectEqual(step.hits, result.hits.len);
+            for (result.hits) |hit| for (step.missing) |id| try std.testing.expect(!std.mem.eql(u8, hit.id, id));
+            try std.testing.expectEqual(try db.currentIdentityReadGeneration(), cache.text_live_generation.?);
+            try std.testing.expect(cache.live_set == null);
+        }
+    }
+}
+
 test "db text visibility native rank benchmark" {
     if (platform.env.getenv("ANTFLY_TEXT_VISIBILITY_BENCH") == null) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
