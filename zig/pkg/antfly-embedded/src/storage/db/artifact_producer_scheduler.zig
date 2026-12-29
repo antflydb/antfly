@@ -29,6 +29,57 @@ pub const Scheduler = struct {
     producer_retry_after_ns: ?u64 = null,
     retry_round: ?struct { authority: publication.Authority, number: u64, more: bool = false } = null,
 
+    // Only the scheduler flight reads or writes these. Interleave a single
+    // blocked unit with a normal work page, keeping the durable sweep and
+    // retry cursors independent from opportunistic completion work.
+    unit_rotation: usize = 0,
+    resume_sweep: bool = false,
+
+    pub const UnitTurn = struct {
+        rotation: usize,
+        candidate: ?obligations.WorkKey = null,
+
+        pub fn deinit(self: *UnitTurn, alloc: std.mem.Allocator) void {
+            if (self.candidate) |item| item.deinit(alloc);
+            self.candidate = null;
+        }
+
+        pub fn capture(self: *UnitTurn, alloc: std.mem.Allocator, authority: publication.Authority, documents: []const []const u8) void {
+            std.debug.assert(self.candidate == null);
+            if (documents.len == 0) return;
+            var index = self.rotation % documents.len;
+            for (documents) |_| {
+                const document = documents[index];
+                // Skip large keys without pinning the rotation on one of
+                // them. This optional hint must never block ordinary work.
+                if (document.len <= 64 * 1024) {
+                    self.candidate = obligations.WorkKey.init(alloc, authority, document) catch return;
+                    return;
+                }
+                index = if (index + 1 == documents.len) 0 else index + 1;
+            }
+        }
+    };
+
+    pub fn beginUnitTurn(self: *const Scheduler) ?UnitTurn {
+        if (self.resume_sweep or self.cursor == null) return null;
+        return .{ .rotation = self.unit_rotation };
+    }
+
+    pub fn selectUnit(self: *Scheduler, txn: anytype, authority: publication.Authority, state: obligations.State, turn: UnitTurn) !?[]const u8 {
+        const candidate = turn.candidate orelse return null;
+        self.unit_rotation +%= 1;
+        const cursor = self.cursor orelse return null;
+        if (!std.meta.eql(cursor.authority, authority) or !std.meta.eql(candidate.authority, authority)) return null;
+        if (std.mem.eql(u8, cursor.document, candidate.document())) return null;
+        const item = (try candidate.lookup(txn, state)) orelse return null;
+        if (!item.dispatch_complete) return null;
+        // Even a refusal or a still-unavailable dependency must yield the
+        // next turn to the ordinary sweep. No receipt is inferred here.
+        self.resume_sweep = true;
+        return item.document;
+    }
+
     pub const Port = struct {
         ptr: *anyopaque,
         now: *const fn (*anyopaque) u64,
@@ -62,6 +113,9 @@ pub const Scheduler = struct {
     fn clearCursor(self: *Scheduler, alloc: std.mem.Allocator) void {
         if (self.cursor) |cursor| alloc.free(cursor.document);
         self.cursor = null;
+        // Yield until the ordinary cursor advances, reaches the end or
+        // is invalidated. Starting a page can still lose the writer race.
+        self.resume_sweep = false;
     }
     pub fn cursorForAuthority(self: *Scheduler, alloc: std.mem.Allocator, authority: publication.Authority) ?obligations.WorkCursor {
         if (self.cursor) |cursor| if (!std.meta.eql(cursor.authority, authority)) self.clearCursor(alloc);
