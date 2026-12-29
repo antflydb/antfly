@@ -16,8 +16,8 @@
 //! Canonical failure contract shared by every internal compiled runtime ABI.
 //! Keep this module free of storage, inference, and control-runtime imports.
 
-// Includes managed checkpoint and distributed statement rejections.
-pub const abi_version: u32 = 99;
+// Includes identity and replay journal failures from ordered copy and cleanup.
+pub const abi_version: u32 = 100;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1178,6 +1178,12 @@ pub const Status = enum(u32) {
     timeline_artifact_epoch_changed = 1223,
     timeline_artifact_scope_changed = 1224,
     timeline_artifact_invalid_command = 1225,
+    invalid_doc_identity = 1226,
+    invalid_doc_identity_namespace = 1227,
+    invalid_visibility_chunk = 1228,
+    invalid_visibility_deleted_chunk = 1229,
+    invalid_visibility_manifest = 1230,
+    corrupt_replay_metadata = 1231,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

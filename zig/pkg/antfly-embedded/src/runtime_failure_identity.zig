@@ -427,6 +427,12 @@ const mappings = [_]Mapping{
     .{ .status = .incompatible_timeline, .err = error.IncompatibleTimeline },
     .{ .status = .invalid_timeline_owner, .err = error.InvalidTimelineOwner },
     .{ .status = .invalid_timeline_position, .err = error.InvalidTimelinePosition },
+    .{ .status = .invalid_doc_identity, .err = error.InvalidDocIdentity },
+    .{ .status = .invalid_doc_identity_namespace, .err = error.InvalidDocIdentityNamespace },
+    .{ .status = .invalid_visibility_chunk, .err = error.InvalidVisibilityChunk },
+    .{ .status = .invalid_visibility_deleted_chunk, .err = error.InvalidVisibilityDeletedChunk },
+    .{ .status = .invalid_visibility_manifest, .err = error.InvalidVisibilityManifest },
+    .{ .status = .corrupt_replay_metadata, .err = error.CorruptReplayMetadata },
     .{ .status = .invalid_timeline_record, .err = error.InvalidTimelineRecord },
     .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
     .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
@@ -1759,8 +1765,19 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
     }
 }
 
+test "ordered merge identity failures survive owner callbacks without a generic retry" {
+    const errors = [_]anyerror{ error.InvalidDocIdentity, error.InvalidDocIdentityNamespace, error.InvalidVisibilityChunk, error.InvalidVisibilityDeletedChunk, error.InvalidVisibilityManifest, error.CorruptReplayMetadata };
+    for (errors, 1226..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 99), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 100), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
