@@ -757,6 +757,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "(#1095)",
         "db query drops full text hits whose stored document row was deleted directly from the store",
         "db native document filters preserve paged totals across representations",
+        "db artifact member navigation reads selected logical chunks without whole-source completion",
+        "db member literal uses a sealed substring generation and declines a stale source frontier",
         "db source visibility",
         "db text totals require presence",
         "db document extraction chunks units through source artifact enrichment",
@@ -1001,7 +1003,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "unit grouping batch-loads candidates and uses sanitized projected unit payloads",
             "distributed unit grouping defers payloads owned by another child range",
             "hierarchy positions round trip arbitrary components and preserve artifact ordering",
+            "hierarchy payload",
             "hierarchy stored-value sanitizer always removes the unit fingerprint",
+            "public artifact payload sanitizer preserves opaque values and strips every private hierarchy field",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),

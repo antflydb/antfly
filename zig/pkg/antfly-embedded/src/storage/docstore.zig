@@ -3148,7 +3148,12 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
-        var cur = try txn.openPhysicalCursorAdapter();
+        return scanPrefixKeysPageTxn(alloc, &txn, prefix, after_key, limit);
+    }
+
+    pub fn scanPrefixKeysPageTxn(alloc: Allocator, txn: *Txn, prefix: []const u8, after_key: ?[]const u8, limit: usize) ![][]u8 {
+        if (limit == 0) return try alloc.dupe([]u8, &.{});
+        var cur = try txn.openPhysicalKeyCursorAdapter();
         defer cur.close();
 
         var results = std.ArrayListUnmanaged([]u8).empty;
@@ -3163,7 +3168,8 @@ pub const DocStore = struct {
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
-                try results.append(alloc, try alloc.dupe(u8, entry.key));
+                try results.ensureUnusedCapacity(alloc, 1);
+                results.appendAssumeCapacity(try alloc.dupe(u8, entry.key));
                 if (results.items.len >= limit) break;
             }
             entry = (try cur.next()) orelse break;

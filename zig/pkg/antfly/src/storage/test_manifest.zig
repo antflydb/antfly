@@ -175,6 +175,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_backend_adapter;
     _ = @import("backend_conformance_test.zig");
     _ = @import("antfly_local_sources").storage_backend_erased;
+    _ = @import("antfly_local_sources").storage_backend_scan;
     _ = @import("antfly_local_sources").storage_backend_types;
     _ = @import("antfly_local_sources").storage_background_runtime;
     _ = @import("antfly_local_sources").storage_backup_codec;
@@ -254,6 +255,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_document_query;
     _ = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;
     _ = @import("antfly_local_sources").storage_db_enrichment_asset_producer;
+    _ = @import("antfly_local_sources").storage_db_enrichment_asset_submissions;
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker;
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker_stub;
     _ = @import("antfly_local_sources").storage_db_enrichment_config_validation;
@@ -297,6 +299,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_maintenance_transaction_runtime;
     _ = @import("antfly_local_sources").storage_db_maintenance_graph_ttl_migration;
     _ = @import("antfly_local_sources").storage_db_maintenance_ttl_runtime;
+    _ = @import("antfly_local_sources").storage_db_memory_cycles;
     _ = @import("antfly_local_sources").storage_db_merge_contract;
     _ = @import("antfly_local_sources").storage_db_merge_page_system_test;
     _ = @import("antfly_local_sources").storage_db_merge_page_wire;
@@ -465,6 +468,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_lsm_backend_ledger_reclamation;
     _ = @import("antfly_local_sources").storage_lsm_backend_local_reader;
     _ = @import("antfly_local_sources").storage_lsm_backend_memtable_reclamation;
+    _ = @import("antfly_local_sources").storage_lsm_backend_merge_read_window;
     _ = @import("antfly_local_sources").storage_lsm_backend_compaction_scheduler;
     _ = @import("antfly_local_sources").storage_lsm_backend_mod;
     _ = @import("antfly_local_sources").storage_lsm_backend_manifest_set;
@@ -589,6 +593,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_publication_wire;
     _ = @import("antfly_local_sources").storage_db_artifact_reconcile;
     _ = @import("antfly_local_sources").storage_db_artifact_reconcile_intent;
+    _ = @import("antfly_local_sources").storage_db_artifact_seed_chunks;
     _ = @import("antfly_local_sources").storage_db_artifact_semantics;
     _ = @import("antfly_local_sources").storage_db_artifact_source_gap;
     _ = @import("antfly_local_sources").storage_db_artifact_stream_census;

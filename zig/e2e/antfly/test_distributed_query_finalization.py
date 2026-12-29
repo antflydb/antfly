@@ -257,7 +257,9 @@ def test_distributed_member_sort_cursor_keeps_both_identities(distributed_api_ur
             "fields": [],
             "hierarchy": {"ancestors": {"source": {"fields": fields}}},
         }
-        response = wait_until(lambda: _query(api, table, projected), timeout_s=30)
+        response = wait_until(
+            lambda body=projected: _query(api, table, body), timeout_s=30
+        )
         assert response is not None
         (chunk,) = (
             h["hierarchy"]
@@ -280,7 +282,9 @@ def test_distributed_member_sort_cursor_keeps_both_identities(distributed_api_ur
                 }
             },
         }
-        response = wait_until(lambda: _query(api, table, grouped), timeout_s=30)
+        response = wait_until(
+            lambda body=grouped: _query(api, table, body), timeout_s=30
+        )
         assert response is not None
         (parent,) = response["hits"]["hits"]
         assert parent["_id"] == "doc"
@@ -295,8 +299,15 @@ def test_distributed_member_sort_cursor_keeps_both_identities(distributed_api_ur
     assert [h["_id"] for h in expected] == [alias, alias, "doc"]
     assert expected[0]["_source"] == docs[alias]
     assert expected[1]["hierarchy"]["parent_doc_key"] == "doc"
+    assert expected[1]["_source"] == {"body": "triangularkey"}
+    assert expected[2]["_source"] == {"body": "triangularkey"}
     assert expected[0]["_sort"] != expected[1]["_sort"]
     token = response["remote_snapshot"]
+    replay = {**ordered, "remote_snapshot": token, "fields": ["tags.1.name"]}
+    result = _query(api, table, replay)
+    assert result["remote_snapshot"] == token
+    assert result["hits"]["hits"][2]["_source"] == {"tags": [{"name": "second"}]}
+
     for direction in ("search_after", "search_before"):
         for i, hit in enumerate(expected):
             page = _query(

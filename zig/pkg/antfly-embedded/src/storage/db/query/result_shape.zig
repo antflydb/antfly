@@ -22,6 +22,7 @@ const artifact_ids = @import("../artifact_ids.zig");
 const internal_keys = @import("../../internal_keys.zig");
 const hierarchy_navigation = @import("../../hierarchy_navigation.zig");
 const graph_exec = @import("graph_exec.zig");
+const PublicPlan = @import("../document_query.zig").PublicPlan;
 
 pub const VisibleHitEvaluator = struct {
     worker_stop: ?*const std.atomic.Value(bool) = null,
@@ -46,6 +47,9 @@ pub const VisibleHitEvaluator = struct {
 };
 
 pub const ChunkParentResultShaper = struct {
+    /// A native provider can read just the unit markers for a ranked
+    /// window. Each populated output belongs to the caller, even on error.
+    resolve_unit_identities: ?*const fn (?*anyopaque, Allocator, []const types.SearchHit, []?ChunkUnitIdentity) anyerror!void = null,
     ctx: ?*anyopaque,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     resolve_parent_id: *const fn (
@@ -167,6 +171,7 @@ pub const StoredPatternFilterExecutor = struct {
 };
 
 pub const SearchResultPostprocessor = struct {
+    resolve_unit_identities: @FieldType(ChunkParentResultShaper, "resolve_unit_identities") = null,
     /// When present, the payload and parent callbacks share a read view
     /// across batches. Visibility and ordinal lookups keep their own context.
     pinned_read_ctx: ?*anyopaque = null,
@@ -528,19 +533,32 @@ pub fn reshapeChunkBackedResult(
     // contribute to its best score and revision check.
     const previous = try scratch.alloc(u32, if (with_children) raw.hits.len else 0);
     defer scratch.free(previous);
+    const native = if (group_by_unit) shaper.resolve_unit_identities else null;
+    const buffer = try scratch.alloc(?ChunkUnitIdentity, if (native != null) @min(raw.hits.len, member_batch_size) else 0);
+    defer scratch.free(buffer);
     var start: usize = 0;
-    while (start < raw.hits.len) : (start += 256) {
+    while (start < raw.hits.len) : (start += member_batch_size) {
         try control.check();
-        const window = raw.hits[start..@min(start + 256, raw.hits.len)];
-        const payloads = if (group_by_unit) try loadMissingUnitChunkPayloads(scratch, window, shaper) else null;
+        const window = raw.hits[start..@min(start + member_batch_size, raw.hits.len)];
+        const identities = buffer[0..@min(buffer.len, window.len)];
+        @memset(identities, null);
+        defer for (identities) |*slot| if (slot.*) |*identity| identity.deinit(scratch);
+        if (native) |resolve| try resolve(shaper.ctx, scratch, window, identities);
+        const payloads = if (group_by_unit and native == null)
+            try loadMissingUnitChunkPayloads(scratch, window, shaper)
+        else
+            null;
         defer if (payloads) |values| freeOptionalOwnedBytes(scratch, values);
 
         for (window, 0..) |hit, local| {
             const index: u32 = @intCast(start + local);
-            var identity = if (group_by_unit)
-                try resolveHitUnitIdentity(scratch, hit, hit.stored_data orelse payloads.?[local] orelse return error.StoredDocMissing)
-            else
-                ChunkUnitIdentity{ .key = try shaper.resolve_parent_id(shaper.ctx, scratch, hit) };
+            var identity = if (!group_by_unit)
+                ChunkUnitIdentity{ .key = try shaper.resolve_parent_id(shaper.ctx, scratch, hit) }
+            else if (native != null) take: {
+                const row = identities[local] orelse return error.StoredDocMissing;
+                identities[local] = null;
+                break :take row;
+            } else try resolveHitUnitIdentity(scratch, hit, hit.stored_data orelse payloads.?[local] orelse return error.StoredDocMissing);
             defer identity.deinit(scratch);
             // Intersect the shard's ranked units with the globally selected
             // keys before paging. A second unit of the same source must
@@ -609,9 +627,16 @@ pub fn reshapeChunkBackedResult(
     if (parents.items.len > 0) {
         if (group_by_unit) {
             if (!req.defer_hierarchy_child_hydration) {
-                if (req.include_stored) try loadUnitStoredForGroupedHits(alloc, req, &parents, shaper);
-                if (req.hierarchy_include_unit) try loadGroupedUnitAncestors(alloc, req, &parents, shaper);
-                if (req.hierarchy_include_source) try loadGroupedSourceAncestors(alloc, req, &parents, shaper);
+                const shared = req.include_stored and req.hierarchy_include_unit and sameUnitProjection(&req);
+                if (req.include_stored) {
+                    try loadGroupedUnitProjection(alloc, req, parents.items, shaper, control, if (shared) .both else .hit);
+                }
+                if (req.hierarchy_include_unit and !shared) {
+                    const projection = hierarchyAncestorProjectionRequest(req, req.hierarchy_unit_fields, req.hierarchy_unit_include_all_fields);
+                    try loadGroupedUnitProjection(alloc, projection, parents.items, shaper, control, .ancestor);
+                }
+                if (req.hierarchy_include_source) try loadGroupedSourceAncestors(alloc, req, parents.items, shaper, control);
+                try control.check();
             }
         } else if (req.include_stored) {
             try loadParentStoredForGroupedHits(alloc, req, &parents, shaper);
@@ -698,7 +723,7 @@ fn groupedPageOrder(alloc: Allocator, groups: *const ChunkGroups, hits: []const 
     return order;
 }
 
-const ChunkUnitIdentity = struct {
+pub const ChunkUnitIdentity = struct {
     key: []u8,
     fingerprint: ?[]u8 = null,
 
@@ -709,24 +734,48 @@ const ChunkUnitIdentity = struct {
     }
 };
 
+/// Only decode the requested markers. Logical unit keys contain escaped
+/// separators, so they cannot be compared as raw JSON. The caller's
+/// scratch outlives every borrowed string. Arrays of bytes are not strings.
+pub fn chunkMarkers(
+    scratch: Allocator,
+    payload: []const u8,
+    comptime names: []const []const u8,
+    comptime non_string: enum { reject, ignore },
+) ![names.len]?[]const u8 {
+    var fields: [names.len]?[]const u8 = undefined;
+    @import("antfly-json").objectFields(@import("antfly_platform").allocator.reclaimingScratch(scratch), payload, names, &fields) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidChunkArtifact,
+        else => return err,
+    };
+    for (&fields) |*field| {
+        const raw = field.* orelse continue;
+        if (raw.len == 0 or raw[0] != '"') {
+            if (non_string == .reject) return error.InvalidChunkArtifact;
+            field.* = null;
+            continue;
+        }
+        field.* = try std.json.parseFromSliceLeaky([]const u8, scratch, raw, .{ .allocate = .alloc_if_needed });
+    }
+    return fields;
+}
+
 fn resolveHitUnitIdentity(
     alloc: Allocator,
     hit: types.SearchHit,
     stored: []const u8,
 ) !ChunkUnitIdentity {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const fingerprint = parsed.value.object.get(hierarchy_navigation.unit_fingerprint_field);
-    if (fingerprint != null and (fingerprint.? != .string or fingerprint.?.string.len == 0)) {
-        return error.InvalidChunkArtifact;
-    }
+    var buf: [4096]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&buf, @import("antfly_platform").allocator.reclaimingScratch(alloc));
+    var arena = std.heap.ArenaAllocator.init(stack.allocator());
+    defer arena.deinit();
+    const markers = try chunkMarkers(arena.allocator(), stored, &.{ "_parent_unit_key", hierarchy_navigation.unit_fingerprint_field }, .reject);
+    const fingerprint = markers[1];
+    if (fingerprint) |value| if (value.len == 0) return error.InvalidChunkArtifact;
 
-    const unit_key = if (parsed.value.object.get("_parent_unit_key")) |value| blk: {
-        if (value != .string or !internal_keys.isDocumentUnitArtifactRecordKey(value.string)) {
-            return error.InvalidChunkArtifact;
-        }
-        break :blk try alloc.dupe(u8, value.string);
+    const unit_key = if (markers[0]) |key| blk: {
+        if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidChunkArtifact;
+        break :blk try alloc.dupe(u8, key);
     } else if (hit.artifact_ref) |artifact_ref| blk: {
         if (artifact_ref.kind == .asset) {
             const unit_id = artifact_ref.unit_id orelse return error.UnsupportedHierarchyGrouping;
@@ -754,7 +803,7 @@ fn resolveHitUnitIdentity(
     errdefer alloc.free(unit_key);
     return .{
         .key = unit_key,
-        .fingerprint = if (fingerprint) |value| try alloc.dupe(u8, value.string) else null,
+        .fingerprint = if (fingerprint) |value| try alloc.dupe(u8, value) else null,
     };
 }
 
@@ -813,11 +862,20 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
 /// Skip the text, dense vectors and provenance when only membership
 /// matters. The private key identifies the document, producer and unit.
 pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u8) !bool {
+    const UnitKey = struct {
+        bytes: []const u8,
+
+        // []const u8 alone would also accept a JSON array of integers.
+        pub fn jsonParse(a: Allocator, scanner: anytype, options: std.json.ParseOptions) !@This() {
+            if (try scanner.peekNextTokenType() != .string) return error.UnexpectedToken;
+            return .{ .bytes = try std.json.innerParse([]const u8, a, scanner, options) };
+        }
+    };
     var buf: [512]u8 align(@alignOf(std.c.max_align_t)) = undefined;
     var stack: std.heap.BufferFirstAllocator = .init(&buf, alloc);
     var arena = std.heap.ArenaAllocator.init(stack.allocator());
     defer arena.deinit();
-    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: []const u8 }, arena.allocator(), payload, .{
+    const marker = std.json.parseFromSliceLeaky(struct { _parent_unit_key: UnitKey }, arena.allocator(), payload, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_if_needed,
     }) catch |err| switch (err) {
@@ -825,8 +883,9 @@ pub fn chunkBelongsToUnit(alloc: Allocator, unit: []const u8, payload: []const u
         error.MissingField => return error.UnsupportedHierarchyGrouping,
         else => return error.InvalidChunkArtifact,
     };
-    if (!internal_keys.isDocumentUnitArtifactRecordKey(marker._parent_unit_key)) return error.InvalidChunkArtifact;
-    return std.mem.eql(u8, marker._parent_unit_key, unit);
+    const key = marker._parent_unit_key.bytes;
+    if (!internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidChunkArtifact;
+    return std.mem.eql(u8, key, unit);
 }
 
 fn selectedUnit(keys: []const []const u8, key: []const u8) bool {
@@ -945,47 +1004,66 @@ fn loadMissingUnitChunkPayloads(
     return loaded;
 }
 
-fn loadUnitStoredForGroupedHits(
+const GroupedUnitTarget = enum { hit, ancestor, both };
+
+fn sameUnitProjection(req: *const types.SearchRequest) bool {
+    if (req.defer_stored_projection or req.include_all_fields != req.hierarchy_unit_include_all_fields or
+        req.fields.len != req.hierarchy_unit_fields.len) return false;
+    for (req.fields, req.hierarchy_unit_fields) |field, ancestor| {
+        if (!std.mem.eql(u8, field, ancestor)) return false;
+    }
+    return true;
+}
+
+fn loadGroupedUnitProjection(
     alloc: Allocator,
     req: types.SearchRequest,
-    units: *std.ArrayListUnmanaged(types.SearchHit),
+    units: []types.SearchHit,
     shaper: ChunkParentResultShaper,
+    control: @import("../../../search/query.zig").ExecutionControl,
+    target: GroupedUnitTarget,
 ) !void {
-    if (shaper.load_projected_stored == null and shaper.load_many_projected_stored == null and
-        shaper.load_stored == null and shaper.load_many_stored == null) return;
-    const keys = try alloc.alloc([]const u8, units.items.len);
-    defer alloc.free(keys);
-    for (units.items, 0..) |hit, i| keys[i] = hit.id;
+    const many = shaper.load_many_projected_stored != null or shaper.load_many_stored != null;
+    const projected = if (many) shaper.load_many_projected_stored != null else shaper.load_projected_stored != null;
+    if (!many and !projected and shaper.load_stored == null) return;
 
-    if (shaper.load_many_projected_stored != null or shaper.load_many_stored != null) {
-        const loaded = if (shaper.load_many_projected_stored) |load_many_projected|
-            try load_many_projected(shaper.ctx, alloc, req, keys)
-        else
-            try shaper.load_many_stored.?(shaper.ctx, alloc, keys);
-        defer freeOptionalOwnedBytes(alloc, loaded);
-        if (loaded.len != units.items.len) return error.InvalidChunkArtifact;
-        for (units.items, 0..) |*hit, i| {
-            const stored = loaded[i] orelse {
-                if (req.defer_hierarchy_child_hydration) continue;
-                return error.StoredDocMissing;
-            };
-            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
-            alloc.free(stored);
-            loaded[i] = null;
-        }
-        return;
-    }
-    for (units.items) |*hit| {
-        const stored = if (shaper.load_projected_stored) |load_projected|
-            try load_projected(shaper.ctx, alloc, req, hit.id)
-        else
-            try shaper.load_stored.?(shaper.ctx, alloc, hit.id);
-        const value = stored orelse {
-            if (req.defer_hierarchy_child_hydration) continue;
-            return error.StoredDocMissing;
+    // Sanitizing a unit always emits new bytes. The read buffers must be
+    // reclaimable between windows, even if the hit lives in an arena.
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const batch: usize = if (many) member_batch_size else 1;
+    var start: usize = 0;
+    while (start < units.len) : (start += batch) {
+        try control.check();
+        const window = units[start..@min(start + batch, units.len)];
+        var keys: [member_batch_size][]const u8 = undefined;
+        for (window, 0..) |hit, i| keys[i] = hit.id;
+        var single: [1]?[]u8 = undefined;
+        const rows = if (shaper.load_many_projected_stored) |load_many|
+            try load_many(shaper.ctx, scratch, req, keys[0..window.len])
+        else if (shaper.load_many_stored) |load_many|
+            try load_many(shaper.ctx, scratch, keys[0..window.len])
+        else blk: {
+            single[0] = if (shaper.load_projected_stored) |load_one|
+                try load_one(shaper.ctx, scratch, req, keys[0])
+            else
+                try shaper.load_stored.?(shaper.ctx, scratch, keys[0]);
+            break :blk single[0..];
         };
-        defer alloc.free(value);
-        hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
+        defer {
+            for (rows) |row| if (row) |value| scratch.free(value);
+            if (many) scratch.free(rows);
+        }
+        if (rows.len != window.len) return error.InvalidChunkArtifact;
+        try control.check();
+        for (window, rows) |*hit, row| {
+            const stored = row orelse return error.StoredDocMissing;
+            const clean = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
+            if (target != .ancestor) hit.stored_data = clean;
+            if (target != .hit) {
+                hit.ancestor_unit_data = if (target == .both) try alloc.dupe(u8, clean) else clean;
+                hit.projected_ancestors.unit = projected;
+            }
+        }
     }
 }
 
@@ -1002,104 +1080,70 @@ fn hierarchyAncestorProjectionRequest(
     return projection;
 }
 
-fn loadGroupedUnitAncestors(
-    alloc: Allocator,
-    req: types.SearchRequest,
-    units: *std.ArrayListUnmanaged(types.SearchHit),
-    shaper: ChunkParentResultShaper,
-) !void {
-    if (shaper.load_projected_stored == null and shaper.load_many_projected_stored == null and
-        shaper.load_stored == null and shaper.load_many_stored == null) return;
-
-    const projection = hierarchyAncestorProjectionRequest(
-        req,
-        req.hierarchy_unit_fields,
-        req.hierarchy_unit_include_all_fields,
-    );
-    const keys = try alloc.alloc([]const u8, units.items.len);
-    defer alloc.free(keys);
-    for (units.items, 0..) |hit, i| keys[i] = hit.id;
-
-    if (shaper.load_many_projected_stored != null or shaper.load_many_stored != null) {
-        const loaded = if (shaper.load_many_projected_stored) |load_many_projected|
-            try load_many_projected(shaper.ctx, alloc, projection, keys)
-        else
-            try shaper.load_many_stored.?(shaper.ctx, alloc, keys);
-        defer freeOptionalOwnedBytes(alloc, loaded);
-        if (loaded.len != units.items.len) return error.InvalidChunkArtifact;
-        for (units.items, 0..) |*hit, i| {
-            const stored = loaded[i] orelse {
-                if (req.defer_hierarchy_child_hydration) continue;
-                return error.StoredDocMissing;
-            };
-            hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
-            hit.projected_ancestors.unit = shaper.load_many_projected_stored != null;
-        }
-        return;
-    }
-
-    for (units.items) |*hit| {
-        const stored = if (shaper.load_projected_stored) |load_projected|
-            try load_projected(shaper.ctx, alloc, projection, hit.id)
-        else
-            try shaper.load_stored.?(shaper.ctx, alloc, hit.id);
-        const value = stored orelse {
-            if (req.defer_hierarchy_child_hydration) continue;
-            return error.StoredDocMissing;
-        };
-        defer alloc.free(value);
-        hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
-        hit.projected_ancestors.unit = shaper.load_projected_stored != null;
-    }
-}
-
 fn loadGroupedSourceAncestors(
     alloc: Allocator,
     req: types.SearchRequest,
-    units: *std.ArrayListUnmanaged(types.SearchHit),
+    units: []types.SearchHit,
     shaper: ChunkParentResultShaper,
+    control: @import("../../../search/query.zig").ExecutionControl,
 ) !void {
     const projection = hierarchyAncestorProjectionRequest(
         req,
         req.hierarchy_source_fields,
         req.hierarchy_source_include_all_fields,
     );
-    var source_indexes = std.StringHashMapUnmanaged(usize).empty;
-    defer source_indexes.deinit(alloc);
-    var source_ids = std.ArrayListUnmanaged([]const u8).empty;
-    defer source_ids.deinit(alloc);
-    const hit_source_indexes = try alloc.alloc(usize, units.items.len);
-    defer alloc.free(hit_source_indexes);
-
-    for (units.items, 0..) |hit, hit_index| {
-        const source_id = (hit.artifact_ref orelse return error.InvalidChunkArtifact).document_id;
-        const gop = try source_indexes.getOrPut(alloc, source_id);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = source_id;
-            gop.value_ptr.* = source_ids.items.len;
-            try source_ids.append(alloc, source_id);
-        }
-        hit_source_indexes[hit_index] = gop.value_ptr.*;
+    // Deduplicate across the full page. Keep only a link per unit and
+    // borrow source IDs from the hits while reading bounded batches.
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var groups: std.StringArrayHashMapUnmanaged(struct { first: u32, last: u32 }) = .empty;
+    defer groups.deinit(scratch);
+    const next = try scratch.alloc(u32, units.len);
+    defer scratch.free(next);
+    for (units, 0..) |hit, i| {
+        if (i % member_batch_size == 0) try control.check();
+        const key = (hit.artifact_ref orelse return error.InvalidChunkArtifact).document_id;
+        const pos: u32 = @intCast(i);
+        const entry = try groups.getOrPut(scratch, key);
+        if (entry.found_existing) {
+            next[entry.value_ptr.last] = pos;
+            entry.value_ptr.last = pos;
+        } else entry.value_ptr.* = .{ .first = pos, .last = pos };
     }
 
-    const loaded = if (shaper.load_parent_stored_many) |load_many|
-        try load_many(shaper.ctx, alloc, projection, source_ids.items)
-    else blk: {
-        const out = try alloc.alloc(?[]u8, source_ids.items.len);
-        errdefer freeOptionalOwnedBytes(alloc, out);
-        @memset(out, null);
-        for (source_ids.items, 0..) |source_id, i| {
-            out[i] = try shaper.load_parent_stored(shaper.ctx, alloc, projection, source_id);
+    const batch: usize = if (shaper.load_parent_stored_many != null) member_batch_size else 1;
+    var start: usize = 0;
+    var visited: usize = 0;
+    while (start < groups.count()) : (start += batch) {
+        try control.check();
+        const end = @min(start + batch, groups.count());
+        const keys = groups.keys()[start..end];
+        var single: [1]?[]u8 = undefined;
+        const rows = if (shaper.load_parent_stored_many) |load_many|
+            try load_many(shaper.ctx, scratch, projection, keys)
+        else blk: {
+            single[0] = try shaper.load_parent_stored(shaper.ctx, scratch, projection, keys[0]);
+            break :blk single[0..];
+        };
+        defer {
+            for (rows) |row| if (row) |value| scratch.free(value);
+            if (shaper.load_parent_stored_many != null) scratch.free(rows);
         }
-        break :blk out;
-    };
-    defer freeOptionalOwnedBytes(alloc, loaded);
-    if (loaded.len != source_ids.items.len) return error.InvalidChunkArtifact;
-
-    for (units.items, hit_source_indexes) |*hit, source_index| {
-        const stored = loaded[source_index] orelse continue;
-        hit.ancestor_source_data = try alloc.dupe(u8, stored);
-        hit.projected_ancestors.source = true;
+        if (rows.len != keys.len) return error.InvalidChunkArtifact;
+        try control.check();
+        for (groups.values()[start..end], rows) |group, *row| {
+            const stored = row.* orelse continue;
+            const value = try retainLoadedBody(scratch, alloc, row, stored);
+            units[group.first].ancestor_source_data = value;
+            units[group.first].projected_ancestors.source = true;
+            var pos = group.first;
+            while (pos != group.last) {
+                pos = next[pos];
+                visited += 1;
+                if (visited % member_batch_size == 0) try control.check();
+                units[pos].ancestor_source_data = try alloc.dupe(u8, value);
+                units[pos].projected_ancestors.source = true;
+            }
+        }
     }
 }
 
@@ -1132,7 +1176,7 @@ fn chunkStorageKeyForArtifactRefAlloc(alloc: Allocator, artifact_ref: types.Arti
 
 // An untyped hit id can be an ordinary document even if it spells a
 // valid public artifact id. Only physical keys carry structural provenance.
-fn chunkStorageKeyForHitAlloc(alloc: Allocator, hit: types.SearchHit) !?[]u8 {
+fn chunkStorageKeyForHitAlloc(alloc: Allocator, hit: anytype) !?[]u8 {
     if (hit.artifact_ref) |ref| return chunkStorageKeyForArtifactRefAlloc(alloc, ref);
     const base = internal_keys.derivedEmbeddingBaseKey(hit.id) orelse hit.id;
     if (internal_keys.isChunkArtifactRecordKey(base) or
@@ -1156,6 +1200,8 @@ pub const DirectMemberLoader = struct {
     /// Mixed native vector indexes also return whole-document embeddings.
     /// Fingerprint their unprojected source in the same bounded batch.
     load_primary_embeddings: bool = false,
+    /// Named traversal reports content and producer revisions even on ID-only pages.
+    require_revisions: bool = false,
     /// Project from the same complete body used for the revision and
     /// ancestry. The returned bytes belong to the supplied output allocator.
     project: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, []const u8, []const u8) anyerror![]u8 = null,
@@ -1218,9 +1264,22 @@ const ProducerDigests = std.ArrayHashMapUnmanaged(MemberProducer, ?[32]u8, Membe
 /// The caller retains ownership on success and failure. The same digest
 /// cache covers every batch, even for thousands of chunks of one source.
 pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchResult, loader: DirectMemberLoader) !void {
-    const alloc = result.alloc;
-    const hits = result.hits;
-    if (!req.include_stored and !req.hierarchy_include_source and !req.hierarchy_include_unit) return;
+    return hydrateMemberRows(req, result.alloc, result.stored_data_allocator orelse result.alloc, result.hits, loader);
+}
+
+/// Borrow matches across groups in rank order. Each selected child retains
+/// ownership of its fields, including on a failed read or projection.
+pub fn hydrateGroupedMemberBatch(req: types.SearchRequest, alloc: Allocator, hits: []const *types.ChunkHit, loader: DirectMemberLoader) !void {
+    std.debug.assert(hits.len <= member_batch_size);
+    try hydrateMemberRows(req, alloc, alloc, hits, loader);
+}
+
+fn memberAt(hits: anytype, index: usize) if (@TypeOf(hits) == []types.SearchHit) *types.SearchHit else *types.ChunkHit {
+    return if (@TypeOf(hits) == []types.SearchHit) &hits[index] else hits[index];
+}
+
+fn hydrateMemberRows(req: types.SearchRequest, alloc: Allocator, stored_alloc: Allocator, hits: anytype, loader: DirectMemberLoader) !void {
+    if (!loader.require_revisions and !req.include_stored and !req.hierarchy_include_source and !req.hierarchy_include_unit) return;
     if (hits.len == 0 or (loader.load_stored == null and loader.load_many_stored == null)) return;
     const control = @import("../../../search/query.zig").ExecutionControl{
         .cancellation = req.cancellation,
@@ -1238,6 +1297,19 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         hierarchyAncestorProjectionRequest(req, req.hierarchy_source_fields, false)
     else
         null;
+    // Project the unit's own public fields without resolving synthetic
+    // document fields or compacting arrays a second time in the response
+    // encoder. Reuse the plan across windows.
+    var unit_projection = if (req.hierarchy_include_unit and !req.hierarchy_unit_include_all_fields)
+        try PublicPlan.init(scratch, .{
+            .fields = req.hierarchy_unit_fields,
+            .include_all_fields = false,
+            .output_exact = true,
+        })
+    else
+        null;
+    defer if (unit_projection) |*plan| plan.deinit();
+    const unit_plan = if (unit_projection) |*plan| plan else null;
 
     var first: usize = 0;
     while (first < hits.len) : (first += member_batch_size) {
@@ -1258,7 +1330,8 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         defer for (keys[0..unique], 0..) |key, i| {
             if (!primary_rows.isSet(i)) scratch.free(key);
         };
-        for (window, 0..) |*hit, i| {
+        for (0..window.len) |i| {
+            const hit = memberAt(window, i);
             const key = try chunkStorageKeyForHitAlloc(scratch, hit.*) orelse blk: {
                 // A whole-document embedding is its own source. Its
                 // ancestor can request fields omitted from the hit, even
@@ -1308,7 +1381,6 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         // Load a page of missing bodies directly into their final owner.
         // Projected and ancestor-only pages discard full chunks, so their
         // windows must be reclaimable even when the result uses an arena.
-        const stored_alloc = result.stored_data_allocator orelse alloc;
         const body_alloc = if (keep_all) stored_alloc else scratch;
         const payloads = try loader.read(body_alloc, keys[0..unique]);
         defer freeOptionalOwnedBytes(body_alloc, payloads);
@@ -1318,7 +1390,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
             // missing state is a cached result too.
             const start = states.count();
             for (positions[0..count], rows[0..count]) |pos, row| {
-                const hit = &window[pos];
+                const hit = memberAt(window, pos);
                 if (payloads[row] == null and hit.stored_data == null) continue;
                 if (hit.artifact_ref) |*ref| _ = try states.getOrPutValue(scratch, MemberProducer.fromRef(ref), null);
             }
@@ -1328,7 +1400,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
             }
         }
         for (positions[0..count], rows[0..count], 0..) |pos, row, i| {
-            const hit = &window[pos];
+            const hit = memberAt(window, pos);
             const key = keys[row];
             const primary = if (primary_rows.isSet(row)) primaries.get(key).? else null;
             const full = payloads[row];
@@ -1345,6 +1417,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
                         try SharedPrimary.project(common, .stored, loader, stored_alloc, req, key, bytes)
                     else
                         try retainLoadedBody(body_alloc, stored_alloc, stored, bytes);
+                    if (comptime @TypeOf(hit) == *types.ChunkHit) hit.projected_match = project != null;
                 }
             }
             const payload = full orelse hit.stored_data;
@@ -1363,17 +1436,34 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
                 }
                 continue;
             }
+            // The member key alone names its source, including legacy
+            // plain-text chunks with no JSON producer metadata.
+            if (!req.hierarchy_include_unit or hit.ancestor_unit_data != null) {
+                if (req.hierarchy_include_source and hit.ancestor_source_data == null) {
+                    const parent = artifact_ids.memberDocumentIdAlloc(scratch, key) catch |err| switch (err) {
+                        error.InvalidInternalUserKey => continue,
+                        else => return err,
+                    };
+                    infos[i] = .{ .parent_doc_key = parent orelse continue };
+                }
+                continue;
+            }
             const info = parseChunkAncestorInfoAlloc(scratch, key, payload) catch |err| switch (err) {
                 error.InvalidChunkArtifact, error.InvalidInternalUserKey => continue,
                 else => return err,
             };
             infos[i] = info;
-            if (!req.hierarchy_include_unit or hit.ancestor_unit_data != null) continue;
             const unit = info.unit_key orelse continue;
             if (!std.mem.eql(u8, key, unit)) continue;
             // A unit member and its ancestor share a key. Reuse the full
             // payload even if the hit already holds a narrower projection.
-            if (full) |bytes| hit.ancestor_unit_data = try retainLoadedBody(body_alloc, alloc, stored, bytes);
+            if (full) |bytes| {
+                hit.ancestor_unit_data = if (unit_plan) |plan|
+                    (try plan.apply(scratch, alloc, bytes)).json
+                else
+                    try retainLoadedBody(body_alloc, alloc, stored, bytes);
+                hit.projected_ancestors.unit = unit_plan != null;
+            }
             // This key was already read, including a definitive miss.
             scratch.free(unit);
             infos[i].?.unit_key = null;
@@ -1384,7 +1474,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         }
         if (req.hierarchy_include_unit) {
             try control.check();
-            try hydrateDirectAncestors(.unit, alloc, window, positions[0..count], infos, loader, &primaries, null);
+            try hydrateDirectAncestors(.unit, alloc, window, positions[0..count], infos, loader, &primaries, unit_plan);
         }
     }
     try control.check();
@@ -1431,12 +1521,12 @@ const SharedPrimary = struct {
 fn hydrateDirectAncestors(
     comptime level: enum { source, unit },
     alloc: Allocator,
-    hits: []types.SearchHit,
+    hits: anytype,
     positions: []const u8,
     infos: []const ?ChunkAncestorInfo,
     loader: DirectMemberLoader,
     primaries: *const PrimaryMembers,
-    projection: ?*const types.SearchRequest,
+    projection: if (level == .source) ?*const types.SearchRequest else ?*const PublicPlan,
 ) !void {
     // Adjacent or interleaved siblings can share one physical ancestor.
     // Keep references only through this bounded window. SearchHit still
@@ -1448,14 +1538,16 @@ fn hydrateDirectAncestors(
     var next: [member_batch_size]u8 = undefined;
     for (positions, infos) |pos, maybe_info| {
         const info = maybe_info orelse continue;
-        const target = &@field(hits[pos], field);
+        const hit = memberAt(hits, pos);
+        const target = &@field(hit.*, field);
         if (target.* != null) continue;
         const key = if (level == .source) info.parent_doc_key else info.unit_key orelse continue;
         if (level == .source) {
             if (primaries.get(key)) |primary| {
-                if (hits[primary.last].ancestor_source_data) |bytes| {
+                const source = memberAt(hits, primary.last);
+                if (source.ancestor_source_data) |bytes| {
                     target.* = try alloc.dupe(u8, bytes);
-                    hits[pos].projected_ancestors.source = hits[primary.last].projected_ancestors.source;
+                    hit.projected_ancestors.source = source.projected_ancestors.source;
                 }
                 continue;
             }
@@ -1472,10 +1564,14 @@ fn hydrateDirectAncestors(
     defer freeOptionalOwnedBytes(read_alloc, values);
     for (pending.keys(), pending.values(), values) |key, group, *value| {
         const bytes = value.* orelse continue;
-        const target = &@field(hits[group.first], field);
+        const first = memberAt(hits, group.first);
+        const target = &@field(first.*, field);
         if (projection) |req| {
-            target.* = try loader.project.?(loader.ctx, alloc, req.*, key, bytes);
-            @field(hits[group.first].projected_ancestors, @tagName(level)) = true;
+            target.* = if (level == .source)
+                try loader.project.?(loader.ctx, alloc, req.*, key, bytes)
+            else
+                (try req.apply(scratch, alloc, bytes)).json;
+            @field(first.projected_ancestors, @tagName(level)) = true;
         } else {
             target.* = bytes;
             value.* = null;
@@ -1483,8 +1579,9 @@ fn hydrateDirectAncestors(
         var pos = group.first;
         while (pos != group.last) {
             pos = next[pos];
-            @field(hits[pos], field) = try alloc.dupe(u8, target.*.?);
-            @field(hits[pos].projected_ancestors, @tagName(level)) = projection != null;
+            const sibling = memberAt(hits, pos);
+            @field(sibling.*, field) = try alloc.dupe(u8, target.*.?);
+            @field(sibling.projected_ancestors, @tagName(level)) = projection != null;
         }
     }
 }
@@ -1499,7 +1596,7 @@ pub fn memberStateDigest(raw: []const u8) [32]u8 {
 fn hydrateArtifactRevision(
     alloc: Allocator,
     scratch: Allocator,
-    hit: *types.SearchHit,
+    hit: anytype,
     payload: []const u8,
     loader: DirectMemberLoader,
     states: *ProducerDigests,
@@ -1558,38 +1655,25 @@ fn parseChunkAncestorInfoAlloc(alloc: Allocator, chunk_key: []const u8, payload:
     defer decoded.deinit(alloc);
     // Native keys own source identity. Generic asset payloads are application
     // data and may legitimately contain fields named parent_doc_key.
-    const parent_doc_key = try alloc.dupe(u8, decoded.document_id);
+    const parent_doc_key = decoded.document_id;
+    decoded.document_id = &.{};
     errdefer alloc.free(parent_doc_key);
     if (decoded.kind == .asset) return .{
         .parent_doc_key = parent_doc_key,
         .unit_key = if (decoded.unit_id) |unit| try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, decoded.name, unit) else null,
     };
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload orelse return error.InvalidChunkArtifact, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const object = parsed.value.object;
-    const source_artifact_name = try jsonObjectStringDupe(alloc, object, "_source_artifact_name");
-    defer if (source_artifact_name) |name| alloc.free(name);
-    const parent_unit_id = decoded.unit_id;
-
-    const unit_key = if (source_artifact_name != null and parent_unit_id != null)
-        try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, source_artifact_name.?, parent_unit_id.?)
-    else blk: {
-        const unit_id = decoded.unit_id orelse break :blk null;
-        const producer = if (decoded.kind == .asset) decoded.name else if (decoded.source) |source| source.name else break :blk null;
-        break :blk try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, producer, unit_id);
-    };
-
+    // Ordinary chunks have no unit. Their payload can be plain text.
+    const unit_id = decoded.unit_id orelse return .{ .parent_doc_key = parent_doc_key };
+    var buf: [4096]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&buf, @import("antfly_platform").allocator.reclaimingScratch(alloc));
+    var arena = std.heap.ArenaAllocator.init(stack.allocator());
+    defer arena.deinit();
+    const markers = try chunkMarkers(arena.allocator(), payload orelse return error.InvalidChunkArtifact, &.{"_source_artifact_name"}, .ignore);
+    const producer = markers[0] orelse if (decoded.source) |source| source.name else return .{ .parent_doc_key = parent_doc_key };
     return .{
         .parent_doc_key = parent_doc_key,
-        .unit_key = unit_key,
+        .unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, parent_doc_key, producer, unit_id),
     };
-}
-
-fn jsonObjectStringDupe(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) !?[]u8 {
-    const value = object.get(key) orelse return null;
-    if (value != .string) return null;
-    return try alloc.dupe(u8, value.string);
 }
 
 fn searchHitScoresEqual(left: ?f32, right: ?f32) bool {
@@ -2359,6 +2443,7 @@ fn candidateFilters(processor: SearchResultPostprocessor, chunk_backed: bool) St
 fn candidateShaper(processor: SearchResultPostprocessor) ChunkParentResultShaper {
     return .{
         .ctx = processor.pinned_read_ctx orelse processor.ctx,
+        .resolve_unit_identities = processor.resolve_unit_identities,
         .resolve_parent_id = processor.resolve_parent_id,
         .worker_stop = processor.worker_stop,
         .load_parent_stored = processor.load_parent_stored,
@@ -2569,39 +2654,49 @@ fn reconcileArtifactRef(alloc: Allocator, slot: *?types.ArtifactRef, resolved: t
     } else slot.* = try resolved.clone(alloc);
 }
 
-fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+/// The physical key distinguishes an artifact from a document whose literal
+/// key is also a public artifact ID. Transfer both owned values in one pass.
+fn externalizeInternalIdentity(alloc: Allocator, hit: anytype) !bool {
     var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
     defer resolved.deinit(alloc);
-
-    const id = try alloc.dupe(u8, resolved.id);
+    const member = resolved.artifact_ref != null;
+    if (resolved.artifact_ref) |ref| {
+        if (hit.artifact_ref == null) {
+            hit.artifact_ref = ref;
+            resolved.artifact_ref = null;
+        } else try reconcileArtifactRef(alloc, &hit.artifact_ref, ref);
+    }
     alloc.free(hit.id);
-    hit.id = id;
-    if (resolved.artifact_ref) |artifact_ref| try reconcileArtifactRef(alloc, &hit.artifact_ref, artifact_ref);
+    hit.id = resolved.id;
+    resolved.id = &.{};
+    return member;
+}
 
+fn externalizeSearchHitIdentity(alloc: Allocator, hit: *types.SearchHit) !void {
+    if (internal_keys.isInternalUserKey(hit.id)) _ = try externalizeInternalIdentity(alloc, hit);
     for (hit.chunk_hits) |*chunk_hit| {
         try externalizeChunkHitIdentity(alloc, chunk_hit);
     }
 }
 
 fn externalizeChunkHitIdentity(alloc: Allocator, hit: *types.ChunkHit) !void {
-    var resolved = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, hit.id);
-    defer resolved.deinit(alloc);
-
-    // A shard may already have externalized this member before the coordinator
-    // shapes its grouped page. Recover that public identity and validate it
-    // against the retained reference instead of clearing provenance on pass two.
-    if (resolved.artifact_ref == null)
-        resolved.artifact_ref = try artifact_ids.decodeArtifactPublicIdAlloc(alloc, resolved.id);
-
-    const id = try alloc.dupe(u8, resolved.id);
-    alloc.free(hit.id);
-    hit.id = id;
-    if (resolved.artifact_ref) |artifact_ref| {
-        try reconcileArtifactRef(alloc, &hit.artifact_ref, artifact_ref);
+    if (internal_keys.isInternalUserKey(hit.id)) {
+        if (try externalizeInternalIdentity(alloc, hit)) return;
     } else {
-        if (hit.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
-        hit.artifact_ref = null;
+        // A shard may already have externalized a grouped member. Validate
+        // its typed reference on subsequent passes. A source match (including
+        // a document matched by its own embedding) can have any literal ID.
+        const ref = hit.artifact_ref orelse return;
+        if (!std.mem.eql(u8, ref.document_id, hit.id)) {
+            if (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id)) |decoded| {
+                var public = decoded;
+                defer public.deinit(alloc);
+                return reconcileArtifactRef(alloc, &hit.artifact_ref, public);
+            }
+        }
     }
+    if (hit.artifact_ref) |*ref| ref.deinit(alloc);
+    hit.artifact_ref = null;
 }
 
 fn loadStoredForVisibleHit(
@@ -4267,6 +4362,116 @@ test "reshapeChunkBackedResult groups matching chunks by unit" {
     try std.testing.expectEqualStrings("page:000001", artifact_ref.unit_id.?);
 }
 
+test "unit grouping bounds hydration windows and shares only identical projections" {
+    const Harness = struct {
+        units: usize = 0,
+        sources: usize = 0,
+        max_batch: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+        mode: Mode,
+
+        const Mode = enum { same, wide, different, deferred, cancel, short, missing };
+
+        fn load(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.max_batch = @max(self.max_batch, keys.len);
+            const out = try a.alloc(?[]u8, if (self.mode == .short) keys.len - 1 else keys.len);
+            @memset(out, null);
+            errdefer freeOptionalOwnedBytes(a, out);
+            for (keys[0..out.len], out) |key, *slot| {
+                if (internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+                    self.units += 1;
+                    if (self.mode == .missing) continue;
+                    slot.* = try a.dupe(u8, if (self.mode == .wide)
+                        "{\"page\":1,\"_artifact_unit_fingerprint\":\"" ++ @as([16384]u8, @splat('f')) ++ "\"}"
+                    else if (req.defer_stored_projection or req.include_all_fields)
+                        "{\"page\":1,\"_artifact_unit_fingerprint\":\"private\"}"
+                    else
+                        "{\"title\":\"page\"}");
+                } else {
+                    self.sources += 1;
+                    slot.* = try std.fmt.allocPrint(a, "{{\"doc\":{f}}}", .{std.json.fmt(key, .{})});
+                }
+            }
+            if (self.mode == .cancel) self.stop.store(true, .release);
+            return out;
+        }
+
+        fn run(a: Allocator, n: usize, mode: Mode) !void {
+            var input = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer input.deinit();
+            const temp = input.allocator();
+            const hits = try temp.alloc(types.SearchHit, n);
+            // The last unit repeats the first source across a window boundary.
+            for (hits, 0..) |*hit, i| {
+                const source = try std.fmt.allocPrint(temp, "s{d}", .{i % (n - 1)});
+                const page = try std.fmt.allocPrint(temp, "p{d}", .{i});
+                const key = try internal_keys.documentUnitArtifactKeyAlloc(temp, source, "units", page);
+                hit.* = .{
+                    .id = key,
+                    .score = @floatFromInt(n - i),
+                    .stored_data = try std.fmt.allocPrint(temp, "{{\"_parent_unit_key\":{f}}}", .{std.json.fmt(key, .{})}),
+                };
+            }
+            const narrow = mode == .different or mode == .deferred;
+            var loader = @This(){ .mode = mode };
+            var result = try reshapeChunkBackedResult(a, .{
+                .return_mode = .unit,
+                .limit = @intCast(n),
+                .include_stored = true,
+                .include_all_fields = mode != .deferred,
+                .fields = if (mode == .deferred) &.{"title"} else &.{},
+                .defer_stored_projection = mode == .deferred,
+                .hierarchy_include_unit = true,
+                .hierarchy_unit_include_all_fields = !narrow,
+                .hierarchy_unit_fields = if (narrow) &.{"title"} else &.{},
+                .hierarchy_include_source = true,
+            }, .{
+                .alloc = temp,
+                .hits = hits,
+                .total_hits = @intCast(n),
+            }, .{
+                .ctx = &loader,
+                .worker_stop = &loader.stop,
+                .resolve_parent_id = TestChunkParentShaper.resolveParentId,
+                .load_parent_stored = TestChunkParentShaper.loadParentStored,
+                .load_parent_stored_many = load,
+                .load_many_projected_stored = load,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(n, result.hits.len);
+            try std.testing.expect(loader.max_batch <= member_batch_size);
+            try std.testing.expectEqual(if (narrow) 2 * n else n, loader.units);
+            try std.testing.expectEqual(n - 1, loader.sources);
+            for (result.hits, 0..) |hit, i| {
+                try std.testing.expectEqualStrings("{\"page\":1}", hit.stored_data.?);
+                try std.testing.expectEqualStrings(if (narrow) "{\"title\":\"page\"}" else "{\"page\":1}", hit.ancestor_unit_data.?);
+                try std.testing.expect(hit.stored_data.?.ptr != hit.ancestor_unit_data.?.ptr);
+                try std.testing.expect(hit.projected_ancestors.source and hit.projected_ancestors.unit);
+                var buf: [64]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&buf, "{{\"doc\":\"s{d}\"}}", .{i % (n - 1)});
+                try std.testing.expectEqualStrings(expected, hit.ancestor_source_data.?);
+            }
+            try std.testing.expect(result.hits[0].ancestor_source_data.?.ptr != result.hits[n - 1].ancestor_source_data.?.ptr);
+        }
+    };
+    const a = std.testing.allocator;
+    // Final results are tiny. Only one 1 MiB window of unsanitized
+    // payloads should count against this arena's quota.
+    var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 1536 * 1024 };
+    var output = std.heap.ArenaAllocator.init(budget.allocator());
+    defer output.deinit();
+    try Harness.run(output.allocator(), 64, .wide);
+    try std.testing.expect(!budget.exhausted);
+    try Harness.run(a, member_batch_size + 2, .same);
+    try Harness.run(a, 3, .different);
+    try Harness.run(a, 3, .deferred);
+    try std.testing.expectError(error.Cancelled, Harness.run(a, 3, .cancel));
+    try std.testing.expectError(error.InvalidChunkArtifact, Harness.run(a, 3, .short));
+    try std.testing.expectError(error.StoredDocMissing, Harness.run(a, 3, .missing));
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Harness.run, .{ 3, Harness.Mode.same });
+}
+
 test "unit grouping independently batch-hydrates projected unit and deduplicated source ancestors" {
     const alloc = std.testing.allocator;
     const unit_a = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "page:000001");
@@ -4697,6 +4902,26 @@ test "externalizeSearchResultArtifactIds preserves public nested identity and re
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
 }
 
+test "externalizeSearchResultArtifactIds leaves literal nested source IDs untyped" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0", "af1:bad" }) |literal| {
+        const embedding: types.ArtifactRef = .{ .document_id = @constCast(literal), .name = @constCast("vectors"), .kind = .embedding };
+        for (0..3) |variant| {
+            var hit: types.ChunkHit = .{ .id = if (variant == 0)
+                try internal_keys.documentKeyAlloc(a, literal)
+            else
+                try a.dupe(u8, literal) };
+            defer hit.deinit(a);
+            if (variant == 2) hit.artifact_ref = try embedding.clone(a);
+            for (0..2) |_| {
+                try externalizeChunkHitIdentity(a, &hit);
+                try std.testing.expect(hit.artifact_ref == null);
+                try std.testing.expectEqualStrings(literal, hit.id);
+            }
+        }
+    }
+}
+
 test "externalizeSearchResultArtifactIds rejects mismatched public nested provenance" {
     const a = std.testing.allocator;
     const ref: types.ArtifactRef = .{ .document_id = @constCast("doc:a"), .name = @constCast("chunks"), .kind = .chunk, .chunk_id = 0 };
@@ -4958,6 +5183,125 @@ test "external lake chunk postprocessing owns parent and member hydration failur
     };
 }
 
+test "reshapeChunkBackedResult reads unit metadata within a fixed scratch budget" {
+    const a = std.testing.allocator;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "page");
+    defer a.free(unit);
+    const chunk = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "parts", "page", 1);
+    defer a.free(chunk);
+    // Older chunks can lack a producer. That must not erase the source.
+    var legacy = try parseChunkAncestorInfoAlloc(a, chunk, "{\"_source_artifact_name\":null}");
+    defer legacy.deinit(a);
+    try std.testing.expectEqualStrings("doc", legacy.parent_doc_key);
+    try std.testing.expect(legacy.unit_key == null);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"boxes\":[");
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.print(a, "null],\"_parent_\\u0075nit_key\":{f},", .{std.json.fmt(unit, .{})});
+    try raw.appendSlice(a, "\"_artifact_unit_fingerprint\":\"r\\u0031\",\"_source_artifact_name\":\"p\\u0061ges\"}");
+    for ([_]bool{ false, true }) |group| {
+        var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+        const work = budget.allocator();
+        if (group) {
+            var identity = try resolveHitUnitIdentity(work, .{ .id = chunk }, raw.items);
+            defer identity.deinit(work);
+            try std.testing.expectEqualStrings(unit, identity.key);
+            try std.testing.expectEqualStrings("r1", identity.fingerprint.?);
+        } else {
+            var info = try parseChunkAncestorInfoAlloc(work, chunk, raw.items);
+            defer info.deinit(work);
+            try std.testing.expectEqualStrings("doc", info.parent_doc_key);
+            try std.testing.expectEqualStrings(unit, info.unit_key.?);
+        }
+        try std.testing.expect(!budget.exhausted);
+        try std.testing.expectEqual(0, budget.live);
+    }
+}
+
+test "reshapeChunkBackedResult requires unambiguous string unit markers" {
+    const a = std.testing.allocator;
+    const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "pages", "page");
+    defer a.free(unit);
+    const hit: types.SearchHit = .{ .id = @constCast("chunk") };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.appendSlice(a, "{\"_parent_unit_key\":[");
+    for (unit, 0..) |byte, i| {
+        if (i != 0) try bytes.append(a, ',');
+        try bytes.print(a, "{d}", .{byte});
+    }
+    try bytes.appendSlice(a, "]}");
+    try std.testing.expectError(error.InvalidChunkArtifact, resolveHitUnitIdentity(a, hit, bytes.items));
+    try std.testing.expectError(error.InvalidChunkArtifact, chunkBelongsToUnit(a, unit, bytes.items));
+    const malformed = try std.fmt.allocPrint(a, "{{\"_parent_unit_key\":{f},\"data\":{{\"a\":1,\"a\":2}}}}", .{std.json.fmt(unit, .{})});
+    defer a.free(malformed);
+    try std.testing.expectError(error.DuplicateField, resolveHitUnitIdentity(a, hit, malformed));
+    const duplicate = try std.fmt.allocPrint(a, "{{\"_parent_unit_key\":{f},\"_parent_unit_\\u006bey\":{f}}}", .{ std.json.fmt(unit, .{}), std.json.fmt(unit, .{}) });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.DuplicateField, resolveHitUnitIdentity(a, hit, duplicate));
+    try std.testing.expectError(error.InvalidChunkArtifact, chunkBelongsToUnit(a, unit, duplicate));
+}
+
+test "reshapeChunkBackedResult projects one unit before distributing it to siblings" {
+    const Test = struct {
+        body: []const u8,
+        units: usize = 0,
+
+        fn many(raw: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const values = try a.alloc(?[]u8, keys.len);
+            @memset(values, null);
+            errdefer freeOptionalOwnedBytes(a, values);
+            for (keys, values) |key, *slot| {
+                if (internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+                    self.units += 1;
+                    slot.* = try a.dupe(u8, self.body);
+                } else {
+                    slot.* = try a.dupe(u8, "{\"_source_artifact_name\":\"units\"}");
+                }
+            }
+            return values;
+        }
+    };
+    const a = std.testing.allocator;
+    const pad = try a.alloc(u8, 32 * 1024);
+    defer a.free(pad);
+    @memset(pad, 'a');
+    const raw = try std.mem.concat(a, u8, &.{ "{\"text\":\"", pad, "\",\"spans\":[3,7],\"_artifact_unit_fingerprint\":\"private\"}" });
+    defer a.free(raw);
+    for ([_]bool{ false, true }) |unit| {
+        var test_loader: Test = .{ .body = raw };
+        var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 256 * 1024 };
+        var output = std.heap.ArenaAllocator.init(budget.allocator());
+        defer output.deinit();
+        const out = output.allocator();
+        const hits = try out.alloc(types.SearchHit, if (unit) 1 else 32);
+        for (hits, 0..) |*hit, i| hit.* = .{
+            .id = if (unit)
+                try internal_keys.documentUnitArtifactKeyAlloc(out, "doc", "units", "page")
+            else
+                try internal_keys.documentUnitChunkArtifactKeyAlloc(out, "doc", "parts", "page", @intCast(i)),
+        };
+        var result: types.SearchResult = .{ .alloc = out, .hits = hits, .total_hits = @intCast(hits.len) };
+        defer result.deinit();
+        try hydrateDirectMemberPage(.{
+            .return_mode = .member,
+            .include_stored = false,
+            .hierarchy_include_unit = true,
+            .hierarchy_unit_include_all_fields = false,
+            .hierarchy_unit_fields = &.{ "spans.1", "_artifact_unit_fingerprint" },
+        }, &result, .{ .ctx = &test_loader, .load_stored = null, .load_many_stored = Test.many });
+        try std.testing.expectEqual(1, test_loader.units);
+        try std.testing.expect(!budget.exhausted);
+        for (hits, 0..) |hit, i| {
+            try std.testing.expect(hit.stored_data == null and hit.projected_ancestors.unit);
+            try std.testing.expectEqualStrings("{\"spans\":[7]}", hit.ancestor_unit_data.?);
+            if (i != 0) try std.testing.expect(hit.ancestor_unit_data.?.ptr != hits[0].ancestor_unit_data.?.ptr);
+        }
+    }
+}
+
 test "reshapeChunkBackedResult releases discarded member bodies outside the result arena" {
     const Loader = struct {
         fn many(_: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
@@ -5010,6 +5354,68 @@ test "reshapeChunkBackedResult releases discarded member bodies outside the resu
             } else try std.testing.expectEqualStrings("projection", hit.stored_data.?);
         }
     }
+}
+
+test "db source visibility grouped member pointers own projected bodies and revisions" {
+    const Loader = struct {
+        reads: usize = 0,
+        calls: usize = 0,
+        const body = "{\"text\":\"chunk\",\"_source_artifact_name\":\"pages\"}";
+
+        fn read(ctx: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.reads += keys.len;
+            self.calls += 1;
+            const rows = try a.alloc(?[]u8, keys.len);
+            @memset(rows, null);
+            errdefer freeOptionalOwnedBytes(a, rows);
+            for (keys, rows) |key, *row| row.* = try a.dupe(u8, if (internal_keys.isChunkArtifactRecordKey(key))
+                body
+            else if (internal_keys.isDocumentUnitArtifactRecordKey(key))
+                "{\"n\":2,\"hidden\":1}"
+            else
+                "{\"title\":\"doc\",\"hidden\":2}");
+            return rows;
+        }
+        fn project(_: ?*anyopaque, a: Allocator, req: types.SearchRequest, _: []const u8, raw: []const u8) ![]u8 {
+            return (try @import("../document_query.zig").lookupJsonWithOutput(a, a, raw, .{ .fields = req.fields, .include_all_fields = false })).json;
+        }
+        fn digest(_: ?*anyopaque, _: Allocator, _: types.ArtifactRef, payload: []const u8) !?[32]u8 {
+            try std.testing.expectEqualStrings(body, payload);
+            return @as([32]u8, @splat(7));
+        }
+        fn run(a: Allocator) !void {
+            var loader: @This() = .{};
+            var pair: [2]types.ChunkHit = @splat(.{ .id = &.{} });
+            defer for (&pair) |*hit| hit.deinit(a);
+            for (&pair, 0..) |*hit, i| {
+                hit.id = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "chunks", "p1", @intCast(i));
+                hit.artifact_ref = try artifact_ids.decodeArtifactRefAlloc(a, hit.id);
+            }
+            const selected = [_]*types.ChunkHit{ &pair[1], &pair[0] };
+            try hydrateGroupedMemberBatch(.{
+                .include_stored = true,
+                .include_all_fields = false,
+                .fields = &.{"text"},
+                .hierarchy_include_source = true,
+                .hierarchy_source_include_all_fields = false,
+                .hierarchy_source_fields = &.{"title"},
+                .hierarchy_include_unit = true,
+                .hierarchy_unit_include_all_fields = false,
+                .hierarchy_unit_fields = &.{"n"},
+            }, a, &selected, .{ .ctx = &loader, .load_stored = null, .load_many_stored = read, .project = project, .artifact_derivation_digest = digest });
+            try std.testing.expectEqual(3, loader.calls);
+            try std.testing.expectEqual(4, loader.reads);
+            for (pair) |hit| {
+                try std.testing.expect(hit.projected_match and hit.projected_ancestors.source and hit.projected_ancestors.unit);
+                try std.testing.expectEqualStrings("{\"text\":\"chunk\"}", hit.stored_data.?);
+                try std.testing.expectEqualStrings("{\"n\":2}", hit.ancestor_unit_data.?);
+                try std.testing.expectEqualStrings("{\"title\":\"doc\"}", hit.ancestor_source_data.?);
+                try std.testing.expect(hit.artifact_ref.?.revision != null and hit.artifact_ref.?.derivation_revision != null);
+            }
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Loader.run, .{});
 }
 
 test "direct member batches share source reads without sharing result ownership" {
