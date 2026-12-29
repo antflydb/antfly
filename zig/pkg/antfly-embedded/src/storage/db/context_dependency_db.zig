@@ -1555,9 +1555,9 @@ test "statement reader ordered context work preserves callback errors across sto
             unreachable;
         }
     };
-    var ctx: u8 = 0;
+    var state: u8 = 0;
     const binding: Replication = .{
-        .ptr = &ctx,
+        .ptr = &state,
         .callback_dispatch = Host.relay,
         .begin_work_fn = Host.begin,
         .propose_work_fn = Host.submit,

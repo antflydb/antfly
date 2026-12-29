@@ -4709,7 +4709,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         var alien = stale;
         alien.store += 1;
         try std.testing.expectError(error.InvalidTimelineOwner, parsed.replayReplica(a, alien, held));
-        try std.testing.expectError(error.InvalidTimelineBaseline, held.verifyOrderedTimelineBaseline(entry, T.tick(4), bounds));
+        try std.testing.expectError(error.InvalidTimelineBaseline, @import("committed_entry_fixture.zig").verifyTimelineBaseline(held, entry, T.tick(4), bounds));
         // A committed row closes through its own assignment. The idle
         // close below advances the floor without assigning another row.
         try std.testing.expectEqual(after.progress.last, after.progress.closed);

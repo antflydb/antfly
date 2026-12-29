@@ -2757,7 +2757,7 @@ test "selected owner readiness compiled internal LEANN query stays bounded acros
             entry = .{ .owner = .{ .lineage = @splat(1), .incarnation = held.binding.domain().? }, .term = 1, .index = 1, .predecessor = 0 };
             _ = try held.applyOrderedTimelineBaseline(entry, instant, bounds);
         } else {
-            _ = try held.verifyOrderedTimelineBaseline(entry, instant, bounds);
+            _ = try @import("committed_entry_fixture.zig").verifyTimelineBaseline(held, entry, instant, bounds);
         }
         // This is the bare internal group POST shape. Leave spare hit
         // capacity so a duplicate or a foreign posting cannot be hidden.
