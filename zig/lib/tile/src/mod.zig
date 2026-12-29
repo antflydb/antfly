@@ -114,3 +114,4 @@ pub const block_scaled_weight_decode = @import("block_scaled_weight_decode.zig")
 pub const causal_relative_gqa_training = @import("causal_relative_gqa_training.zig");
 pub const dense_bf16_matvec = @import("dense_bf16_matvec.zig");
 pub const routed_block_scaled_matvec = @import("routed_block_scaled_matvec.zig");
+pub const routed_block_scaled_projection = @import("routed_block_scaled_projection.zig");
