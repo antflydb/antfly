@@ -257,131 +257,57 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.post("/maintenance/check", httpx.Handler.bind(self.impl, startStorageCheck));
-            try server.post("/maintenance/compact", httpx.Handler.bind(self.impl, startStorageCompact));
+            try server.post("/maintenance/check", httpx.Handler.bind(self.impl, Impl.startStorageCheck));
+            try server.post("/maintenance/compact", httpx.Handler.bind(self.impl, Impl.startStorageCompact));
             try server.get("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, getStorageMaintenanceJob));
             try server.delete("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, cancelStorageMaintenanceJob));
-            try server.post("/maintenance/vacuum", httpx.Handler.bind(self.impl, startStorageVacuum));
-            try server.post("/standby/base-backups", httpx.Handler.bind(self.impl, beginHABaseBackup));
-            try server.post("/standby/base-backups/activate", httpx.Handler.bind(self.impl, activateHASeededSlot));
-            try server.post("/standby/base-backups/capture", httpx.Handler.bind(self.impl, captureHASeedArtifact));
-            try server.post("/standby/base-backups/finish", httpx.Handler.bind(self.impl, finishHABaseBackup));
-            try server.post("/standby/bootstrap", httpx.Handler.bind(self.impl, bootstrapHAStandby));
-            try server.post("/standby/commit/append", httpx.Handler.bind(self.impl, appendHACommit));
-            try server.post("/standby/commit/check", httpx.Handler.bind(self.impl, checkHACommit));
-            try server.post("/standby/fence", httpx.Handler.bind(self.impl, acquireHAFence));
-            try server.get("/standby/fence/current", httpx.Handler.bind(self.impl, getHACurrentFence));
-            try server.post("/standby/owner-jobs/check", httpx.Handler.bind(self.impl, checkHAOwnerJob));
+            try server.post("/maintenance/vacuum", httpx.Handler.bind(self.impl, Impl.startStorageVacuum));
+            try server.post("/standby/base-backups", httpx.Handler.bind(self.impl, Impl.beginHABaseBackup));
+            try server.post("/standby/base-backups/activate", httpx.Handler.bind(self.impl, Impl.activateHASeededSlot));
+            try server.post("/standby/base-backups/capture", httpx.Handler.bind(self.impl, Impl.captureHASeedArtifact));
+            try server.post("/standby/base-backups/finish", httpx.Handler.bind(self.impl, Impl.finishHABaseBackup));
+            try server.post("/standby/bootstrap", httpx.Handler.bind(self.impl, Impl.bootstrapHAStandby));
+            try server.post("/standby/commit/append", httpx.Handler.bind(self.impl, Impl.appendHACommit));
+            try server.post("/standby/commit/check", httpx.Handler.bind(self.impl, Impl.checkHACommit));
+            try server.post("/standby/fence", httpx.Handler.bind(self.impl, Impl.acquireHAFence));
+            try server.get("/standby/fence/current", httpx.Handler.bind(self.impl, Impl.getHACurrentFence));
+            try server.post("/standby/owner-jobs/check", httpx.Handler.bind(self.impl, Impl.checkHAOwnerJob));
             try server.get("/standby/primary/status", httpx.Handler.bind(self.impl, getHAPrimaryStatus));
-            try server.post("/standby/promotion", httpx.Handler.bind(self.impl, promoteHA));
-            try server.post("/standby/promotion/assess", httpx.Handler.bind(self.impl, assessHAPromotion));
-            try server.post("/standby/promotion/current-fence", httpx.Handler.bind(self.impl, promoteHAWithCurrentFence));
-            try server.post("/standby/read/check", httpx.Handler.bind(self.impl, checkHARead));
-            try server.post("/standby/rejoin/assess", httpx.Handler.bind(self.impl, assessHARejoin));
-            try server.post("/standby/rejoin/reseed", httpx.Handler.bind(self.impl, reseedHARejoin));
-            try server.post("/standby/rejoin/rewind", httpx.Handler.bind(self.impl, rewindHARejoin));
-            try server.get("/standby/replication-slots", httpx.Handler.bind(self.impl, listHAReplicationSlots));
-            try server.post("/standby/replication-slots", httpx.Handler.bind(self.impl, createHAReplicationSlot));
+            try server.post("/standby/promotion", httpx.Handler.bind(self.impl, Impl.promoteHA));
+            try server.post("/standby/promotion/assess", httpx.Handler.bind(self.impl, Impl.assessHAPromotion));
+            try server.post("/standby/promotion/current-fence", httpx.Handler.bind(self.impl, Impl.promoteHAWithCurrentFence));
+            try server.post("/standby/read/check", httpx.Handler.bind(self.impl, Impl.checkHARead));
+            try server.post("/standby/rejoin/assess", httpx.Handler.bind(self.impl, Impl.assessHARejoin));
+            try server.post("/standby/rejoin/reseed", httpx.Handler.bind(self.impl, Impl.reseedHARejoin));
+            try server.post("/standby/rejoin/rewind", httpx.Handler.bind(self.impl, Impl.rewindHARejoin));
+            try server.get("/standby/replication-slots", httpx.Handler.bind(self.impl, Impl.listHAReplicationSlots));
+            try server.post("/standby/replication-slots", httpx.Handler.bind(self.impl, Impl.createHAReplicationSlot));
             try server.delete("/standby/replication-slots/:slot_name", httpx.Handler.bind(self.impl, dropHAReplicationSlot));
             try server.put("/standby/replication-slots/:slot_name/pause", httpx.Handler.bind(self.impl, pauseHAReplicationSlot));
             try server.put("/standby/replication-slots/:slot_name/resume", httpx.Handler.bind(self.impl, resumeHAReplicationSlot));
             try server.get("/standby/seed-lifecycle/receipts", httpx.Handler.bind(self.impl, getHASeedLifecycleReceipts));
             try server.get("/standby/status", httpx.Handler.bind(self.impl, getHAStandbyStatus));
-            try server.post("/standby/upstream", httpx.Handler.bind(self.impl, setHAStandbyUpstream));
-            try server.get("/standby/watchdog-proof", httpx.Handler.bind(self.impl, getHAWatchdogProof));
-            try server.post("/standby/write/check", httpx.Handler.bind(self.impl, checkHAWrite));
+            try server.post("/standby/upstream", httpx.Handler.bind(self.impl, Impl.setHAStandbyUpstream));
+            try server.get("/standby/watchdog-proof", httpx.Handler.bind(self.impl, Impl.getHAWatchdogProof));
+            try server.post("/standby/write/check", httpx.Handler.bind(self.impl, Impl.checkHAWrite));
         }
 
-        /// Start a coordinated storage integrity check
-        /// POST /maintenance/check
-        fn startStorageCheck(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startStorageCheck(ctx);
-        }
-
-        /// Start coordinated storage compaction
-        /// POST /maintenance/compact
-        fn startStorageCompact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startStorageCompact(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// Get a storage maintenance job
         /// GET /maintenance/jobs/{job_id}
         fn getStorageMaintenanceJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("job_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: job_id" });
+            const job_id = ctx.param("job_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: job_id");
             return impl.getStorageMaintenanceJob(ctx, job_id);
         }
 
         /// Request cancellation of a storage maintenance job
         /// DELETE /maintenance/jobs/{job_id}
         fn cancelStorageMaintenanceJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("job_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: job_id" });
+            const job_id = ctx.param("job_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: job_id");
             return impl.cancelStorageMaintenanceJob(ctx, job_id);
-        }
-
-        /// Start physical storage reclamation
-        /// POST /maintenance/vacuum
-        fn startStorageVacuum(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startStorageVacuum(ctx);
-        }
-
-        /// Begin a hot-standby base backup and reserve its replication slot
-        /// POST /standby/base-backups
-        fn beginHABaseBackup(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.beginHABaseBackup(ctx);
-        }
-
-        /// Activate a seeded slot after durable target-generation publication
-        /// POST /standby/base-backups/activate
-        fn activateHASeededSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.activateHASeededSlot(ctx);
-        }
-
-        /// Capture an immutable seed from runtime-owned primary storage
-        /// POST /standby/base-backups/capture
-        fn captureHASeedArtifact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.captureHASeedArtifact(ctx);
-        }
-
-        /// Finish a hot-standby base backup from a local manifest path
-        /// POST /standby/base-backups/finish
-        fn finishHABaseBackup(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.finishHABaseBackup(ctx);
-        }
-
-        /// Bootstrap this standby from a local base-backup manifest and copied files
-        /// POST /standby/bootstrap
-        fn bootstrapHAStandby(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.bootstrapHAStandby(ctx);
-        }
-
-        /// Append a primary WAL/effects record and evaluate synchronous commit durability
-        /// POST /standby/commit/append
-        fn appendHACommit(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.appendHACommit(ctx);
-        }
-
-        /// Evaluate synchronous commit durability for an existing LSN
-        /// POST /standby/commit/check
-        fn checkHACommit(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.checkHACommit(ctx);
-        }
-
-        /// Acquire a durable hot-standby promotion fence
-        /// POST /standby/fence
-        fn acquireHAFence(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.acquireHAFence(ctx);
-        }
-
-        /// Get the current durable hot-standby promotion fence
-        /// GET /standby/fence/current
-        fn getHACurrentFence(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getHACurrentFence(ctx);
-        }
-
-        /// Evaluate whether an owner-only background job may run
-        /// POST /standby/owner-jobs/check
-        fn checkHAOwnerJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.checkHAOwnerJob(ctx);
         }
 
         /// Get primary hot-standby status
@@ -400,78 +326,24 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.getHAPrimaryStatus(ctx, query_params);
         }
 
-        /// Acquire a fence and promote this standby
-        /// POST /standby/promotion
-        fn promoteHA(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.promoteHA(ctx);
-        }
-
-        /// Assess whether this standby can be promoted
-        /// POST /standby/promotion/assess
-        fn assessHAPromotion(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.assessHAPromotion(ctx);
-        }
-
-        /// Promote this standby using the current durable fence receipt
-        /// POST /standby/promotion/current-fence
-        fn promoteHAWithCurrentFence(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.promoteHAWithCurrentFence(ctx);
-        }
-
-        /// Evaluate standby read freshness and routing
-        /// POST /standby/read/check
-        fn checkHARead(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.checkHARead(ctx);
-        }
-
-        /// Assess whether a former primary can safely rejoin
-        /// POST /standby/rejoin/assess
-        fn assessHARejoin(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.assessHARejoin(ctx);
-        }
-
-        /// Reseed a fenced former primary when rewind is unsafe
-        /// POST /standby/rejoin/reseed
-        fn reseedHARejoin(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.reseedHARejoin(ctx);
-        }
-
-        /// Rewind a fenced former primary onto the promoted timeline
-        /// POST /standby/rejoin/rewind
-        fn rewindHARejoin(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.rewindHARejoin(ctx);
-        }
-
-        /// List hot-standby replication slots
-        /// GET /standby/replication-slots
-        fn listHAReplicationSlots(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listHAReplicationSlots(ctx);
-        }
-
-        /// Create a hot-standby replication slot
-        /// POST /standby/replication-slots
-        fn createHAReplicationSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.createHAReplicationSlot(ctx);
-        }
-
         /// Drop a hot-standby replication slot
         /// DELETE /standby/replication-slots/{slot_name}
         fn dropHAReplicationSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const slot_name = ctx.param("slot_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: slot_name" });
+            const slot_name = ctx.param("slot_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: slot_name");
             return impl.dropHAReplicationSlot(ctx, slot_name);
         }
 
         /// Pause a hot-standby replication slot
         /// PUT /standby/replication-slots/{slot_name}/pause
         fn pauseHAReplicationSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const slot_name = ctx.param("slot_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: slot_name" });
+            const slot_name = ctx.param("slot_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: slot_name");
             return impl.pauseHAReplicationSlot(ctx, slot_name);
         }
 
         /// Resume a hot-standby replication slot
         /// PUT /standby/replication-slots/{slot_name}/resume
         fn resumeHAReplicationSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const slot_name = ctx.param("slot_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: slot_name" });
+            const slot_name = ctx.param("slot_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: slot_name");
             return impl.resumeHAReplicationSlot(ctx, slot_name);
         }
 
@@ -479,7 +351,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// GET /standby/seed-lifecycle/receipts
         fn getHASeedLifecycleReceipts(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const query_params = GetHASeedLifecycleReceiptsParams{
-                .kind = (try ctx.queryDecoded("kind")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: kind" }),
+                .kind = (try ctx.queryDecoded("kind")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: kind"),
                 .after = try ctx.queryDecoded("after"),
                 .limit = try ctx.queryDecoded("limit"),
             };
@@ -493,24 +365,6 @@ pub fn ServerRouter(comptime Impl: type) type {
                 .upstream_lsn = try ctx.queryDecoded("upstream_lsn"),
             };
             return impl.getHAStandbyStatus(ctx, query_params);
-        }
-
-        /// Repoint a running standby at a different primary
-        /// POST /standby/upstream
-        fn setHAStandbyUpstream(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.setHAStandbyUpstream(ctx);
-        }
-
-        /// Get the runtime Lease watchdog capability proof
-        /// GET /standby/watchdog-proof
-        fn getHAWatchdogProof(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getHAWatchdogProof(ctx);
-        }
-
-        /// Evaluate whether this node can accept writes
-        /// POST /standby/write/check
-        fn checkHAWrite(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.checkHAWrite(ctx);
         }
     };
 }

@@ -214,7 +214,8 @@ def summary(path, mode, op, before, after):
 
 def check_budget(mode, op, variants):
     """Compare the same workload on the same host. Timing and RSS are noisy."""
-    reference, candidate = variants["standard"], variants["descriptor"]
+    reference = variants["standard"] if "standard" in variants else variants["previous"]
+    candidate = variants["handler" if "handler" in variants else "descriptor"]
     hard = []
 
     def check(label, a, b, ratio=1.2, *, advisory=False):
@@ -228,7 +229,7 @@ def check_budget(mode, op, variants):
 
     # The two full inventories must retain meaningful size savings.
     # Small programs have different fixed costs.
-    if op in ("server", "client"):
+    if "standard" in variants and op in ("server", "client"):
         check("stripped bytes", reference["bytes"], candidate["bytes"], 0.95)
     if op == "populated":
         for name, stats in reference["memory"].items():
@@ -312,7 +313,16 @@ def main():
         "--previous",
         help="Compatible Git revision for paired endpoint reader comparisons",
     )
+    parser.add_argument(
+        "--handlers",
+        action="store_true",
+        help="Time owning generated HTTP adapters against --previous for --operation client or server",
+    )
     args = parser.parse_args()
+    if args.handlers and (
+        not args.previous or args.operation not in ("client", "server")
+    ):
+        parser.error("--handlers requires --previous and --operation client or server")
     failures = []
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -386,7 +396,10 @@ def main():
                 references = (
                     ("standard",) if op in ENDPOINTS else ("standard", "indexed")
                 )
-                for reader in (*references, "descriptor"):
+                candidate = "handler" if args.handlers else "descriptor"
+                if args.handlers:
+                    references = ()
+                for reader in (*references, candidate):
                     with (
                         contextlib.nullcontext()
                         if args.quick or op in ENDPOINTS
@@ -403,13 +416,13 @@ def main():
                     ) as tmp:
                         folder = Path(tmp)
                         exe = ROOT / "zig-out/bin/json-wire"
-                        candidate = folder / "current"
-                        shutil.copy2(exe, candidate)
+                        current_exe = folder / "current"
+                        shutil.copy2(exe, current_exe)
                         previous_sources(previous, folder)
-                        prior = measure(mode, op, False, 1, None, "descriptor", folder)
+                        prior = measure(mode, op, False, 1, None, candidate, folder)
                         if (
                             prior["ns_per_op"].keys()
-                            != variants["descriptor"]["ns_per_op"].keys()
+                            != variants[candidate]["ns_per_op"].keys()
                         ):
                             raise RuntimeError(
                                 "reference and current inventories differ"
@@ -419,8 +432,8 @@ def main():
                         variants["previous"] = prior
                         references += ("previous",)
                         for result, samples in zip(
-                            (prior, variants["descriptor"]),
-                            paired_samples((exe, candidate), args.rounds),
+                            (prior, variants[candidate]),
+                            paired_samples((exe, current_exe), args.rounds),
                             strict=True,
                         ):
                             result.update(timings(samples))
@@ -431,9 +444,9 @@ def main():
                         summary(
                             args.summary,
                             mode,
-                            f"{op} {name} vs descriptor",
+                            f"{op} {name} vs {candidate}",
                             variants[name],
-                            variants["descriptor"],
+                            variants[candidate],
                         )
                 print(
                     json.dumps(
@@ -442,6 +455,7 @@ def main():
                             "zig": run("zig", "version").strip(),
                             "mode": mode,
                             "operation": op,
+                            "reader": candidate,
                             **variants,
                         }
                     ),

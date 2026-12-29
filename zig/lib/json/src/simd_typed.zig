@@ -149,6 +149,17 @@ pub fn parseRecordLeaky(comptime T: type, allocator: Allocator, input: []const u
     return result;
 }
 
+// Generated request and response adapters own a separate arena. Share its
+// setup and error cleanup across record types, writing into the final value.
+pub noinline fn decodeOwnedRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!*std.heap.ArenaAllocator {
+    const arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    try decodeRecord(layout, dest, arena.allocator(), input, options);
+    return arena;
+}
+
 noinline fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
     var parser = try recordParser(allocator, input, options);
     defer parser.releaseScanner();

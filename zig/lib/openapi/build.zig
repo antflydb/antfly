@@ -47,12 +47,13 @@ pub fn build(b: *std.Build) void {
     const generate_fixture = b.addRunArtifact(exe);
     generate_fixture.addArgs(&.{ "--spec", "test/fixtures/multi-success.json", "--output" });
     const fixture = generate_fixture.addOutputDirectoryArg2("multi-success", .{ .make_absolute = true });
-    generate_fixture.addArgs(&.{ "--package", "multi_success", "--generate", "types,client" });
+    generate_fixture.addArgs(&.{ "--package", "multi_success", "--generate", "types,client,server" });
     const http_fixture = b.createModule(.{
         .root_source_file = b.path("test/multi_success_httpx.zig"),
         .target = target,
         .optimize = optimize,
     });
+    http_fixture.addAnonymousImport("encoding", .{ .root_source_file = b.path("../httpx/src/util/encoding.zig") });
     const generated_client = b.createModule(.{
         .root_source_file = fixture.path(b, "client.zig"),
         .target = target,
@@ -70,6 +71,29 @@ pub fn build(b: *std.Build) void {
     response_tests.root_module.addImport("httpx", http_fixture);
     const run_response_tests = b.addRunArtifact(response_tests);
     test_step.dependOn(&run_response_tests.step);
+
+    const httpx = b.createModule(.{
+        .root_source_file = b.path("../httpx/src/httpx.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    httpx.addAnonymousImport("antfly-json", .{ .root_source_file = b.path("../json/src/mod.zig") });
+    const generated_server = b.createModule(.{
+        .root_source_file = fixture.path(b, "server.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    generated_server.addImport("httpx", httpx);
+    const router_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/server_runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    router_tests.root_module.addImport("server", generated_server);
+    router_tests.root_module.addImport("httpx", httpx);
+    test_step.dependOn(&b.addRunArtifact(router_tests).step);
 
     // Required camelCase/hyphenated properties must keep their JSON names even
     // when no optional/null field would otherwise require custom JSON methods.

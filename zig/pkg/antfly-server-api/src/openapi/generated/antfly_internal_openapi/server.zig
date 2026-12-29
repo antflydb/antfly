@@ -313,8 +313,8 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.post("/catalog/changefeed-state-v1", httpx.Handler.bind(self.impl, accessInternalChangefeedState));
-            try server.post("/catalog/source-scope-capture-v1", httpx.Handler.bind(self.impl, captureNativeSourceMetadataScope));
+            try server.post("/catalog/changefeed-state-v1", httpx.Handler.bind(self.impl, Impl.accessInternalChangefeedState));
+            try server.post("/catalog/source-scope-capture-v1", httpx.Handler.bind(self.impl, Impl.captureNativeSourceMetadataScope));
             try server.post("/groups/:group_id/tables/:table_name/history/control-v1", httpx.Handler.bind(self.impl, controlNativeRetainedHistory));
             try server.post("/groups/:group_id/tables/:table_name/history/decision-v1", httpx.Handler.bind(self.impl, readNativeHistoryCoordinatorDecision));
             try server.post("/groups/:group_id/tables/:table_name/history/grant-v1", httpx.Handler.bind(self.impl, observeNativeRetainedHistoryGrant));
@@ -333,190 +333,158 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/groups/:group_id/tables/:table_name/source-retirement/control-v1", httpx.Handler.bind(self.impl, controlNativeSourceRetirement));
             try server.post("/groups/:group_id/tables/:table_name/source-scope/control-v1", httpx.Handler.bind(self.impl, controlNativeSourceScope));
             try server.post("/groups/:group_id/tables/:table_name/source-scope/observe-v1", httpx.Handler.bind(self.impl, observeNativeSourceScope));
-            try server.get("/standby/replication/identify", httpx.Handler.bind(self.impl, identifyHAReplicationSystem));
-            try server.post("/standby/replication/slots", httpx.Handler.bind(self.impl, createHAReplicationStreamingSlot));
-            try server.post("/standby/replication/start", httpx.Handler.bind(self.impl, startHAReplication));
-            try server.post("/standby/replication/status", httpx.Handler.bind(self.impl, updateHAStandbyStatus));
+            try server.get("/standby/replication/identify", httpx.Handler.bind(self.impl, Impl.identifyHAReplicationSystem));
+            try server.post("/standby/replication/slots", httpx.Handler.bind(self.impl, Impl.createHAReplicationStreamingSlot));
+            try server.post("/standby/replication/start", httpx.Handler.bind(self.impl, Impl.startHAReplication));
+            try server.post("/standby/replication/status", httpx.Handler.bind(self.impl, Impl.updateHAStandbyStatus));
         }
 
-        /// Read or mutate durable private changefeed ownership state
-        /// POST /catalog/changefeed-state-v1
-        fn accessInternalChangefeedState(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.accessInternalChangefeedState(ctx);
-        }
-
-        /// Capture a native source lifecycle through metadata ReadIndex
-        /// POST /catalog/source-scope-capture-v1
-        fn captureNativeSourceMetadataScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.captureNativeSourceMetadataScope(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// Submit a native retention control or recover its exact result
         /// POST /groups/{group_id}/tables/{table_name}/history/control-v1
         fn controlNativeRetainedHistory(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeRetainedHistory(ctx, group_id, table_name);
         }
 
         /// Read the retained coordinator decision and original participant admission
         /// POST /groups/{group_id}/tables/{table_name}/history/decision-v1
         fn readNativeHistoryCoordinatorDecision(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeHistoryCoordinatorDecision(ctx, group_id, table_name);
         }
 
         /// Observe retained consumer admission without proposing a command
         /// POST /groups/{group_id}/tables/{table_name}/history/grant-v1
         fn observeNativeRetainedHistoryGrant(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeRetainedHistoryGrant(ctx, group_id, table_name);
         }
 
         /// Qualify the current native history participant owner
         /// POST /groups/{group_id}/tables/{table_name}/history/owner-v1
         fn captureNativeHistoryOwner(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.captureNativeHistoryOwner(ctx, group_id, table_name);
         }
 
         /// Read one bounded retained native frame page
         /// POST /groups/{group_id}/tables/{table_name}/history/page-v1
         fn readNativeRetainedHistoryPage(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeRetainedHistoryPage(ctx, group_id, table_name);
         }
 
         /// Read retained complete-certificate publication at its original owner
         /// POST /groups/{group_id}/tables/{table_name}/history/publication-v1
         fn readNativeTransactionCompletionPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeTransactionCompletionPublication(ctx, group_id, table_name);
         }
 
         /// Read an immutable participant completion receipt at a qualified cut
         /// POST /groups/{group_id}/tables/{table_name}/history/resolution-v1
         fn readNativeTransactionCompletionResolution(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeTransactionCompletionResolution(ctx, group_id, table_name);
         }
 
         /// Read bounded retained source checkpoint receipts at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-checkpoint/observe-v1
         fn observeNativeSourceCheckpoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceCheckpoint(ctx, group_id, table_name);
         }
 
         /// Read one authenticated sealed source-plan chunk
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/chunk-v1
         fn readNativeSourcePlanChunk(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeSourcePlanChunk(ctx, group_id, table_name);
         }
 
         /// Stage or retire a frozen source plan
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/control-v1
         fn controlNativeSourcePlan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourcePlan(ctx, group_id, table_name);
         }
 
         /// Observe root quota and frozen upload status
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/observe-v1
         fn observeNativeSourcePlan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourcePlan(ctx, group_id, table_name);
         }
 
         /// Submit one owner-fenced cumulative producer intake closure
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/close-v1
         fn closeNativeSourceProducers(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.closeNativeSourceProducers(ctx, group_id, table_name);
         }
 
         /// Read bounded original legacy work at a qualified physical cut
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/legacy-inventory-v1
         fn readNativeLegacyInventory(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeLegacyInventory(ctx, group_id, table_name);
         }
 
         /// Submit original terminal legacy recovery or read its exact outcome
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/legacy-terminal-v1
         fn controlNativeLegacyTerminal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeLegacyTerminal(ctx, group_id, table_name);
         }
 
         /// Read physical producer intake closure at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/observe-v1
         fn observeNativeSourceProducerClosure(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceProducerClosure(ctx, group_id, table_name);
         }
 
         /// Submit coordinator-authorized source retirement intent or recover its exact receipt
         /// POST /groups/{group_id}/tables/{table_name}/source-retirement/control-v1
         fn controlNativeSourceRetirement(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourceRetirement(ctx, group_id, table_name);
         }
 
         /// Submit a metadata-authorized lifecycle intent or recover its exact receipt
         /// POST /groups/{group_id}/tables/{table_name}/source-scope/control-v1
         fn controlNativeSourceScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourceScope(ctx, group_id, table_name);
         }
 
         /// Read bounded source scope state at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-scope/observe-v1
         fn observeNativeSourceScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceScope(ctx, group_id, table_name);
-        }
-
-        /// Identify this primary replication system
-        /// GET /standby/replication/identify
-        fn identifyHAReplicationSystem(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.identifyHAReplicationSystem(ctx);
-        }
-
-        /// Create or reserve a runtime replication slot
-        /// POST /standby/replication/slots
-        fn createHAReplicationStreamingSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.createHAReplicationStreamingSlot(ctx);
-        }
-
-        /// Pull ordered hot-standby replication records from a slot
-        /// POST /standby/replication/start
-        fn startHAReplication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startHAReplication(ctx);
-        }
-
-        /// Report durable receive and apply progress for a standby slot
-        /// POST /standby/replication/status
-        fn updateHAStandbyStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.updateHAStandbyStatus(ctx);
         }
     };
 }

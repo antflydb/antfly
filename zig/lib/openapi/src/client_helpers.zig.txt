@@ -1,0 +1,34 @@
+const OpenApiPathPart = union(enum) { literal: []const u8, parameter: []const u8 };
+const OpenApiQueryPart = struct { name: []const u8, value: ?[]const u8 };
+
+// Append encoded components directly to the final URL. Path separators and
+// query names come from the schema, parameter values are always encoded.
+noinline fn openApiUrl(allocator: std.mem.Allocator, base: []const u8, path: []const OpenApiPathPart, query: []const OpenApiQueryPart) error{OutOfMemory}![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const writer = &output.writer;
+    writer.writeAll(base) catch return error.OutOfMemory;
+    for (path) |part| switch (part) {
+        .literal => |text| writer.writeAll(text) catch return error.OutOfMemory,
+        .parameter => |text| httpx.PercentEncoding.encodeTo(writer, text) catch return error.OutOfMemory,
+    };
+    var separator: u8 = '?';
+    for (query) |part| {
+        const value = part.value orelse continue;
+        writer.writeByte(separator) catch return error.OutOfMemory;
+        writer.writeAll(part.name) catch return error.OutOfMemory;
+        writer.writeByte('=') catch return error.OutOfMemory;
+        httpx.PercentEncoding.encodeTo(writer, value) catch return error.OutOfMemory;
+        separator = '&';
+    }
+    return output.toOwnedSlice();
+}
+
+const OpenApiBody = union(enum) { empty, failure: ?[]const u8, json: []const u8 };
+
+// JSON borrows the response until decoding finishes. Error bodies outlive it.
+noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
+    if (!resp.ok()) return .{ .failure = if (resp.body) |body| try allocator.dupe(u8, body) else null };
+    if (resp.status.code == 204 or resp.status.code == 205) return .empty;
+    return .{ .json = resp.body orelse return error.InvalidApiResponse };
+}

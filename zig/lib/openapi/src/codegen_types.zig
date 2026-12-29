@@ -189,82 +189,8 @@ pub const TypeGenerator = struct {
     }
 
     fn emitPresenceAwareObjectHelpers(self: *TypeGenerator) !void {
-        try self.w.line("/// Parse an OpenAPI object without materializing a second JSON tree while", .{});
-        try self.w.line("/// rejecting explicit null for optional properties whose schemas are non-nullable.", .{});
-        try self.w.line("fn openApiParseObject(", .{});
-        self.w.indent();
-        try self.w.line("comptime T: type,", .{});
-        try self.w.line("comptime openapi_fields: anytype,", .{});
-        try self.w.line("allocator: std.mem.Allocator,", .{});
-        try self.w.line("source: anytype,", .{});
-        try self.w.line("options: std.json.ParseOptions,", .{});
-        self.w.dedent();
-        try self.w.line(") !T {{", .{});
-        self.w.indent();
-        try self.w.line("@setEvalBranchQuota(100_000);", .{});
-        try self.w.line("const struct_info = @typeInfo(T).@\"struct\";", .{});
-        try self.w.line("if (struct_info.is_tuple) @compileError(\"OpenAPI object parser does not accept tuples\");", .{});
-        try self.w.line("if (openapi_fields.len != struct_info.field_names.len) @compileError(\"OpenAPI object field descriptors must match the generated struct\");", .{});
-        try self.w.line("if (.object_begin != try source.next()) return error.UnexpectedToken;", .{});
+        try self.w.raw(@embedFile("object_reader.zig.txt"));
         try self.w.blank();
-        try self.w.line("var result: T = undefined;", .{});
-        try self.w.line("var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));", .{});
-        try self.w.line("while (true) {{", .{});
-        self.w.indent();
-        try self.w.line("var name_token: ?std.json.Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);", .{});
-        try self.w.line("const field_name = switch (name_token.?) {{", .{});
-        self.w.indent();
-        try self.w.line("inline .string, .allocated_string => |slice| slice,", .{});
-        try self.w.line(".object_end => break,", .{});
-        try self.w.line("else => return error.UnexpectedToken,", .{});
-        self.w.dedent();
-        try self.w.line("}};", .{});
-        try self.w.blank();
-        try self.w.line("inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {{", .{});
-        self.w.indent();
-        try self.w.line("if (field_attrs.@\"comptime\") @compileError(\"comptime fields are not supported: \" ++ @typeName(T) ++ \".\" ++ field_name_zig);", .{});
-        try self.w.line("if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError(\"OpenAPI object field descriptor order does not match the generated struct\");", .{});
-        try self.w.line("if (std.mem.eql(u8, openapi_field[0], field_name)) {{", .{});
-        self.w.indent();
-        try self.w.line("openApiFreeAllocatedToken(allocator, name_token.?);", .{});
-        try self.w.line("name_token = null;", .{});
-        try self.w.line("if (openapi_field[2] and try source.peekNextTokenType() == .null) return error.UnexpectedToken;", .{});
-        try self.w.line("if (fields_seen[i]) {{", .{});
-        self.w.indent();
-        try self.w.line("switch (options.duplicate_field_behavior) {{", .{});
-        self.w.indent();
-        try self.w.line(".use_first => {{", .{});
-        self.w.indent();
-        try self.w.line("_ = try std.json.innerParse(Field, allocator, source, options);", .{});
-        try self.w.line("break;", .{});
-        self.w.dedent();
-        try self.w.line("}},", .{});
-        try self.w.line(".@\"error\" => return error.DuplicateField,", .{});
-        try self.w.line(".use_last => {{}},", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("@field(result, field_name_zig) = try std.json.innerParse(Field, allocator, source, options);", .{});
-        try self.w.line("fields_seen[i] = true;", .{});
-        try self.w.line("break;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}} else {{", .{});
-        self.w.indent();
-        try self.w.line("openApiFreeAllocatedToken(allocator, name_token.?);", .{});
-        try self.w.line("if (options.ignore_unknown_fields) try source.skipValue() else return error.UnknownField;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);", .{});
-        try self.w.line("return result;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.blank();
-
         try self.w.raw(@embedFile("object_value_reader.zig.txt"));
         try self.w.blank();
 
@@ -1606,7 +1532,7 @@ pub const TypeGenerator = struct {
         try self.w.blank();
 
         if (needs_singleton_selector_helper) {
-            try self.w.line("fn objectStringEquals(object: std.json.ObjectMap, comptime key: []const u8, comptime expected: []const u8) bool {{", .{});
+            try self.w.line("noinline fn objectStringEquals(object: std.json.ObjectMap, key: []const u8, expected: []const u8) bool {{", .{});
             self.w.indent();
             try self.w.line("const value = object.get(key) orelse return false;", .{});
             try self.w.line("return value == .string and std.mem.eql(u8, value.string, expected);", .{});
@@ -1616,9 +1542,9 @@ pub const TypeGenerator = struct {
             try self.w.blank();
         }
 
-        try self.w.line("fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {{", .{});
+        try self.w.line("noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {{", .{});
         self.w.indent();
-        try self.w.line("inline for (keys) |key| {{", .{});
+        try self.w.line("for (keys) |key| {{", .{});
         self.w.indent();
         try self.w.line("if (object.contains(key)) return true;", .{});
         self.w.dedent();

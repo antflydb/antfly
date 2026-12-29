@@ -54,7 +54,7 @@ fn parse(comptime T: type, a: Allocator, input: []const u8) !T {
             break :blk probe.decode(T, a, input, opts, idx);
         },
         .descriptor => probe.records.openApi.parseFromSliceLeaky(T, a, input, opts),
-        .check => unreachable,
+        .check, .handler => unreachable,
     };
 }
 
@@ -124,29 +124,34 @@ fn minimal(comptime T: type, comptime depth: usize) []const u8 {
 fn endpoint(comptime Root: type, comptime name: []const u8, comptime tag: ?[]const u8) Case {
     const T = if (tag) |field| @FieldType(Root, field) else Root;
     const raw = minimal(T, 0);
-    if (reader != .check) return makeCase(T, raw);
+    if (reader != .check and reader != .handler) return makeCase(T, raw);
     return .{ .raw = raw, .run = struct {
         fn run(a: Allocator, input: []const u8) !void {
-            const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
-            const before = try std.json.Stringify.valueAlloc(a, expected, .{});
-            if (@typeInfo(T) == .@"struct" and @hasDecl(T, "openApiFieldMetadata")) {
-                const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, input, opts);
-                const converted = try std.json.parseFromValueLeaky(T, a, tree, opts);
-                try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, converted, .{}));
-            }
+            const reference = if (reader == .check) blk: {
+                const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
+                const before = try std.json.Stringify.valueAlloc(a, expected, .{});
+                if (@typeInfo(T) == .@"struct" and @hasDecl(T, "openApiFieldMetadata")) {
+                    const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, input, opts);
+                    const converted = try std.json.parseFromValueLeaky(T, a, tree, opts);
+                    try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, converted, .{}));
+                }
+                break :blk before;
+            } else {};
             if (sample == .server) {
                 const result = try @field(@import("server").server, name)(a, input);
                 defer result.deinit();
-                return std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, result.value, .{}));
+                if (reader == .handler) return std.mem.doNotOptimizeAway(&result.value);
+                return std.testing.expectEqualStrings(reference, try std.json.Stringify.valueAlloc(a, result.value, .{}));
             }
             const status = comptime if (tag) |field| std.fmt.parseInt(u16, field["status_".len..], 10) catch 299 else 200;
             var response = @import("httpx").Response.init(a, status);
             response.body = input;
             var result = try @import("client").ApiResponse(Root).fromResponse(a, &response);
             defer result.deinit();
+            if (reader == .handler) return std.mem.doNotOptimizeAway(&result.data);
             const parsed = (result.data orelse return error.NoResponse).value;
             const actual = if (tag) |field| @field(parsed, field) else parsed;
-            try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, actual, .{}));
+            try std.testing.expectEqualStrings(reference, try std.json.Stringify.valueAlloc(a, actual, .{}));
         }
     }.run };
 }

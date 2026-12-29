@@ -252,9 +252,11 @@ pub const ServerGenerator = struct {
 
         for (ops) |op| {
             const httpx_path = try self.openApiPathToHttpx(op.path);
-            try self.w.line("try server.{s}(\"{s}\", httpx.Handler.bind(self.impl, {s}));", .{
+            const prefix = if (op.path_params.len == 0 and op.query_params.len == 0) "Impl." else "";
+            try self.w.line("try server.{s}(\"{s}\", httpx.Handler.bind(self.impl, {s}{s}));", .{
                 op.http_method,
                 httpx_path,
+                prefix,
                 op.method_name,
             });
         }
@@ -263,8 +265,16 @@ pub const ServerGenerator = struct {
         try self.w.line("}}", .{});
         try self.w.blank();
 
-        // Generate a wrapper for each operation
+        try self.w.line("fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {{", .{});
+        self.w.indent();
+        try self.w.line("return ctx.status(400).json(.{{ .@\"error\" = code, .message = message }});", .{});
+        self.w.dedent();
+        try self.w.line("}}", .{});
+        try self.w.blank();
+
+        // Parameterless methods already have the signature Handler.bind needs.
         for (ops) |op| {
+            if (op.path_params.len == 0 and op.query_params.len == 0) continue;
             try self.generateHandlerWrapper(op);
             try self.w.blank();
         }
@@ -306,7 +316,7 @@ pub const ServerGenerator = struct {
         // Extract path parameters
         for (op.path_params) |p| {
             const field_name = try naming.zigFieldName(self.arena, p.name);
-            try self.w.line("const {s} = ctx.param(\"{s}\") orelse return ctx.status(400).json(.{{ .@\"error\" = \"missing_path_param\", .message = \"Missing path parameter: {s}\" }});", .{
+            try self.w.line("const {s} = ctx.param(\"{s}\") orelse return openApiMissingParameter(ctx, \"missing_path_param\", \"Missing path parameter: {s}\");", .{
                 field_name,
                 p.name,
                 p.name,
@@ -320,7 +330,7 @@ pub const ServerGenerator = struct {
             for (op.query_params) |p| {
                 const field_name = try naming.zigFieldName(self.arena, p.name);
                 if (p.required) {
-                    try self.w.line(".{s} = (try ctx.queryDecoded(\"{s}\")) orelse return ctx.status(400).json(.{{ .@\"error\" = \"missing_query_param\", .message = \"Missing required query parameter: {s}\" }}),", .{
+                    try self.w.line(".{s} = (try ctx.queryDecoded(\"{s}\")) orelse return openApiMissingParameter(ctx, \"missing_query_param\", \"Missing required query parameter: {s}\"),", .{
                         field_name,
                         p.name,
                         p.name,

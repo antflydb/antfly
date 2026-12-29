@@ -89,3 +89,17 @@ fn allocationCase(alloc: std.mem.Allocator) !void {
 test "generated client frees partial arenas and preserves allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
 }
+
+test "generated client encodes path and ordered query components into one URL" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var http = httpx.Client{ .expected_url = "https://host/items/a%2Fb%20%25?q=x%26%3D%2B%3F&after=" };
+            var api = client.Client.init(allocator, &http, "https://host");
+            defer api.deinit();
+            var response = try api.readItem("a/b %", .{ .q = "x&=+?", .after = "" });
+            defer response.deinit();
+            try std.testing.expectEqualStrings("documents", response.data.?.value.name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}

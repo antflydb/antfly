@@ -149,7 +149,12 @@ pub const openApi = struct {
     pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;
 
     pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
-        if (comptime !supportsRecord(T) and !simd_typed.record.collection(T) and simd_typed.Parser.mapValue(T) == null) return std.json.parseFromSlice(T, allocator, input, options);
+        if (comptime supportsRecord(T)) {
+            var result: Parsed(T) = undefined;
+            result.arena = try simd_typed.decodeOwnedRecord(simd_typed.record.get(T), @ptrCast(&result.value), allocator, input, options);
+            return result;
+        }
+        if (comptime !simd_typed.record.collection(T) and simd_typed.Parser.mapValue(T) == null) return std.json.parseFromSlice(T, allocator, input, options);
         const arena = try allocator.create(std.heap.ArenaAllocator);
         errdefer allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(allocator);

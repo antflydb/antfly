@@ -15,8 +15,11 @@
 
 //! Owned in-memory HTTP response fixture; no listener or network required.
 const std = @import("std");
+pub const PercentEncoding = @import("encoding").PercentEncoding;
 pub const Client = struct {
-    pub fn get(_: *Client, _: []const u8, _: anytype) !Response {
+    expected_url: ?[]const u8 = null,
+    pub fn get(self: *Client, url: []const u8, _: anytype) !Response {
+        if (self.expected_url) |expected| try std.testing.expectEqualStrings(expected, url);
         return Response.init(202, "{\"name\":\"documents\"}");
     }
 };

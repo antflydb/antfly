@@ -14,6 +14,10 @@ on:
       - 'zig/lib/json/src/simd_*.zig'
       - 'zig/lib/json/src/wire_probe.zig'
       - 'zig/lib/openapi/src/codegen_types.zig'
+      - 'zig/lib/openapi/src/codegen_client.zig'
+      - 'zig/lib/openapi/src/codegen_server.zig'
+      - 'zig/lib/openapi/src/client_helpers.zig.txt'
+      - 'zig/lib/openapi/src/object_reader.zig.txt'
       - 'zig/lib/openapi/src/object_writer.zig.txt'
       - 'zig/lib/openapi/src/object_value_reader.zig.txt'
       - 'zig/tools/measure_json_wire.py'
@@ -66,7 +70,7 @@ jobs:
             if git grep -q 'pub const openApi =' "$BASE" -- "$probe"; then
               PREVIOUS="$BASE"
             else
-              ref=$(git log -1 --format=%H HEAD^2^ -- "$probe")
+              ref=$(git rev-parse --verify --quiet HEAD^2^ || true)
               if [[ -n "$ref" ]] && git grep -q 'pub const openApi =' "$ref" -- "$probe"; then
                 PREVIOUS="$ref"
               fi
@@ -74,4 +78,9 @@ jobs:
           fi
           if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi
           python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 7 --budgets --summary "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$PREVIOUS" ]]; then
+            for side in client server; do
+              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 7 --budgets --summary "$GITHUB_STEP_SUMMARY"
+            done
+          fi
         shell: bash

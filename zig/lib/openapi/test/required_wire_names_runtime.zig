@@ -103,3 +103,23 @@ test "shared object writer preserves order, escaping and strict optional omissio
         , full);
     }
 }
+
+test "generated scanner handles escaped keys and validates discarded duplicates" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"content-block-index":7,"error":"none","toolUse\u0049d":"first","toolUseId":"second","other":{"values":[1,true]}}
+    ;
+    var input = std.Io.Reader.fixed(raw);
+    var source = std.json.Reader.init(a, &input);
+    defer source.deinit();
+    const first = try std.json.parseFromTokenSource(types.RequiredFields, a, &source, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqualStrings("first", first.value.tool_use_id);
+    const last = try std.json.parseFromSlice(types.RequiredFields, a, raw, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqualStrings("second", last.value.tool_use_id);
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(types.RequiredFields, a, raw, .{}));
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(types.RequiredFields, a,
+        \\{"toolUseId":"first","toolUseId":false}
+    , .{ .duplicate_field_behavior = .use_first }));
+}

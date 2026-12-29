@@ -86,6 +86,13 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual([], check_budget("debug", "populated", variants))
         self.assertEqual(2, output.getvalue().count("::warning::"))
 
+    def test_handler_budget_uses_owning_reference(self):
+        variants = {"previous": result(), "handler": result(99, ns=104)}
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual([], check_budget("fast", "client", variants))
+        self.assertIn("previous Query ns/op", output.getvalue())
+
     def test_text_ranges_exclude_data_and_final_symbol(self):
         labels = [
             "0100 t _types.openApiParseObjectFromValue__func_2",

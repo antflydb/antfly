@@ -26,6 +26,12 @@ from pathlib import Path
 from measure_json_wire import ROOT, run
 
 FAMILIES = (
+    "OpenApiScanner(",
+    "openApiBody",
+    "fromResponse",
+    "decodeOwnedRecord",
+    "objectHasAnyKey",
+    "objectStringEquals",
     "openApiReadValueFields",
     "OpenApiValueField.reader",
     "openApiParseObjectFromValue",
@@ -83,7 +89,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample", choices=["client", "server", "populated", "corpus"])
     parser.add_argument(
-        "--reader", choices=["descriptor", "standard"], default="descriptor"
+        "--reader", choices=["descriptor", "standard", "handler"], default="descriptor"
     )
     parser.add_argument(
         "--nm-file", type=Path, help="Read a saved nm -n listing instead of building"

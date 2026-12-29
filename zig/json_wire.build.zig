@@ -16,7 +16,7 @@
 const std = @import("std");
 
 const Sample = enum { flat, client, server, mixed, populated };
-const Reader = enum { standard, indexed, descriptor, check };
+const Reader = enum { standard, indexed, descriptor, handler, check };
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
