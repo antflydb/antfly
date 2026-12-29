@@ -359,13 +359,15 @@ test "external lake leased publication wide covering ranges coalesce before deco
         var active: *@This() = undefined;
         original: *const stores.ArtifactStore.VTable,
         pack: []const u8,
-        calls: usize = 0,
-        bytes: u64 = 0,
+        // Sparse stripes can issue their range reads on different workers.
+        // load() joins the wave before the caller inspects these totals.
+        calls: std.atomic.Value(usize) = .init(0),
+        bytes: std.atomic.Value(u64) = .init(0),
         fn get(raw: *anyopaque, alloc: A, id: []const u8, offset: u64, length: usize, cancel: @import("antfly_cancellation").CancellationToken) ![]u8 {
             const self = active;
             if (std.mem.eql(u8, id, self.pack)) {
-                self.calls += 1;
-                self.bytes += length;
+                _ = self.calls.fetchAdd(1, .monotonic);
+                _ = self.bytes.fetchAdd(length, .monotonic);
             }
             return if (self.original.get_range_alloc_with_cancellation) |read| read(raw, alloc, id, offset, length, cancel) else self.original.get_range_alloc(raw, alloc, id, offset, length);
         }
@@ -387,30 +389,31 @@ test "external lake leased publication wide covering ranges coalesce before deco
     var loaded = try columns.load(a, store, ref, true, &selected, 128, .none, cached, allowance, &reads, null);
     defer loaded.deinit();
     for (0..32) |row| for (0..128) |col| try std.testing.expectEqual(@as(i64, @intCast(row * 128 + col)), (try loaded.block.cell(row, col)).value.integer);
-    std.debug.print("WIDE_COVER columns=128 rows=32 stripes={} pack_bytes={} range_gets={} fetched={}\n", .{ directory.sections.len, directory.pack.byte_len, probe.calls, probe.bytes });
-    const cold_calls = probe.calls;
+    const cold_calls = probe.calls.load(.monotonic);
+    std.debug.print("WIDE_COVER columns=128 rows=32 stripes={} pack_bytes={} range_gets={} fetched={}\n", .{ directory.sections.len, directory.pack.byte_len, cold_calls, probe.bytes.load(.monotonic) });
     var warm = try columns.load(a, store, ref, true, &selected, 128, .none, cached, allowance, &reads, null);
     defer warm.deinit();
-    std.debug.print("WIDE_COVER_WARM range_gets={}\n", .{probe.calls - cold_calls});
+    const warm_calls = probe.calls.load(.monotonic) - cold_calls;
+    std.debug.print("WIDE_COVER_WARM range_gets={}\n", .{warm_calls});
     try std.testing.expectEqual(@as(usize, 1), cold_calls);
-    try std.testing.expectEqual(@as(usize, 0), probe.calls - cold_calls);
+    try std.testing.expectEqual(@as(usize, 0), warm_calls);
     // A fresh scope with a sparse projection reads the identity and two
     // required stripes, without bringing omitted columns into a coalesced GET.
     var narrow_cache = cached;
     narrow_cache.scope = @splat(8);
-    const before_calls = probe.calls;
-    const before_bytes = probe.bytes;
+    const before_calls = probe.calls.load(.monotonic);
+    const before_bytes = probe.bytes.load(.monotonic);
     var narrow = try columns.load(a, store, ref, true, &.{ 0, 127 }, 128, .none, narrow_cache, allowance, &reads, null);
     defer narrow.deinit();
-    try std.testing.expectEqual(@as(usize, 2), probe.calls - before_calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls.load(.monotonic) - before_calls);
     const required = directory.sections[0].bytes + directory.sections[1].bytes + directory.sections[128].bytes;
-    try std.testing.expectEqual(@as(u64, required), probe.bytes - before_bytes);
+    try std.testing.expectEqual(@as(u64, required), probe.bytes.load(.monotonic) - before_bytes);
     try std.testing.expect((try narrow.block.cell(0, 64)).sql_null);
     try std.testing.expectEqual(@as(i64, 127), (try narrow.block.cell(0, 127)).value.integer);
-    const uncached_calls = probe.calls;
+    const uncached_calls = probe.calls.load(.monotonic);
     var uncached = try columns.load(a, store, ref, true, &selected, 128, .none, null, allowance, &reads, null);
     defer uncached.deinit();
-    try std.testing.expectEqual(@as(usize, 1), probe.calls - uncached_calls);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls.load(.monotonic) - uncached_calls);
     for (0..32) |row| for (0..128) |col| try std.testing.expectEqual(@as(i64, @intCast(row * 128 + col)), (try uncached.block.cell(row, col)).value.integer);
 }
 

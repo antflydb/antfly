@@ -401,6 +401,35 @@ pub fn lookupWork(alloc: std.mem.Allocator, txn: anytype, authority: publication
     if (state.sealed_attempt != null) return error.ArtifactCatalogDrift;
     const selected = try documentKey(alloc, authority, document);
     defer alloc.free(selected);
+    return lookupRecord(txn, authority, state, document, selected);
+}
+
+/// An optional scheduler hint can own the physical key directly. Its
+/// document view remains valid after the readiness transaction is closed.
+pub const WorkKey = struct {
+    authority: publication.Authority,
+    bytes: []u8,
+
+    pub fn init(alloc: std.mem.Allocator, authority: publication.Authority, id: []const u8) !WorkKey {
+        return .{ .authority = authority, .bytes = try documentKey(alloc, authority, id) };
+    }
+    pub fn deinit(self: WorkKey, alloc: std.mem.Allocator) void {
+        alloc.free(self.bytes);
+    }
+    pub fn document(self: WorkKey) []const u8 {
+        return self.bytes[workPrefix(self.authority).len..];
+    }
+
+    /// The caller has checked the current authority in this transaction.
+    /// Reuse that snapshot's metadata as well as the prepared point key.
+    pub fn lookup(self: WorkKey, txn: anytype, state: State) !?WorkPage.Item {
+        try state.requireAuthority(self.authority);
+        if (state.sealed_attempt != null) return error.ArtifactCatalogDrift;
+        return lookupRecord(txn, self.authority, state, self.document(), self.bytes);
+    }
+};
+
+fn lookupRecord(txn: anytype, authority: publication.Authority, state: State, document: []const u8, selected: []const u8) !?WorkPage.Item {
     const raw = txn.get(selected) catch |err| if (err == error.NotFound) return null else return err;
     const record = try decodeRecord(raw);
     if (record.epoch != authority.epoch or record.revision > state.work_revision) return error.ArtifactCatalogCorrupt;

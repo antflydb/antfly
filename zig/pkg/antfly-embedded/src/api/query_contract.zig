@@ -5911,47 +5911,39 @@ fn searchHitHierarchyJsonValue(alloc: std.mem.Allocator, req: db_mod.types.Searc
         else
             false);
 
-    var mention_payload = if (hit.stored_data) |raw| try parseMentionEvidencePayload(alloc, raw) else null;
-    defer if (mention_payload) |*parsed| parsed.deinit();
+    var payload: HierarchyPayload = .{ .raw = hit.stored_data };
+    const mention = hit.artifact_ref != null and try payload.isMention(alloc);
 
     var obj = std.json.ObjectMap.empty;
-    errdefer obj.deinit(alloc);
+    errdefer deinitHierarchyObject(alloc, obj);
 
     const level = if (grouped_parent)
         "source"
     else if (hit.artifact_ref) |artifact_ref|
-        if (mention_payload != null) "mention" else artifactRefLevel(artifact_ref)
+        if (mention) "mention" else artifactRefLevel(artifact_ref)
     else
         "source";
     try putJsonString(alloc, &obj, "level", level);
 
     if (hit.artifact_ref) |artifact_ref| {
-        const parent_doc_key = if (grouped_parent)
-            hit.id
-        else if (mention_payload) |payload|
-            jsonObjectString(payload.value.object, "_parent_doc_key") orelse artifact_ref.document_id
-        else
-            artifact_ref.document_id;
-        try putJsonString(alloc, &obj, "parent_doc_key", parent_doc_key);
-        try obj.put(
-            alloc,
-            try alloc.dupe(u8, if (grouped_parent) "matched_artifact" else "artifact"),
-            try artifactRefJsonValue(alloc, artifact_ref),
-        );
+        if (mention and !grouped_parent) {
+            try payload.putParent(alloc, &obj, artifact_ref.document_id);
+        } else {
+            try putJsonString(alloc, &obj, "parent_doc_key", if (grouped_parent) hit.id else artifact_ref.document_id);
+        }
+        try putOwnedJsonValue(alloc, &obj, if (grouped_parent) "matched_artifact" else "artifact", try artifactRefJsonValue(alloc, artifact_ref));
         if (!grouped_parent) {
             if (artifact_ref.unit_id) |unit_id| {
                 try putJsonString(alloc, &obj, "parent_unit_id", unit_id);
             }
         }
-        if (mention_payload) |payload| {
-            try obj.put(alloc, try alloc.dupe(u8, "evidence"), try mentionEvidenceHierarchyJsonValue(alloc, payload.value.object));
-        }
+        if (mention) try putOwnedJsonValue(alloc, &obj, "evidence", try payload.evidence(alloc));
     } else {
         try putJsonString(alloc, &obj, "parent_doc_key", hit.id);
     }
 
-    if (try hierarchyAncestorsJsonValue(alloc, req, if (grouped_parent) null else hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
-        try obj.put(alloc, try alloc.dupe(u8, "ancestors"), ancestors);
+    if (try hierarchyAncestorsJsonValue(alloc, req, if (grouped_parent) null else hit.artifact_ref, hit.id, &payload, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
+        try putOwnedJsonValue(alloc, &obj, "ancestors", ancestors);
     }
 
     // Positions and revisions are traversal state, not durable unit fields.
@@ -5966,15 +5958,16 @@ fn searchHitHierarchyJsonValue(alloc: std.mem.Allocator, req: db_mod.types.Searc
 
     if (req.hierarchy_grouped_matches and hit.chunk_hits.len > 0) {
         var chunks = try std.json.Array.initCapacity(alloc, hit.chunk_hits.len);
-        errdefer chunks.deinit();
-        for (hit.chunk_hits) |chunk_hit| {
-            try chunks.append(try chunkHitJsonValue(alloc, req, chunk_hit));
+        {
+            errdefer {
+                var partial = std.json.Value{ .array = chunks };
+                db_mod.types.deinitJsonValue(alloc, &partial);
+            }
+            for (hit.chunk_hits) |chunk_hit| {
+                chunks.appendAssumeCapacity(try chunkHitJsonValue(alloc, req, chunk_hit));
+            }
         }
-        try obj.put(
-            alloc,
-            try alloc.dupe(u8, "matches"),
-            .{ .array = chunks },
-        );
+        try putOwnedJsonValue(alloc, &obj, "matches", .{ .array = chunks });
     }
 
     return .{ .object = obj };
@@ -5998,51 +5991,323 @@ fn appendHierarchyNavigationMetadata(
     try putJsonString(alloc, hierarchy, "revision", revision);
 }
 
-fn parseMentionEvidencePayload(alloc: std.mem.Allocator, raw: []const u8) !?std.json.Parsed(std.json.Value) {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return null;
-    errdefer parsed.deinit();
-    if (parsed.value != .object) {
-        parsed.deinit();
-        return null;
+test "api query contract hierarchy metadata skips unrelated coordinate arrays" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"_sche\\u006da\":\"page\",\"boxes\":[");
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "null],\"_source_artifact_\\u006eame\":\"pages\",\"provenance\":{\"page\":7}}");
+
+    for ([_]db_mod.types.ArtifactKind{ .asset, .chunk }) |kind| {
+        var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+        var arena = std.heap.ArenaAllocator.init(budget.allocator());
+        defer arena.deinit();
+        const hit = db_mod.types.SearchHit{
+            .id = @constCast("derived"),
+            .artifact_ref = .{ .kind = kind, .name = @constCast("content"), .document_id = @constCast("doc"), .unit_id = @constCast("page") },
+            .stored_data = raw.items,
+        };
+        const hierarchy = (try searchHitHierarchyJsonValue(arena.allocator(), .{ .return_mode = .unit }, hit)).?;
+        const unit = hierarchy.object.get("ancestors").?.object.get("unit").?.object;
+        try std.testing.expectEqualStrings("page", unit.get("id").?.string);
+        if (kind == .asset) {
+            try std.testing.expectEqual(1, unit.count());
+        } else {
+            try std.testing.expectEqualStrings("pages", unit.get("artifact_name").?.string);
+            try std.testing.expectEqual(7, unit.get("provenance").?.object.get("page").?.integer);
+        }
+        try std.testing.expect(!budget.exhausted);
     }
-    const schema = jsonObjectString(parsed.value.object, "_schema") orelse {
-        parsed.deinit();
-        return null;
+}
+
+test "api query contract hierarchy metadata never treats memory pressure as an opaque scalar" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"_artifact_unit_fingerprint\":\"marker\",\"boxes\":[");
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "null]}");
+
+    // A valid document that cannot be decoded must not fall back to a
+    // scalar containing the original representation and private fields.
+    var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+    var source = parseStoredSourceValue(budget.allocator(), raw.items) catch |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+        return;
     };
-    if (!std.mem.eql(u8, schema, "antfly.resolution_mention.v1")) {
-        parsed.deinit();
-        return null;
+    defer db_mod.types.deinitJsonValue(budget.allocator(), &source);
+    return error.TestExpectedError;
+}
+
+test "api query contract hierarchy metadata validates all fields and decodes only selected evidence" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a,
+        \\{"_sche\u006da":"antfly.resolution_mention.v\u0031","_parent_doc_key":"doc\u0032","local_id":"L","mention":{"name":"Alice"},"unit_id":"stale","_parent_unit_key":"k","ignored":[
+    );
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "null]}");
+
+    var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+    const alloc = budget.allocator();
+    var hit = db_mod.types.SearchHit{
+        .id = @constCast("derived"),
+        .artifact_ref = .{ .kind = .chunk, .name = @constCast("content"), .document_id = @constCast("doc"), .unit_id = @constCast("page") },
+        .stored_data = raw.items,
+    };
+    var result = (try searchHitHierarchyJsonValue(alloc, .{}, hit)).?;
+    defer db_mod.types.deinitJsonValue(alloc, &result);
+    try std.testing.expectEqualStrings("mention", result.object.get("level").?.string);
+    try std.testing.expectEqualStrings("doc2", result.object.get("parent_doc_key").?.string);
+    const unit = result.object.get("ancestors").?.object.get("unit").?.object;
+    try std.testing.expectEqualStrings("page", unit.get("id").?.string);
+    try std.testing.expectEqualStrings("k", unit.get("key").?.string);
+    const evidence = result.object.get("evidence").?.object;
+    try std.testing.expectEqualStrings("Alice", evidence.get("mention").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("L", evidence.get("local_id").?.string);
+    try std.testing.expectEqual(2, evidence.count());
+    try std.testing.expect(!budget.exhausted);
+
+    // A failure after the fields of interest must discard all partial spans.
+    hit.stored_data = @constCast(
+        \\{"_schema":"antfly.resolution_mention.v1","_parent_unit_key":"bad","skip":{"a":1,"\u0061":2}}
+    );
+    var invalid = (try searchHitHierarchyJsonValue(alloc, .{}, hit)).?;
+    defer db_mod.types.deinitJsonValue(alloc, &invalid);
+    try std.testing.expect(!invalid.object.contains("evidence"));
+    try std.testing.expect(!invalid.object.get("ancestors").?.object.get("unit").?.object.contains("key"));
+}
+
+test "api query contract hierarchy metadata projects requested payload fields within the same budget" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a,
+        \\{"_source_field":"body","body":"passage","pages":[{"name":"one"},{"name":"two"}],"boxes":[
+    );
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "null]}");
+
+    var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+    const alloc = budget.allocator();
+    const hit = db_mod.types.SearchHit{
+        .id = @constCast("derived"),
+        .artifact_ref = .{ .kind = .asset, .name = @constCast("content"), .document_id = @constCast("doc"), .unit_id = @constCast("page") },
+        .stored_data = raw.items,
+    };
+    var hierarchy = (try searchHitHierarchyJsonValue(alloc, .{
+        .return_mode = .unit,
+        .hierarchy_include_unit = true,
+        .hierarchy_unit_include_all_fields = false,
+        .hierarchy_unit_fields = &.{"pages.1.name"},
+    }, hit)).?;
+    defer db_mod.types.deinitJsonValue(alloc, &hierarchy);
+    const unit = hierarchy.object.get("ancestors").?.object.get("unit").?.object.get("document").?.object;
+    try std.testing.expectEqual(1, unit.count());
+    try std.testing.expectEqualStrings("two", unit.get("pages").?.array.items[0].object.get("name").?.string);
+    try std.testing.expect(!budget.exhausted);
+}
+
+test "api query contract hierarchy metadata selects aliased chunk text without parsing coordinates" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a,
+        \\{"_source_field":"b\u006fdy","body":"passage","_resolution_work":{},"boxes":[
+    );
+    for (0..1024) |_| try raw.appendSlice(a, "[2,1,2,1],");
+    try raw.appendSlice(a, "null]}");
+
+    var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 };
+    const alloc = budget.allocator();
+    var member = try projectHierarchyMemberSource(alloc, raw.items, .{
+        .kind = .chunk,
+        .name = @constCast("content"),
+        .document_id = @constCast("doc"),
+    }, .{ .fields = &.{ "text", "_resolution_work" }, .include_all_fields = false });
+    defer db_mod.types.deinitJsonValue(alloc, &member);
+    try std.testing.expectEqual(1, member.object.count());
+    try std.testing.expectEqualStrings("passage", member.object.get("text").?.string);
+    try std.testing.expect(!budget.exhausted);
+}
+
+test "api query contract hierarchy metadata preserves producer aliases and root exclusions" {
+    const a = std.testing.allocator;
+    const chunk = db_mod.types.ArtifactRef{ .kind = .chunk, .name = @constCast("content"), .document_id = @constCast("doc") };
+    const options = db_mod.types.LookupOptions{ .fields = &.{"text"}, .include_all_fields = false };
+    const raw =
+        \\{"author.body":"hello","_source_field":"author.body","_resolution_work":"never"}
+    ;
+    for ([_][]const u8{
+        \\{"_source_field":"_artifact_unit_fingerprint","_artifact_unit_fingerprint":"private"}
+        ,
+        \\{"_source_field":"_resolution_work","_resolution_work":"private"}
+        ,
+        \\{"_source_field":"body","body":""}
+        ,
+        \\{"_source_field":"body","body":{"text":"no"}}
+        ,
+    }) |hidden| {
+        var result = try projectHierarchyMemberSource(a, hidden, chunk, options);
+        defer db_mod.types.deinitJsonValue(a, &result);
+        try std.testing.expectEqual(0, result.object.count());
     }
-    return parsed;
+    var aliased = try projectHierarchyMemberSource(a, raw, chunk, options);
+    defer db_mod.types.deinitJsonValue(a, &aliased);
+    try std.testing.expectEqualStrings("hello", aliased.object.get("text").?.string);
+    var nested = try projectHierarchyMemberSource(a,
+        \\{"body":"hello","_source_field":"body","pages":[{"n":1},{"n":2}]}
+    , chunk, .{ .fields = &.{ "text", "pages.1.n", "-body" } });
+    defer db_mod.types.deinitJsonValue(a, &nested);
+    try std.testing.expectEqual(2, nested.object.count());
+    try std.testing.expectEqualStrings("hello", nested.object.get("text").?.string);
+    try std.testing.expectEqual(2, nested.object.get("pages").?.array.items[0].object.get("n").?.integer);
+    var original = try projectHierarchyMemberSource(a,
+        \\{"_source_field":"body","body":"ignore","text":"explicit"}
+    , chunk, options);
+    defer db_mod.types.deinitJsonValue(a, &original);
+    try std.testing.expectEqualStrings("explicit", original.object.get("text").?.string);
+    var hidden_text = try projectHierarchyMemberSource(a, raw, chunk, .{ .fields = &.{ "text", "-text" } });
+    defer db_mod.types.deinitJsonValue(a, &hidden_text);
+    try std.testing.expectEqual(0, hidden_text.object.count());
+    var wildcard = try projectHierarchyMemberSource(a, raw, chunk, .{ .fields = &.{"*"} });
+    defer db_mod.types.deinitJsonValue(a, &wildcard);
+    try std.testing.expect(!wildcard.object.contains("text"));
+    try std.testing.expect(!wildcard.object.contains("_resolution_work"));
+    try std.testing.expectEqualStrings("hello", wildcard.object.get("author.body").?.string);
+    var plain = try projectHierarchyMemberSource(a, "{raw", chunk, options);
+    defer db_mod.types.deinitJsonValue(a, &plain);
+    try std.testing.expectEqualStrings("{raw", plain.object.get("text").?.string);
 }
 
-fn mentionEvidenceHierarchyJsonValue(alloc: std.mem.Allocator, payload: std.json.ObjectMap) !std.json.Value {
-    var evidence = std.json.ObjectMap.empty;
-    errdefer evidence.deinit(alloc);
-
-    try copyOptionalJsonField(alloc, &evidence, payload, "local_id", "local_id");
-    try copyOptionalJsonField(alloc, &evidence, payload, "decision", "decision");
-    try copyOptionalJsonField(alloc, &evidence, payload, "confidence", "confidence");
-    try copyOptionalJsonField(alloc, &evidence, payload, "source_artifact", "source_artifact");
-    try copyOptionalJsonField(alloc, &evidence, payload, "source_artifact_key", "source_artifact_key");
-    try copyOptionalJsonField(alloc, &evidence, payload, "resolution_artifact", "resolution_artifact");
-    try copyOptionalJsonField(alloc, &evidence, payload, "resolution_artifact_key", "resolution_artifact_key");
-    try copyOptionalJsonField(alloc, &evidence, payload, "resolver", "resolver");
-    try copyOptionalJsonField(alloc, &evidence, payload, "resolver_table", "resolver_table");
-    try copyOptionalJsonField(alloc, &evidence, payload, "mention", "mention");
-    try copyOptionalJsonField(alloc, &evidence, payload, "canonical", "canonical");
-
-    return .{ .object = evidence };
+test "api query contract hierarchy metadata unwinds allocation failures" {
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const hit = db_mod.types.SearchHit{
+                .id = @constCast("derived"),
+                .artifact_ref = .{ .kind = .chunk, .name = @constCast("content"), .document_id = @constCast("doc"), .chunk_id = 4, .unit_id = @constCast("page") },
+                .stored_data = @constCast(
+                    \\{"_schema":"antfly.resolution_mention.v1","_parent_doc_key":"doc","mention":{"name":"alice"},"_parent_unit_key":"k","provenance":{"page":1}}
+                ),
+                .ancestor_source_data = @constCast("{\"title\":\"Hello\"}"),
+                .ancestor_unit_data = @constCast("{\"width\":120}"),
+            };
+            var chunks = [_]db_mod.types.ChunkHit{
+                .{
+                    .id = @constCast("chunk-a"),
+                    .artifact_ref = hit.artifact_ref,
+                    .stored_data = @constCast("{\"_source_field\":\"passage\",\"passage\":\"Hello\"}"),
+                    .unit_metadata_json = "{\"source_field\":\"passage\",\"provenance\":{\"page\":1}}",
+                },
+                .{ .id = @constCast("chunk-b"), .stored_data = @constCast("opaque") },
+            };
+            var parent = hit;
+            parent.chunk_hits = &chunks;
+            var value = (try searchHitHierarchyJsonValue(alloc, .{
+                .return_mode = .unit_with_chunks,
+                .hierarchy_grouped_matches = true,
+                .hierarchy_match_fields = &.{ "text", "nothing.n" },
+                .hierarchy_match_include_all_fields = false,
+            }, parent)).?;
+            defer db_mod.types.deinitJsonValue(alloc, &value);
+            try std.testing.expect(value.object.contains("evidence"));
+            const matches = value.object.get("matches").?.array.items;
+            try std.testing.expectEqualStrings("Hello", matches[0].object.get("_source").?.object.get("text").?.string);
+            try std.testing.expectEqualStrings("opaque", matches[1].object.get("_source").?.object.get("text").?.string);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
 }
+
+// The input belongs to the hit. Validate it once on demand and borrow the
+// selected spans until the output has its own copies. A page can contain
+// millions of coordinates unrelated to either metadata or mention evidence.
+const HierarchyPayload = struct {
+    const schema = "antfly.resolution_mention.v1";
+    const evidence_names = [_][]const u8{
+        "local_id",            "decision",            "confidence",              "source_artifact",
+        "source_artifact_key", "resolution_artifact", "resolution_artifact_key", "resolver",
+        "resolver_table",      "mention",             "canonical",
+    };
+    const unit_names = [_][]const u8{ "unit_id", "_parent_unit_key", "_source_artifact_name", "_source_field", "provenance" };
+    const unit_keys = [_][]const u8{ "id", "key", "artifact_name", "source_field", "provenance" };
+    const names = unit_names ++ [_][]const u8{ "_schema", "_parent_doc_key" } ++ evidence_names;
+    const Fields = [names.len]?[]const u8;
+
+    raw: ?[]const u8,
+    fields: ?Fields = null,
+
+    fn selected(self: *@This(), alloc: std.mem.Allocator) !*const Fields {
+        if (self.fields == null) {
+            var fields: Fields = undefined;
+            const work = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+            ant_json.objectFields(work, self.raw.?, &names, &fields) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Opaque text can be an asset too. Never use a partial scan.
+                else => @memset(&fields, null),
+            };
+            self.fields = fields;
+        }
+        return &self.fields.?;
+    }
+
+    fn isMention(self: *@This(), alloc: std.mem.Allocator) !bool {
+        const raw = self.raw orelse return false;
+        // No JSON string can spell this ASCII schema without the literal
+        // name or at least one Unicode escape. Avoid scanning direct units.
+        if (std.mem.indexOf(u8, raw, schema) == null and std.mem.indexOf(u8, raw, "\\u") == null) return false;
+        const tag = (try self.selected(alloc))[unit_names.len] orelse return false;
+        if (tag.len < 2 or tag[0] != '"' or tag.len > 6 * schema.len + 2) return false;
+        if (std.mem.eql(u8, tag, "\"" ++ schema ++ "\"")) return true;
+        const parsed = try std.json.parseFromSlice([]const u8, @import("antfly_platform").allocator.reclaimingScratch(alloc), tag, .{});
+        defer parsed.deinit();
+        return std.mem.eql(u8, parsed.value, schema);
+    }
+
+    fn putParent(self: *const @This(), alloc: std.mem.Allocator, out: *std.json.ObjectMap, fallback: []const u8) !void {
+        if (self.fields.?[unit_names.len + 1]) |parent| {
+            if (parent.len > 0 and parent[0] == '"') return putSelected(alloc, out, "parent_doc_key", parent);
+        }
+        return putJsonString(alloc, out, "parent_doc_key", fallback);
+    }
+
+    fn evidence(self: *const @This(), alloc: std.mem.Allocator) !std.json.Value {
+        var result = std.json.Value{ .object = .empty };
+        errdefer db_mod.types.deinitJsonValue(alloc, &result);
+        for (evidence_names, self.fields.?[names.len - evidence_names.len ..]) |key, field| {
+            if (field) |value| try putSelected(alloc, &result.object, key, value);
+        }
+        return result;
+    }
+
+    fn appendUnit(self: *@This(), alloc: std.mem.Allocator, unit: *std.json.ObjectMap) !void {
+        const fields = try self.selected(alloc);
+        for (unit_keys, fields[0..unit_names.len]) |key, field| {
+            if (unit.contains(key)) continue;
+            if (field) |value| try putSelected(alloc, unit, key, value);
+        }
+    }
+
+    fn putSelected(alloc: std.mem.Allocator, out: *std.json.ObjectMap, key: []const u8, raw: []const u8) !void {
+        if (raw.len >= 2 and raw[0] == '"' and std.mem.indexOfScalar(u8, raw, '\\') == null) {
+            return putJsonString(alloc, out, key, raw[1 .. raw.len - 1]);
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, @import("antfly_platform").allocator.reclaimingScratch(alloc), raw, .{});
+        defer parsed.deinit();
+        try putOwnedJsonValue(alloc, out, key, try db_mod.types.cloneJsonValue(alloc, parsed.value));
+    }
+};
 
 fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, hit: db_mod.types.ChunkHit) !std.json.Value {
     var obj = std.json.ObjectMap.empty;
-    errdefer obj.deinit(alloc);
+    errdefer deinitHierarchyObject(alloc, obj);
 
     try putJsonString(alloc, &obj, "_id", hit.id);
-    try obj.put(alloc, try alloc.dupe(u8, "_score"), .{ .float = hit.score orelse 0 });
+    try putOwnedJsonValue(alloc, &obj, "_score", .{ .float = hit.score orelse 0 });
     if (hit.distance) |distance| {
-        try obj.put(alloc, try alloc.dupe(u8, "_distance"), .{ .float = finiteScoreOrZero(distance) });
+        try putOwnedJsonValue(alloc, &obj, "_distance", .{ .float = finiteScoreOrZero(distance) });
     }
     if (hit.stored_data) |stored_data| {
         const match_projection_configured = !req.hierarchy_match_include_all_fields;
@@ -6053,45 +6318,81 @@ fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
             })
         else
             try parseStoredSourceValue(alloc, stored_data);
-        try obj.put(alloc, try alloc.dupe(u8, "_source"), source);
+        try putOwnedJsonValue(alloc, &obj, "_source", source);
     }
     if (hit.artifact_ref) |artifact_ref| {
         var hierarchy = std.json.ObjectMap.empty;
-        errdefer hierarchy.deinit(alloc);
+        errdefer deinitHierarchyObject(alloc, hierarchy);
         try putJsonString(alloc, &hierarchy, "level", artifactRefLevel(artifact_ref));
         try putJsonString(alloc, &hierarchy, "parent_doc_key", artifact_ref.document_id);
         if (artifact_ref.unit_id) |unit_id| {
             try putJsonString(alloc, &hierarchy, "parent_unit_id", unit_id);
         }
-        try hierarchy.put(alloc, try alloc.dupe(u8, "artifact"), try artifactRefJsonValue(alloc, artifact_ref));
-        if (try hierarchyAncestorsJsonValue(alloc, req, hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
-            try hierarchy.put(alloc, try alloc.dupe(u8, "ancestors"), ancestors);
+        try putOwnedJsonValue(alloc, &hierarchy, "artifact", try artifactRefJsonValue(alloc, artifact_ref));
+        var payload: HierarchyPayload = .{ .raw = hit.stored_data };
+        if (try hierarchyAncestorsJsonValue(alloc, req, hit.artifact_ref, hit.id, &payload, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
+            try putOwnedJsonValue(alloc, &hierarchy, "ancestors", ancestors);
         }
-        try obj.put(alloc, try alloc.dupe(u8, "hierarchy"), .{ .object = hierarchy });
+        try putOwnedJsonValue(alloc, &obj, "hierarchy", takeHierarchyObject(&hierarchy));
     }
 
     return .{ .object = obj };
+}
+
+// Prefer the storage span projector for object masks. It validates all
+// skipped fields, streams array fanout and compacts indexed selections once.
+// Only the public projection crosses into the typed response. Opaque text
+// and masks outside the span grammar use the ordinary projector below.
+fn projectStoredObjectMask(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    options: db_mod.types.LookupOptions,
+    chunk_text: bool,
+) !?std.json.Value {
+    if (options.fields.len == 0 and options.include_all_fields) return null;
+    if (options.fields.len == 1 and std.mem.eql(u8, options.fields[0], "*")) return null;
+    const object = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (object.len == 0 or object[0] != '{') return null;
+    const work = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var scratch = std.heap.ArenaAllocator.init(work);
+    defer scratch.deinit();
+    if (document_query.projectPublicRootFields(scratch.allocator(), raw, options, chunk_text) catch |err| switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.DuplicateField => return null,
+        else => return err,
+    }) |value| return try db_mod.types.cloneJsonValue(alloc, value);
+    var plan = try document_query.PublicPlan.init(work, options);
+    defer plan.deinit();
+    const span = if (plan.span) |*s| s else return null;
+    span.alias_chunk_text = chunk_text;
+    var projected = plan.apply(work, work, raw) catch |err| switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.DuplicateField => return null,
+        else => return err,
+    };
+    defer projected.deinit(work);
+    const parsed = try std.json.parseFromSlice(std.json.Value, work, projected.json, .{ .parse_numbers = !options.preserve_json_numbers });
+    defer parsed.deinit();
+    return try db_mod.types.cloneJsonValue(alloc, parsed.value);
 }
 
 // Copy/text assets retain raw UTF-8, whereas chunks and extraction units are
 // JSON objects. Apply the same explicit projection to a synthetic text field
 // instead of feeding raw bytes into the JSON-only document projector.
 pub fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, artifact: ?db_mod.types.ArtifactRef, options: db_mod.types.LookupOptions) !std.json.Value {
-    var value = try parseStoredSourceValue(alloc, raw);
-    defer db_mod.types.deinitJsonValue(alloc, &value);
     // Persisted text chunks may name their passage after the producer field.
     // Resolve an explicit text selector without duplicating the passage in
     // wildcard projections or exposing it through an exclusion mask.
     const selects_text = for (options.fields) |field| {
         if (std.mem.eql(u8, field, "text")) break true;
     } else false;
-    if (selects_text and artifact != null and artifact.?.kind == .chunk and value == .object and !value.object.contains("text")) {
+    const chunk_text = selects_text and artifact != null and artifact.?.kind == .chunk;
+    if (try projectStoredObjectMask(alloc, raw, options, chunk_text)) |projected| return projected;
+    var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+    defer scratch.deinit();
+    const work = scratch.allocator();
+    var value = try parseStoredSourceScratch(work, raw, .{ .parse_numbers = !options.preserve_json_numbers });
+    if (chunk_text and value == .object and !value.object.contains("text")) {
         if (@import("../chunking/chunk.zig").artifactText(value, "text")) |text| {
-            const key = try alloc.dupe(u8, "text");
-            errdefer alloc.free(key);
-            const owned = try alloc.dupe(u8, text);
-            errdefer alloc.free(owned);
-            try value.object.put(alloc, key, .{ .string = owned });
+            try value.object.put(work, "text", .{ .string = text });
         }
     }
     if (value != .object) {
@@ -6104,11 +6405,33 @@ pub fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, a
                 break;
             }
         };
-        try object.put(alloc, try alloc.dupe(u8, scalar_field), try db_mod.types.cloneJsonValue(alloc, value));
-        db_mod.types.deinitJsonValue(alloc, &value);
+        try object.put(work, scalar_field, value);
         value = .{ .object = object };
     }
     return try document_query.projectLookupValue(alloc, value, options);
+}
+
+test "api query contract hierarchy metadata preserves exact number lexemes across projection paths" {
+    const a = std.testing.allocator;
+    const number = "1.00000000000000001";
+    const raw = "{\"n\":" ++ number ++ ",\"tags\":[0,1],\"_artifact_unit_fingerprint\":\"hidden\"}";
+    for ([_][]const []const u8{
+        &.{},
+        &.{"*"},
+        &.{"n"},
+        &.{ "n", "tags.1" },
+        &.{ "n", "-tags.0" },
+    }) |fields| {
+        var source = try projectHierarchyMemberSource(a, raw, null, .{
+            .fields = fields,
+            .preserve_json_numbers = true,
+        });
+        defer db_mod.types.deinitJsonValue(a, &source);
+        try std.testing.expect(!source.object.contains("_artifact_unit_fingerprint"));
+        const n = source.object.get("n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(n == .number_string);
+        try std.testing.expectEqualStrings(number, n.number_string);
+    }
 }
 
 test "api query contract projects raw text asset evidence without exposing unrequested fields" {
@@ -6129,21 +6452,21 @@ fn hierarchyAncestorsJsonValue(
     req: db_mod.types.SearchRequest,
     artifact_ref_opt: ?db_mod.types.ArtifactRef,
     hit_id: []const u8,
-    stored_data: ?[]const u8,
+    payload: *HierarchyPayload,
     ancestor_source_data: ?[]const u8,
     ancestor_unit_data: ?[]const u8,
     unit_metadata_json: []const u8,
     projected: db_mod.types.ProjectedAncestors,
 ) !?std.json.Value {
     var ancestors = std.json.ObjectMap.empty;
-    errdefer ancestors.deinit(alloc);
+    errdefer deinitHierarchyObject(alloc, ancestors);
 
     var source = std.json.ObjectMap.empty;
-    errdefer source.deinit(alloc);
+    errdefer deinitHierarchyObject(alloc, source);
     const source_id = if (artifact_ref_opt) |artifact_ref| artifact_ref.document_id else hit_id;
     try putJsonString(alloc, &source, "id", source_id);
     if (ancestor_source_data) |raw| {
-        try source.put(alloc, try alloc.dupe(u8, "document"), try hierarchyStoredSourceJsonValue(
+        try putOwnedJsonValue(alloc, &source, "document", try hierarchyStoredSourceJsonValue(
             alloc,
             raw,
             req.hierarchy_source_fields,
@@ -6152,8 +6475,8 @@ fn hierarchyAncestorsJsonValue(
     } else if (artifact_ref_opt == null and
         (!req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_include_source))
     {
-        if (stored_data) |raw| {
-            try source.put(alloc, try alloc.dupe(u8, "document"), try hierarchyStoredSourceJsonValue(
+        if (payload.raw) |raw| {
+            try putOwnedJsonValue(alloc, &source, "document", try hierarchyStoredSourceJsonValue(
                 alloc,
                 raw,
                 req.hierarchy_source_fields,
@@ -6161,14 +6484,14 @@ fn hierarchyAncestorsJsonValue(
             ));
         }
     }
-    try ancestors.put(alloc, try alloc.dupe(u8, "source"), .{ .object = source });
+    try putOwnedJsonValue(alloc, &ancestors, "source", takeHierarchyObject(&source));
 
     const artifact_ref = artifact_ref_opt orelse {
         return .{ .object = ancestors };
     };
 
-    if (try hierarchyUnitAncestorJsonValue(alloc, req, artifact_ref, stored_data, ancestor_unit_data, unit_metadata_json, projected.unit)) |unit| {
-        try ancestors.put(alloc, try alloc.dupe(u8, "unit"), unit);
+    if (try hierarchyUnitAncestorJsonValue(alloc, req, artifact_ref, payload, ancestor_unit_data, unit_metadata_json, projected.unit)) |unit| {
+        try putOwnedJsonValue(alloc, &ancestors, "unit", unit);
     }
 
     return .{ .object = ancestors };
@@ -6178,23 +6501,20 @@ fn hierarchyUnitAncestorJsonValue(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
     artifact_ref: db_mod.types.ArtifactRef,
-    stored_data: ?[]const u8,
+    payload: *HierarchyPayload,
     ancestor_unit_data: ?[]const u8,
     unit_metadata_json: []const u8,
     projected: bool,
 ) !?std.json.Value {
     const unit_id = artifact_ref.unit_id orelse if (artifact_ref.source) |source| source.unit_id else null;
-    if (unit_id == null and stored_data == null and unit_metadata_json.len == 0) return null;
+    if (unit_id == null and payload.raw == null and unit_metadata_json.len == 0) return null;
 
     var unit = std.json.ObjectMap.empty;
-    errdefer {
-        var partial = std.json.Value{ .object = unit };
-        db_mod.types.deinitJsonValue(alloc, &partial);
-    }
+    errdefer deinitHierarchyObject(alloc, unit);
     if (unit_id) |id| try putJsonString(alloc, &unit, "id", id);
 
     if (ancestor_unit_data) |raw| {
-        try unit.put(alloc, try alloc.dupe(u8, "document"), try hierarchyStoredSourceJsonValue(
+        try putOwnedJsonValue(alloc, &unit, "document", try hierarchyStoredSourceJsonValue(
             alloc,
             raw,
             req.hierarchy_unit_fields,
@@ -6221,8 +6541,7 @@ fn hierarchyUnitAncestorJsonValue(
         }
         return .{ .object = unit };
     }
-    if (stored_data) |raw| {
-        var stored = try parseStoredSourceValue(alloc, raw);
+    if (payload.raw) |raw| {
         if (artifact_ref.kind == .asset and artifact_ref.unit_id != null) {
             // Unit groups and child-navigation hits already expose their own
             // projected payload through `_source`. Do not silently duplicate
@@ -6233,31 +6552,18 @@ fn hierarchyUnitAncestorJsonValue(
             if ((req.return_mode == .unit or req.return_mode == .unit_with_chunks) and
                 !req.hierarchy_include_unit)
             {
-                db_mod.types.deinitJsonValue(alloc, &stored);
                 return .{ .object = unit };
             }
-            const document = if (req.hierarchy_unit_include_all_fields) blk: {
-                break :blk stored;
-            } else blk: {
-                defer db_mod.types.deinitJsonValue(alloc, &stored);
-                break :blk try projectPublicStoredSourceValue(alloc, raw, .{
-                    .fields = req.hierarchy_unit_fields,
-                    .include_all_fields = false,
-                });
-            };
-            try unit.put(alloc, try alloc.dupe(u8, "document"), document);
+            try putOwnedJsonValue(alloc, &unit, "document", try hierarchyStoredSourceJsonValue(
+                alloc,
+                raw,
+                req.hierarchy_unit_fields,
+                req.hierarchy_unit_include_all_fields,
+            ));
             return .{ .object = unit };
         }
 
-        defer db_mod.types.deinitJsonValue(alloc, &stored);
-        if (stored == .object) {
-            const stored_obj = stored.object;
-            try copyOptionalJsonField(alloc, &unit, stored_obj, "unit_id", "id");
-            try copyOptionalJsonField(alloc, &unit, stored_obj, "_parent_unit_key", "key");
-            try copyOptionalJsonField(alloc, &unit, stored_obj, "_source_artifact_name", "artifact_name");
-            try copyOptionalJsonField(alloc, &unit, stored_obj, "_source_field", "source_field");
-            try copyOptionalJsonField(alloc, &unit, stored_obj, "provenance", "provenance");
-        }
+        try payload.appendUnit(alloc, &unit);
     }
 
     return if (unit.count() > 0) .{ .object = unit } else null;
@@ -6278,56 +6584,43 @@ fn hierarchyStoredSourceJsonValue(
         });
 }
 
-fn copyOptionalJsonField(
-    alloc: std.mem.Allocator,
-    out: *std.json.ObjectMap,
-    source: std.json.ObjectMap,
-    source_key: []const u8,
-    dest_key: []const u8,
-) !void {
-    const value = source.get(source_key) orelse return;
-    if (std.mem.eql(u8, dest_key, "id") and out.get("id") != null) return;
-    try out.put(alloc, try alloc.dupe(u8, dest_key), try cloneJsonValueAlloc(alloc, value));
+fn deinitHierarchyObject(alloc: std.mem.Allocator, obj: std.json.ObjectMap) void {
+    var partial = std.json.Value{ .object = obj };
+    db_mod.types.deinitJsonValue(alloc, &partial);
 }
 
-fn jsonObjectString(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const value = object.get(key) orelse return null;
-    return if (value == .string) value.string else null;
-}
-
-fn cloneJsonValueAlloc(alloc: std.mem.Allocator, value: std.json.Value) !std.json.Value {
-    const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
-    defer alloc.free(encoded);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
-    return parsed.value;
+fn takeHierarchyObject(obj: *std.json.ObjectMap) std.json.Value {
+    const owned = obj.*;
+    obj.* = .empty;
+    return .{ .object = owned };
 }
 
 fn artifactRefJsonValue(alloc: std.mem.Allocator, artifact_ref: db_mod.types.ArtifactRef) !std.json.Value {
     var obj = std.json.ObjectMap.empty;
-    errdefer obj.deinit(alloc);
+    errdefer deinitHierarchyObject(alloc, obj);
 
     try putJsonString(alloc, &obj, "name", artifact_ref.name);
     try putJsonString(alloc, &obj, "kind", artifactKindString(artifact_ref.kind));
     if (artifact_ref.revision) |revision| try putJsonString(alloc, &obj, "revision", revision);
     if (artifact_ref.derivation_revision) |revision| try putJsonString(alloc, &obj, "derivation_revision", revision);
     if (artifact_ref.chunk_id) |chunk_id| {
-        try obj.put(alloc, try alloc.dupe(u8, "chunk_id"), .{ .integer = @intCast(chunk_id) });
+        try putOwnedJsonValue(alloc, &obj, "chunk_id", .{ .integer = @intCast(chunk_id) });
     }
     if (artifact_ref.unit_id) |unit_id| {
         try putJsonString(alloc, &obj, "unit_id", unit_id);
     }
     if (artifact_ref.source) |source| {
         var source_obj = std.json.ObjectMap.empty;
-        errdefer source_obj.deinit(alloc);
+        errdefer deinitHierarchyObject(alloc, source_obj);
         try putJsonString(alloc, &source_obj, "name", source.name);
         try putJsonString(alloc, &source_obj, "kind", artifactKindString(source.kind));
         if (source.chunk_id) |chunk_id| {
-            try source_obj.put(alloc, try alloc.dupe(u8, "chunk_id"), .{ .integer = @intCast(chunk_id) });
+            try putOwnedJsonValue(alloc, &source_obj, "chunk_id", .{ .integer = @intCast(chunk_id) });
         }
         if (source.unit_id) |unit_id| {
             try putJsonString(alloc, &source_obj, "unit_id", unit_id);
         }
-        try obj.put(alloc, try alloc.dupe(u8, "source"), .{ .object = source_obj });
+        try putOwnedJsonValue(alloc, &obj, "source", takeHierarchyObject(&source_obj));
     }
 
     return .{ .object = obj };
@@ -6406,7 +6699,7 @@ fn artifactKindString(kind: db_mod.types.ArtifactKind) []const u8 {
 }
 
 fn putJsonString(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, value: []const u8) !void {
-    try obj.put(alloc, try alloc.dupe(u8, key), .{ .string = try alloc.dupe(u8, value) });
+    try putOwnedJsonValue(alloc, obj, key, .{ .string = try alloc.dupe(u8, value) });
 }
 
 fn indexScoresJsonValue(
@@ -6532,21 +6825,28 @@ fn expectSortProfileDiagnosticsSerializationForTest() !void {
     try std.testing.expect(sort.get("distributed_shard_window") == null);
 }
 
-fn parseStoredSourceValue(alloc: std.mem.Allocator, stored_data: []const u8) !std.json.Value {
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    var value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored_data, .{}) catch {
-        return .{ .string = try alloc.dupe(u8, stored_data) };
+// Borrow opaque UTF-8 or decode into short-lived scratch. The caller clones
+// only the fields it publishes before releasing the input and scratch.
+fn parseStoredSourceScratch(work: std.mem.Allocator, stored_data: []const u8, options: std.json.ParseOptions) !std.json.Value {
+    var value = std.json.parseFromSliceLeaky(std.json.Value, work, stored_data, options) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .string = stored_data },
     };
-    hierarchy_navigation.stripPublicInternalFieldsValue(scratch.allocator(), &value);
-    return try db_mod.types.cloneJsonValue(alloc, value);
+    hierarchy_navigation.stripPublicInternalFieldsValue(work, &value);
+    return value;
+}
+
+fn parseStoredSourceValue(alloc: std.mem.Allocator, stored_data: []const u8) !std.json.Value {
+    var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
+    defer scratch.deinit();
+    return db_mod.types.cloneJsonValue(alloc, try parseStoredSourceScratch(scratch.allocator(), stored_data, .{}));
 }
 
 fn parseInternalGroupedUnitRevisionEnvelopeValue(
     alloc: std.mem.Allocator,
     stored_data: []const u8,
 ) !std.json.Value {
-    var scratch = std.heap.ArenaAllocator.init(alloc);
+    var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer scratch.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored_data, .{});
     if (value != .object or value.object.count() != 1) return error.InvalidDocumentExtractionState;
@@ -6575,7 +6875,11 @@ fn projectPublicStoredSourceValue(
     stored_data: []const u8,
     options: db_mod.types.LookupOptions,
 ) !std.json.Value {
-    var value = try document_query.projectLookupJsonValue(alloc, stored_data, options);
+    if (try projectStoredObjectMask(alloc, stored_data, options, false)) |projected| return projected;
+    const work = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, work, stored_data, .{ .parse_numbers = !options.preserve_json_numbers });
+    defer parsed.deinit();
+    var value = try document_query.projectLookupValue(alloc, parsed.value, options);
     hierarchy_navigation.stripPublicInternalFieldsValue(alloc, &value);
     return value;
 }

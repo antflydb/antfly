@@ -5628,7 +5628,10 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
         calls.append("post")
         assert kwargs["timeout"] == 30
         clock[0] = 30.0
-        return SimpleNamespace(status_code=409, text="write outcome unknown")
+        response = requests.Response()
+        response.status_code = 409
+        response._content = b"write outcome unknown"
+        return response
 
     def lookup(_session, _base, _table, key, *, timeout_s, consistency, fields):
         assert consistency == "read_index"
