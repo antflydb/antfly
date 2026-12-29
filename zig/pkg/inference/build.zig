@@ -1953,6 +1953,7 @@ pub fn build(b: *std.Build) void {
         .name = "antfly-quant-recipe-bench",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_quant_recipe.zig"), .target = target, .optimize = .ReleaseFast }),
     });
+    quant_recipe_bench.root_module.addImport("antfly_tile", tileModule(b, tile_source, target, .ReleaseFast));
     b.step("bench-quant-recipes", "Compare shared SIMD decoding with the frozen scalar decoder").dependOn(&b.addRunArtifact(quant_recipe_bench).step);
     const quant_recipe_fixtures = b.addExecutable(.{
         .name = "antfly-quant-recipe-fixtures",
