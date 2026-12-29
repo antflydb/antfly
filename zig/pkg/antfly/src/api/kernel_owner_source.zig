@@ -5134,8 +5134,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             };
             if (err == error.IntentConflict or err == error.TimelineVersionConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
-                if (self.deferArtifactPublication(err, r.req, lease.entry, descriptor, position)) return error.RaftApplyWriterUnavailable;
+                if (self.deferForApplyCatalog(err, r.req, lease.entry, descriptor, position)) |retry| return retry;
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
+            } else if (decoded.participant_effect == .frozen_prepare and err == error.StorageReadTemporarilyUnavailable) {
+                self.refreshApplyCatalog(lease.entry, descriptor, position);
             }
             return err;
         };
@@ -5240,11 +5242,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             raft_term,
             raft_index,
         ) catch |err| {
-            if (self.deferArtifactPublication(err, req, lease.entry, descriptor, .{ .term = raft_term, .index = raft_index })) return error.RaftApplyWriterUnavailable;
-            if (err == error.StorageReadTemporarilyUnavailable and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json != null) {
-                lease.entry.apply_handoff_until_ns.store(0, .release);
-                self.requestApplyCatalogRefresh(group_id, table_name, descriptor, .{ .term = raft_term, .index = raft_index });
-            } else if (terminal_failure) |classify| {
+            if (self.deferForApplyCatalog(err, req, lease.entry, descriptor, .{ .term = raft_term, .index = raft_index })) |retry| return retry;
+            if (terminal_failure) |classify| {
                 if (classify(err, req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
             return err;
@@ -13482,18 +13481,26 @@ pub const ProvisionedKernelOwnerSource = struct {
     // has installed the matching plan. Release the historical handoff so
     // the control worker can reconcile the current catalog, then reopen
     // the exact historical descriptor for this still-unapplied entry.
-    fn deferArtifactPublication(
+    fn deferForApplyCatalog(
         self: *ProvisionedKernelOwnerSource,
         err: anyerror,
         req: db_types.BatchRequest,
         owner: *Entry,
         descriptor: descriptor_contract.Descriptor,
         position: db_types.OrderedApplyReceipt,
-    ) bool {
-        if (err != error.StorageOwnerAdmissionPending or !db_types.appliesArtifactPublication(req)) return false;
+    ) ?anyerror {
+        const retry: anyerror = switch (err) {
+            error.StorageOwnerAdmissionPending => if (db_types.appliesArtifactPublication(req)) error.RaftApplyWriterUnavailable else return null,
+            error.StorageReadTemporarilyUnavailable => if (req.prepared_enrichments_json != null) err else return null,
+            else => return null,
+        };
+        self.refreshApplyCatalog(owner, descriptor, position);
+        return retry;
+    }
+
+    fn refreshApplyCatalog(self: *ProvisionedKernelOwnerSource, owner: *Entry, descriptor: descriptor_contract.Descriptor, position: db_types.OrderedApplyReceipt) void {
         owner.apply_handoff_until_ns.store(0, .release);
         self.requestApplyCatalogRefresh(owner.group_id, owner.table_name, descriptor, position);
-        return true;
     }
 
     fn requestApplyCatalogRefresh(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, entry: db_types.OrderedApplyReceipt) void {
@@ -19270,11 +19277,23 @@ test "committed owner apply queues one catalog refresh for a blocked statement p
     try source.apply_control_requests.ensureTotalCapacity(a, 1);
     source.apply_control_io = std.testing.io;
     lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
-    try std.testing.expect(!source.deferArtifactPublication(retry, census, lease.entry, descriptor, position));
-    try std.testing.expect(!source.deferArtifactPublication(pending, chunk, lease.entry, descriptor, position));
+    const stale = error.StorageReadTemporarilyUnavailable;
+    var direct = db_types.BatchRequest{ .commit_requires = .direct_enrichments };
+    try std.testing.expect(source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position) == null);
+    direct.prepared_enrichments_json = "{}";
+    try std.testing.expect(source.deferForApplyCatalog(error.TimelineVersionConflict, direct, lease.entry, descriptor, position) == null);
+    try std.testing.expect(source.deferForApplyCatalog(retry, census, lease.entry, descriptor, position) == null);
+    try std.testing.expect(source.deferForApplyCatalog(pending, chunk, lease.entry, descriptor, position) == null);
     try std.testing.expectEqual(@as(usize, 0), source.apply_control_pending.items.len);
     try std.testing.expect(lease.entry.apply_handoff_until_ns.load(.acquire) != 0);
-    for (0..2) |_| try std.testing.expect(source.deferArtifactPublication(pending, census, lease.entry, descriptor, position));
+    try std.testing.expect(source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position) == stale);
+    direct.commit_requires = null;
+    lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
+    try std.testing.expect(source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position) == stale);
+    try std.testing.expectEqual(@as(u64, 0), lease.entry.apply_handoff_until_ns.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), source.apply_control_pending.items.len);
+    lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
+    for (0..2) |_| try std.testing.expect(source.deferForApplyCatalog(pending, census, lease.entry, descriptor, position) == retry);
     try std.testing.expectEqual(@as(u64, 0), lease.entry.apply_handoff_until_ns.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), source.apply_control_pending.items.len);
     const queued = source.apply_control_pending.items[0];

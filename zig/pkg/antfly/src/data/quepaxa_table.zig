@@ -2937,7 +2937,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (identity) |request| {
                 if (try self.peer.committedRequest(alloc, request.key.id())) |original| {
                     if (original.index > prefix.cut.index) return error.PrefixChanged;
-                    var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target);
+                    // Still verify the current owner and client digest. The
+                    // immutable decision predates any new producer plan.
+                    var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target, .committed_receipt);
                     defer replay_admission.deinit();
                     try requireOrdinaryRequest(original, request.digest);
                     const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
@@ -3007,7 +3009,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
-                var gate = self.admitStatement(alloc, read, mutation, target) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                var gate = self.admitStatement(alloc, read, mutation, target, .proposal) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
@@ -3060,7 +3062,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return index;
         }
 
-        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, committed_receipt }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
             const source = &self.apply.write_source;
@@ -3087,7 +3089,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (check_owner) {
                 defer routing.deinit(alloc);
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, read.control != null);
-                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, read.control == null) orelse return error.InvalidTimelineOwner;
+                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, purpose == .proposal and read.control == null) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
                 var checked = target;
                 checked.descriptor = verified.view();

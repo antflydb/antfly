@@ -1157,6 +1157,8 @@ pub const Owned = struct {
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
+    // Native effects that require additional catalog or projection work.
+    participant_effect: enum { none, frozen_prepare, decision } = .none,
     operation_tag: []const u8 = "statement",
     // The validated decision is also the lower bound to request from
     // other ranges. Never reconstruct it from the local receipt or clock.
@@ -1236,7 +1238,7 @@ fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !
             // This path owns the leader-resolved postimages. It never
             // projects the original writes as an ordinary split delta.
             if (payload != .rows) return error.UnsupportedTimelineEffect;
-            const prepared = try visibility.PreparedVoteV1.capture(req);
+            const prepared = try visibility.MetadataReceipt.captureFrozenRow(req);
             var keys: std.StringHashMapUnmanaged(void) = .empty;
             defer keys.deinit(a);
             for (req.writes) |row| {
@@ -1970,6 +1972,11 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
             .stamp = wire.statement_v1,
             .rows = null,
             .participant_body = try a.dupe(u8, body),
+            .participant_effect = switch (phase.value.operation) {
+                .prepare => |vote| if (vote.prepared_v1 != null) .frozen_prepare else .none,
+                .decision => .decision,
+                else => .none,
+            },
             .operation_tag = @tagName(phase.value.operation),
             .participant_commit = if (phase.value.operation == .decision) phase.value.operation.decision.commit else null,
             .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
@@ -2138,6 +2145,17 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         var decoded = try decode(a, target, bytes);
         defer decoded.deinit(a);
         try std.testing.expectEqualStrings(frozen, decoded.rows.?.req.prepared_enrichments_json.?);
+        // Even a correctly bound packet cannot skip PREPARE for a
+        // conditional mutation. The participant case is exercised below.
+        var conditional = direct;
+        conditional.predicates = &.{.{ .key = "x", .expected_version = 99 }};
+        conditional.prepared_enrichments_json = null;
+        resolved.request_digest = try Packet.requestDigest(a, conditional);
+        const with_predicate = try std.json.Stringify.valueAlloc(a, resolved, .{});
+        defer a.free(with_predicate);
+        conditional.prepared_enrichments_json = with_predicate;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&conditional));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, .{ .rows = clock }, conditional));
         direct.transforms = &.{.{ .key = "x", .operations = &.{.{ .op = .set, .path = "$.value", .value_json = "3" }} }};
         try std.testing.expectError(error.InvalidTimelineVote, encode(a, target, .{ .rows = clock }, direct));
         direct.prepared_enrichments_json = null;
@@ -2172,6 +2190,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     var decoded = try decode(a, target, wire);
     defer decoded.deinit(a);
     try std.testing.expect(decoded.rows == null and decoded.independentStorageApply());
+    try std.testing.expect(decoded.participant_effect == .frozen_prepare);
     const body = decoded.participant_body.?;
     try checkPrepareRejection(a, target, probe, &decoded.stamp, body);
     const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(&decoded.stamp, target.fence)).participant, body);

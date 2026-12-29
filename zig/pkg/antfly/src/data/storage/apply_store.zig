@@ -3375,9 +3375,8 @@ pub const ApplyStore = struct {
             if (metadata.statement_effect) |effect|
                 try shard_state_store.stageStatementHead(self.alloc, group_id, effect, metadata.statement_seal, &writes);
         }
-        // PREPARE contains intents, not authoritative post-images. COMMIT
-        // materializes them in the native owner after this raw fold. Retire
-        // the projection proof atomically so split handoff must reconcile.
+        // Retire the projection proof atomically with the raw position.
+        // Split handoff must reconcile against the matching native head.
         if (metadata.invalidate_projection) {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
@@ -3879,7 +3878,10 @@ pub const ApplyStore = struct {
                             invalidate_projection = invalidate_projection or current;
                         }
                         statement_effect = .{ .term = entry.term, .index = entry.index };
-                        invalidate_projection = invalidate_projection or stamped.participant_commit != null;
+                        // COMMIT materializes intents in native storage. Even
+                        // ABORT can leave a speculative literal put or delete
+                        // that native apply rejected against an earlier vote.
+                        invalidate_projection = invalidate_projection or stamped.participant_effect == .decision;
                         if (stamped.rows) |rows| {
                             if (rows.req.prepared_enrichments_json != null) {
                                 // A conditional postimage is authoritative only
@@ -6131,7 +6133,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             batch[0].data = decision;
             const result = try ApplyStore.describeDecodedEntries(prefix, alloc, &batch, 30, true, null);
             defer ApplyStore.freeEntryMetadata(alloc, result);
-            try std.testing.expectEqual(committed, result.invalidate_projection);
+            try std.testing.expect(result.invalidate_projection);
             try std.testing.expectEqual(0, result.operations.len);
         }
     }
@@ -6489,6 +6491,62 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 42, .entries_bytes = cancel_batch });
         try std.testing.expect(try reopened.currentSplitAcknowledgement(alloc, 91) == null);
         try std.testing.expectError(error.ConflictingSplitTransition, reopened.checkStatementHandoff(alloc, 91, 3, 43, begin_copy));
+
+        // The restored replica has a certified, empty projection at 35.
+        // Replay the same native closes, then project a literal put that
+        // conflicts with a prepared delete. ABORT writes no postimage.
+        const other_id: [16]u8 = @splat(8);
+        const abort_vote: u128 = 1 << 92;
+        const reserve = try ordered.encodeParticipant(alloc, target, .{ .id = other_id, .groups = &.{91}, .operation = .{ .prepare = .{
+            .physical = 1,
+            .dependency = @splat(0),
+            .proposed = @bitCast(std.mem.nativeToBig(u128, abort_vote)),
+            .writes = &.{},
+            .deletes = &.{"doc:z"},
+        } } });
+        defer alloc.free(reserve);
+        const aborted = try ordered.DecisionPlan.collect(other_id, false, 101, SingleOwner.prepared(abort_vote), SingleOwner{});
+        const abort_bytes = try aborted.encode(alloc, target);
+        defer alloc.free(abort_bytes);
+        const projected = try replication_apply.encodeCommittedEntries(alloc, &.{
+            .{ .term = 3, .index = 36, .entry_type = .normal, .data = source_close },
+            .{ .term = 3, .index = 37, .entry_type = .normal, .data = source_close },
+            .{ .term = 3, .index = 38, .entry_type = .normal, .data = source_close },
+            .{ .term = 3, .index = 39, .entry_type = .normal, .data = reserve },
+            .{ .term = 3, .index = 40, .entry_type = .normal, .data = rhs },
+            .{ .term = 3, .index = 41, .entry_type = .normal, .data = abort_bytes },
+        });
+        defer alloc.free(projected);
+        try replica.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 41, .entries_bytes = projected });
+        const speculative = try replica.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, speculative);
+        try std.testing.expectEqual(1, speculative.len);
+        {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 3, .index = 39, .predecessor = 38 }, .{ .prepare = .{
+                .id = other_id,
+                .vote = .{ .physical = 1, .dependency = @fromBackingInt(0), .proposed = @fromBackingInt(abort_vote) },
+            } });
+            try txn.commit();
+        }
+        const conflicted = receipts.OrderedApplyReceipt{ .term = 3, .index = 40 };
+        var rejection: receipts.visibility.MetadataReceipt = .{};
+        const markers = (try rejection.prepareAt(native, conflicted, .metadata, binding)).?;
+        var reason: [17]u8 = undefined;
+        try native.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &receipts.visibility.rejection_key, .value = receipts.visibility.Rejection.intent_conflict.encode(conflicted, &reason) } });
+        const final = (try replica.latestBatchForTransition(91)).?;
+        try std.testing.expectError(error.SplitSourceProjectionNotReady, replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, final, binding.root, full, native, 1, 1));
+        {
+            var txn = try native.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try receipts.stageVisibility(&txn, .{ .owner = history, .term = 3, .index = 41, .predecessor = 40 }, .{ .resolve = .{ .id = other_id, .commit = null } });
+            try txn.commit();
+        }
+        try std.testing.expect(try replica.reconcileGroupSnapshotFromAuthoritativeStoreAtRootIncarnation(alloc, 91, final, binding.root, full, native, 1, 1));
+        const repaired = try replica.groupState(alloc, 91);
+        defer shard_state_store.freeGroupStateEntries(alloc, repaired);
+        try std.testing.expectEqual(0, repaired.len);
     }
 }
 

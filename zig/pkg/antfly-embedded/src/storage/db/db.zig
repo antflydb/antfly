@@ -185965,6 +185965,70 @@ test "db ordered timeline merge blocks direct ingress until the generated catalo
     try exerciseVectorIngressAuthority(.live);
 }
 
+test "db ordered timeline merge seed replay waits for a voter plan behind ordered authority" {
+    const a = std.testing.allocator;
+    const options = OpenOptions{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    var origin = try TestDirectory.init("seed-owner");
+    defer origin.cleanup();
+    var target = try TestDirectory.init("seed-replica");
+    defer target.cleanup();
+    var leader = try DB.open(a, origin.path(), options);
+    defer leader.close();
+    var voter = try DB.open(a, target.path(), options);
+    defer voter.close();
+    const configs = [_]types.EnrichmentConfig{
+        .{ .name = "org_cypher", .kind = .asset, .field = "body", .content_type = "application/json" },
+        .{ .name = "org_sql", .kind = .asset, .field = "body", .content_type = "application/json" },
+    };
+    try leader.setSchemaJson(a, "{}");
+    try voter.setSchemaJson(a, "{}");
+    try leader.addEnrichment(configs[1]);
+    try leader.addEnrichment(configs[0]);
+    _ = try voter.upsertEnrichments(&configs);
+    var catalog = try leader.artifactInventoryCommand(a);
+    defer catalog.catalogs.deinit(a);
+    catalog.binding.effect_protocol = @import("artifact_inventory.zig").model_rotation_protocol;
+    const lineage: [16]u8 = @splat(6);
+    for ([_]*DB{ &leader, &voter }) |db| {
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        _ = try db.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = lineage, .incarnation = db.statementBinding().domain().? },
+            .term = 1,
+            .index = 1,
+            .predecessor = 0,
+        }, @import("../statement_timeline.zig").Time.tick(1), bounds);
+        try db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, .{ .lineage = lineage, .physical = 2 }, false);
+    }
+    var req = types.BatchRequest{
+        .timestamp_ns = 3,
+        .document_version_scheme = .revision_v1,
+        .writes = &.{.{ .key = "doc", .value =
+        \\{"body":"shared","_artifacts":{"org_sql":{"value":{"ok":true}}}}
+        }},
+        .sync_level = .write,
+    };
+    const packet = try leader.prepareSeedEnrichments(a, req);
+    defer a.free(packet);
+    req.prepared_enrichments_json = packet;
+    const entry = OrderedApplyReceipt{ .term = 2, .index = 3 };
+    const clock = apply_receipts.visibility.RowClock{ .lineage = lineage, .physical = 3 };
+    const expected = (try leader.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true));
+    try std.testing.expectEqual(@as(u64, 2), (try voter.orderedApplyReceipt()).?.index);
+    try std.testing.expect(try voter.timelineRejection(entry, lineage) == null);
+    try std.testing.expect(!(try voter.upsertEnrichments(&configs)).changed());
+    const result = (try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
+    try std.testing.expectEqual(expected, result);
+    try std.testing.expect(try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true) == null);
+}
+
 test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
     try exerciseVectorIngressAuthority(.cold_direct);
     try exerciseVectorIngressAuthority(.cold_dense);

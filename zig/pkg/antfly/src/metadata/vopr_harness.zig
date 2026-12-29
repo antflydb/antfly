@@ -2752,6 +2752,7 @@ fn waitForProjectedTablePresenceOnAllNodes(
 
 const ProjectedTablePresenceProgressContext = struct {
     table_name: []const u8,
+    expected_present: bool = true,
 };
 
 fn projectedTablePresenceProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
@@ -2769,7 +2770,7 @@ fn projectedTablePresenceProgressPredicate(cluster: *MetadataHttpClusterVopr, pt
             .split_transitions = &.{},
             .merge_transitions = &.{},
         }, ctx.table_name);
-        if (table == null) return false;
+        if ((table != null) != ctx.expected_present) return false;
     }
     return true;
 }
@@ -12297,9 +12298,26 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
         \\{"default_type":"doc","enforce_types":true,"document_schemas":{"doc":{"schema":{"type":"object","properties":{"title":{"type":"text"},"body":{"type":"text"},"status":{"type":"keyword"}}}}}}
     );
     defer updated_schema.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null);
+    // Pending visibility acknowledges the mutation without a schema body.
+    // Observe it through the same non-host without replaying the PUT.
+    switch (updated_schema.outcome) {
+        .applied => try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null),
+        .committed_visibility_pending => {},
+        else => return error.UnexpectedPublicSchemaOutcome,
+    }
     try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
     try std.testing.expect(try waitForNodeProjectedTableFieldContains(cluster, client_index, created.physical_name, .indexes_json, "\"full_text_index_v0\"", true, 96));
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
+    var observed_schema = try client.fetchTable(client_base, "docs");
+    defer observed_schema.deinit(std.heap.page_allocator);
+    var observed = try std.json.parseFromSlice(metadata_openapi.TableStatus, std.heap.page_allocator, observed_schema.body, .{});
+    defer observed.deinit();
+    const table_id = observed.value.table_id orelse return error.PublicTableIdMissing;
+    try std.testing.expectEqual(created.table_id, try std.fmt.parseInt(u64, table_id, 10));
+    try std.testing.expect(observed.value.statement_ready orelse false);
+    const schema = observed.value.schema orelse return error.PublicSchemaMissing;
+    const schemas = schema.document_schemas orelse return error.PublicSchemaMissing;
+    try std.testing.expect(schemas.map.get("doc") != null);
 
     const create_index_body = try test_contract_helpers.encodeCreateIndexRequest(std.heap.page_allocator, "embed_idx");
     defer std.heap.page_allocator.free(create_index_body);
@@ -12344,6 +12362,7 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
 
     var dropped_index = try client.deleteTableIndex(client_base, "docs", "embed_idx");
     defer dropped_index.deinit(std.heap.page_allocator);
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, created.physical_name, .indexes_json, "\"embed_idx\"", false, 40));
 
     try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_indexes_after_drop = try client.fetchTableIndexes(client_base, "docs");
@@ -12354,6 +12373,9 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
 
     var dropped_table = try client.dropTable(client_base, "docs");
     defer dropped_table.deinit(std.heap.page_allocator);
+    try std.testing.expect(dropped_table.outcome == .applied);
+    var absent = ProjectedTablePresenceProgressContext{ .table_name = created.physical_name, .expected_present = false };
+    try std.testing.expect(try cluster.runUntil(40, &absent, projectedTablePresenceProgressPredicate));
     try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_tables_after_drop = try client.fetchTables(client_base, null);
     defer listed_tables_after_drop.deinit(std.heap.page_allocator);
@@ -12507,7 +12529,9 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
+    try scenario.publishAfterBatch();
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
@@ -12526,6 +12550,7 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
         \\{"deletes":["doc:y","doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":2") != null);
     try expectDeletedDocument(&client, client_base, "doc:z");
 }
@@ -12561,6 +12586,7 @@ fn publicDocumentMerge(scenario: *PublicDocumentScenario) !void {
     var client = scenario.publicClient();
     var seed = try client.fetchBatch(base, "docs", merge_seed_batch_body);
     defer seed.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), seed.status);
     try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
     try scenario.publishAfterBatch();
     try expectHelloCountProfile(&client, base, "docs", 2, 2, true);
@@ -12584,6 +12610,7 @@ fn publicDocumentMerge(scenario: *PublicDocumentScenario) !void {
         \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged right side"}},"sync_level":"full_text"}
     );
     defer updated.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), updated.status);
     try expectBodyContainsAll(updated.body, &.{"\"inserted\":1"});
     try scenario.publishAfterBatch();
     var lookup = try client.fetchLookup(base, "docs", "doc:z", null);
@@ -12594,6 +12621,7 @@ fn publicDocumentMerge(scenario: *PublicDocumentScenario) !void {
         \\{"deletes":["doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try expectBodyContainsAll(deleted.body, &.{"\"deleted\":1"});
     try expectDeletedDocument(&client, base, "doc:z");
 }
@@ -16812,6 +16840,7 @@ fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":5") != null);
 
     try scenario.publishAfterBatch();
@@ -16867,6 +16896,7 @@ fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
         \\{"deletes":["doc:y","doc:z","doc:m"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":3") != null);
     try expectDeletedDocument(&client, client_base, "doc:z");
 }
@@ -16885,6 +16915,63 @@ test "metadata VOPR http cluster forwards public table io after independent rang
 
 fn forwardMergedPublicTableIo(scenario: *PublicDocumentScenario) !void {
     try runIndependentDocumentMerge(scenario, false);
+    try expectMergedControlSnapshotUnderDiagnosticPressure(scenario);
+}
+
+fn expectMergedControlSnapshotUnderDiagnosticPressure(scenario: *PublicDocumentScenario) !void {
+    const Probe = struct {
+        fn released(cache: *@import("snapshot_transfer.zig").Cache) !u64 {
+            cache.mutex.lockUncancelable(std.Options.debug_io);
+            defer cache.mutex.unlock(std.Options.debug_io);
+            try std.testing.expectEqual(@as(usize, 0), cache.reserved);
+            try std.testing.expectEqual(@as(usize, 0), cache.retained);
+            for (&cache.entries) |*entry| try std.testing.expect(entry.* == null);
+            return cache.next_token;
+        }
+    };
+
+    const fixture = scenario.fixture;
+    const node = (try scenario.leader()).index;
+    const transfers = &fixture.metadata_servers[node].transfers;
+    const before = try Probe.released(&transfers.control);
+    const diagnostic = &transfers.diagnostic;
+    _ = try Probe.released(diagnostic);
+    {
+        // Hold a real in-progress diagnostic capture. Check that an additional
+        // capture cannot be admitted, without allocating any snapshot bytes.
+        const now = platform_time.monotonicNs();
+        const held = try diagnostic.reserve(fixture.alloc, now);
+        defer diagnostic.cancel(fixture.alloc, held);
+        if (diagnostic.reserve(fixture.alloc, now)) |unexpected| {
+            diagnostic.cancel(fixture.alloc, unexpected);
+            return error.ExpectedDiagnosticSnapshotSaturation;
+        } else |err| {
+            if (err != error.ResourceTemporarilyUnavailable) return err;
+        }
+
+        // Match the root refresh's public capture and the fixture's 512 ms
+        // publication window. A diagnostic retry would sleep for a second.
+        var client = metadata_http_client.MetadataHttpClient.init(fixture.alloc, fixture.executor.executor());
+        _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        var budget: metadata_http_client.RequestBudget = .{ .io = fixture.sim.io(), .deadline_ns = 0 };
+        budget.deadline_ns = budget.nowNs() +| 512 * std.time.ns_per_ms;
+        var snapshot = try client.fetchPagedSnapshot(fixture.metadata_base_uris[node], true, false, budget);
+        defer snapshot.deinit();
+        try std.testing.expect(budget.nowNs() < budget.deadline_ns);
+        const table = findAdminTableByName(&snapshot.value, "docs") orelse return error.TableNotFound;
+        try std.testing.expectEqual(@as(u64, 485), table.table_id);
+        try std.testing.expect(table.requires_statement_timeline and table.statement_timeline != null);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.value.ranges.len);
+        const range = snapshot.value.ranges[0];
+        try std.testing.expect(range.table_id == table.table_id and range.group_id == 4851);
+        try std.testing.expect(range.start_key.len == 0 and range.end_key == null);
+
+        // A fallback to the unpaged route cannot satisfy this proof. The
+        // client must release its transfer before the diagnostic slot opens.
+        const issued = try Probe.released(&transfers.control);
+        try std.testing.expect(issued != before and issued & 1 == 0);
+    }
+    _ = try Probe.released(diagnostic);
 }
 
 fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: bool) !void {

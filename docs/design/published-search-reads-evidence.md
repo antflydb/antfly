@@ -7,6 +7,27 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m66
+
+On d3f44f3330 the stripped serial ranked suites passed 22 and 142 cases,
+the merge storage suite passed 267, and the committed owner suite passed
+nine. The non-host merge passed alone and within four recovery simulations,
+including the lost receiver reply after leadership and coordinator changes.
+Both partitioned split and leadership-replacement simulations passed.
+
+- Encrypted direct-vector restarts, sorted pages, member validation and
+  generated-chunk permission checks passed on Raft and QuePaxa.
+- Both direct enrichment tests accepted a single-table transformed mutation,
+  rejected a malformed partial batch, then returned HTTP 500 on the first
+  two-table batch. The coordinator required identical table IDs and lineages
+  before BEGIN. Preserve the original table-relative proofs in recovery.
+- After forced donor-page refusal, the Raft retry reached the stopped audit
+  with an unfinished temporary full-text segment. Keep the offline audit
+  strict and distinguish writer recovery from verification.
+- The earlier build f6bf024e28 passed both sparse merges, but QuePaxa
+  rolled back a second time when a prefix changed during observation.
+  The new build distinguishes this error from owner replacement.
+
 ## Main runs 2127m62 to 2127m65
 
 Use the commands in [the ladder](../../scripts/ci/zig-statement-ladder.sh).

@@ -46,20 +46,19 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main runs 2127m62–65](published-search-reads-evidence.md#main-runs-2127m62-to-2127m65)
-include upstream through `a41203f0dc`. Both partitioned splits and recovery
-from a lost installation receipt passed through coordinator and leader
-replacement. Non-host publication maintenance timed out again on the
-next run. The Raft and QuePaxa sparse-vector merges and sorted first
-pages passed on `f6bf024e28`. Keep the full encrypted restart matrix, the
-non-host scheduler and frozen input replay open until the same candidate
-passes all three.
+[Main run 2127m66](published-search-reads-evidence.md#main-run-2127m66)
+includes upstream through a41203f0dc. The four simulated recovery
+checks, both encrypted direct restarts, sorted first pages and permission
+rechecks passed. The multi-table enrichment batch stopped before BEGIN.
+A separate Raft cold audit found an unfinished full-text segment after a
+successful rollback and retry. Neither counts as a qualification pass.
 
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.
 - [ ] Admit a donor image only if it fits the receiver’s replay capacity. Publish both parent cuts and every donor key together. Recover the same receipt after owner loss and before publication, then verify the old donor retires. Require zero stranded charges, mixed reads or timeouts.
+- [ ] For a batch spanning tables, bind each participant to its own catalog identity, validate the complete roster, and commit at a common logical instant. A failed producer must abort all changes. Replacing the coordinator must preserve the outcome and permit retirement.
 - [ ] Copy direct and generated vectors on every voter without contacting the producer. Validate producer, definition, generation and source. Reject incompatible input after a partial copy, reopen both parents, remove hidden state and retry with a changed donor. Restart between adoption and publication. A cold index must prove readiness before the receiver advances its cursor.
 - [ ] Verify clock ownership, replay, split, membership and WAL recovery. Require an unmerged single-shard profile and HTTP 404 for proven absence. Re-elect the source, destination and metadata leaders and replay after coordinator replacement. Lose an acknowledged two-parent install, move both leaders and require the new owner to return the original decision and log position. Include a restart after CREATE and before a table has installed its timeline.
 

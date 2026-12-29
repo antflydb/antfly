@@ -633,10 +633,17 @@ pub const MetadataReceipt = struct {
         // A frozen row has the same effect contract as a prepared vote.
         // Controls and unprepared mutations keep the narrower envelope.
         if (batch.prepared_enrichments_json != null) {
-            _ = try PreparedVoteV1.capture(batch.*);
+            _ = try captureFrozenRow(batch.*);
             return;
         }
         try requireLiteralRowEffect(batch);
+    }
+
+    pub fn captureFrozenRow(batch: @import("db/types.zig").BatchRequest) !PreparedVoteV1 {
+        // Conditional writes need the participant's durable predicate
+        // outcome. A standalone row stamp has no such vote.
+        if (batch.predicates.len != 0) return error.UnsupportedTimelineEffect;
+        return PreparedVoteV1.capture(batch);
     }
 
     fn requireLiteralRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
