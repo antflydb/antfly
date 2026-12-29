@@ -54,6 +54,15 @@ after replacing the source. Reject a dense frame at a sparse destination
 and the reverse. Check generation, source digest, published authority
 and the reissued receipt on the receiving voter.
 
+The complete public lifecycle, split and merge simulation passed all 45
+cases with no skips or leaks. The full log contained zero occurrences of
+UnexpectedHttpStatus, no unexpected transition errors and no status=500
+entries. The preceding run had 161 unexpected transition errors with a
+passing suite. Retain the internal error check even when every external
+request eventually succeeds. The signed receipt interruption and
+ineligible-page rollback cases each passed on Raft and QuePaxa.
+The build stopped before the owner targets at the free space threshold.
+
 ## Main run 2127m75
 
 The 45 public-simulation target tests passed, but the complete trace

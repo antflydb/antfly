@@ -142,7 +142,8 @@ def test_encrypted_mixed_merge_retries_after_generated_page_refusal(
     owner_link_fault,
 ):
     marker = (tmp_path / "refuse-next-page").resolve()
-    monkeypatch.setenv("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE", str(marker))
+    monkeypatch.delenv("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE")
+    monkeypatch.setenv("ANTFLY_TEST_STALE_MERGE_VECTOR", str(marker))
     _run_mixed_merge(
         monkeypatch,
         protected_index_cluster,
@@ -363,11 +364,11 @@ def _merge_ranges(
         else None
     )
     if refuse_page is not None:
-        # The durable cursor is the final generated key on page one.
-        # The fault fires on the following RPC, never on the initial fetch.
-        cursor_bytes = len(base64.b64encode(b"0:small"))
+        # Two pages were ordered before the deliberately inconsistent
+        # version and its genuine vector proof reached the receiver.
+        cursor_bytes = len(base64.b64encode(b"0:zzlarge"))
         poll = _page_witness(
-            cluster, table_id, donor, cursor_bytes, event=b"ineligible"
+            cluster, table_id, donor, cursor_bytes, event=b"stale-vector"
         )
         refuse_page.touch(exist_ok=False)
     try:
@@ -708,6 +709,9 @@ def _merge_and_rejoin(
         # Its proof is on page one, before the witnessed 0:small cursor.
         # It must survive rollback but never be adopted by the next attempt.
         generated[discarded] = "retrieval"
+        # Page two holds only the oversized row. The next page must be
+        # rejected by the ordinary generated-input check before proposal.
+        generated["0:zzproof"] = "retrieval"
     documents = {
         key: {"content": f"{word} {secrets.token_hex(24)}"}
         for key, word in generated.items()
@@ -716,7 +720,7 @@ def _merge_and_rejoin(
         for document in documents.values():
             document["tier"] = secrets.token_hex(24)
     # The random hex key and 0:small fit in the first bounded page.
-    # Put the oversized row last for the partial-copy refusal.
+    # The oversized row separates two sets of generated vectors.
     large = "0:zzlarge" if refuse_page is not None else "0:large"
     documents[large] = {"payload": "x" * (2 * 1024 * 1024)}
     profiles = {
@@ -905,7 +909,7 @@ def _merge_and_rejoin(
         assert provider.stats() == cut
 
         # A stale private copy could still rank both original winners. First
-        # prove all four generated postings survived on the original owners.
+        # prove every generated posting survived on the original owners.
         _check_local_postings(
             cluster,
             session,

@@ -57,8 +57,9 @@ cover two-table Raft recovery and expose a cold QuePaxa admission failure.
 records all 12 range recovery passes, seven QuePaxa coordinator-loss
 passes and six disjoint-owner histories. The simulations still emitted
 internal errors on that build. [The next run](published-search-reads-evidence.md#main-run-2127m76)
-found an ordering error between graph cancellation and topology rollback.
-Both engines passed direct-vector cold restart and generated dense page
+passed all 45 public simulation cases with no internal transition errors.
+The storage suite exposed an ordering error between graph cancellation
+and topology rollback. Both engines passed direct-vector cold restart and generated dense page
 refusal. The sparse generator needs separate end-to-end proof.
 [Control ownership and replay](published-search-reads-evidence.md#ordered-catalog-and-graph-work)
 lists the negative controls to reproduce with the corrected drivers.

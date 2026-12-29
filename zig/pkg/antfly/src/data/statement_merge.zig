@@ -233,7 +233,10 @@ const Transfer = struct {
         const read = rpc.MergePageRead{ .copy = self.copy, .index = self.sequence, .after_base64 = cursor };
         const raw = try server.readMergePage(a, input, self.donor, endpoint, read, request);
         try request.ensureActive();
-        const page = try decodePage(a, raw, interval(self.cut, true), after);
+        var page = try decodePage(a, raw, interval(self.cut, true), after);
+        if (comptime @hasDecl(@import("root"), "statement_test_faults") and @import("root").statement_test_faults) {
+            if (after != null) try server.injectStaleMergeVersion(a, self.table, self.donor.group, read, &page);
+        }
         try request.ensureActive();
         return page;
     }

@@ -25279,6 +25279,25 @@ pub const ProvisionedTableWriteSource = struct {
                     .statement_time = request.statement_time,
                 } },
             };
+            if (request.route_fence) |captured| if (captured.statement_timeline != null and request.external_decision_owner != null) {
+                // The owner recorded by the registry and the range captured
+                // during enlistment must reach the same leader. The routed
+                // proposal path validates current placement under its gate.
+                const owner = request.external_decision_owner.?;
+                try owner.validate();
+                if (captured.route.execution != .replicated or captured.route.group_id != group_id or
+                    !std.meta.eql(captured.metadata_incarnation orelse return error.TopologyChanged, owner.metadata_incarnation) or
+                    (topology_epoch != 0 and topology_epoch != captured.topology_epoch)) return error.TopologyChanged;
+                if (status == .pending or commit_version == 0 or (status == .committed) != (request.statement_time != null))
+                    return error.InvalidBatchRequest;
+                var fence = captured;
+                // A registry decision cannot supply an ordinary coordinator
+                // receipt or reuse another participant's projection evidence.
+                fence.admission_decision = null;
+                fence.admission_delivered_projection = false;
+                try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
+                return {};
+            };
             if (topology_epoch != 0) {
                 var budget = self.catalog.budget(null);
                 budget.deadline_ns = budget.nowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
@@ -29922,6 +29941,120 @@ test "retained read client search cohort repair slice retains exact debt only on
     try std.testing.expectError(timeout, classify(timeout, .init(null), false));
     try std.testing.expectError(timeout, classify(timeout, .init(std.math.maxInt(u64)), false));
     try std.testing.expectError(error.StorageFailure, classify(error.StorageFailure, expired, false));
+}
+
+test "distributed txn stale voter forwards registry resolution with the durable statement fence" {
+    const a = std.testing.allocator;
+    const Ops = @import("internal_group_operations.zig");
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    const Hop = @import("internal_batch_forwarding.zig").Context;
+    const Probe = struct {
+        route: metadata_api.CatalogRouteFence,
+        owner: transactions_mod.ExternalDecisionOwner,
+        deadline: u64,
+        calls: usize = 0,
+
+        fn bare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+            return error.UnfencedRegistryResolution;
+        }
+
+        fn validate(_: *anyopaque, _: Context, _: []const u8, writes: []const db_mod.types.BatchWrite) !void {
+            try std.testing.expectEqual(0, writes.len);
+        }
+
+        fn forward(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table: []const u8, input: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try cancellation.check();
+            try std.testing.expectEqual(self.deadline, fence.admission_deadline_ns.?);
+            try std.testing.expect(fence.admission_decision == null and !fence.admission_delivered_projection);
+            // Recreate a follower's routed hop. The new leader must see
+            // the original time, participant and requested visibility.
+            const leader: Ops.Operations = .{
+                .reads = null,
+                .shard_db_adapter = null,
+                .batch_validator = .{ .ptr = ptr, .validate_fn = validate },
+                .routed_raft_batch_writer = .{ .ptr = ptr, .write_fn = accept },
+            };
+            const wire = try batch_api.encodeRoutedBatchRequest(alloc, input);
+            defer alloc.free(wire);
+            var parsed = try batch_api.parseInternalBatchRequest(alloc, wire);
+            defer parsed.deinit(alloc);
+            const route_json = try std.json.Stringify.valueAlloc(alloc, fence, .{});
+            defer alloc.free(route_json);
+            const hop: Hop = .{ .remaining_ms = 500, .forwards_remaining = 0, .campaign_allowed = false };
+            if (input.transaction.?.resolve.statement_time != null)
+                try std.testing.expectError(error.InvalidArgument, leader.routedBatch(alloc, .{}, fence.route.group_id, table, parsed.req, hop));
+            _ = try leader.routedBatch(alloc, .{ .catalog_route_fence_json = route_json }, fence.route.group_id, table, parsed.req, hop);
+        }
+
+        fn accept(ptr: *anyopaque, _: std.mem.Allocator, auth: Ops.RoutedBatchAuthority, group: u64, table: []const u8, input: db_mod.types.BatchRequest, _: Hop, _: Context) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(self.route.route.group_id, group);
+            try std.testing.expect(auth == .catalog);
+            try std.testing.expectEqualDeep(self.route, auth.catalog);
+            const decision = input.transaction.?.resolve;
+            try std.testing.expectEqual(@as([16]u8, @splat(9)), decision.txn_id);
+            try std.testing.expectEqual(@as(u64, 11), decision.commit_version);
+            try std.testing.expect(self.owner.eql(decision.external_decision_owner.?));
+            if (self.calls < 2) {
+                try std.testing.expect(decision.status == .committed);
+                try std.testing.expectEqual(@as([16]u8, @splat(7)), decision.statement_time.?);
+                try std.testing.expectEqual(if (self.calls == 0) db_mod.types.SyncLevel.write else .full_index, input.sync_level);
+            } else {
+                try std.testing.expect(decision.status == .aborted and decision.statement_time == null);
+                try std.testing.expect(input.sync_level == .write);
+            }
+            self.calls += 1;
+            return {};
+        }
+    };
+    var probe: Probe = .{
+        .deadline = platform.time.monotonicNs() +| 5 * std.time.ns_per_s,
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+        .route = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = @splat('1'),
+            .catalog_revision = 2,
+            .table_id = 7,
+            .topology_epoch = 3,
+            .requires_statement_timeline = true,
+            .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+            .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+        },
+    };
+    var voter = ProvisionedTableWriteSource.init("unused-registry-forwarding", table_catalog.emptyCatalogSource());
+    defer voter.deinit();
+    _ = voter.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{
+        .batch_group = Probe.bare,
+        .batch_group_local = Probe.bare,
+        .batch_group_routed_with_cancellation = Probe.forward,
+    } });
+    var request: distributed_txn.TxnResolveRequest = .{
+        .txn_id = @splat(9),
+        .status = .committed,
+        .commit_version = 11,
+        .statement_time = @splat(7),
+        .external_decision_owner = probe.owner,
+        .route_fence = probe.route,
+        .sync_level = .write,
+    };
+    for ([_]db_mod.types.SyncLevel{ .write, .full_index, .write }, 0..) |level, i| {
+        request.sync_level = level;
+        if (i == 2) {
+            request.status = .aborted;
+            request.statement_time = null;
+        }
+        const wire = try distributed_txn.encodeTxnResolveRequest(a, request);
+        defer a.free(wire);
+        var received = try distributed_txn.parseTxnResolveRequest(a, wire);
+        received.admission_deadline_ns = probe.deadline;
+        _ = (try distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 9, "docs", received, .none)) orelse return error.UnknownGroup;
+    }
+    try std.testing.expectError(error.TopologyChanged, distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 8, "docs", request, .none));
+    request.external_decision_owner.?.metadata_incarnation = @splat('2');
+    try std.testing.expectError(error.TopologyChanged, distributed_txn.resolveGroupLocalWithRequest(voter.source(), a, 9, "docs", request, .none));
+    try std.testing.expectEqual(@as(usize, 3), probe.calls);
 }
 
 test "retained read client search cohort raw fanout requires a timeline decision before submission" {

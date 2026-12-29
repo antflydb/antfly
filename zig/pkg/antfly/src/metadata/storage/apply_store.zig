@@ -105044,6 +105044,14 @@ test "SQL authorization catalog portable policy imports retain role dependencies
     }
 }
 
+// Named SQL PREPARE predates statement timelines. Use a real relational
+// schema for its replicated participants, including at that protocol floor.
+// An unmarked document table can only be restored to a standalone owner.
+fn preparedRegistrySchemaForTest(comptime version: u32) []const u8 {
+    return "{\"version\":" ++ std.fmt.comptimePrint("{d}", .{version}) ++
+        ",\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+}
+
 test "SQL prepared transaction native registry freezes cohorts decisions receipts and cold handoffs" {
     const P = @import("../../system_catalog/prepared_transactions.zig");
     const alloc = std.testing.allocator;
@@ -105082,7 +105090,7 @@ test "SQL prepared transaction native registry freezes cohorts decisions receipt
             if (expected != 0) {
                 try std.testing.expectError(error.TableTransitionActive, store.relationTopologyMutationAllowedTxn(&txn, group, 901));
                 try std.testing.expectError(error.TableTransitionActive, store.removeTableTxn(&txn, group, 901, 0));
-                var replacement: metadata.TableRecord = .{ .table_id = 901, .name = "prepared_rows", .schema_json = "{\"version\":2}" };
+                var replacement: metadata.TableRecord = .{ .table_id = 901, .name = "prepared_rows", .schema_json = preparedRegistrySchemaForTest(2) };
                 var result = try store.prepareTableUpsertTxn(&txn, group, replacement);
                 defer result.deinit(a);
                 try std.testing.expect(result == .rejected);
@@ -105105,7 +105113,7 @@ test "SQL prepared transaction native registry freezes cohorts decisions receipt
         defer store.deinit();
         if (pass == 0) {
             try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = seed });
-            try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 901, .name = "prepared_rows", .schema_json = "{\"version\":1}" } });
+            try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 901, .name = "prepared_rows", .schema_json = preparedRegistrySchemaForTest(1) } });
             const ranges = [_]metadata.RangeRecord{
                 .{ .table_id = 901, .group_id = 902, .start_key = "", .end_key = "doc:m" },
                 .{ .table_id = 901, .group_id = 903, .start_key = "doc:m", .end_key = null },
@@ -108788,7 +108796,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 if (mode == .delivery_ack) {
                     // Actual metadata enrollment, not a hand-written frozen
                     // participant or manufactured native release receipt.
-                    try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 901, .name = "prepared_rows", .schema_json = "{}" } });
+                    try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 901, .name = "prepared_rows", .schema_json = if (standalone) "{}" else preparedRegistrySchemaForTest(1) } });
                     try store.applyStandaloneCommand(T.group, .{ .upsert_range = .{ .table_id = 901, .group_id = 902, .range_id = 902, .start_key = "" } });
                     {
                         var writer = try store.store.beginWriteTxn();
@@ -108798,7 +108806,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                         try system_catalog_storage.applyDelta(a, &writer, T.group, .{ .upserts = &resources, .removes = &.{}, .next_id = @max(meta.next_id, 903) }, meta, @splat(1));
                         try writer.commit();
                     }
-                    const spec: L.scopes.Data.Spec = .{ .table_name = "prepared_rows", .schema_version = 0, .route = .{ .metadata_group_id = T.group, .metadata_incarnation = T.seed, .catalog_revision = if (standalone) (try store.standaloneRevisionState()).projection_revision else try store.writeValidationRevision(T.group), .table_id = 901, .topology_epoch = 1, .route = .{ .group_id = 902, .range_id = 902, .identity_namespace = .{ .table_id = 901, .shard_id = 902, .range_id = 902 } } } };
+                    const spec: L.scopes.Data.Spec = .{ .table_name = "prepared_rows", .schema_version = if (standalone) 0 else 1, .route = .{ .metadata_group_id = T.group, .metadata_incarnation = T.seed, .catalog_revision = if (standalone) (try store.standaloneRevisionState()).projection_revision else try store.writeValidationRevision(T.group), .table_id = 901, .topology_epoch = 1, .route = .{ .group_id = 902, .range_id = 902, .identity_namespace = .{ .table_id = 901, .shard_id = 902, .range_id = 902 } } } };
                     try Helper.scope(&store, a, identity, source, 36, .{ .data_enroll = .{ .command = frame, .transaction = identity.txn_id, .spec = spec } });
                     const captured = capture: {
                         var read = try store.store.beginReadTxn();
@@ -108821,7 +108829,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                     for ([_]controls.Command.Operation{ .begin, .finish }) |operation| {
                         var writer = try primary.beginWriteTxn();
                         errdefer writer.abort();
-                        try controls.apply(a, &writer, enrolled.admission.binding.identity, spec.route.route.group_id, .document, .{ .admission = enrolled.admission, .checked = checked, .operation = operation });
+                        try controls.apply(a, &writer, enrolled.admission.binding.identity, spec.route.route.group_id, if (standalone) .document else .relational, .{ .admission = enrolled.admission, .checked = checked, .operation = operation });
                         try writer.commit();
                     }
                     const completed = completion: {
@@ -108851,7 +108859,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 if (mode == .reject_stale) {
                     // Metadata component only: no physical Data owner was
                     // enrolled. Three real transaction grants must drain.
-                    try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 901, .name = "stale_rows", .schema_json = "{}" } });
+                    try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 901, .name = "stale_rows", .schema_json = preparedRegistrySchemaForTest(1) } });
                     try store.applyStandaloneCommand(T.group, .{ .upsert_range = .{ .table_id = 901, .group_id = 902, .range_id = 902, .start_key = "" } });
                     {
                         var writer = try store.store.beginWriteTxn();
@@ -108863,7 +108871,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                     }
                     const captured_revision = try store.writeValidationRevision(T.group);
                     const members = try a.alloc(P.Participant, 1);
-                    members[0] = .{ .table_name = "stale_rows", .route = .{
+                    members[0] = .{ .table_name = "stale_rows", .schema_version = 1, .route = .{
                         .metadata_group_id = T.group,
                         .metadata_incarnation = T.seed,
                         .catalog_revision = captured_revision,
@@ -108987,6 +108995,11 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                         const snapshot = try store.snapshotBuilder().buildSnapshot(a, T.group);
                         var clone = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-snapshot", .{root}) });
                         defer clone.deinit();
+                        if (standalone and mode == .delivery_ack) {
+                            // This image contains the standalone document participant.
+                            // Its source cannot confer standalone ownership on a replica.
+                            try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&clone, a, T.group, 10, snapshot));
+                        }
                         if (standalone) try clone.replaceStandaloneCatalog(T.group, try clone.standaloneRevision(), &.{}, &.{}, "{\"epoch\":1,\"tables\":[],\"ranges\":[]}");
                         try ApplyStore.installSnapshotFromRaft(&clone, a, T.group, 10, snapshot);
                         for (0..3) |i| try Helper.probe(&clone, a, identity, @intCast(20 + i), .contended, @intCast(240 + i));

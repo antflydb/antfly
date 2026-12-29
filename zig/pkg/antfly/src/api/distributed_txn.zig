@@ -3067,7 +3067,9 @@ pub const DagSourceResolver = struct {
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner, ?[16]u8) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64, ?[16]u8) DagPortStatus = null,
-    release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
+    /// Synchronous authenticated participant delivery. The roster and route
+    /// admission signals are borrowed only until this callback returns.
+    release_receipts: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, @FieldType(db_mod.types.TransactionMutation, "acknowledge_many")) DagPortStatus = null,
 
     pub fn maySchedule(self: DagSourceResolver, group: u64) !bool {
         const probe = self.may_schedule orelse return true;
@@ -3911,7 +3913,11 @@ const ExternalFanoutTask = struct {
                     }
                 }
                 const request: TxnResolveRequest = .{
-                    .route_fence = if (p.route.route.execution == .native_local) p.route else null,
+                    // A stale voter may forward either terminal outcome. Its
+                    // leader must validate the original participant and lineage,
+                    // including when the coordinator repeats a visibility wait.
+                    .route_fence = if (p.route.route.execution == .native_local or
+                        (record.identity.kind != .replication and p.route.statement_timeline != null)) p.route else null,
                     .txn_id = record.identity.txn_id,
                     .status = if (record.decision.?.status == .committed) .committed else .aborted,
                     .commit_version = record.decision.?.version,
@@ -3920,9 +3926,8 @@ const ExternalFanoutTask = struct {
                     // asynchronous index visibility. Only the second barrier
                     // can classify an index failure as terminal repair debt.
                     .sync_level = if (operation == .resolve and record.identity.autoCommit()) .write else record.decision.?.sync_level,
-                    // Native enlistment and the exact immutable decision owner
-                    // authorize phase two. Never replan a durable decision or
-                    // wait on a mutable full-catalog projection to deliver it.
+                    // Keep the durable participant's route. Never recapture
+                    // a different decision target from a bare epoch.
                     .topology_epoch = 0,
                     .external_decision_owner = owner,
                 };
@@ -4049,12 +4054,17 @@ fn collectPublicationVotes(a: std.mem.Allocator, authority: ExternalAuthority, i
     return record;
 }
 
+fn capturedTerminalMask(record: ExternalRecord) u64 {
+    var mask: u64 = 0;
+    for (record.publication_terminals) |terminal| mask |= @as(u64, 1) << @intCast(terminal.capture_ref.participant);
+    return mask;
+}
+
 fn collectPublicationTerminals(a: std.mem.Allocator, authority: ExternalAuthority, initial: ExternalRecord, limit: ?u64) !ExternalRecord {
     var record = initial;
     if (record.publication_capacities.len == record.publication_terminals.len + record.publication_abort_fences.len) return record;
     const observe = authority.observe_terminal orelse return error.UnsupportedOperation;
-    var retained: u64 = 0;
-    for (initial.publication_terminals) |terminal| retained |= @as(u64, 1) << @intCast(terminal.capture_ref.participant);
+    var retained = capturedTerminalMask(initial);
     for (initial.publication_abort_fences) |fence| retained |= @as(u64, 1) << @intCast(fence.member);
     for (initial.publication_capacities) |capacity| {
         if (retained & (@as(u64, 1) << @intCast(capacity.member)) != 0) continue;
@@ -4134,12 +4144,55 @@ fn releaseExternalHistory(a: std.mem.Allocator, authority: ExternalAuthority, re
     return authority.advance(authority.ptr, a, record, .{ .history_released = released });
 }
 
-fn releaseJournaledDagReceipts(a: std.mem.Allocator, resolver: ?DagSourceResolver, record: ExternalRecord, member: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner, participants: []const []const u8) !bool {
-    if (member.dag == null or record.decision.?.status != .committed or !record.journalsGeneratedDagUpload()) return false;
-    const port = resolver orelse return error.GraphConstraintNotReady;
-    const release = port.release_journaled_receipts orelse return error.GraphConstraintNotReady;
-    try checkDagPort(release(port.ptr, a, member, record.identity.txn_id, owner, record.decision.?.version, participants));
-    return true;
+fn releaseParticipantReceipts(
+    a: std.mem.Allocator,
+    worker: ParticipantWorker,
+    authority: ExternalAuthority,
+    options: ExecuteOptions,
+    record: ExternalRecord,
+    member: ExternalParticipant,
+    owner: transactions_mod.ExternalDecisionOwner,
+    participants: []const []const u8,
+) !void {
+    const route = member.route;
+    const native = route.route.execution == .native_local;
+    const journaled = member.dag != null and record.decision.?.status == .committed and record.journalsGeneratedDagUpload();
+    const registry = !native and record.identity.kind != .replication;
+    if (registry) try route.requireStatementReady();
+    const routed = journaled or (registry and route.statement_timeline != null);
+    const request: TxnAcknowledgeManyRequest = .{
+        .txn_id = record.identity.txn_id,
+        .participants = participants,
+        .admission_deadline_ns = terminalDeadline(options),
+        .route_fence = if (native or routed) route else null,
+        .external_decision_owner = if (native or routed) owner else null,
+    };
+    if (!routed) return worker.acknowledgeManyGroup(a, route.route.group_id, member.table_name, request);
+
+    // An installed registry participant requires the exact owner and route
+    // even for a plain ACK or an abort. Never retry it as a bare worker ACK.
+    try validateAcknowledgementMany(request);
+    const port = options.dag_source_resolver orelse authority.dag_source_resolver orelse return error.GraphConstraintNotReady;
+    const release = port.release_receipts orelse return error.GraphConstraintNotReady;
+    const control: ?db_mod.types.DagReceiptReleaseControl = if (journaled) journal: {
+        const dag = member.dag.?;
+        const upload = if (dag.capturesSource())
+            (dag.publication_upload orelse return error.InvalidDagDomain).upload
+        else
+            null;
+        break :journal .{ .commit_version = record.decision.?.version, .upload = upload };
+    } else null;
+    var admission = DecisionRecoveryCancellation.init(request, authority.statement_cancellation);
+    admission.recovery = options.completion_context.cancellation;
+    try admission.token().check();
+    const status = release(port.ptr, a, member.table_name, admission.localFence(route), .{
+        .txn_id = request.txn_id,
+        .participants = participants,
+        .external_decision_owner = owner,
+        .dag_receipt_release = control,
+    });
+    try checkDagPort(status);
+    try admission.token().check();
 }
 
 pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, operation_id: [16]u8, now_ns: u64, options: ExecuteOptions) !ExternalRecord {
@@ -4233,16 +4286,18 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
-                const dag_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
-                // Native participants and committed DAG shards retain custody until
-                // metadata has durably recorded resolution and lock release.
-                // Peer records have a local roster; the coordinator below has
-                // the complete roster. Canonically lost images use retirement.
+                // A durable capture terminal proves this peer retained its local ACK,
+                // including an aborted capture whose original vote reply was lost.
+                // Capacity and an abort-absence fence alone create no such debt.
+                const captured = if (record.identity.kind == .replication) 0 else capturedTerminalMask(record);
+                const retired = record.nativeRetirementMask() | record.catalog_retired;
+                // Release local rosters before the coordinator's full roster.
                 for (record.participants, 0..) |participant, index| {
+                    const bit = @as(u64, 1) << @intCast(index);
+                    if (index == 0 or retired & bit != 0) continue;
                     const native = participant.route.route.execution == .native_local;
                     const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
-                    if (index == 0 or (!native and !dag_handoff) or
-                        record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
+                    if (!native and !dag_handoff and captured & bit == 0) continue;
                     // A history follower enlists the original coordinator
                     // as its single durable roster member.
                     const id = if (record.identity.history_completion) |admission|
@@ -4250,16 +4305,9 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     else
                         try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
                     defer if (record.identity.history_completion == null) a.free(id);
-                    if (try releaseJournaledDagReceipts(a, dag_resolver, record, participant, owner, &.{id})) continue;
-                    try worker.acknowledgeManyGroup(a, participant.route.route.group_id, participant.table_name, .{
-                        .txn_id = record.identity.txn_id,
-                        .participants = &.{id},
-                        .admission_deadline_ns = terminalDeadline(options),
-                        .route_fence = if (native) participant.route else null,
-                        .external_decision_owner = if (native) owner else null,
-                    });
+                    try releaseParticipantReceipts(a, worker, authority, options, record, participant, owner, &.{id});
                 }
-                if (record.participants.len != 0 and (record.nativeRetirementMask() | record.catalog_retired) & 1 == 0) {
+                if (record.participants.len != 0 and retired & 1 == 0) {
                     const ids = try a.alloc([]const u8, record.participants.len);
                     var initialized: usize = 0;
                     defer {
@@ -4273,10 +4321,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     const coordinator = record.participants[0];
                     // The durable resolved record is the metadata handoff.
                     // Include the coordinator only after every primary ACK.
-                    if (!try releaseJournaledDagReceipts(a, dag_resolver, record, coordinator, owner, ids)) {
-                        const batch: TxnAcknowledgeManyRequest = .{ .admission_deadline_ns = terminalDeadline(options), .txn_id = record.identity.txn_id, .participants = ids, .route_fence = if (coordinator.route.route.execution == .native_local) coordinator.route else null, .external_decision_owner = if (coordinator.route.route.execution == .native_local) owner else null };
-                        try worker.acknowledgeManyGroup(a, coordinator.route.route.group_id, coordinator.table_name, batch);
-                    }
+                    try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
                 }
                 record = try authority.advance(authority.ptr, a, record, .handoff);
                 return record;
@@ -15332,6 +15377,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         row_resolution_calls: usize = 0,
         visibility_retry: u64 = 0,
         visibility_repair: u64 = 0,
+        registry_acks: usize = 0,
         reservation_reads: usize = 0,
         reservation_failure: ?anyerror = null,
 
@@ -15361,6 +15407,31 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (self.catalog_owner_steps == 0) return false;
             self.catalog_owner_steps -= 1;
             return true;
+        }
+
+        fn unexpectedDag(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, _: db_mod.types.TxnId, _: transactions_mod.ExternalDecisionOwner, _: u64, _: []const ExternalParticipant, _: ?CompletionOwner, _: ?[16]u8) DagPortStatus {
+            return dag_port_abi.statusFromError(error.UnsupportedOperation);
+        }
+
+        fn releaseReceipts(raw: *anyopaque, allocator: std.mem.Allocator, table: []const u8, route: StatementFence, ack: @FieldType(db_mod.types.TransactionMutation, "acknowledge_many")) DagPortStatus {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const coordinator = self.record.participants[0];
+            const owner = self.record.identity.owner(allocator) catch |err| return dag_port_abi.statusFromError(err);
+            if (self.record.phase != .resolved or !std.mem.eql(u8, coordinator.table_name, table) or
+                !std.meta.eql(coordinator.route.nativeJsonProjection(), route.nativeJsonProjection()) or
+                !std.meta.eql(ack.txn_id, self.record.identity.txn_id) or
+                ack.external_decision_owner == null or !owner.eql(ack.external_decision_owner.?) or
+                ack.dag_receipt_release != null or ack.replication_source_ack != null or
+                ack.participants.len != self.record.participants.len)
+                return dag_port_abi.statusFromError(error.InvalidBatchRequest);
+            for (self.record.participants, ack.participants) |part, id| {
+                const expected = participantIdForGroupScoped(allocator, part.table_name, part.route.route.group_id, null, null) catch |err| return dag_port_abi.statusFromError(err);
+                defer allocator.free(expected);
+                if (!std.mem.eql(u8, expected, id)) return dag_port_abi.statusFromError(error.InvalidBatchRequest);
+            }
+            self.registry_acks += 1;
+            if (self.registry_acks == 1) return dag_port_abi.statusFromError(error.RaftBatchWriteOutcomeUnknown);
+            return .ok;
         }
 
         fn authority(self: *@This()) ExternalAuthority {
@@ -15434,7 +15505,10 @@ test "distributed txn external coordinator freezes authority and resumes every l
             } else try std.testing.expect(self.record.decision.?.status == .aborted);
             try std.testing.expect((try self.record.identity.owner(a)).eql(request.external_decision_owner.?));
             try std.testing.expectEqual(self.record.decision.?.version, request.commit_version);
-            const timed = request.status == .committed and self.record.participants[group - 1].route.statement_timeline != null;
+            const route = self.record.participants[group - 1].route;
+            const marked = self.record.identity.kind != .replication and route.statement_timeline != null;
+            if (marked) try std.testing.expectEqualDeep(route, request.route_fence orelse return error.MissingParticipantFence);
+            const timed = request.status == .committed and marked;
             try std.testing.expectEqualDeep(if (timed) self.record.statement_time else null, request.statement_time);
             const index_barrier = self.record.identity.kind == .session_commit and self.record.phase == .resolved;
             if (!index_barrier) self.row_resolution_calls += 1;
@@ -15616,6 +15690,16 @@ test "distributed txn external coordinator freezes authority and resumes every l
         ordered.manifest_digest = try external_registry.manifestDigest(a, &marked, ordered.metadata_incarnation);
         var cohort = preparation;
         cohort.manifest = &marked;
+        var conflict: Harness = .{ .record = .{ .identity = ordered, .participants = &marked }, .vote_failures = .{ error.VersionConflict, null } };
+        try std.testing.expectError(error.VersionConflict, cohort.prepare(a, conflict.worker(), conflict.authority(), ordered, .{}));
+        try std.testing.expectEqual(.aborted, conflict.record.decision.?.status);
+        var abort_owner = conflict.authority();
+        abort_owner.dag_source_resolver = .{ .ptr = &conflict, .resolve = Harness.unexpectedDag, .release_receipts = Harness.releaseReceipts };
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered.operation_id, 1000, .{}));
+        try std.testing.expectEqual(conflict.record.mask(), conflict.resolved);
+        _ = try recoverExternalTransaction(a, conflict.worker(), abort_owner, ordered.operation_id, 1000, .{});
+        try std.testing.expectEqual(.retired, conflict.record.phase);
+        try std.testing.expectEqual(@as(usize, 2), conflict.registry_acks);
         var missing: Harness = .{ .record = .{ .identity = ordered, .participants = &marked } };
         try std.testing.expectError(error.ReadUnavailable, cohort.prepare(a, missing.worker(), missing.authority(), ordered, .{}));
         try std.testing.expect(missing.record.phase == .preparing and missing.record.statement_time == null);
@@ -15636,8 +15720,17 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(@as([16]u8, @splat(17)), timed.record.statement_time.?);
         try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{}));
         timed.visibility_retry = 0;
-        _ = try recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{});
+        // No ownerless fallback when the replacement has no authenticated
+        // transport. A lost ACK must replay the exact route and full roster.
+        try std.testing.expectError(error.GraphConstraintNotReady, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{}));
+        var replacement = timed.authority();
+        replacement.dag_source_resolver = .{ .ptr = &timed, .resolve = Harness.unexpectedDag, .release_receipts = Harness.releaseReceipts };
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, timed.worker(), replacement, ordered.operation_id, 1000, .{}));
+        try std.testing.expectEqual(.resolved, timed.record.phase);
+        _ = try recoverExternalTransaction(a, timed.worker(), replacement, ordered.operation_id, 1000, .{});
         try std.testing.expectEqual(.retired, timed.record.phase);
+        try std.testing.expectEqual(@as(usize, 2), timed.registry_acks);
+        try std.testing.expectEqual(@as(usize, 0), timed.acknowledgements);
         try std.testing.expectEqual(@as(usize, 3), timed.reservation_reads);
         try std.testing.expectEqual(@as(usize, 2), timed.votes);
         try std.testing.expectEqual(@as(usize, 3), timed.visibility_calls);
@@ -15808,15 +15901,24 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (capability == 1 or capability == 4 or capability == 5) callbacks.acknowledge_group = null;
             worker.vtable = &callbacks;
             const result = recoverExternalTransaction(a, worker, offered.authority(), peer_identity.operation_id, 1000, .{});
-            if (capability >= 4) {
+            // The adapter is selected once. A failed window never
+            // downgrades to individual releases, even if both are wired.
+            if (capability >= 3) {
                 try std.testing.expectError(error.UnsupportedOperation, result);
                 try std.testing.expectEqual(.resolved, offered.record.phase);
                 try std.testing.expectEqual(@as(usize, 0), offered.local_acknowledgements | offered.acknowledgements);
+                if (capability == 3) {
+                    offered.unsupported_many_ack = false;
+                    _ = try recoverExternalTransaction(a, worker, offered.authority(), peer_identity.operation_id, 1000, .{});
+                    try std.testing.expectEqual(.retired, offered.record.phase);
+                    try std.testing.expectEqual(@as(usize, 1), offered.local_acknowledgements);
+                    try std.testing.expectEqual(@as(usize, 1), offered.acknowledgements);
+                }
             } else {
                 _ = try result;
                 try std.testing.expectEqual(.retired, offered.record.phase);
                 try std.testing.expectEqual(@as(usize, 1), offered.local_acknowledgements);
-                try std.testing.expectEqual(@as(usize, if (capability == 0 or capability == 3) 2 else 1), offered.acknowledgements);
+                try std.testing.expectEqual(@as(usize, if (capability == 0) 2 else 1), offered.acknowledgements);
             }
             try std.testing.expectEqual(@as(u64, 3), offered.resolved);
             try std.testing.expectEqual(@as(usize, 0), offered.begins | offered.votes);
@@ -16494,6 +16596,14 @@ test "distributed txn document revision begin preserves routed adoption and refu
 }
 
 test "distributed txn cold publication recovery requires every durable vote" {
+    try exerciseColdPublicationRecovery(0);
+}
+
+test "distributed txn cold publication recovery releases captured peer before coordinator" {
+    try exerciseColdPublicationRecovery(1);
+}
+
+fn exerciseColdPublicationRecovery(capture_member: u16) !void {
     const backing = std.testing.allocator;
     var region: std.heap.ArenaAllocator = .init(backing);
     defer region.deinit();
@@ -16506,16 +16616,27 @@ test "distributed txn cold publication recovery requires every durable vote" {
         .pregrant_body_digest = @splat(13),
         .request_digest = @splat(14),
     };
+    const installed = capture_member != 0;
+    const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
     var members: [2]ExternalParticipant = undefined;
     for (&members, 0..) |*part, ordinal| part.* = .{
         .table_name = "rows",
         .schema_version = 1,
-        .publication_capture = if (ordinal == 0) reference else null,
-        .route = .{ .metadata_group_id = 7, .metadata_incarnation = incarnation, .catalog_revision = 4, .table_id = 30, .topology_epoch = 5, .route = .{
-            .group_id = 60 + ordinal,
-            .range_id = 80 + ordinal,
-            .identity_namespace = .{ .table_id = 30, .shard_id = 70 + ordinal, .range_id = 80 + ordinal },
-        } },
+        .publication_capture = if (ordinal == capture_member) reference else null,
+        .route = .{
+            .metadata_group_id = 7,
+            .metadata_incarnation = incarnation,
+            .catalog_revision = 4,
+            .table_id = 30,
+            .topology_epoch = 5,
+            .requires_statement_timeline = installed,
+            .statement_timeline = if (installed) try Timeline.derive(incarnation, 30, 1) else null,
+            .route = .{
+                .group_id = 60 + ordinal,
+                .range_id = 80 + ordinal,
+                .identity_namespace = .{ .table_id = 30, .shard_id = 70 + ordinal, .range_id = 80 + ordinal },
+            },
+        },
     };
     var record: ExternalRecord = .{ .identity = .{
         .gid = "cold-capture",
@@ -16533,10 +16654,10 @@ test "distributed txn cold publication recovery requires every durable vote" {
     const capacity: publication_wire.Capacity.Observation = .{
         .owner = owner,
         .transaction_id = record.identity.txn_id,
-        .member = 0,
-        .owner_group_id = 60,
+        .member = capture_member,
+        .owner_group_id = 60 + capture_member,
         .topology_epoch = 5,
-        .namespace = .{ .table_id = 30, .shard_id = 70, .range_id = 80 },
+        .namespace = .{ .table_id = 30, .shard_id = 70 + capture_member, .range_id = 80 + capture_member },
         .physical_root_incarnation = 44,
         .position = .{ .raft = .{ .term = 2, .index = 9 } },
         .reference = reference,
@@ -16552,8 +16673,8 @@ test "distributed txn cold publication recovery requires every durable vote" {
         .reference = .{
             .owner = owner,
             .transaction_id = record.identity.txn_id,
-            .participant = 0,
-            .group_id = 60,
+            .participant = capture_member,
+            .group_id = capacity.owner_group_id,
             .namespace = capacity.namespace,
             .physical_root_incarnation = 44,
             .position = .{ .raft = .{ .term = 2, .index = 10 } },
@@ -16572,6 +16693,45 @@ test "distributed txn cold publication recovery requires every durable vote" {
         record: ExternalRecord,
         receipt: publication_wire.Proofs.OutboxReceipt,
         probes: usize = 0,
+        peer_acks: usize = 0,
+        coordinator_acks: usize = 0,
+        terminal: ?publication_wire.Proofs.TerminalResult = null,
+
+        fn reservation(raw: *anyopaque, _: std.mem.Allocator, _: ?StatementParticipantReader, request: StatementParticipantRequest, _: u64, _: db_mod.types.CancellationToken) anyerror![16]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(self.receipt.reference.owner.eql(request.external_owner.?));
+            return @splat(5);
+        }
+
+        fn observeTerminal(raw: *anyopaque, _: std.mem.Allocator, part: ExternalParticipant, bound: publication_wire.Capacity.Observation) anyerror!?publication_wire.Proofs.TerminalResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(part.route.route.group_id, bound.owner_group_id);
+            return self.terminal;
+        }
+
+        fn release(raw: *anyopaque, allocator: std.mem.Allocator, table: []const u8, route: StatementFence, ack: @FieldType(db_mod.types.TransactionMutation, "acknowledge_many")) DagPortStatus {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const peer = route.route.group_id == self.receipt.reference.group_id;
+            const roster = if (peer) self.record.participants[1..] else self.record.participants;
+            if (!std.meta.eql(route.nativeJsonProjection(), roster[0].route.nativeJsonProjection()) or
+                !std.mem.eql(u8, table, roster[0].table_name) or ack.participants.len != roster.len or
+                !std.meta.eql(ack.txn_id, self.record.identity.txn_id) or ack.external_decision_owner == null or
+                !self.receipt.reference.owner.eql(ack.external_decision_owner.?) or
+                ack.dag_receipt_release != null or ack.replication_source_ack != null)
+                return dag_port_abi.statusFromError(error.InvalidBatchRequest);
+            for (roster, ack.participants) |member, id| {
+                const expected = participantIdForGroupScoped(allocator, member.table_name, member.route.route.group_id, null, null) catch |err| return dag_port_abi.statusFromError(err);
+                defer allocator.free(expected);
+                if (!std.mem.eql(u8, expected, id)) return dag_port_abi.statusFromError(error.InvalidBatchRequest);
+            }
+            if (peer) {
+                if (self.record.publication_terminals.len != 1) return dag_port_abi.statusFromError(error.InvalidBatchRequest);
+                self.peer_acks += 1;
+                if (self.peer_acks == 1) return dag_port_abi.statusFromError(error.RaftBatchWriteOutcomeUnknown);
+            } else self.coordinator_acks += 1;
+            return .ok;
+        }
+
         fn read(raw: *anyopaque, _: std.mem.Allocator, _: [16]u8) anyerror!?ExternalRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.record;
@@ -16595,15 +16755,84 @@ test "distributed txn cold publication recovery requires every durable vote" {
         }
     };
     var recovery: Recovery = .{ .record = record, .receipt = receipt };
-    const authority: ExternalAuthority = .{ .ptr = &recovery, .read = Recovery.read, .admit = Recovery.admit, .advance = Recovery.advance, .next_version = Recovery.version, .observe_capture = Recovery.observe };
+    const authority: ExternalAuthority = .{
+        .ptr = &recovery,
+        .read = Recovery.read,
+        .admit = Recovery.admit,
+        .advance = Recovery.advance,
+        .next_version = Recovery.version,
+        .observe_capture = Recovery.observe,
+        .observe_terminal = Recovery.observeTerminal,
+        .dag_source_resolver = .{ .ptr = &recovery, .resolve = undefined, .release_receipts = Recovery.release },
+    };
+    const worker: ParticipantWorker = .{ .ptr = &recovery, .vtable = &.{
+        .begin_group = undefined,
+        .prepare_group = undefined,
+        .resolve_group = undefined,
+        .status_group = undefined,
+        .external_vote_group = Recovery.reservation,
+    } };
     const operation = record.identity.operation_id;
-    const partial = try recoverExternalTransaction(a, undefined, authority, operation, 20, .{});
+    const partial = try recoverExternalTransaction(a, worker, authority, operation, 20, .{});
     try std.testing.expectEqual(.preparing, partial.phase);
-    try std.testing.expectEqual(@as(u64, 1), partial.votes);
-    recovery.record = try Recovery.advance(&recovery, a, partial, .{ .vote = 2 });
-    const prepared = try recoverExternalTransaction(a, undefined, authority, operation, 1001, .{});
+    const capture_bit = @as(u64, 1) << @intCast(capture_member);
+    try std.testing.expectEqual(capture_bit, partial.votes);
+    recovery.record = try Recovery.advance(&recovery, a, partial, .{ .vote = record.mask() & ~capture_bit });
+    const prepared = try recoverExternalTransaction(a, worker, authority, operation, 1001, .{});
     try std.testing.expectEqual(.prepared, prepared.phase);
     try std.testing.expectEqual(@as(usize, 1), recovery.probes);
+    if (!installed) return;
+    try std.testing.expectEqual(@as([16]u8, @splat(5)), prepared.statement_time.?);
+
+    for ([_]ExternalAction{ .{ .commit = .{ .version = 30 } }, .{ .activate = 3 }, .{ .resolve = 3 } }) |action|
+        _ = try Recovery.advance(&recovery, a, recovery.record, action);
+    try std.testing.expectError(error.CatalogPublicationProofPending, recoverExternalTransaction(a, worker, authority, operation, 1002, .{}));
+    try std.testing.expectEqual(0, recovery.peer_acks + recovery.coordinator_acks);
+    const terminal = try (publication_wire.Proofs.TerminalReceipt{
+        .value = .{ .capture_ref = receipt.reference, .position = .{ .term = 2, .index = 12 }, .status = .committed, .commit_version = 30 },
+        .completed = .{ .incarnation = 17, .term = 2, .applied_index = 12 },
+        .proof = .{ .identity = receipt.proof.identity, .reporter_incarnation = 1, .authority = .{ .raft = 4 }, .root_generation = 1, .signature = undefined },
+    }).sign(root, a);
+    recovery.terminal = .{ .captured = terminal };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, recoverExternalTransaction(a, worker, authority, operation, 1003, .{}));
+    try std.testing.expectEqual(.resolved, recovery.record.phase);
+    try std.testing.expectEqual(1, recovery.peer_acks);
+    try std.testing.expectEqual(0, recovery.coordinator_acks);
+    // A replacement can replay from the metadata terminal alone.
+    recovery.terminal = null;
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1004, .{})).phase);
+    try std.testing.expectEqual(2, recovery.peer_acks);
+    try std.testing.expectEqual(1, recovery.coordinator_acks);
+
+    // On abort the capture may have landed despite a lost vote reply. Only a
+    // terminal for an actual outbox incurs a peer ACK, never an absence proof.
+    const aborted = try external_registry.advance(a, record, record.revision, owner, .{ .abort = 30 });
+    const resolved = try external_registry.advance(a, aborted, aborted.revision, owner, .{ .resolve = 3 });
+    var aborted_terminal = terminal;
+    aborted_terminal.value.status = .aborted;
+    recovery.record = resolved;
+    recovery.terminal = .{ .captured = try aborted_terminal.sign(root, a) };
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1005, .{})).phase);
+    try std.testing.expectEqual(3, recovery.peer_acks);
+    recovery.record = resolved;
+    recovery.terminal = .{ .absent = try (publication_wire.Proofs.AbortFenceReceipt{
+        .value = .{
+            .owner = owner,
+            .transaction_id = record.identity.txn_id,
+            .member = capture_member,
+            .group_id = capacity.owner_group_id,
+            .namespace = capacity.namespace,
+            .physical_root_incarnation = capacity.physical_root_incarnation,
+            .position = terminal.value.position,
+            .capacity_digest = receipt.reference.capacity_digest,
+            .evidence = .{ .expiry_floor = owner.expires_at_unix_ns },
+        },
+        .completed = terminal.completed,
+        .proof = .{ .identity = receipt.proof.identity, .reporter_incarnation = 1, .authority = .{ .raft = 4 }, .root_generation = 1, .signature = undefined },
+    }).sign(root, a) };
+    try std.testing.expectEqual(.retired, (try recoverExternalTransaction(a, worker, authority, operation, 1006, .{})).phase);
+    try std.testing.expectEqual(3, recovery.peer_acks);
+    try std.testing.expectEqual(3, recovery.coordinator_acks);
 }
 
 test "distributed txn publication prepare preserves exact intent and rejects a different bound row or route" {

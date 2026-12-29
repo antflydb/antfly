@@ -164,6 +164,40 @@ uncertain dispatch, resolve the original identity before attempting a new
 write. Resolution installs commit observers before writing visibility,
 receipt or outbox data so all evidence and the postimage commit together.
 
+### Decisions owned by the prepared transaction registry
+
+A transaction can include a document owner, a graph authority and a
+catalog participant. The metadata registry owns this decision. It uses the
+same range reservations and statement head as a single-table write. There
+is no extra generation for reading the graph. The registry identifies the
+transaction using the metadata incarnation, immutable manifest and exact
+decision owner. A replication-source permit has its own protocol and
+cannot enter through ordinary document admission.
+
+BEGIN establishes the owner. PREPARE writes the participant's reservation
+with its intents, including an authority vote without row writes. The
+coordinator collects one durable reservation per timeline participant in
+manifest order. The metadata compare-and-swap checks coverage and records
+the latest vote as the common logical time. A missing vote leaves the
+cohort unprepared. Lock handoff and a replacement coordinator must use
+that same assignment. The external commit version and a graph preview's
+version serve different purposes and can both differ from the logical time.
+
+COMMIT advances the statement head with the row and graph effects. ABORT
+removes the reservation or fences an unstarted participant. A participant
+checks its installed root, namespace and decision owner before applying
+either. An acknowledgment or receipt release must prove the same member
+and terminal state. Duplicate delivery checks the durable outcome before
+relying on any source packet that may already have been reclaimed.
+
+During DAG activation the index can first be opened only after the
+source fence and activation certificate are installed. Decode each
+ordered effect before requesting graph readers. The isolated control
+records that create the certificate can run without the new index.
+Votes, row postimages, decisions, graph release and merge pages still
+require the applicable catalog. A rejected mutation must leave an
+ordered rejection proof before apply advances past it.
+
 ## Replicated storage owner boundary
 
 A prepared range identifies both a physical root and its logical namespace.
@@ -2019,6 +2053,15 @@ toward public coverage. The successor credits a verified output once in
 the range expansion transaction. Missing outputs go through ordinary
 producer classification. Cleanup outside the active range discards
 retained markers without decrementing already narrowed live counts.
+
+Bind the output kind to the installed recipe. Dense output must have the
+expected width. Sparse output must contain a canonical posting, which can
+be empty. A fixed dense width and a sparse posting are not interchangeable.
+Use the same generated frame for both. Verify the producer reference,
+source revision, reverse reference, receipt and output bytes together.
+A malformed certificate or a dangling producer reference on a frozen cut
+refuses that image. A failed storage read or unavailable authority cannot
+certify a refusal.
 
 QuePaxa requires atomic publication for generated vectors. Check this
 on the donor before the first seal, even with no output rows. Direct

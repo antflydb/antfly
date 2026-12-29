@@ -210749,7 +210749,8 @@ fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity
         const started: OrderedApplyReceipt = .{ .term = 1, .index = 5 };
         try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent } }, started, lineage, true);
         const seal: contract.GenerationHandoffSeal = preview: {
-            var read = try db.core.store.beginProbeTxn();
+            // The handoff summary iterates the full admission prefix.
+            var read = try db.core.store.beginReadTxn();
             defer read.abort();
             var image = try handoff.summaryAlloc(a, &read, fence.namespace);
             defer image.deinit(a);
@@ -220624,6 +220625,8 @@ test "db ordered timeline DAG external source seal preserves the source vote and
         .expires_at_unix_ns = 1000,
     };
     const receipt: OrderedApplyReceipt = .{ .term = 2, .index = 4 };
+    var phase: []const u8 = "open";
+    errdefer std.debug.print("DAG seal stage={s}\n", .{phase});
     const expected = blk: {
         var db = try DB.open(a, directory.path(), options);
         defer db.close();
@@ -220633,6 +220636,7 @@ test "db ordered timeline DAG external source seal preserves the source vote and
             try doc_identity.writeNamespaceTxn(&writer, db.core.identity_namespace);
             try writer.commit();
         }
+        phase = "install";
         const binding = db.statementBinding();
         const identity: apply_receipts.visibility.Owner = .{ .lineage = lineage, .incarnation = binding.domain().? };
         const active = db.core.byteRange();
@@ -220641,11 +220645,13 @@ test "db ordered timeline DAG external source seal preserves the source vote and
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         var manager = try db.core.initTxnManager();
         defer manager.deinit();
+        phase = "begin";
         try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, &.{"owner"}, true, true, .{
             .ordered_begin = true,
             .external_decision_owner = owner,
             .writes = (try metadata.prepareAt(db.core.store, .{ .term = 1, .index = 2 }, .{ .control = lineage }, binding)).?,
         });
+        phase = "prepare";
         try manager.writeIntentsExtraBatch(id, &.{.{ .key = "left", .value = "{}" }}, &.{}, .{
             .dag_source_provisional = true,
             .dag_source_input_digest = @splat(1),
@@ -220657,20 +220663,25 @@ test "db ordered timeline DAG external source seal preserves the source vote and
                 .external_binding = binding,
             },
         });
+        phase = "admission";
         const before = (try db.probeMountedTimeline(lineage, bounds)).?.progress;
         try std.testing.expectError(error.MissingTimelineStamp, db.sealReplicatedDagSource(id, owner, 20, receipt));
         try std.testing.expectError(error.IncompatibleTimeline, db.sealRegistryDagSource(id, owner, 20, receipt, null, @splat(22)));
         try std.testing.expectError(error.GraphConstraintNotReady, db.sealRegistryDagSource(id, owner, 20, before.position, null, lineage));
         try std.testing.expectEqualDeep(before, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        phase = "seal";
         try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
+        phase = "reservation";
         var after = before;
         after.position = receipt;
         try std.testing.expectEqualDeep(after, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
         try std.testing.expectEqual(Instant.tick(11), (try manager.readExternalTimelineVote(id, owner, identity)).?);
         break :blk .{ .progress = after, .bounds = bounds };
     };
+    phase = "reopen";
     var db = try DB.open(a, directory.path(), options);
     defer db.close();
+    phase = "covered";
     var wrong = owner;
     wrong.admission_digest[0] ^= 1;
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.sealRegistryDagSource(id, wrong, 20, receipt, null, lineage));
@@ -220678,6 +220689,7 @@ test "db ordered timeline DAG external source seal preserves the source vote and
     try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.sealRegistryDagSource(id, owner, 20, .{ .term = 3, .index = receipt.index }, null, lineage));
     try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
     try std.testing.expectEqualDeep(expected.progress, (try db.probeMountedTimeline(lineage, expected.bounds)).?.progress);
+    phase = "visibility";
     try std.testing.expect((try db.get(a, "left")) == null);
 }
 

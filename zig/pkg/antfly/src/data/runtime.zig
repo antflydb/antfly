@@ -28492,6 +28492,24 @@ pub const DataServer = struct {
         return try @import("../api/distributed_txn.zig").fetchMergePage(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, budget, read);
     }
 
+    /// Qualify the receiver with a real generated vector and an incompatible
+    /// input version. Only the transient page changes. The authenticated donor
+    /// and its primary and index records remain intact for the retry.
+    pub fn injectStaleMergeVersion(self: *DataServer, a: std.mem.Allocator, table_id: u64, donor: u64, read: @import("../api/distributed_txn.zig").MergePageRead, page: *@import("antfly_local_sources").storage_db_merge_contract.TimelinePage) !void {
+        if (comptime !statement_test_faults) return;
+        self.requireTestDelivery("ANTFLY_TEST_STALE_MERGE_VECTOR") catch |err| {
+            if (err != error.ReadUnavailable) return err;
+            for (page.rows, 0..) |row, i| {
+                if (row.vectors.len == 0 or row.timestamp == null) continue;
+                const rows = try a.dupe(@import("antfly_local_sources").storage_db_merge_contract.TimelineDocument, page.rows);
+                rows[i].timestamp.?.version ^= 1;
+                page.rows = rows;
+                std.log.warn("ordered merge page stale-vector table={d} donor={d} index={d} cursor_bytes={d}", .{ table_id, donor, read.index, read.after_base64.len });
+                return;
+            }
+        };
+    }
+
     fn receiveMergePage(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, caller: StatementBudget, read: @import("../api/distributed_txn.zig").MergePageRead) anyerror![]const u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         return self.receiveMergePageWithContext(alloc, group, table, table_id, request_id, statementInstallRequest(caller), read);
@@ -34127,28 +34145,24 @@ pub const DataServer = struct {
             .resolve = resolveDurableDagSource,
             .abort_generated = abortDurableDagPublication,
             .resolve_journaled_authority = resolveDurableDagAuthority,
-            .release_journaled_receipts = releaseDurableDagReceipts,
+            .release_receipts = releaseDurableReceipts,
         };
     }
 
-    fn releaseDurableDagReceipts(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, participants: []const []const u8) DagKernelAbi.Status {
+    fn releaseDurableReceipts(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, ack: @FieldType(antfly.db.types.TransactionMutation, "acknowledge_many")) DagKernelAbi.Status {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        const dag = member.dag orelse return DagKernelAbi.statusFromError(error.InvalidDagDomain);
-        const upload = if (dag.capturesSource())
-            (dag.publication_upload orelse return DagKernelAbi.statusFromError(error.InvalidDagDomain)).upload
-        else
-            null;
-        const budget = GraphReadDeadline.init(self, .none, 5_000);
-        var route = member.route;
+        const owner = ack.external_decision_owner orelse return DagKernelAbi.statusFromError(error.InvalidBatchRequest);
+        fence.requireStatementReady() catch |err| return DagKernelAbi.statusFromError(err);
+        if (fence.route.execution != .replicated or ack.replication_source_ack != null or
+            (fence.statement_timeline == null and ack.dag_receipt_release == null) or
+            fence.metadata_incarnation == null or !std.meta.eql(owner.metadata_incarnation, fence.metadata_incarnation.?))
+            return DagKernelAbi.statusFromError(error.InvalidBatchRequest);
+        const budget = GraphReadDeadline.init(self, fence.admission_cancellation, 5_000);
+        var route = fence;
         route.admission_cancellation = budget.token();
-        self.replicatedBatcher().batchGroupParticipant(a, route, member.table_name, .{
+        self.replicatedBatcher().batchGroupParticipant(a, route, table, .{
             .sync_level = .write,
-            .transaction = .{ .acknowledge_many = .{
-                .txn_id = transaction,
-                .external_decision_owner = owner,
-                .participants = participants,
-                .dag_receipt_release = .{ .commit_version = version, .upload = upload },
-            } },
+            .transaction = .{ .acknowledge_many = ack },
         }, budget.token()) catch |err| return DagKernelAbi.statusFromError(err);
         return .ok;
     }

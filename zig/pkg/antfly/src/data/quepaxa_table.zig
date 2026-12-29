@@ -4452,7 +4452,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (req.sync_level == .propose and txn != .resolve) return error.UnsupportedTableCommand;
             switch (txn) {
                 .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
-                .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                .prepare => |prepare| {
+                    if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+                    // Only the current upload worker may seal generated effects.
+                    if (prepare.dag_publication_upload != null) return error.ShardWorkChanged;
+                },
                 .resolve, .acknowledge, .acknowledge_many => {},
                 .cleanup => if (!allow_cleanup or req.sync_level != .write) return error.ShardWorkChanged,
                 else => return error.UnsupportedTableCommand,
@@ -4542,6 +4546,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 const req = input.maintenance.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
+                try forwarding.validateExternalVoteAdmission(req, physical);
                 const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
                 const bytes = try commands.proposeMutation(a, proposal, cut.proof, cut.observed.progress, now, prefix.cut.index, .{
                     .lineage = timeline.lineage,
@@ -4575,6 +4580,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (private.* != .rewrite) return error.TopologyChanged;
                 const donor = private.rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
                 try validateGenerationPredecessor(a, incoming, fence, assignment, donor);
+            } else if (installed and incoming.transaction != null) {
+                try validateOwnedDagSeal(incoming, fence, assignment);
             } else if (installed or req.leann_record != null) try validateMaintenanceRoute(incoming, fence, assignment);
             if (fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
@@ -7273,6 +7280,112 @@ fn validateOwnedControl(a: std.mem.Allocator, req: types.BatchRequest) !void {
     }
     if (req.artifact_publication != null) return local.storage_db_artifact_publication.validateRequest(a, req);
     return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
+}
+
+// A generated upload is already durable at the source. Its worker can
+// attach custody to the matching registry prepare. captureMountedStatement
+// checks the complete assignment again on each proposed prefix.
+fn validateOwnedDagSeal(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
+    try validateMaintenanceAssignment(req, fence, assignment);
+    if (fence.statement_timeline == null or fence.route.execution != .replicated) return error.InvalidTimelineOwner;
+    const txn = req.transaction orelse return error.TopologyChanged;
+    if (txn != .prepare) return error.TopologyChanged;
+    const prepare = txn.prepare;
+    const seal = prepare.dag_publication_upload orelse return error.TopologyChanged;
+    const owner = prepare.external_decision_owner orelse return error.InvalidExternalDecisionOwner;
+    try owner.validate();
+    const incarnation = fence.metadata_incarnation orelse return error.InvalidTimelineOwner;
+    if (!std.meta.eql(assignment.?.token.incarnation, incarnation)) return error.ShardWorkChanged;
+    if (!std.meta.eql(owner.metadata_incarnation, incarnation)) return error.InvalidTimelineOwner;
+    if (prepare.topology_epoch != fence.topology_epoch or prepare.topology_epoch == 0) return error.TopologyChanged;
+    const ns = fence.route.identity_namespace;
+    if (!local.storage_db_artifact_publication.namespaceFromBytes(seal.upload.namespace).eql(.{
+        .table_id = ns.table_id,
+        .shard_id = ns.shard_id,
+        .range_id = ns.range_id,
+    })) return error.IdentityNamespaceMismatch;
+    if ((prepare.dag_source_seal_version orelse 0) == 0 or seal.upload.created_index == 0 or
+        std.mem.allEqual(u8, &seal.upload.digest, 0) or std.mem.allEqual(u8, &seal.upload.root, 0) or
+        std.mem.allEqual(u8, &seal.source_binding_digest, 0)) return error.InvalidBatchRequest;
+    const isolated: types.BatchRequest = .{ .transaction = .{ .prepare = .{
+        .txn_id = seal.upload.transactionId(),
+        .topology_epoch = fence.topology_epoch,
+        .external_decision_owner = owner,
+        .dag_publication_upload = seal,
+        .dag_source_seal_version = prepare.dag_source_seal_version,
+    } } };
+    if (!std.meta.eql(req, isolated)) return error.InvalidBatchRequest;
+}
+
+test "QuePaxa installed DAG publication seal requires isolated upload custody and mounted work" {
+    const realm: metadata.MetadataClusterIncarnation = @splat('a');
+    const fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 1,
+        .table_id = 2,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 8, .range_id = 4 } },
+        .requires_statement_timeline = true,
+        .statement_timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 2, 1),
+    };
+    const work: BatchWork = .{
+        .token = .{ .group = 3, .application = 42, .incarnation = realm, .configuration = 2, .node = 4, .generation = 7, .decision = 1 },
+        .mount_generation = 8,
+    };
+    const seal: local.storage_db_artifact_publication_transport.DagSeal = .{
+        .upload = .{
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 2, .shard_id = 8, .range_id = 4 }),
+            .digest = @splat(1),
+            .root = @splat(2),
+            .created_index = 5,
+        },
+        .source_binding_digest = @splat(3),
+    };
+    const req: types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .prepare = .{
+        .txn_id = seal.upload.transactionId(),
+        .topology_epoch = fence.topology_epoch,
+        .external_decision_owner = .{ .metadata_incarnation = realm, .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 1000 },
+        .dag_publication_upload = seal,
+        .dag_source_seal_version = 11,
+    } } };
+    try validateOwnedDagSeal(req, fence, work);
+    try forwarding.validateExternalVoteAdmission(req, 999);
+    try std.testing.expectError(error.ExternalTransactionAdmissionExpired, forwarding.validateExternalVoteAdmission(req, 1000));
+    try std.testing.expectError(error.ShardWorkChanged, validateOwnedDagSeal(req, fence, null));
+    var prior = work;
+    prior.token.incarnation = @splat('b');
+    try std.testing.expectError(error.ShardWorkChanged, validateOwnedDagSeal(req, fence, prior));
+    prior = work;
+    prior.mount_generation = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateOwnedDagSeal(req, fence, prior));
+    var pending = fence;
+    pending.statement_timeline = null;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, validateOwnedDagSeal(req, pending, work));
+    var changed = req;
+    changed.transaction.?.prepare.topology_epoch += 1;
+    try std.testing.expectError(error.TopologyChanged, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.external_decision_owner.?.metadata_incarnation = @splat('b');
+    try std.testing.expectError(error.InvalidTimelineOwner, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.dag_publication_upload.?.upload.namespace[8] ^= 1;
+    try std.testing.expectError(error.IdentityNamespaceMismatch, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.dag_publication_upload.?.upload.created_index += 1;
+    try std.testing.expectError(error.InvalidBatchRequest, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.dag_publication_upload = null;
+    try std.testing.expectError(error.TopologyChanged, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.dag_source_seal_version = null;
+    try std.testing.expectError(error.InvalidBatchRequest, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.transaction.?.prepare.external_activation = true;
+    try std.testing.expectError(error.InvalidBatchRequest, validateOwnedDagSeal(changed, fence, work));
+    changed = req;
+    changed.deletes = &.{"not-a-seal"};
+    try std.testing.expectError(error.InvalidBatchRequest, validateOwnedDagSeal(changed, fence, work));
 }
 
 fn validateParentActivation(req: types.BatchRequest, control: TopologyCommand) !void {

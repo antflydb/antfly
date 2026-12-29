@@ -114,7 +114,7 @@ def merge_page_faults(tmp_path, monkeypatch):
 
 
 _PAGE_FAULT = re.compile(
-    rb"ordered merge page (held|ineligible) table=(\d+) donor=(\d+) index=(\d+) cursor_bytes=(\d+)\b"
+    rb"ordered merge page (held|ineligible|stale-vector) table=(\d+) donor=(\d+) index=(\d+) cursor_bytes=(\d+)\b"
 )
 
 

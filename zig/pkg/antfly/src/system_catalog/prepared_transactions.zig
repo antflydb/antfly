@@ -3073,7 +3073,10 @@ test "SQL prepared transaction timeline graph votes require exact coverage and s
     const waiting_mask = waiting.statementMask();
     try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, waiting, 1, try waiting.identity.owner(a), .{ .prepare_statement = .{ .mask = waiting_mask, .votes = &.{ @splat(2), @splat(3) } } }));
     const old = try std.json.Stringify.valueAlloc(a, initial, .{});
-    try std.testing.expect(std.mem.indexOf(u8, old, "statement_time") == null);
+    // Match the field itself. Each route has a "statement_timeline"
+    // before the cohort has even cast its first vote.
+    const before_vote = try std.json.parseFromSliceLeaky(std.json.Value, a, old, .{});
+    try std.testing.expect(!before_vote.object.contains("statement_time"));
     var votes = [_][16]u8{ @splat(0), @splat(0), @splat(0) };
     for (&votes, [_]u128{ 255, 256, 1 }) |*bytes, tick| std.mem.writeInt(u128, bytes, tick, .big);
     const action: Action = .{ .prepare_statement = .{ .mask = initial.statementMask(), .votes = &votes } };
