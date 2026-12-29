@@ -876,7 +876,8 @@ test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves v
 test "LightOnOCR3 GPU tower rows print a hash per page size" {
     // `ANTFLY_TEST_LIGHTONOCR3_MMPROJ`: the checkpoint's mmproj GGUF. The
     // hashes compare two trees' towers bit for bit (greedy text can hide
-    // small differences); the largest limit takes Metal's row chunks.
+    // small differences). The invoice fixture yields 418 tokens at most,
+    // so the row-chunked path above 16,384 patches is not reached here.
     const path = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_MMPROJ") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const factory = @import("../backends/compute_factory.zig");
@@ -900,7 +901,7 @@ test "LightOnOCR3 GPU tower rows print a hash per page size" {
     } else return error.SkipZigTest;
     defer if (comptime !build_options.enable_cuda) cb.deinitWithCleanup(.{ .outside_execution = true });
     const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
-    for ([_]usize{ 16, 1024, 16_384 }) |max_tokens| {
+    for ([_]usize{ 16, 1024 }) |max_tokens| {
         var projected = try encodeProjectedImagesQualified(&cb, a, path, images, .{ .min_merged_tokens = 4, .max_merged_tokens = max_tokens }, false, &config);
         defer projected.deinit();
         const digest = sha256F32LeHex(projected.embeddings);
