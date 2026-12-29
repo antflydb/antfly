@@ -255,9 +255,9 @@ pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
         inline else => |leaf, tag| blk: {
             const name = @tagName(tag);
             const Payload = @FieldType(types.TextQuery, name);
-            comptime std.debug.assert(std.meta.fields(Payload).len == std.meta.fields(@TypeOf(leaf)).len);
+            comptime std.debug.assert(@typeInfo(Payload).@"struct".fields.len == @typeInfo(@TypeOf(leaf)).@"struct".fields.len);
             var value: Payload = undefined;
-            inline for (std.meta.fields(Payload)) |field| {
+            inline for (@typeInfo(Payload).@"struct".fields) |field| {
                 @field(value, field.name) = @field(leaf, field.name);
             }
             break :blk @unionInit(types.TextQuery, name, value);
