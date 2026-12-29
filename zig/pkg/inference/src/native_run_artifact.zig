@@ -255,7 +255,11 @@ const ArtifactContext = struct {
 };
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    const opts = try parseArgs(args);
+    for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return printUsage();
+    const opts = parseArgs(args) catch |err| {
+        printUsage();
+        return err;
+    };
     if (opts.validate) {
         var validation = try validateArtifact(allocator, io, opts.artifact_or_manifest_path);
         defer validation.deinit(allocator);
@@ -2106,8 +2110,8 @@ fn parseArgs(args: []const []const u8) !Options {
 
 pub fn printUsage() void {
     print(
-        \\usage: antfly inference run-artifact <artifact-or-manifest> <prompt> [--no-chat-template] [--raw-prompt] [--compare-host]
-        \\       antfly inference run-artifact <artifact-or-manifest> [--validate|--dry-run]
+        \\usage: antfly-inference-dev run-artifact <artifact-or-manifest> <prompt> [--no-chat-template] [--raw-prompt] [--compare-host]
+        \\       antfly-inference-dev run-artifact <artifact-or-manifest> [--validate|--dry-run]
         \\
         \\<artifact-or-manifest> may be a raw artifact path, a .inference.json sidecar,
         \\or a .antfly-inference-package.json package manifest.

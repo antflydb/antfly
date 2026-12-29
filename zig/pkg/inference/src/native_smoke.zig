@@ -59,7 +59,6 @@ const Options = struct {
     kv_budget_mb: usize = 0,
     scratch_budget_mb: usize = 0,
     cache_dtype: ?[]const u8 = null,
-    draft_model: ?[]const u8 = null,
 };
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -73,9 +72,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var gguf_report = try session_factory.inspectGgufModel(allocator, opts.model_dir);
     defer if (gguf_report) |*report| report.deinit();
     try printGgufSummary(&manifest, gguf_report);
-    if (opts.draft_model) |draft_model| {
-        try printMtpPairValidation(allocator, io, opts.model_dir, gguf_report, draft_model);
-    }
 
     if (opts.inspect_only) return;
 
@@ -385,9 +381,8 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingCacheDtype;
             opts.cache_dtype = args[i];
         } else if (std.mem.eql(u8, arg, "--draft-model")) {
-            i += 1;
-            if (i >= args.len) return error.MissingDraftModel;
-            opts.draft_model = args[i];
+            print("--draft-model pair validation is a development command: antfly-inference-dev gpt mtp-pair --model <target> <draft-model>\n", .{});
+            return error.InvalidArguments;
         } else {
             printUsage();
             return error.InvalidArguments;
@@ -419,6 +414,21 @@ fn mtpPairVerdictName(verdict: MtpPairVerdict) []const u8 {
         .hidden_size_mismatch => "hidden_size_mismatch",
         .tokenizer_mismatch => "tokenizer_mismatch",
     };
+}
+
+/// `antfly-inference-dev gpt mtp-pair --model <target> <draft-model>`: GGUF
+/// coverage of both models and the Gemma 4 MTP target/assistant verdict.
+pub fn mtpPairMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len != 2) {
+        print("usage: antfly-inference-dev gpt mtp-pair --model <target-model-dir> <draft-model-dir>\n", .{});
+        return error.InvalidArguments;
+    }
+    var manifest = try manifest_mod.loadFromDir(allocator, args[0]);
+    defer manifest.deinit();
+    var gguf_report = try session_factory.inspectGgufModel(allocator, args[0]);
+    defer if (gguf_report) |*report| report.deinit();
+    try printGgufSummary(&manifest, gguf_report);
+    try printMtpPairValidation(allocator, io, args[0], gguf_report, args[1]);
 }
 
 fn printMtpPairValidation(
@@ -831,9 +841,8 @@ fn printGgufSummary(
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference smoke <model-dir> <prompt> [--backend auto|native|metal|cuda|xla] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--prefill-chunk-size N] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--draft-model path] [--inspect-only] [--no-chat-template]
+        \\usage: antfly inference smoke <model-dir> <prompt> [--backend auto|native|metal|cuda|xla] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--prefill-chunk-size N] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--inspect-only] [--no-chat-template]
         \\  Loads a native GGUF/SafeTensors model, prints GGUF tensor coverage, and runs one native generation pass.
-        \\  With --draft-model, prints Gemma4 MTP target/assistant compatibility metadata.
         \\
     , .{});
 }
