@@ -539,6 +539,9 @@ pub fn reshapeChunkBackedResult(
     const previous = try scratch.alloc(u32, if (with_children) raw.hits.len else 0);
     defer scratch.free(previous);
     const native = if (group_by_unit) shaper.resolve_unit_identities else null;
+    // Native marker reads also bind direct groups to one unit revision.
+    // Legacy direct groups can be entirely unversioned.
+    const check_revisions = defer_unit or native != null;
     const buffer = try scratch.alloc(?ChunkUnitIdentity, if (native != null) @min(raw.hits.len, member_batch_size) else 0);
     defer scratch.free(buffer);
     var start: usize = 0;
@@ -575,11 +578,11 @@ pub fn reshapeChunkBackedResult(
             if (!entry.found_existing) {
                 group.* = .{ .best = index };
                 identity.key = &.{};
-                if (defer_unit) {
+                if (check_revisions) {
                     group.fingerprint = identity.fingerprint;
                     identity.fingerprint = null;
                 }
-            } else if (defer_unit and !std.mem.eql(u8, group.fingerprint.?, identity.fingerprint.?)) {
+            } else if (check_revisions and !std.mem.eql(u8, group.fingerprint orelse "", identity.fingerprint orelse "")) {
                 return error.StorageReadTemporarilyUnavailable;
             }
             if (group.doc_ordinal == null) group.doc_ordinal = hit.doc_ordinal;
@@ -625,7 +628,7 @@ pub fn reshapeChunkBackedResult(
         parent.artifact_ref = if (group_by_unit)
             try artifact_ids.decodeArtifactRefAlloc(alloc, key)
         else if (best.artifact_ref) |ref| try ref.clone(alloc) else null;
-        if (group.fingerprint) |fp| parent.stored_data = try groupedUnitRevisionEnvelopeAlloc(alloc, fp);
+        if (defer_unit) parent.stored_data = try groupedUnitRevisionEnvelopeAlloc(alloc, group.fingerprint.?);
         if (group.count != 0) parent.chunk_hits = try group.takeChildren(alloc, input.hits, previous, move_children, control);
     }
 

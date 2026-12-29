@@ -11848,14 +11848,29 @@ fn queryRetainedCarrierResult(
     consistency: raft_mod.ReadConsistency,
 ) !db_mod.types.SearchResult {
     if (group_ids.len != 1) return error.CatalogGenerationChanged;
-    var worker_req = distributedSearchShardRequest(req, &.{}, true);
+    // The carrier hydrates both ancestors itself. The ordinary shard
+    // request drops those masks for a separate coordinator lookup.
+    var worker_req = req;
+    worker_req.distributed_text_stats = &.{};
+    prepareRetrievalWindow(&worker_req, req);
     requireFinalizationSource(&worker_req, req);
     worker_req.identity_read_generation = null;
     // The carrier alone knows the original ranges and their generations.
     // It folds the whole match set before paging. Only score transforms,
     // projection and delivery belong to the outer coordinator.
     worker_req.relation_aggregations_json = "";
-    worker_req.defer_hierarchy_child_hydration = req.defer_hierarchy_child_hydration;
+
+    // Group and child reads require explicit fields on the trusted wire,
+    // even when scoring needs the complete document. Leave positional
+    // selection to the outer coordinator and keep the child masks intact.
+    const explicit = req.hierarchy_children != null or req.hierarchy_omit_implicit_source_ancestor_document or
+        req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+    var fields = try hierarchy_navigation.DeferredFields.init(alloc, worker_req.fields, worker_req.include_all_fields, explicit and worker_req.include_stored and worker_req.defer_stored_projection);
+    defer fields.deinit(alloc);
+    if (explicit) {
+        worker_req.fields = if (fields.include_all) &.{"*"} else fields.fields;
+        worker_req.include_all_fields = false;
+    }
     var result = if (Source == HostedProvisionedTableReadSource) remote: {
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
         defer route.deinit(alloc);
@@ -16567,6 +16582,9 @@ fn admittedMemberRequest(req: db_mod.types.SearchRequest, parents: []const []con
 // shard selection. Keep positional selectors for the coordinator so the
 // public mask sees the original array, including any reranker inputs.
 fn groupedWorkerReadRequest(arena: std.mem.Allocator, public: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
+    // The whole-cover carrier plans its own inputs after widening the
+    // scoring window. Preserve the original public mask until then.
+    if (usesRetainedQueryCarrier(public)) return public;
     var req = try groupedRerankerReadRequest(arena, public);
     if (!req.hierarchy_omit_implicit_source_ancestor_document or !req.include_stored or
         !req.defer_stored_projection or canDeferDistributedDocuments(req)) return req;
@@ -18240,12 +18258,26 @@ fn queryPhysicalRetainedCover(
         return page;
     }
     defer page.deinit(alloc);
-    var result = try parseStorageKernelSearchResult(alloc, page.json);
+    var result = try parseRetainedCarrierResult(alloc, group_id, req, page.json);
     errdefer result.deinit();
-    try restoreDocumentAuthority(alloc, alloc, group_id, req.document_authority_mode, &result);
     result.identity_read_generation = page.identity_read_generation;
     try checkQueryDeadline(req);
     try policy.check();
+    return result;
+}
+
+fn parseRetainedCarrierResult(
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    req: db_mod.types.SearchRequest,
+    json: []const u8,
+) !db_mod.types.SearchResult {
+    var result = try parseStorageKernelSearchResult(alloc, json);
+    errdefer result.deinit();
+    try restoreDocumentAuthority(alloc, alloc, group_id, req.document_authority_mode, &result);
+    // The local cover serialized the same projected hierarchy as a remote
+    // worker. Applying positional selectors a second time loses matches.
+    db_mod.types.ProjectedAncestors.markWorkerOutput(req, result.hits);
     return result;
 }
 
@@ -30525,6 +30557,8 @@ fn consumerTests() type {
                 catalog: MutableReadTopologyCatalog = .{},
                 remote: bool,
                 final_response: bool = false,
+                grouped: ?db_mod.types.HierarchyGroupLevel = null,
+                full_input: bool = false,
                 calls: usize = 0,
                 revoke_at: usize = std.math.maxInt(usize),
 
@@ -30550,9 +30584,53 @@ fn consumerTests() type {
                 fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try a.dupe(u8, "http://remote.test");
                 }
-                fn search(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
+                fn groupedPage(self: *@This(), a: std.mem.Allocator, req: db_mod.types.SearchRequest) !query_api.QueryResponse {
+                    const level = self.grouped.?;
+                    const by_unit = level == .unit;
+                    try std.testing.expectEqual(2, req.native_query_cut.?.cover.len);
+                    try std.testing.expect(req.pruner == null and req.reranker == null);
+                    try std.testing.expect(req.hierarchy_grouped_matches and !req.defer_hierarchy_child_hydration);
+                    try std.testing.expectEqual(level, req.hierarchy_group_level);
+                    try std.testing.expect(!req.include_all_fields and req.fields.len == 1);
+                    try std.testing.expectEqualStrings(if (self.full_input) "*" else "tags", req.fields[0]);
+                    try std.testing.expectEqualStrings("words.1.name", req.hierarchy_match_fields[0]);
+                    try std.testing.expect(req.hierarchy_include_unit);
+                    try std.testing.expectEqualStrings("pages.1.name", req.hierarchy_unit_fields[0]);
+                    try std.testing.expectEqual(by_unit, req.hierarchy_include_source);
+                    if (by_unit) try std.testing.expectEqualStrings("titles.1.name", req.hierarchy_source_fields[0]);
+
+                    // Use the real response encoder. The parent still needs
+                    // its positions, while each independent mask compacts once.
+                    const source = @constCast("{\"titles\":[{}, {\"name\":\"source\",\"hidden\":1}]}");
+                    const unit = @constCast("{\"pages\":[{}, {\"name\":\"unit\",\"hidden\":1}]}");
+                    var children = [_]db_mod.types.ChunkHit{.{
+                        .id = @constCast("chunk:1"),
+                        .score = 2,
+                        .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("d"), .name = @constCast("c"), .chunk_id = 1, .unit_id = @constCast("p") },
+                        .stored_data = @constCast("{\"words\":[{}, {\"name\":\"match\",\"hidden\":1}]}"),
+                        .ancestor_source_data = if (by_unit) source else null,
+                        .ancestor_unit_data = unit,
+                    }};
+                    var hits = [_]db_mod.types.SearchHit{.{
+                        .id = if (by_unit) @constCast("unit:p") else @constCast("d"),
+                        .score = 2,
+                        .artifact_ref = if (by_unit) .{ .kind = .asset, .document_id = @constCast("d"), .name = @constCast("pages"), .unit_id = @constCast("p") } else null,
+                        .stored_data = @constCast("{\"tags\":[{}, {\"name\":\"parent\",\"hidden\":1}],\"body\":\"score input\"}"),
+                        .ancestor_source_data = if (by_unit) source else null,
+                        .ancestor_unit_data = if (by_unit) unit else null,
+                        .chunk_hits = &children,
+                    }};
+                    return query_api.encodeQueryResponses(a, "docs", req, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1 });
+                }
+
+                fn search(raw: *anyopaque, a: std.mem.Allocator, group_id: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.calls += 1;
+                    if (self.grouped != null) {
+                        var page = try self.groupedPage(a, req);
+                        defer page.deinit(a);
+                        return try parseRetainedCarrierResult(a, group_id, req, page.json);
+                    }
                     try std.testing.expect(req.pruner == null);
                     try std.testing.expect(req.aggregations_json.len != 0);
                     try std.testing.expect(req.native_query_cut != null);
@@ -30573,32 +30651,49 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.calls += 1;
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, "/groups/7001/tables/docs/query"));
+                    var worker = try query_contract.parseQueryRequest(a, null, "docs", req.body);
+                    defer worker.deinit(a);
+                    try std.testing.expectEqual(2, worker.req.native_query_cut.?.cover.len);
+                    if (self.grouped != null) {
+                        var page = try self.groupedPage(a, worker.req);
+                        errdefer page.deinit(a);
+                        return .{ .status = 200, .body = page.json, .headers = try ownedRetainedCarrierAckHeaderForTest(a) };
+                    }
                     var body = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
                     defer body.deinit();
                     try std.testing.expect(body.value.object.get("pruner") == null);
                     try std.testing.expect(body.value.object.get("_native_cut") != null);
-                    if (self.final_response) {
+                    const payload: []const u8 = if (self.final_response) final: {
                         const fields = body.value.object.get("fields") orelse return error.MissingProjection;
                         try std.testing.expectEqual(2, fields.array.items.len);
                         try std.testing.expectEqualStrings("body", fields.array.items[0].string);
                         try std.testing.expectEqualStrings("tags.1.name", fields.array.items[1].string);
                         if (body.value.object.contains("embeddings")) {
                             try std.testing.expect(body.value.object.get("aggregations") == null);
+                            break :final
+                            \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"v","_score":1,"_source":{"body":"vector","tags":[{"name":"kept"}]}}]},"took":0,"status":200,"table":"docs"}]}
+                            ;
                         } else {
                             const aggs = body.value.object.get("aggregations") orelse return error.MissingAggregation;
                             try std.testing.expect(aggs.object.contains("age"));
                         }
-                    } else {
+                        break :final
+                        \\{"responses":[{"aggregations":{"age":{"count":1,"min":7,"max":7,"sum":7,"avg":7}},"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"tail","_score":1,"_sort":["tail"],"_source":{"body":"sorted","tags":[{"name":"kept"}]}}]},"took":0,"status":200,"table":"docs"}]}
+                        ;
+                    } else candidates: {
                         // Raw candidates still need the original positions for final projection.
                         try std.testing.expect(body.value.object.get("fields") == null);
                         try std.testing.expect(body.value.object.get("aggregations").?.object.contains("matched"));
-                    }
+                        break :candidates
+                        \\{"responses":[{"aggregations":{"matched":{"value":100}},"hits":{"total":{"value":100,"relation":"exact"},"hits":[{"_id":"tail","_score":0.5,"_sort":["tail"]}]},"took":0,"status":200,"table":"docs"}]}
+                        ;
+                    };
+                    const bytes = try a.dupe(u8, payload);
+                    errdefer a.free(bytes);
                     return .{
                         .status = 200,
                         .headers = try ownedRetainedCarrierAckHeaderForTest(a),
-                        .body = try a.dupe(u8,
-                            \\{"responses":[{"aggregations":{"matched":{"value":100}},"hits":{"total":{"value":100,"relation":"exact"},"hits":[{"_id":"tail","_score":0.5,"_sort":["tail"]}]},"took":0,"status":200,"table":"docs"}]}
-                        ),
+                        .body = bytes,
                     };
                 }
             };
@@ -30633,7 +30728,7 @@ fn consumerTests() type {
                     .defer_stored_projection = true,
                     .return_mode = .member,
                     .pruner = .{ .min_absolute_score = 1 },
-                    .native_query_cut = .{ .id = &id, .table_id = 7, .expires_ms = std.math.maxInt(u64), .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } },
+                    .native_query_cut = .{ .id = &id, .table_id = 7, .expires_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60_000, .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } },
                 };
                 const candidates = request;
                 var response = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
@@ -30658,6 +30753,10 @@ fn consumerTests() type {
                     var projected = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
                     defer projected.deinit(alloc);
                     try std.testing.expectEqual(2, fixture.calls);
+                    var sorted = try parseRemoteSearchResult(alloc, projected.json);
+                    defer sorted.deinit();
+                    try std.testing.expectEqualStrings("{\"body\":\"sorted\",\"tags\":[{\"name\":\"kept\"}]}", sorted.hits[0].stored_data.?);
+                    try std.testing.expect(std.mem.indexOf(u8, sorted.owner_aggregations_json.?, "\"age\"") != null);
 
                     // A vector read from this snapshot must carry the same
                     // retained cut even without an explicit order or cursor.
@@ -30669,11 +30768,72 @@ fn consumerTests() type {
                     var vector = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
                     defer vector.deinit(alloc);
                     try std.testing.expectEqual(3, fixture.calls);
+                    var dense = try parseRemoteSearchResult(alloc, vector.json);
+                    defer dense.deinit();
+                    try std.testing.expectEqualStrings("{\"body\":\"vector\",\"tags\":[{\"name\":\"kept\"}]}", dense.hits[0].stored_data.?);
+                    try std.testing.expect(dense.owner_aggregations_json == null);
                 }
+
+                fixture.final_response = false;
+                for ([_]db_mod.types.HierarchyGroupLevel{ .source, .unit }) |level| {
+                    fixture.grouped = level;
+                    const by_unit = level == .unit;
+                    for ([_]bool{ false, true }) |full_input| {
+                        fixture.full_input = full_input;
+                        const grouped: db_mod.types.SearchRequest = .{
+                            .native_query_cut = candidates.native_query_cut,
+                            .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+                            .limit = 2,
+                            .include_stored = true,
+                            .include_all_fields = false,
+                            .fields = &.{"tags.1.name"},
+                            .defer_stored_projection = true,
+                            .pruner = .{ .min_absolute_score = 1 },
+                            .reranker = if (full_input) .{ .provider = .antfly, .field = "body", .candidate_count = 2 } else null,
+                            .return_mode = if (by_unit) .unit_with_chunks else .parent_with_chunks,
+                            .hierarchy_group_level = level,
+                            .hierarchy_omit_implicit_source_ancestor_document = !by_unit,
+                            .hierarchy_grouped_matches = true,
+                            .max_chunks_per_parent = 1,
+                            .hierarchy_match_fields = &.{"words.1.name"},
+                            .hierarchy_match_include_all_fields = false,
+                            .hierarchy_include_unit = true,
+                            .hierarchy_unit_fields = &.{"pages.1.name"},
+                            .hierarchy_unit_include_all_fields = false,
+                            .hierarchy_include_source = by_unit,
+                            .hierarchy_source_fields = if (by_unit) &.{"titles.1.name"} else &.{},
+                            .hierarchy_source_include_all_fields = !by_unit,
+                        };
+                        const before = fixture.calls;
+                        var page = try queryHostedAcrossGroupsAtGenerations(&hosted, alloc, &.{7001}, grouped, "docs", .read_index, null);
+                        defer page.deinit();
+                        try std.testing.expectEqual(before + 1, fixture.calls);
+                        try std.testing.expectEqual(1, page.hits.len);
+                        if (full_input) try std.testing.expect(std.mem.indexOf(u8, page.hits[0].stored_data.?, "score input") != null);
+
+                        // No provider call is needed to check the public encoder
+                        // on a selected candidate from the retained window.
+                        var final = try query_api.encodeQueryResponses(alloc, "docs", grouped, .{}, page);
+                        defer final.deinit(alloc);
+                        var restored = try parseRemoteSearchResult(alloc, final.json);
+                        defer restored.deinit();
+                        const parent = restored.hits[0];
+                        try std.testing.expectEqualStrings("{\"tags\":[{\"name\":\"parent\"}]}", parent.stored_data.?);
+                        try std.testing.expectEqual(1, parent.chunk_hits.len);
+                        const match = parent.chunk_hits[0];
+                        try std.testing.expectEqualStrings("{\"words\":[{\"name\":\"match\"}]}", match.stored_data.?);
+                        try std.testing.expectEqualStrings("{\"pages\":[{\"name\":\"unit\"}]}", match.ancestor_unit_data.?);
+                        if (by_unit) {
+                            try std.testing.expectEqualStrings("{\"titles\":[{\"name\":\"source\"}]}", parent.ancestor_source_data.?);
+                            try std.testing.expectEqualStrings(parent.ancestor_source_data.?, match.ancestor_source_data.?);
+                            try std.testing.expectEqualStrings(match.ancestor_unit_data.?, parent.ancestor_unit_data.?);
+                        } else try std.testing.expect(match.ancestor_source_data == null);
+                    }
+                }
+                fixture.grouped = null;
 
                 // Change authorization during the next candidate response.
                 // The coordinator must reject even a valid retained page.
-                fixture.final_response = false;
                 fixture.revoke_at = fixture.calls + 1;
                 try std.testing.expectError(error.IndexRebuilding, hosted.source().query(alloc, "docs", candidates, .read_index));
                 try std.testing.expectEqual(fixture.revoke_at, fixture.calls);

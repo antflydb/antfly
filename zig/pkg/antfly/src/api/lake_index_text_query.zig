@@ -6772,6 +6772,10 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
         try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = 0, .chunked = true }), chunk);
         for (2..34) |i| try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = @intCast(i), .chunked = true }), chunk);
         try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = 1, .chunked = true }), large.items);
+        const changed =
+            \\{"_parent_unit_id":"0","text":"other revision","_artifact_unit_fingerprint":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        ;
+        try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = 34, .chunked = true }), changed);
         try write.put(.{ .name = "lake_units" }, try units.identity(sa, sibling_id, .{ .ordinal = 0, .chunked = true }), chunk);
         try write.commit();
     }
@@ -6914,6 +6918,20 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
             try std.testing.expectEqual(1, end.get_many_sorted_calls - start.get_many_sorted_calls);
             try std.testing.expectEqual(32, end.get_many_sorted_hits - start.get_many_sorted_hits);
         }
+    }
+    // A lower-ranked passage outside the delivered children still
+    // belongs to the same direct group and must agree on its revision.
+    {
+        const hits = try sa.alloc(types.SearchHit, 2);
+        hits[0] = .{ .id = try local.storage_internal_keys.chunkArtifactKeyAlloc(sa, first_id, "vectors_chunks", 2), .score = 2 };
+        hits[1] = .{ .id = try local.storage_internal_keys.chunkArtifactKeyAlloc(sa, first_id, "vectors_chunks", 34), .score = 1 };
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, Execution.postprocessVector(&execution, sa, .{
+            .return_mode = .unit_with_chunks,
+            .hierarchy_group_level = .unit,
+            .include_stored = false,
+            .max_chunks_per_parent = 1,
+            .limit = 1,
+        }, .{ .alloc = sa, .hits = hits, .total_hits = 2 }, true));
     }
     // Direct ID-only pages need the same batched marker reads. The
     // native engine has already picked these members and their order.
