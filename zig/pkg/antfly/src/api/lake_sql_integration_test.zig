@@ -448,6 +448,11 @@ test "lake SQL API binds external catalog sources for aggregates joins public ro
         var server = server_mod.ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr(), .lake_cache_root = cache_root }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_relational_statement = Fixture.openNative } }, null);
         var server_live = true;
         defer if (server_live) server.deinit();
+        // Cold reads may bypass disk during asynchronous startup. Measure
+        // persistence only after each server publishes its cache owner.
+        try server.prepareLakeCache();
+        try server.lake_read_cache.persistent_startup.await(server.lake_cache_io.?.io());
+        try std.testing.expect(server.lake_read_cache.persistentReady());
         // Exercise the shared creation hook before SQL sees the durable schema.
         _ = schema_json.value.object.swapRemove("document_schemas");
         _ = source.value.object.swapRemove("schema_fingerprint");
@@ -533,6 +538,9 @@ test "lake SQL API binds external catalog sources for aggregates joins public ro
         server_live = false;
         var restarted = server_mod.ApiHttpServer.init(alloc, cfg, status_source, table_reads, null);
         defer restarted.deinit();
+        try restarted.prepareLakeCache();
+        try restarted.lake_read_cache.persistent_startup.await(restarted.lake_cache_io.?.io());
+        try std.testing.expect(restarted.lake_read_cache.persistentReady());
         var restarted_adapter: Adapter = .{ .server = &restarted, .identity = &identity, .context = .{} };
         var restart_query = try @import("antfly_local_sources").sql_compiler.compile(alloc, "SELECT SUM(amount) FROM events", .{});
         defer restart_query.deinit();
@@ -769,7 +777,13 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         source.recreate_on_snapshot = change;
         var conflict = try server.handlePublicTableQueryWithContentType("docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null, null);
         defer conflict.deinit(a);
-        try std.testing.expectEqual(@as(u16, 409), conflict.status);
+        // Dispatch can bind the replacement on retry. A caller-pinned
+        // receipt mismatch instead requires a new read of the source.
+        try std.testing.expectEqual(@as(u16, 503), conflict.status);
+        var diagnostic = try std.json.parseFromSlice(std.json.Value, a, conflict.body, .{});
+        defer diagnostic.deinit();
+        try std.testing.expectEqualStrings("storage_read_temporarily_unavailable", diagnostic.value.object.get("code").?.string);
+        try std.testing.expect(diagnostic.value.object.get("retryable").?.bool);
         source.table[0] = original;
         source.recreate_on_snapshot = change;
         try std.testing.expectError(error.TableGenerationChanged, server.executeCatalogRetrievalQuery(a, .{}, "docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null));

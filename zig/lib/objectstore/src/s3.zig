@@ -28,6 +28,11 @@ const multipart_upload_max_part_bytes: u64 = 512 * 1024 * 1024;
 const multipart_upload_part_alignment: u64 = 1024 * 1024;
 const max_multipart_parts: u64 = 10_000;
 const max_error_response_bytes: usize = 4 * 1024;
+// HTTP admission reserves the response ceiling through every retry. A
+// mutation returns headers or a small multipart XML document. Charge the
+// upload bytes plus that envelope, leaving room for foreground reads.
+const max_mutation_response_bytes: usize = 64 * 1024;
+const max_list_response_bytes: usize = 8 * 1024 * 1024;
 pub const Scheme = s3_compat.Scheme;
 pub const AddressingStyle = s3_compat.AddressingStyle;
 pub const Credentials = s3_compat.Credentials;
@@ -539,6 +544,48 @@ test "request-scoped S3 transport preserves caller IO and client config" {
     try std.testing.expectEqual(@as(u64, 0), try remainingRequestTimeoutMs(0, std.time.ns_per_s));
     try std.testing.expectEqual(@as(u64, 1), try remainingRequestTimeoutMs(250, 249 * std.time.ns_per_ms + 1));
     try std.testing.expectError(error.Timeout, remainingRequestTimeoutMs(250, 250 * std.time.ns_per_ms));
+}
+
+test "s3 small writes and listings share a provider budget with outstanding reads" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        const Ip = std.Io.net.IpAddress;
+        fn connect(_: ?*anyopaque, _: *const Ip, _: Ip.ConnectOptions) Ip.ConnectError!std.Io.net.Socket {
+            return error.ConnectionRefused;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.netConnectIp = Probe.connect;
+    // Hold one ordinary read live. Nonblocking admission distinguishes a
+    // full byte gate from the sentinel connector without waiting on clocks.
+    const reading = 16 * 1024 * 1024;
+    var requests: httpx.RequestLimit = .{ .capacity = 8, .active = 1, .max_bytes = 64 * 1024 * 1024, .active_bytes = reading };
+    const cfg = Config{
+        .credentials = .{
+            .endpoint = try alloc.dupe(u8, "127.0.0.1:9000"),
+            .use_ssl = false,
+            .access_key_id = try alloc.dupe(u8, "minioadmin"),
+            .secret_access_key = try alloc.dupe(u8, "miniosecret"),
+            .region = try alloc.dupe(u8, "us-east-1"),
+        },
+        .addressing_style = .path,
+    };
+    var s3_client = try Client.initWithHttpContext(alloc, cfg, .{
+        .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .client_config = .{ .request_limit = &requests, .speculative_io = true, .retry_policy = .{ .max_retries = 0 } },
+    });
+    defer s3_client.deinit();
+    var client = s3_client.client();
+    try std.testing.expectError(error.ConnectionRefused, client.putObject("bucket", "key", "payload", .{}));
+    try std.testing.expectError(error.ConnectionRefused, client.listObjects("bucket", .{}));
+    try std.testing.expectError(error.ConnectionRefused, client.deleteObject("bucket", "key", .{}));
+    // Object reads still reserve the caller's entire requested payload.
+    try std.testing.expectError(error.ConcurrencyUnavailable, client.getObject("bucket", "key", .{
+        .skip_metadata_probe = true,
+        .max_response_bytes = 64 * 1024 * 1024,
+    }));
+    try std.testing.expectEqual(1, requests.active);
+    try std.testing.expectEqual(reading, requests.active_bytes);
 }
 
 test "s3 cancellation reaches active read and write transport requests" {
@@ -1226,7 +1273,7 @@ pub const Client = struct {
             &.{},
             null,
             null,
-            null,
+            max_list_response_bytes,
             opts.cancellation,
         );
         defer response.deinit(alloc);
@@ -1260,7 +1307,7 @@ pub const Client = struct {
         var target = try bucketTargetAllocWithQuery(alloc, self.cfg, bucket, query);
         defer target.deinit(alloc);
 
-        var response = try self.performWithResponseLimitAndCancellationAlloc(alloc, .GET, target, &.{}, null, null, 8 * 1024 * 1024, opts.cancellation);
+        var response = try self.performWithResponseLimitAndCancellationAlloc(alloc, .GET, target, &.{}, null, null, max_list_response_bytes, opts.cancellation);
         defer response.deinit(alloc);
         switch (response.status) {
             200 => return try parseListObjectVersionsResponse(alloc, response.body),
@@ -1383,7 +1430,10 @@ pub const Client = struct {
             signed,
             body,
             content_type,
-            max_response_size,
+            max_response_size orelse switch (method) {
+                .PUT, .POST, .DELETE => max_mutation_response_bytes,
+                .HEAD, .GET => null,
+            },
             cancellation,
         );
     }
@@ -2773,7 +2823,8 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
     const State = struct {
         calls: usize = 0,
 
-        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
+        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, limit: ?usize, _: ?types.CancellationToken) !TransportResponse {
+            try std.testing.expectEqual(@as(?usize, 64 * 1024), limit);
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             defer self.calls += 1;
             return switch (self.calls) {
@@ -2911,16 +2962,16 @@ test "s3 client signs and issues object operations through request fn" {
 
     const steps = [_]Step{
         .{ .method = .HEAD, .url_contains = "/bucket", .status = 404 },
-        .{ .method = .PUT, .url_contains = "/bucket", .status = 200 },
-        .{ .method = .PUT, .url_contains = "/bucket/docs/a.txt", .status = 200, .etag = "\"etag-put\"", .expect_checksum_sha256 = "checksum-base64", .expect_body = "hello" },
+        .{ .method = .PUT, .expect_max_response_size = 64 * 1024, .url_contains = "/bucket", .status = 200 },
+        .{ .method = .PUT, .expect_max_response_size = 64 * 1024, .url_contains = "/bucket/docs/a.txt", .status = 200, .etag = "\"etag-put\"", .expect_checksum_sha256 = "checksum-base64", .expect_body = "hello" },
         .{ .method = .HEAD, .url_contains = "versionId=v2", .status = 200, .etag = "\"etag-head\"", .content_type = "text/plain", .content_length = 5, .checksum_algorithm = .crc64nvme_base64, .checksum_value = "crc64-version", .checksum_type = .full_object, .expect_checksum_mode = true },
         .{ .method = .GET, .url_contains = "partNumber=7&versionId=v2", .status = 206, .body = "ell", .etag = "\"etag-get\"", .content_type = "text/plain", .content_length = 3, .version_id = "v2", .checksum_algorithm = .sha256_base64, .checksum_value = "sha256-get", .checksum_type = .composite, .expect_checksum_mode = true, .expect_range = "bytes=1-3" },
         .{ .method = .GET, .url_contains = "/bucket/docs/a.txt", .status = 206, .body = "hell", .etag = "\"etag-direct\"", .content_type = "text/plain", .content_length = 4, .expect_checksum_mode = true, .expect_max_response_size = 4 },
         .{ .method = .HEAD, .url_contains = "/bucket/docs/a.txt", .status = 200, .etag = "\"etag-head\"", .content_type = "text/plain", .content_length = 5, .checksum_algorithm = .sha256_base64, .checksum_value = "sha256-head", .checksum_type = .full_object, .expect_checksum_mode = true },
-        .{ .method = .GET, .url_contains = "list-type=2", .status = 200, .body = "<ListBucketResult><Contents><Key>docs/a.txt</Key><ETag>\"etag-head\"</ETag><Size>5</Size></Contents></ListBucketResult>" },
+        .{ .method = .GET, .url_contains = "list-type=2", .expect_max_response_size = 8 * 1024 * 1024, .status = 200, .body = "<ListBucketResult><Contents><Key>docs/a.txt</Key><ETag>\"etag-head\"</ETag><Size>5</Size></Contents></ListBucketResult>" },
         .{ .method = .GET, .url_contains = "versions=", .status = 200, .expect_max_response_size = 8 * 1024 * 1024, .body = "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>docs/a.txt</Key><VersionId>v1</VersionId></Version></ListVersionsResult>" },
-        .{ .method = .DELETE, .url_contains = "versionId=v1", .status = 204 },
-        .{ .method = .DELETE, .url_contains = "/bucket/docs/a.txt", .status = 204 },
+        .{ .method = .DELETE, .expect_max_response_size = 64 * 1024, .url_contains = "versionId=v1", .status = 204 },
+        .{ .method = .DELETE, .expect_max_response_size = 64 * 1024, .url_contains = "/bucket/docs/a.txt", .status = 204 },
     };
     var fake = Fake{ .steps = &steps };
 

@@ -299,6 +299,13 @@ pub fn collectLegacyPage(alloc: std.mem.Allocator, store_handle: anytype) !void 
 }
 
 pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot) !bool {
+    return advanceWithUnitTurn(alloc, store_handle, root, plan, null);
+}
+
+/// Verification already discovers which documents are waiting for another
+/// unit control page. Hand at most one key to the full maintenance turn
+/// without retaining a witness, transaction or catalog reference.
+pub fn advanceWithUnitTurn(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot, unit_turn: ?*@import("artifact_producer_scheduler.zig").Scheduler.UnitTurn) !bool {
     {
         var read = try store_handle.beginReadTxn();
         defer read.abort();
@@ -321,6 +328,8 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     defer for (items.items) |*item| if (item.witness) |*witness| witness.deinit();
     var before: State = undefined;
     var next: []const u8 = "";
+    var blocked: [32][]const u8 = undefined;
+    var blocked_count: usize = 0;
     {
         var read = try store_handle.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
@@ -340,7 +349,7 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
                 entry = null;
                 break;
             }
-            if (items.items.len != 0 and (items.items.len >= 32 or bytes >= 64 * 1024 or @import("antfly_platform").time.monotonicNs() >= deadline)) break;
+            if (items.items.len != 0 and (items.items.len >= blocked.len or bytes >= 64 * 1024 or @import("antfly_platform").time.monotonicNs() >= deadline)) break;
             if (row.key.len < prefix.len + 32) return error.ArtifactCatalogCorrupt;
             const id = row.key[prefix.len..][0..32];
             const node = for (requirements.nodes) |*node| {
@@ -353,6 +362,10 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
                 else => return err,
             };
             try items.append(a, .{ .key = selected, .revision = revision, .witness = witness });
+            if (unit_turn != null and verifier.blocked_unit != null) {
+                blocked[blocked_count] = selected[prefix.len + 32 ..];
+                blocked_count += 1;
+            }
             next = selected;
             bytes +|= row.key.len;
             entry = try cursor.next();
@@ -379,6 +392,9 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     current.work_cursor = next;
     try store(a, &txn, current);
     try txn.commit();
+    // The keys live in this page's arena. Copy a hint only after the
+    // mandatory bookkeeping has committed and released the writer.
+    if (unit_turn) |turn| turn.capture(alloc, before.authority, blocked[0..blocked_count]);
     return settled or next.len != 0 or !current.baseline;
 }
 
@@ -963,9 +979,91 @@ fn localSourceOwner(plan: *const @import("artifact_completion_plan.zig").Plan, s
     return if (child.parent_template != null) child.upstream else source;
 }
 
+test "ordered artifact inventory pending units rotate without moving the dispatch or retry cursors" {
+    const a = std.testing.allocator;
+    const obligations = @import("artifact_producer_obligations.zig");
+    const Scheduler = @import("artifact_producer_scheduler.zig").Scheduler;
+    var scheduler: Scheduler = .{};
+    defer scheduler.deinit(a);
+    var records: TestStore = .{};
+    defer records.deinit();
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
+    try publication.stageAuthority(&records, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+    try obligations.begin(a, &records, authority);
+    const waiting_docs = [_][]const u8{ "row9", "row96" };
+    for (waiting_docs) |doc| {
+        try std.testing.expect(try obligations.mark(a, &records, authority, doc, null));
+        const item = (try obligations.lookupWork(a, &records, authority, doc)).?;
+        try std.testing.expect(try obligations.stageDispatch(a, &records, authority, item, 1, .{ .next_template = 1, .complete = true }));
+    }
+    // A normal sweep has a long suffix. Both units need another control
+    // page even though every data record has already been replayed.
+    try std.testing.expect(scheduler.beginUnitTurn() == null);
+    scheduler.commitCursor(a, authority, try a.dupe(u8, "row100"));
+    scheduler.startRound(authority, 7);
+    for (waiting_docs, 0..) |expected, index| {
+        // A hint that fits the remaining budget must not need a second
+        // key allocation to validate dispatch in the new transaction.
+        var one_key = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+        const scratch = one_key.allocator();
+        var turn = scheduler.beginUnitTurn().?;
+        defer turn.deinit(scratch);
+        turn.capture(scratch, authority, &waiting_docs);
+        const snapshot = (try obligations.loadMetadata(&records)).?;
+        const before = records.reads;
+        try std.testing.expectEqualStrings(expected, (try scheduler.selectUnit(&records, authority, snapshot, turn)).?);
+        try std.testing.expectEqual(before + 1, records.reads);
+        try std.testing.expect(!one_key.has_induced_failure);
+        // Simulate an admission refusal. The next page still visits normal
+        // work and a single hot document cannot hide the other candidate.
+        scheduler.completePage(a, false, false, 42);
+        try std.testing.expect(scheduler.active(42));
+        try std.testing.expectEqualStrings(if (index == 0) "row100" else "row101", scheduler.cursor.?.document);
+        try std.testing.expect(scheduler.beginUnitTurn() == null);
+        // A writer can interrupt readiness before the normal page gets
+        // to scan. Retrying that page must not hand it back to a hot unit.
+        try std.testing.expect(scheduler.beginUnitTurn() == null);
+        try std.testing.expectEqual(@as(u64, 7), scheduler.retry_round.?.number);
+        scheduler.commitCursor(a, authority, try a.dupe(u8, if (index == 0) "row101" else "row102"));
+    }
+    try std.testing.expectEqual(@as(u64, 2), (try obligations.loadMetadata(&records)).?.pending_documents);
+    var oversized = scheduler.beginUnitTurn().?;
+    defer oversized.deinit(a);
+    const large_key: [64 * 1024 + 1]u8 = @splat(0);
+    oversized.capture(a, authority, &.{&large_key});
+    try std.testing.expect(oversized.candidate == null);
+    oversized.capture(std.testing.failing_allocator, authority, &waiting_docs);
+    try std.testing.expect(oversized.candidate == null);
+    oversized.rotation = 1;
+    oversized.capture(a, authority, &.{ "row9", &large_key });
+    try std.testing.expectEqualStrings("row9", oversized.candidate.?.document());
+
+    // The readiness snapshot can predate a write or catalog transition.
+    var stale = scheduler.beginUnitTurn().?;
+    defer stale.deinit(a);
+    stale.capture(a, authority, &.{"row9"});
+    try std.testing.expect(try obligations.mark(a, &records, authority, "row9", null));
+    const snapshot = (try obligations.loadMetadata(&records)).?;
+    try std.testing.expect(try scheduler.selectUnit(&records, authority, snapshot, stale) == null);
+    var changed = authority;
+    changed.catalog_digest[0] ^= 1;
+    const before = records.reads;
+    try std.testing.expect(try scheduler.selectUnit(&records, changed, snapshot, stale) == null);
+    var sealed = snapshot;
+    sealed.sealed_attempt = @as([32]u8, @splat(1));
+    try std.testing.expectError(error.ArtifactCatalogDrift, scheduler.selectUnit(&records, authority, sealed, stale));
+    try std.testing.expectEqual(before, records.reads);
+    var behind = snapshot;
+    behind.work_revision = 0;
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, scheduler.selectUnit(&records, authority, behind, stale));
+    try std.testing.expect(!scheduler.resume_sweep);
+}
+
 const TestStore = struct {
     entries: std.StringHashMapUnmanaged([]u8) = .empty,
+    reads: usize = 0,
     pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+        self.reads += 1;
         return self.entries.get(key) orelse error.NotFound;
     }
     pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {

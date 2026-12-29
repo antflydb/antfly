@@ -289,6 +289,15 @@ pub const Reader = struct {
     fn readOnly(_: *anyopaque, _: []const u8) !void {
         return error.ReadOnly;
     }
+    /// Every file this view serves belongs to a sealed generation whose
+    /// manifest binds its exact contents, so it is already durable. Recovery
+    /// that fences a complete WAL before trusting its coverage succeeds here;
+    /// a path outside the generation is still rejected.
+    fn syncSealed(raw: *anyopaque, path: []const u8) !void {
+        const self = cast(raw);
+        try self.control.token().check();
+        _ = try self.file(path);
+    }
     fn writeOnly(_: *anyopaque, _: []const u8, _: []const u8) !void {
         return error.ReadOnly;
     }
@@ -337,7 +346,7 @@ pub const Reader = struct {
         return .{ .ranges = .{ .ptr = page, .length = entry.size, .read_into = PageSource.read, .close = PageSource.close } };
     }
     pub fn view(self: *Reader) storage.Storage {
-        return .{ .ptr = self, .vtable = &.{ .native_checkpoint_reference_alloc = checkpointReference, .acquire_lease = acquire, .create_dir_path = readOnly, .read_file_alloc = readFile, .read_file_range_alloc = readRange, .read_file_range_into = readRangeInto, .file_size = fileSize, .write_file_absolute = writeOnly, .rename_absolute = writeOnly, .delete_file_absolute = readOnly, .delete_tree = readOnly, .now_ns = now, .list_file_names_alloc = list, .open_immutable_source = openSource, .open_leased_immutable_source = openSource } };
+        return .{ .ptr = self, .vtable = &.{ .native_checkpoint_reference_alloc = checkpointReference, .acquire_lease = acquire, .create_dir_path = readOnly, .read_file_alloc = readFile, .read_file_range_alloc = readRange, .read_file_range_into = readRangeInto, .file_size = fileSize, .sync_contents_absolute = syncSealed, .write_file_absolute = writeOnly, .rename_absolute = writeOnly, .delete_file_absolute = readOnly, .delete_tree = readOnly, .now_ns = now, .list_file_names_alloc = list, .open_immutable_source = openSource, .open_leased_immutable_source = openSource } };
     }
 };
 
@@ -355,6 +364,10 @@ test "external lake remote retained storage fetches required chunks and pins sou
     var fixture: Fixture = .{};
     const reader = try Reader.create(a, std.testing.io, "/logical/cut", &.{.{ .path = "runs/1.sst", .size = 8, .chunks = &.{ .{ .artifact_id = "abcd", .byte_len = 4, .checksum = "verified-by-provider" }, .{ .artifact_id = "efgh", .byte_len = 4, .checksum = "verified-by-provider" } } }}, .{ .ptr = &fixture, .read = Fixture.fetch }, .{ .parent = .none, .deadline_ns = std.math.maxInt(u64) });
     var lease = reader.lease();
+    try lease.view.syncFileContentsAbsolute("/logical/cut/runs/1.sst");
+    try std.testing.expectError(error.FileNotFound, lease.view.syncFileContentsAbsolute("/logical/cut/runs/2.sst"));
+    try std.testing.expectError(error.FileNotFound, lease.view.syncFileContentsAbsolute("/logical/cut-other/runs/1.sst"));
+    try std.testing.expectEqual(0, fixture.reads);
     var paged = try lease.view.openLeasedImmutableSource(a, "/logical/cut/runs/1.sst");
     defer paged.close();
     const first = try lease.view.readFileRangeAlloc(a, "/logical/cut/runs/1.sst", 1, 2);
@@ -384,6 +397,7 @@ test "external lake remote retained storage rejects cancellation and malformed e
     const reader = try Reader.create(std.testing.allocator, std.testing.io, "/cut", &.{.{ .path = "1.sst", .size = 3, .chunks = files[0].chunks }}, .{ .ptr = &marker, .read = Fixture.fetch }, .{ .parent = .none, .deadline_ns = 0 });
     defer reader.release();
     try std.testing.expectError(error.DeadlineExceeded, reader.view().readFileRangeAlloc(std.testing.allocator, "/cut/1.sst", 0, 1));
+    try std.testing.expectError(error.DeadlineExceeded, reader.view().syncFileContentsAbsolute("/cut/1.sst"));
 }
 
 test "external lake remote retained storage releases partial manifest ownership" {

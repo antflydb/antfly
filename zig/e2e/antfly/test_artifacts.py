@@ -5063,7 +5063,9 @@ def test_embedding_source_projection_is_independent_of_hit_fields(
             },
         )
         assert wait_until(
-            lambda: ready_index_status(api.get_index(table, index), until="complete"),
+            lambda name=index: ready_index_status(
+                api.get_index(table, name), until="complete"
+            ),
             timeout_s=30,
             retry_not_found=True,
         )
@@ -5074,9 +5076,9 @@ def test_embedding_source_projection_is_independent_of_hit_fields(
     )
     for index, sources in indexes.items():
         assert wait_until(
-            lambda: (
-                api.get_index(table, index)["status"].get("searchable_vectors")
-                == len(sources)
+            lambda name=index, expected=sources: (
+                api.get_index(table, name)["status"].get("searchable_vectors")
+                == len(expected)
             ),
             timeout_s=60,
         )

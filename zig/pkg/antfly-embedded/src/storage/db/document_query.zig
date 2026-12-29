@@ -54,6 +54,8 @@ pub const SpanProjectionPlan = struct {
     excluded: []const []const u8,
     include_all: bool,
     passthrough: bool,
+    /// Enabled on a local public match plan for an explicit text selector.
+    alias_chunk_text: bool = false,
     presence: []const []const u8 = &.{},
     projection_json: []const u8 = "",
     property_projection: []const @import("cypher").read_fields.Projection = &.{},
@@ -197,6 +199,62 @@ fn writePassthroughFields(alloc: Allocator, writer: *std.Io.Writer, raw: []const
     if (try scanner.next() != .end_of_document) return error.SyntaxError;
     return true;
 }
+
+const PublicSourceView = @import("query/json_view.zig").View;
+
+/// Flat positive masks need no fanout program or JSON round trip. Keys
+/// borrow the selector list. Values live in the caller's row arena.
+pub fn projectPublicRootFields(
+    arena: Allocator,
+    raw: []const u8,
+    opts: types.LookupOptions,
+    alias_chunk_text: bool,
+) !?std.json.Value {
+    for (opts.fields) |field| {
+        if (field.len == 0 or field[0] == '-' or std.mem.indexOfAny(u8, field, ".*") != null) return null;
+    }
+    if (opts.fields.len == 0 and opts.include_all_fields) return null;
+    const Selector = @import("query/json_projection_plan.zig").Selector;
+    var roots: Selector = .{};
+    var terminal: Selector = .{};
+    if (!alias_chunk_text) {
+        for (opts.fields) |field| try roots.fields.put(arena, field, &terminal);
+    }
+    var view = PublicSourceView.init(arena, raw);
+    try view.prepareProjectionWithOptions(&roots, .all, .object_only, .{ .retain_root_fields = alias_chunk_text });
+    var projected = std.json.ObjectMap.empty;
+    fields: for (opts.fields) |field| {
+        for (@import("../hierarchy_navigation.zig").public_internal_fields) |private| {
+            if (std.mem.eql(u8, field, private)) continue :fields;
+        }
+        if (projected.contains(field)) continue;
+        const node = (try view.field(&view.root, field)) orelse blk: {
+            if (!alias_chunk_text or !std.mem.eql(u8, field, "text")) continue;
+            break :blk (try chunkTextNode(&view)) orelse continue;
+        };
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, node.raw, .{});
+        try projected.put(arena, field, value);
+    }
+    return .{ .object = projected };
+}
+
+// Preserve the implicit chunk text alias without adding text to wildcard
+// responses. The field name is data, even when it contains a dot. A private
+// storage field can never supply the alias, even under an explicit mask.
+fn chunkTextNode(view: *PublicSourceView) !?*PublicSourceView.Node {
+    if (try view.field(&view.root, "text") != null) return null;
+    const field = (try view.field(&view.root, "_source_field")) orelse return null;
+    if (field.kind() != '"') return null;
+    const name = (try view.materialize(field)).string;
+    if (name.len == 0) return null;
+    for (@import("../hierarchy_navigation.zig").public_internal_fields) |private| {
+        if (std.mem.eql(u8, name, private)) return null;
+    }
+    const body = (try view.field(&view.root, name)) orelse return null;
+    if (body.kind() != '"' or std.mem.trim(u8, body.raw, " \r\n\t").len <= 2) return null;
+    return body;
+}
+
 fn lookupJsonDestination(alloc: Allocator, output: Allocator, raw: []const u8, plan: *const SpanProjectionPlan, sources: []const ProjectionSource, exact: bool, writer: ?*std.Io.Writer, complete_object: bool, omissions: []const Omission) !types.LookupResult {
     if (plan.presence.len != 0 or plan.property_projection.len != 0) {
         const fields = try alloc.alloc([]const u8, plan.paths.len);
@@ -233,7 +291,14 @@ fn lookupJsonDestination(alloc: Allocator, output: Allocator, raw: []const u8, p
     view.parse_numbers = true;
     var ranges = JsonView.ValidatedRanges.init(a);
     defer ranges.deinit();
-    try view.prepareProjectionWithOptions(plan.selector, .all, .object_only, .{ .defer_fanout = true, .retain_root_fields = plan.include_all or plan.passthrough, .root_excluded = plan.excluded, .ranges = &ranges });
+    // The producer field can precede its name in the object. Retain root
+    // spans for the alias so discovery never needs a second full scan.
+    try view.prepareProjectionWithOptions(plan.selector, .all, .object_only, .{
+        .defer_fanout = true,
+        .retain_root_fields = plan.include_all or plan.passthrough or plan.alias_chunk_text,
+        .root_excluded = if (plan.alias_chunk_text) &.{} else plan.excluded,
+        .ranges = &ranges,
+    });
     const overlays = try a.alloc(JsonView.RootSource, sources.len);
     for (sources, overlays) |source, *overlay| overlay.* = source;
     view.root_sources = overlays;
@@ -244,6 +309,12 @@ fn lookupJsonDestination(alloc: Allocator, output: Allocator, raw: []const u8, p
     if (plan.include_all or plan.passthrough) {
         try Projection.includePreparedRootExcept(&projection_owner, &projected, &view, plan.excluded);
     } else for (plan.paths) |path| {
+        if (plan.alias_chunk_text and path.parts.len == 1 and std.mem.eql(u8, path.parts[0], "text")) {
+            if (try chunkTextNode(&view)) |text| {
+                try Projection.include(&projection_owner, &projected, "text", .{ .span = .{ .view = &view, .node = text } }, &.{});
+                continue;
+            }
+        }
         const omitted: ?Omission = for (omissions) |omission| {
             if (omission.parts.len != path.parts.len) continue;
             for (omission.parts, path.parts) |left, right| {
