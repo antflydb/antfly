@@ -1145,5 +1145,85 @@
     "hidden": 0,
     "wide": 0,
     "bf16": false
+  },
+  {
+    "family": "q6_k_q8_1_pair_head",
+    "file": "q6_k_q8_1_pair_head.ptx",
+    "entry": "antfly_q6_k_q8_1_pair_rows_k2560",
+    "producer": "q6_k_q8_1_pair_head.cu",
+    "exports": [
+      "antfly_q6_k_q8_1_pair_rows_k2560"
+    ],
+    "nvcc_flags": [],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "segment_attention",
+    "file": "segment_attention.ptx",
+    "entry": "antfly_segment_attention_f32",
+    "producer": "segment_attention.cu",
+    "exports": [
+      "antfly_segment_attention_f32",
+      "antfly_segment_attention_f16",
+      "antfly_segment_pack_kv",
+      "antfly_segment_pack_q",
+      "antfly_segment_softmax",
+      "antfly_segment_unpack_o"
+    ],
+    "nvcc_flags": [
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "grouped_delta_chunk",
+    "file": "grouped_delta_chunk.ptx",
+    "entry": "antfly_grouped_delta_prepare_f16_k128_chunk32_g3",
+    "producer": "grouped_delta_chunk.cu",
+    "exports": [
+      "antfly_grouped_delta_prepare_f16_k128_chunk32_g3",
+      "antfly_grouped_delta_scan_f16_k128_chunk32_g3",
+      "antfly_grouped_delta_fused_f16_k128_chunk16_g3",
+      "antfly_grouped_delta_prepare_f16_k128_chunk32_g2",
+      "antfly_grouped_delta_scan_f16_k128_chunk32_g2",
+      "antfly_grouped_delta_fused_f16_k128_chunk16_g2"
+    ],
+    "nvcc_flags": [
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "silu_product_f16",
+    "file": "silu_product_f16.ptx",
+    "entry": "antfly_silu_product_f32_f16",
+    "producer": "silu_product_f16.cu",
+    "exports": [
+      "antfly_silu_product_f32_f16"
+    ],
+    "nvcc_flags": [
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
   }
 ]

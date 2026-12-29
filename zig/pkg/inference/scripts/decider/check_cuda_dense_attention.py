@@ -93,17 +93,17 @@ def main():
         (
             options.ptx
             or Path(__file__).resolve().parents[2]
-            / "src/ops/cuda/families/qwen35/decider/attention.ptx"
+            / "src/ops/cuda/segment_attention.ptx"
         ).read_bytes()
     )
     check(lib.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
     funcs = []
     try:
         for name in (
-            "segment_pack_kv",
-            "segment_pack_q",
-            "segment_softmax",
-            "segment_unpack_o",
+            "antfly_segment_pack_kv",
+            "antfly_segment_pack_q",
+            "antfly_segment_softmax",
+            "antfly_segment_unpack_o",
         ):
             fun = C.c_void_p()
             check(lib.cuModuleGetFunction(C.byref(fun), module, name.encode()))

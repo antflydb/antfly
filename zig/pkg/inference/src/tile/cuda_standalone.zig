@@ -427,6 +427,32 @@ pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decode
 pub const q6_k_pair_head_entries = .{ .pair = "antfly_q6_k_q8_1_pair_rows_k2560" };
 pub const q6_k_pair_head = nativeProfile("q6_k_q8_1_pair_head", "q6_k_q8_1_pair_head.ptx", "q6_k_q8_1_pair_head.cu", 75, q6_k_pair_head_entries, &.{});
 
+/// Segment-bounded bidirectional attention: F32 and WMMA F16 kernels, dense
+/// pack/softmax/unpack for vendor GEMMs (`lib/tile` `segment_attention`).
+pub const segment_attention_entries = .{
+    .attention_f32 = "antfly_segment_attention_f32",
+    .attention_f16 = "antfly_segment_attention_f16",
+    .pack_kv = "antfly_segment_pack_kv",
+    .pack_q = "antfly_segment_pack_q",
+    .softmax = "antfly_segment_softmax",
+    .unpack_o = "antfly_segment_unpack_o",
+};
+pub const segment_attention = nativeProfile("segment_attention", "segment_attention.ptx", "segment_attention.cu", 80, segment_attention_entries, &.{"-std=c++17"});
+/// Chunked grouped delta rule at key width 128 (`lib/tile` `grouped_delta_chunk`),
+/// two or three value heads per key head.
+pub const grouped_delta_chunk_entries = .{
+    .prepare_g3 = "antfly_grouped_delta_prepare_f16_k128_chunk32_g3",
+    .scan_g3 = "antfly_grouped_delta_scan_f16_k128_chunk32_g3",
+    .fused_g3 = "antfly_grouped_delta_fused_f16_k128_chunk16_g3",
+    .prepare_g2 = "antfly_grouped_delta_prepare_f16_k128_chunk32_g2",
+    .scan_g2 = "antfly_grouped_delta_scan_f16_k128_chunk32_g2",
+    .fused_g2 = "antfly_grouped_delta_fused_f16_k128_chunk16_g2",
+};
+pub const grouped_delta_chunk = nativeProfile("grouped_delta_chunk", "grouped_delta_chunk.ptx", "grouped_delta_chunk.cu", 80, grouped_delta_chunk_entries, &.{"-std=c++17"});
+/// SiLU product of F32 gate and up planes published as F16 (`lib/tile` `silu_product_f16`).
+pub const silu_product_f16_entries = .{ .product = "antfly_silu_product_f32_f16" };
+pub const silu_product_f16 = nativeProfile("silu_product_f16", "silu_product_f16.ptx", "silu_product_f16.cu", 80, silu_product_f16_entries, &.{"-std=c++17"});
+
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
 pub const merged_lora_q8 = nativeProfile("merged_lora_q8", "merged_lora_q8.ptx", "merged_lora_q8.cu", 80, merged_lora_q8_entries, &.{ "--fmad=false", "-std=c++17" });
 
@@ -515,4 +541,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16 };

@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const standalone_catalog = @import("../../../../../tile/cuda_standalone.zig");
+const standalone_image = @import("../../../embedded_module.zig").profile;
 const context = @import("../../../context.zig");
 const driver = @import("../../../driver.zig");
 pub const Params = extern struct {
@@ -67,16 +69,19 @@ pub const Module = struct {
         try ctx.makeCurrent();
         if (self.module == null) {
             var module: driver.CUmodule = null;
-            const image = @embedFile("attention.ptx") ++ "\x00";
+            const image = standalone_image(standalone_catalog.segment_attention).image;
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
             var function: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "segment_attention_f32"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, standalone_catalog.segment_attention_entries.attention_f32));
             var functions: [4]driver.CUfunction = @splat(null);
-            for (&functions, [_][:0]const u8{ "segment_pack_kv", "segment_pack_q", "segment_softmax", "segment_unpack_o" }) |*fun, name|
+            for (&functions, blk: {
+                const e = standalone_catalog.segment_attention_entries;
+                break :blk [_][:0]const u8{ e.pack_kv, e.pack_q, e.softmax, e.unpack_o };
+            }) |*fun, name|
                 try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(fun, module, name));
             var tensor: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&tensor, module, "segment_attention_f16"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&tensor, module, standalone_catalog.segment_attention_entries.attention_f16));
             self.tensor_function = tensor;
             self.dense_functions = functions;
             self.module = module;

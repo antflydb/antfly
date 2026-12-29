@@ -119,3 +119,6 @@ pub const encoder_decoder_f16 = @import("encoder_decoder_f16.zig");
 pub const merged_lora_q8 = @import("merged_lora_q8.zig");
 pub const adamw_f32 = @import("adamw_f32.zig");
 pub const q6_k_q8_1_pair_head = @import("q6_k_q8_1_pair_head.zig");
+pub const segment_attention = @import("segment_attention.zig");
+pub const grouped_delta_chunk = @import("grouped_delta_chunk.zig");
+pub const silu_product_f16 = @import("silu_product_f16.zig");

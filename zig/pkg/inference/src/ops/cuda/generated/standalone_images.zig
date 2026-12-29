@@ -61,4 +61,8 @@ pub const images = struct {
     pub const @"dense_q4_0_i8_projection.ptx" = @embedFile("../dense_q4_0_i8_projection.ptx") ++ "\x00";
     pub const @"memorilla_tiled_prefill.ptx" = @embedFile("../memorilla_tiled_prefill.ptx") ++ "\x00";
     pub const @"transducer_step.ptx" = @embedFile("../transducer_step.ptx") ++ "\x00";
+    pub const @"q6_k_q8_1_pair_head.ptx" = @embedFile("../q6_k_q8_1_pair_head.ptx") ++ "\x00";
+    pub const @"segment_attention.ptx" = @embedFile("../segment_attention.ptx") ++ "\x00";
+    pub const @"grouped_delta_chunk.ptx" = @embedFile("../grouped_delta_chunk.ptx") ++ "\x00";
+    pub const @"silu_product_f16.ptx" = @embedFile("../silu_product_f16.ptx") ++ "\x00";
 };

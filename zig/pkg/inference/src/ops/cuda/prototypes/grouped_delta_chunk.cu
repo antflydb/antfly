@@ -380,3 +380,24 @@ template <unsigned ValueHeadsPerKey> __device__ __forceinline__ void grouped_del
 }
 
 } // namespace grouped_delta
+
+// Both schedules for each grouped value-to-key ratio (formerly appended by
+// tools/cuda/generate_decider_ptx.py).
+extern "C" __global__ void antfly_grouped_delta_prepare_f16_k128_chunk32_g3(ChunkDeltaParams p) {
+    prepare_delta_chunk<3>(p);
+}
+extern "C" __global__ void antfly_grouped_delta_scan_f16_k128_chunk32_g3(ChunkDeltaParams p) {
+    scan_delta_chunks<3>(p);
+}
+extern "C" __global__ void antfly_grouped_delta_fused_f16_k128_chunk16_g3(ChunkDeltaParams p) {
+    grouped_delta::grouped_delta_chunk16<3>(p);
+}
+extern "C" __global__ void antfly_grouped_delta_prepare_f16_k128_chunk32_g2(ChunkDeltaParams p) {
+    prepare_delta_chunk<2>(p);
+}
+extern "C" __global__ void antfly_grouped_delta_scan_f16_k128_chunk32_g2(ChunkDeltaParams p) {
+    scan_delta_chunks<2>(p);
+}
+extern "C" __global__ void antfly_grouped_delta_fused_f16_k128_chunk16_g2(ChunkDeltaParams p) {
+    grouped_delta::grouped_delta_chunk16<2>(p);
+}

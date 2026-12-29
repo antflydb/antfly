@@ -249,7 +249,7 @@ def main():
         (
             args.ptx
             or Path(__file__).resolve().parents[2]
-            / "src/ops/cuda/families/qwen35/decider/delta.ptx"
+            / "src/ops/cuda/grouped_delta_chunk.ptx"
         ).read_bytes()
     )
     check(driver.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
@@ -258,12 +258,12 @@ def main():
     try:
         if args.fused:
             names = (
-                f"grouped_delta_fused_f16_k128_chunk16_g{args.value_heads_per_key}",
+                f"antfly_grouped_delta_fused_f16_k128_chunk16_g{args.value_heads_per_key}",
             )
         else:
             names = (
-                f"grouped_delta_prepare_f16_k128_chunk32_g{args.value_heads_per_key}",
-                f"grouped_delta_scan_f16_k128_chunk32_g{args.value_heads_per_key}",
+                f"antfly_grouped_delta_prepare_f16_k128_chunk32_g{args.value_heads_per_key}",
+                f"antfly_grouped_delta_scan_f16_k128_chunk32_g{args.value_heads_per_key}",
             )
         for name in names:
             f = C.c_void_p()

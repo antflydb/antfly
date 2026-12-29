@@ -17,7 +17,7 @@
 
 // Preserve F32 SiLU arithmetic, rounding only at the next projection's F16
 // input boundary. This avoids materializing and rereading an F32 activation.
-extern "C" __global__ void silu_up_f16(half *out, const float *gate,
+extern "C" __global__ void antfly_silu_product_f32_f16(half *out, const float *gate,
                                             const float *up, unsigned count) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<count) {
