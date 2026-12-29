@@ -9203,7 +9203,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "LEANN statement reader ",
             "protected rebuild state binds ",
             "ordered artifact inventory completion checkpoint ",
-            "ordered artifact inventory sparse projection checks ",
+            "ordered artifact inventory sparse projection ",
             "ordered artifact inventory generated sparse projection ",
             "statement reader ordered context work ",
             "stamped context effects ",

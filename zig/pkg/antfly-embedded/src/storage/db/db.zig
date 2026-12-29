@@ -32634,7 +32634,7 @@ pub const DB = struct {
             .catalog = try TimelineProducer.Catalog.capture(a, self.core.index_manager, &txn, namespace, null),
             .cut = TimelineProducer.Cut.init(copy),
         };
-        const catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(a, self.core.index_manager);
+        const catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(a, self.core.index_manager, prepared.catalog);
         const require_receipts = catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(&txn) != null;
         if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, rows[0].key)) return error.InvalidTimelinePosition;
         var previous: ?[]const u8 = null;
@@ -32647,7 +32647,7 @@ pub const DB = struct {
             // A row without sidecars can still carry a mapped field.
             // Catalog and store acquisition errors remain retryable. Only
             // deterministic projection failures veto the incoming page.
-            local_mutation.checkMergeAuthoredVectors(
+            const supplied = local_mutation.checkMergeAuthoredVectors(
                 scratch.allocator(),
                 self.core.index_manager,
                 plan.plan(),
@@ -32658,6 +32658,7 @@ pub const DB = struct {
                 error.OutOfMemory, error.UnsupportedTimelineEffect => return err,
                 else => return error.InvalidMergePage,
             };
+            for (supplied) |slot| try TimelineProducer.requireBaseGeneration(scratch.allocator(), &txn, slot.document, slot.name);
             for (row.vectors) |sidecar| {
                 if (TimelineProducer.Frame.tagged(sidecar.value)) {
                     _ = try prepared.add(a, row, sidecar);
@@ -88567,7 +88568,7 @@ const TimelineVectorRead = struct {
         self.cut = cut;
         const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
         self.generated = try TimelineProducer.Catalog.capture(self.arena.allocator(), db.core.index_manager, txn, namespace, if (cut == null) self.publication_mode else null);
-        self.catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(self.arena.allocator(), db.core.index_manager);
+        self.catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(self.arena.allocator(), db.core.index_manager, self.generated);
         if (self.catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(txn) != null)
             self.root = db.root_incarnation;
     }
@@ -88588,6 +88589,9 @@ const TimelineVectorRead = struct {
         sidecar: TimelineVector,
     ) !?TimelineProducer.Verified {
         if (self.generated.targets.count() == 0) return null;
+        // An explicit override has no APF. Require its exact authored
+        // receipt below instead of treating the flag as evidence.
+        if ((enrichment_artifact_codec.decodeHeader(sidecar.value) catch return error.InvalidMergePage).flags.authored) return null;
         const version = if (timestamp) |stamp| stamp.version else 0;
         if (txn.probe != null)
             return TimelineProducer.inspect(a, txn, self.generated, self.cut, sidecar.key, sidecar.value, document, source_digest, version);
@@ -88604,23 +88608,29 @@ const TimelineVectorRead = struct {
         source_digest: [32]u8,
         timestamp: ?@import("merge_contract.zig").TimelineTimestamp,
         sidecar: TimelineVector,
-    ) !void {
-        if (!try self.catalog.authored(a, sidecar)) return;
-        const root = self.root orelse return;
+    ) !?TimelineProducer.Override {
+        const input = (try self.catalog.authored(a, sidecar)) orelse return null;
+        const root = self.root orelse {
+            if (input.supplied != null) return error.UnsupportedTimelineEffect;
+            return null;
+        };
         const version = (timestamp orelse return error.InvalidMergePage).version;
         // The authored flag is descriptive. With a publication authority,
         // require the actual local receipt for this exact input and output.
         const acceptance = @import("artifact_authored_acceptance.zig");
-        const accepted = (if (txn.probe != null)
-            try acceptance.readCurrentForMerge(txn, root, document, sidecar.key)
-        else blk: {
+        const accepted = (if (txn.probe != null) blk: {
+            if (input.supplied) |slot| try TimelineProducer.requireBaseGeneration(a, txn, document, slot.name);
+            break :blk try acceptance.readCurrentForMerge(txn, root, document, sidecar.key);
+        } else blk: {
             var scope = try txn.openReadScope(a);
             defer scope.close();
+            if (input.supplied) |slot| try TimelineProducer.requireBaseGeneration(a, &scope, document, slot.name);
             break :blk try acceptance.readCurrentForMerge(&scope, root, document, sidecar.key);
         }) orelse return error.UnsupportedTimelineEffect;
         if (version == 0 or accepted.source.timestamp != version or
             !std.meta.eql(accepted.source.content_digest, source_digest) or
             !std.meta.eql(accepted.output_digest, digest(sidecar.value))) return error.InvalidMergePage;
+        return input.supplied;
     }
 };
 
@@ -88728,8 +88738,8 @@ const MergeReplay = struct {
         });
     }
 
-    // Only a successful check of an adopted producer proof can select a
-    // physical output for coverage. Keep one bit per bounded replay slot,
+    // A generated slot requires an adopted proof or a verified override
+    // receipt for this exact row. Keep one bit per bounded replay slot,
     // not a borrowed proof or a cursor-owned document key.
     const GeneratedPage = struct {
         catalog: *const TimelineProducer.Catalog,
@@ -89043,9 +89053,10 @@ fn scanTimelineMergeRows(
             const sidecar = TimelineVector{ .key = raw.key, .value = exact };
             try sidecar.validate(a, document);
             const verified = try vectors.inspectGenerated(a, txn, document, source_digest, timestamp, sidecar);
+            const supplied = if (verified == null) try vectors.requireCurrent(a, txn, document, source_digest, timestamp, sidecar) else null;
+            if ((verified != null or supplied != null) and include and output == .proof and output.proof.keys != null)
+                output.proof.generated.verified.set(output.proof.artifacts.items.len - 1);
             if (verified) |issued| {
-                if (include and output == .proof and output.proof.keys != null)
-                    output.proof.generated.verified.set(output.proof.artifacts.items.len - 1);
                 const extra = TimelineProducer.Frame.header_len + issued.proof.len;
                 row_bytes +|= extra;
                 if (row_bytes > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
@@ -89057,11 +89068,13 @@ fn scanTimelineMergeRows(
                     }
                     bytes += extra;
                 }
-            } else try vectors.requireCurrent(a, txn, document, source_digest, timestamp, sidecar);
+            }
             if (include) switch (output) {
                 inline .image, .proof => |target| {
                     if (verified) |issued|
                         target.hasher.generated(sidecar.key, sidecar.value, issued.witness)
+                    else if (supplied) |slot|
+                        target.hasher.supplied(sidecar, slot)
                     else
                         target.hasher.vector(sidecar);
                 },
@@ -187553,6 +187566,106 @@ test "db ordered timeline merge admission retains unresolved vote debt" {
     try std.testing.expectEqual(vote.proposed, try F.visibility.reservation(&read, id));
     try std.testing.expectEqual(@as(u64, 2), (try F.visibility.Progress.load(&read, initial.owner)).position.index);
     try std.testing.expect(try TimelineCopy.load(a, &read) == null);
+}
+
+test "db ordered timeline merge preserves authenticated caller overrides on generated slots cold" {
+    const F = TimelineMergeTest;
+    const contract = @import("merge_contract.zig");
+    const inventory = @import("artifact_inventory.zig");
+    const acceptance = @import("artifact_authored_acceptance.zig");
+    const provenance = @import("artifact_producer_provenance.zig");
+    const reprocess = @import("artifact_reprocess_intent.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var dir = try TestDirectory.init("timeline-merge-authored-override");
+    defer dir.cleanup();
+    var f = F.init(false);
+    const group = f.context.receiver_group_id;
+    const names = [_][]const u8{ "terms", "vectors" };
+    const vectors = [_]TimelineVector{
+        .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, f.doc, names[0]), .value = try enrichment_artifact_codec.encodeAuthoredSparseEmbeddingAlloc(scratch, &.{ 7, 42 }, &.{ 1.5, 0.5 }) },
+        .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, f.doc, names[1]), .value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 1, 2 }) },
+    };
+    const row = TimelineDocument{ .key = f.doc, .value = "{\"body\":\"caller\"}", .timestamp = contract.TimelineTimestamp.init(7, 7), .vectors = &vectors };
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        try db.addIndex(.{ .name = names[0], .kind = .sparse_vector, .config_json =
+            \\{"field":"sparse_embedding","embedding_name":"terms","generator":{"kind":"sparse_embedding","source_field":"body","embedding_name":"terms"}}
+        });
+        try db.addIndex(.{ .name = names[1], .kind = .dense_vector, .config_json =
+            \\{"field":"embedding","dims":2,"embedding_name":"vectors","generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"vectors"}}
+        });
+        _ = try f.start(&db);
+        var ordered = try db.artifactInventoryCommand(a);
+        defer ordered.catalogs.deinit(a);
+        ordered.binding.effect_protocol = inventory.model_rotation_protocol;
+        try db.applyOrderedTimelineMutation(.{ .artifact_catalog = ordered }, .{ .term = 1, .index = 2 }, .{ .lineage = F.clock.lineage, .physical = 20 }, false);
+        const catalog = blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            break :blk try TimelineProducer.Catalog.capture(scratch, db.core.index_manager, &read, ordered.namespace, null);
+        };
+        var hash = contract.CopyHasher.init();
+        hash.document(row.key, row.value);
+        hash.timestamp(row.timestamp);
+        for (vectors, names) |sidecar, name| hash.supplied(sidecar, try catalog.overrideSlot(name));
+        f.proof = hash.final(f.version_floor);
+        var raw = contract.CopyHasher.init();
+        raw.update(row);
+        try std.testing.expect(!std.meta.eql(f.proof, raw.final(f.version_floor)));
+        // Identical vector bytes under different producer semantics cannot
+        // seal the same donor image.
+        var altered = contract.CopyHasher.init();
+        altered.document(row.key, row.value);
+        altered.timestamp(row.timestamp);
+        for (vectors, names, 0..) |sidecar, name, i| {
+            var slot = try catalog.overrideSlot(name);
+            if (i == 1) slot.semantic[0] ^= 1;
+            altered.supplied(sidecar, slot);
+        }
+        try std.testing.expect(!std.meta.eql(f.proof, altered.final(f.version_floor)));
+        try F.apply(&db, 3, f.control(.begin_copy));
+        // A raw model output with no APF cannot take the same path.
+        var unproven = row;
+        var forged = vectors;
+        forged[1].value = try enrichment_artifact_codec.encodeProducedDenseEmbeddingAlloc(scratch, 12, true, &.{ 1, 2 });
+        unproven.vectors = &forged;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, db.checkTimelineMergeVectors(a, group, &.{unproven}));
+        try db.checkTimelineMergeVectors(a, group, &.{row});
+        try F.apply(&db, 4, .{
+            .sync_level = .write,
+            .timestamp_ns = 1,
+            .document_version_scheme = .revision_v1,
+            .merge_replication = f.context,
+            .writes = &.{.{ .key = row.key, .value = row.value }},
+            .timeline_merge_timestamps = &.{row.timestamp},
+            .timeline_merge_vectors = &.{row.vectors},
+        });
+        try F.apply(&db, 5, f.control(.bootstrap_complete));
+    }
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    const held = (try db.timelineMergeProgress(scratch, group)).?;
+    try std.testing.expectEqualDeep(f.proof, try db.timelineMergeDigest(a, group, f.donor, f.version_floor, .progressive, std.math.maxInt(u64)));
+    for (vectors, names) |sidecar, name| {
+        var txn = try db.core.store.beginWriteTxn();
+        defer txn.abort();
+        const accepted = (try acceptance.readCurrent(&txn, db.root_incarnation, row.key, sidecar.key)).?;
+        try std.testing.expectEqualDeep(TimelineVectorRead.digest(sidecar.value), accepted.output_digest);
+        try std.testing.expect((try provenance.readCurrentArtifactMetadata(a, &txn, sidecar.key)) == null);
+        // A changed reprocessing epoch or missing authenticated source
+        // invalidates the cut even though the vector bytes never changed.
+        const intent = try reprocess.embeddingKeyAlloc(scratch, row.key, name);
+        try txn.put(intent, &reprocess.encode("config", 1));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, verifyTimelineMergeRows(a, &db, &txn, held, f.base, null));
+        try txn.delete(intent);
+        try txn.delete(&accepted.reference);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, verifyTimelineMergeRows(a, &db, &txn, held, f.base, null));
+    }
 }
 
 test "db ordered timeline merge rejects a different producer after a mixed page and recovers the retry proof cold" {

@@ -12098,10 +12098,12 @@ pub const IndexManager = struct {
         if (entry.chunk_name != null or entry.embedding_names.len != 0 or
             !std.mem.eql(u8, entry.embedding_name orelse entry.config.name, name) or !self.keyInRange(document) or
             coverageGenerationForConfig(entry.config) != generation or types.indexConfigHash(entry.config) != config_hash) return false;
-        // A missing document has no payload. For a live output the kind of
-        // certificate must match the installed, single document producer.
-        if (payload != null and entry.external == generated) return false;
-        if (!entry.external and (entry.managed_direct_field or entry.embedding_name == null or
+        // A managed field or external projection accepts only authored
+        // inputs. A document generator can also consume an explicit override
+        // proven by an authored receipt instead of a model publication.
+        const authored_only = entry.external or entry.managed_direct_field;
+        if (authored_only and generated) return false;
+        if (!authored_only and (entry.embedding_name == null or
             !try onlineBaseGeneratedVectorConfig(alloc, entry.config, &.{}))) return false;
         if (self.repair_unavailable_indexes.get(name)) |slot| if (slot.retained()) return false;
         if (!self.managed_admission_mutex.tryLock()) return false;

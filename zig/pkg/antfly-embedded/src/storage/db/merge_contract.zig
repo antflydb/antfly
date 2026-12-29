@@ -35,6 +35,8 @@ pub const CopyHasher = struct {
         return .{ .hash = hash };
     }
 
+    /// Rows containing overrides must use supplied() with the pinned
+    /// catalog. Raw bytes alone never authorize a generated consumer.
     pub fn update(self: *CopyHasher, row: TimelineDocument) void {
         self.document(row.key, row.value);
         self.timestamp(row.timestamp);
@@ -55,6 +57,14 @@ pub const CopyHasher = struct {
         }
         self.hash.update(&(@as([8]u8, @splat(0xff))));
         self.document(sidecar.key, sidecar.value);
+    }
+
+    /// Same authored bytes, different consumer. A receiver with a retired,
+    /// external or incompatible generated index cannot match the sealed cut.
+    pub fn supplied(self: *CopyHasher, sidecar: TimelineVector, slot: generated_vectors.Override) void {
+        self.hash.update(&(@as([8]u8, @splat(0xfc))));
+        self.document(sidecar.key, sidecar.value);
+        slot.hash(&self.hash);
     }
 
     pub fn generated(self: *CopyHasher, key: []const u8, value: []const u8, witness: generated_vectors.Witness) void {
@@ -211,15 +221,17 @@ pub const TimelineVector = struct {
 /// index manager while walking a pinned read snapshot. The operation arena
 /// holds only names and the fields needed to classify source artifacts.
 pub const TimelineVectorCatalog = struct {
-    const Target = union(enum) { guarded, dense: u32, sparse };
+    const Target = union(enum) { guarded, dense: u32, sparse, generated: generated_vectors.Override };
+    const Authored = struct { supplied: ?generated_vectors.Override = null };
     targets: std.StringHashMapUnmanaged(Target) = .empty,
 
-    pub fn capture(a: std.mem.Allocator, manager: anytype) !TimelineVectorCatalog {
+    /// The validated generated catalog lives in the same operation arena.
+    pub fn capture(a: std.mem.Allocator, manager: anytype, generated: generated_vectors.Catalog) !TimelineVectorCatalog {
         var result = TimelineVectorCatalog{};
         inline for (.{ "dense_indexes", "sparse_indexes" }, 0..) |field, i| {
             for (@field(manager.*, field).items) |entry| {
                 const target: Target = if (!entry.external and !entry.managed_direct_field)
-                    .guarded
+                    .{ .generated = try generated.overrideSlot(entry.config.name) }
                 else if (i == 0)
                     .{ .dense = entry.dims }
                 else
@@ -227,10 +239,14 @@ pub const TimelineVectorCatalog = struct {
                 try result.targets.put(a, try a.dupe(u8, entry.config.name), target);
             }
         }
-        // A producer or a named producer reference cannot be adopted as an
-        // authored input. It needs its own authenticated publication proof.
-        for (manager.enrichments.items) |entry| if (entry.kind == .embedding)
+        // The inline generator also installs its own named enrichment.
+        // Keep only that verified slot. A standalone producer, a producer
+        // colliding with a direct field, and all aliases remain guarded.
+        for (manager.enrichments.items) |entry| {
+            if (entry.kind != .embedding) continue;
+            if (result.targets.get(entry.name)) |target| if (target == .generated) continue;
             try result.targets.put(a, try a.dupe(u8, entry.name), .guarded);
+        }
         inline for (.{ "dense_indexes", "sparse_indexes" }) |field| {
             for (@field(manager.*, field).items) |entry| {
                 if (entry.embedding_name) |name| if (!std.mem.eql(u8, entry.config.name, name))
@@ -244,21 +260,25 @@ pub const TimelineVectorCatalog = struct {
 
     /// Historical keys have no live consumer. Preserve their bytes without
     /// fabricating a receipt. Every active authored value must be reattached.
-    pub fn authored(self: TimelineVectorCatalog, a: std.mem.Allocator, sidecar: TimelineVector) !bool {
+    pub fn authored(self: TimelineVectorCatalog, a: std.mem.Allocator, sidecar: TimelineVector) !?Authored {
         const owner = (try @import("../internal_keys.zig").parseEmbeddingArtifactKeyAlloc(a, sidecar.key)) orelse return error.InvalidMergePage;
         defer a.free(owner.doc_key);
         defer a.free(owner.artifact_name);
-        const target = self.targets.get(owner.artifact_name) orelse return false;
+        const target = self.targets.get(owner.artifact_name) orelse return null;
         const codec = @import("enrichment/artifact_codec.zig");
         const header = codec.decodeHeader(sidecar.value) catch return error.InvalidMergePage;
         if (!header.flags.authored) return error.UnsupportedTimelineEffect;
         switch (target) {
             .guarded => return error.UnsupportedTimelineEffect,
+            .generated => |slot| {
+                try slot.check(sidecar.value);
+                return .{ .supplied = slot };
+            },
             .dense => |dims| if (header.kind != .dense_embedding or
                 (codec.decodeDenseEmbeddingDims(sidecar.value) catch return error.InvalidMergePage) != dims) return error.InvalidMergePage,
             .sparse => if (header.kind != .sparse_embedding) return error.InvalidMergePage,
         }
-        return true;
+        return .{};
     }
 };
 
@@ -924,7 +944,7 @@ test "db ordered timeline merge preserves retired vector bytes without promoting
     try row.validateVectors(a);
     var catalog: TimelineVectorCatalog = .{};
     defer catalog.targets.deinit(a);
-    try std.testing.expect(!try catalog.authored(a, old));
+    try std.testing.expect((try catalog.authored(a, old)) == null);
     var preserved = CopyHasher.init();
     preserved.update(row);
     var stripped = CopyHasher.init();

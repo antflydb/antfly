@@ -222,22 +222,26 @@ test "split bootstrap vectors validate exact sparse layout, origin and finite va
 /// Authored values have no producer. Re-enter the ordinary document mapper
 /// before its dimension, external-space and authored-receipt checks.
 pub fn attachAuthored(a: A, manager: anytype, doc: []const u8, extracted: anytype, row: Row) !void {
-    return attachAuthoredVector(a, manager, doc, extracted, row, .split);
+    return attachAuthoredVector(a, manager, doc, extracted, row, .split, null);
 }
 
 /// Direct-field mappers may strip the original vector field. A verified
 /// timeline image carries that exact afterimage alongside its primary.
-pub fn attachAuthoredVector(a: A, manager: anytype, doc: []const u8, extracted: anytype, row: anytype, comptime operation: enum { split, timeline }) !void {
+pub fn attachAuthoredVector(a: A, manager: anytype, doc: []const u8, extracted: anytype, row: anytype, comptime operation: enum { split, timeline }, supplied: ?@import("timeline_vector_proof.zig").Override) !void {
     const metadata = try payload.Metadata.decode(row.value);
     if (!metadata.header.flags.authored) return;
     const parsed = (try keys.parseEmbeddingArtifactKeyAlloc(a, row.key)) orelse return error.InvalidBatchRequest;
     defer a.free(parsed.doc_key);
     defer a.free(parsed.artifact_name);
     if (!std.mem.eql(u8, parsed.doc_key, doc)) return;
+    if (supplied) |slot| {
+        if (operation != .timeline or !std.mem.eql(u8, slot.name, parsed.artifact_name)) return error.InvalidEmbedding;
+        try slot.check(row.value);
+    }
     if (extracted.prepared_region != null) return error.InvalidEmbedding;
     for (extracted.deleted_embedding_indexes) |deleted| if (std.mem.eql(u8, deleted, parsed.artifact_name)) return error.InvalidEmbedding;
     if (metadata.header.kind == .sparse_embedding) {
-        if (!manager.sparseIndexUsesExternalCoverage(parsed.artifact_name) and
+        if (supplied == null and !manager.sparseIndexUsesExternalCoverage(parsed.artifact_name) and
             !(operation == .timeline and manager.sparseIndexUsesManagedDirectField(parsed.artifact_name))) return error.InvalidEmbedding;
         for (extracted.dense_embeddings) |existing| if (std.mem.eql(u8, existing.index_name, parsed.artifact_name)) return error.InvalidEmbedding;
         for (extracted.sparse_embeddings) |existing| {
@@ -257,7 +261,7 @@ pub fn attachAuthoredVector(a: A, manager: anytype, doc: []const u8, extracted: 
         return;
     }
     const index = manager.denseIndex(parsed.artifact_name) orelse return error.IndexNotFound;
-    if ((!index.external and !(operation == .timeline and index.managed_direct_field)) or
+    if ((supplied == null and !index.external and !(operation == .timeline and index.managed_direct_field)) or
         metadata.dense_dimensions != index.dims) return error.InvalidEmbedding;
     for (extracted.sparse_embeddings) |existing| if (std.mem.eql(u8, existing.index_name, parsed.artifact_name)) return error.InvalidEmbedding;
     for (extracted.dense_embeddings) |existing| {

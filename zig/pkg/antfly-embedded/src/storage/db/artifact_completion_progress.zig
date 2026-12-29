@@ -1033,6 +1033,14 @@ fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: e
 }
 
 test "ordered artifact inventory generated sparse projection requires both the posting and the accepted producer" {
+    try checkGeneratedSparseProjection(false);
+}
+
+test "ordered artifact inventory generated sparse projection drains a verified authored override without a producer receipt" {
+    try checkGeneratedSparseProjection(true);
+}
+
+fn checkGeneratedSparseProjection(supplied: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const certificates = @import("artifact_projection_certificate.zig");
@@ -1054,7 +1062,11 @@ test "ordered artifact inventory generated sparse projection requires both the p
     var activate: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activate.publication_digest = activate.digest();
     try adapter.applyOrdered(&db, .{ .artifact_publication = activate }, .{ .term = 1, .index = 2 });
-    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"first\"}" }}, .sync_level = .write, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+    const doc = if (supplied)
+        "{\"body\":\"first\",\"_embeddings\":{\"terms\":{\"indices\":[7,42],\"values\":[1.5,0.5]}}}"
+    else
+        "{\"body\":\"first\"}";
+    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = doc }}, .sync_level = .write, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
     const root = db.root_incarnation;
     const manager = db.core.index_manager;
     var pin = try manager.acquireWritePlanSnapshot();
@@ -1084,7 +1096,7 @@ test "ordered artifact inventory generated sparse projection requires both the p
         .publication_digest = @splat(0),
     };
     command.publication_digest = command.digest();
-    try adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    if (!supplied) try adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
     try db.runUntilIdle();
     for (0..16) |_| {
         if (try native.advance(alloc, db.core.store, root, "doc", pin.plan()) == .closed) break;
@@ -1111,13 +1123,22 @@ test "ordered artifact inventory generated sparse projection requires both the p
     try std.testing.expect(proposal.atEnd());
     // Remove one authenticated record at a time after the receiver released
     // the physical lease. The posting, primary bytes and watermark survive.
-    const source_reference = provenance.referenceKey(command, source);
-    const receipt = publication.receiptKey(command, source);
-    for ([_][]const u8{ &source_reference, &receipt }) |evidence| {
-        var write = try db.core.store.beginWriteTxn();
-        defer write.abort();
-        try write.delete(evidence);
-        try std.testing.expectError(error.EnrichmentSourceChanged, proposal.stageCurrent(&write, root));
+    if (supplied) {
+        var check = try db.core.store.beginWriteTxn();
+        defer check.abort();
+        try std.testing.expect(try publication.readReceipt(&check, command, source) == null);
+        const authored = (try @import("artifact_authored_acceptance.zig").readCurrent(&check, root, "doc", output)).?;
+        try check.delete(&authored.reference);
+        try std.testing.expectError(error.EnrichmentSourceChanged, proposal.stageCurrent(&check, root));
+    } else {
+        const source_reference = provenance.referenceKey(command, source);
+        const receipt = publication.receiptKey(command, source);
+        for ([_][]const u8{ &source_reference, &receipt }) |evidence| {
+            var check = try db.core.store.beginWriteTxn();
+            defer check.abort();
+            try check.delete(evidence);
+            try std.testing.expectError(error.EnrichmentSourceChanged, proposal.stageCurrent(&check, root));
+        }
     }
     var write = try db.core.store.beginWriteTxn();
     defer write.abort();
@@ -1126,6 +1147,14 @@ test "ordered artifact inventory generated sparse projection requires both the p
 }
 
 test "ordered artifact inventory sparse projection checks every receiver row and revalidates under the writer" {
+    try checkAuthoredSparseProjection(false);
+}
+
+test "ordered artifact inventory sparse projection drains managed direct fields with receiver-owned receipts" {
+    try checkAuthoredSparseProjection(true);
+}
+
+fn checkAuthoredSparseProjection(managed: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const certificates = @import("artifact_projection_certificate.zig");
@@ -1138,7 +1167,9 @@ test "ordered artifact inventory sparse projection checks every receiver row and
     var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
-    try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"terms\",\"external\":true}", .coverage_generation = 7 });
+    const config = if (managed) "{\"field\":\"terms\"}" else "{\"field\":\"terms\",\"external\":true}";
+    try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = config, .coverage_generation = 7 });
+    try std.testing.expectEqual(managed, db.core.index_manager.sparseIndexUsesManagedDirectField("terms"));
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     catalog.binding.effect_protocol = 15;
@@ -1147,7 +1178,10 @@ test "ordered artifact inventory sparse projection checks every receiver row and
     activate.publication_digest = activate.digest();
     try adapter.applyOrdered(&db, .{ .artifact_publication = activate }, .{ .term = 1, .index = 2 });
     try adapter.applyOrdered(&db, .{ .writes = &.{
-        .{ .key = "doc", .value = "{\"body\":\"first\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,2]}}}" },
+        .{ .key = "doc", .value = if (managed)
+            "{\"body\":\"first\",\"terms\":{\"indices\":[3,7],\"values\":[1.5,2]}}"
+        else
+            "{\"body\":\"first\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,2]}}}" },
         .{ .key = "plain", .value = "{\"body\":\"other\"}" },
     }, .sync_level = .write, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
     try db.runUntilIdle();
@@ -1188,7 +1222,11 @@ test "ordered artifact inventory sparse projection checks every receiver row and
         try projection_epoch.revoke(&write);
         try std.testing.expectError(error.EnrichmentSourceChanged, initial.requireCurrent(&write, root));
     }
-    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"replacement\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,3]}}}" }}, .sync_level = .write, .timestamp_ns = 110 }, .{ .term = 1, .index = 4 });
+    const changed = if (managed)
+        "{\"body\":\"replacement\",\"terms\":{\"indices\":[3,7],\"values\":[1.5,3]}}"
+    else
+        "{\"body\":\"replacement\",\"_embeddings\":{\"terms\":{\"indices\":[3,7],\"values\":[1.5,3]}}}";
+    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = changed }}, .sync_level = .write, .timestamp_ns = 110 }, .{ .term = 1, .index = 4 });
     try db.runUntilIdle();
     for (0..16) |_| {
         if (try native.advance(alloc, db.core.store, root, "doc", pin.plan()) == .closed) break;

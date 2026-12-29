@@ -2283,7 +2283,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const group_changes: []?[]const group_mutations.Plan.Change = if (group_plan != null) try group_alloc.alloc(?[]const group_mutations.Plan.Change, effective_req.writes.len) else &.{};
             @memset(group_changes, null);
             const timeline_catalog = if (timeline_merge and incoming_req.timeline_merge_vectors.len != 0)
-                try @import("merge_contract.zig").TimelineVectorCatalog.capture(group_alloc, S.ownerField(self, "core").*.index_manager)
+                try @import("merge_contract.zig").TimelineVectorCatalog.capture(group_alloc, S.ownerField(self, "core").*.index_manager, timeline_producers.catalog)
             else
                 @import("merge_contract.zig").TimelineVectorCatalog{};
             var authored_row = AuthoredMergeRow{};
@@ -4949,7 +4949,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else null;
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};
-            if (timeline_producers.records.items.len != 0) try commit_participants.append(timeline_producers.participant());
+            timeline_producers.supplied = authored_row.supplied.items;
+            if (timeline_producers.records.items.len != 0 or timeline_producers.supplied.len != 0)
+                try commit_participants.append(timeline_producers.participant());
             if (timeline_delete) |*cleanup| try commit_participants.append(cleanup.participant());
             if (coverage_rollback) |*rollback| try commit_participants.append(rollback.participant());
             // `generated_acceptance` wraps `authored_acceptance` as its inner
@@ -6036,6 +6038,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         // stripped, with only its canonical authored artifact retained.
         const AuthoredMergeRow = struct {
             expected: std.StringHashMapUnmanaged([]const u8) = .empty,
+            supplied: std.ArrayListUnmanaged(@import("timeline_vector_proof.zig").Supplied) = .empty,
 
             fn attach(
                 self: *@This(),
@@ -6047,7 +6050,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 extracted: *mapper.ExtractedWrite,
                 sidecar: merge_contract.TimelineVector,
             ) !bool {
-                if (!try catalog.authored(scratch, sidecar)) return false;
+                const input = (try catalog.authored(scratch, sidecar)) orelse return false;
+                if (input.supplied) |slot| try self.supplied.append(scratch, .{ .document = key, .name = slot.name });
                 try self.expected.put(scratch, sidecar.key, sidecar.value);
                 types.SplitReplicationContext.embeddings.attachAuthoredVector(
                     a,
@@ -6056,6 +6060,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     extracted,
                     sidecar,
                     .timeline,
+                    input.supplied,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => return error.InvalidMergePage,
@@ -6113,7 +6118,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             catalog: merge_contract.TimelineVectorCatalog,
             require_receipts: bool,
             row: merge_contract.TimelineDocument,
-        ) !void {
+        ) ![]const @import("timeline_vector_proof.zig").Supplied {
             const root = try std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{ .parse_numbers = false });
             var extracted = try mapper.extractWriteFromParsed(a, row.key, row.value, root);
             try plan.*.appendIndexFieldEmbeddingsFromParsedToExtractedWrite(a, row.key, root, &extracted);
@@ -6129,6 +6134,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var artifacts: std.ArrayListUnmanaged(types.BatchWrite) = .empty;
             try encodeAuthoredVectors(a, row.key, &extracted, &artifacts);
             try check.match(artifacts.items);
+            return check.supplied.items;
         }
 
         pub fn enforceReplicationWriteGate(self: anytype) !void {

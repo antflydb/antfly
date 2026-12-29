@@ -53,15 +53,19 @@ pub const Witness = struct {
     checksum: Digest,
 
     pub fn hash(self: Witness, hasher: *std.crypto.hash.Blake3) void {
-        var protocol: [2]u8 = undefined;
-        std.mem.writeInt(u16, &protocol, self.protocol, .big);
-        hasher.update(&.{@intFromBool(self.progressive)});
-        hasher.update(&protocol);
-        hasher.update(&self.semantic);
-        hasher.update(&self.definition);
+        hashDefinition(hasher, self.progressive, self.protocol, self.semantic, self.definition);
         hasher.update(&self.checksum);
     }
 };
+
+fn hashDefinition(hasher: *std.crypto.hash.Blake3, progressive: bool, protocol: u16, semantic: Digest, definition: Digest) void {
+    var raw: [2]u8 = undefined;
+    std.mem.writeInt(u16, &raw, protocol, .big);
+    hasher.update(&.{@intFromBool(progressive)});
+    hasher.update(&raw);
+    hasher.update(&semantic);
+    hasher.update(&definition);
+}
 
 pub const Frame = struct {
     const magic = "AFMGV001";
@@ -174,6 +178,24 @@ const Target = struct {
     }
 };
 
+/// An explicit caller vector can satisfy a generated slot without a
+/// producer. Only the pinned catalog can authorize that slot. Hash the
+/// compatible definition, never the replica-local receipt or generation.
+pub const Override = struct {
+    name: []const u8,
+    target: *const Target,
+    protocol: u16,
+    semantic: Digest,
+
+    pub fn check(self: Override, value: []const u8) !void {
+        try self.target.check(value);
+    }
+
+    pub fn hash(self: Override, hasher: *std.crypto.hash.Blake3) void {
+        hashDefinition(hasher, self.target.progressive, self.protocol, self.semantic, self.target.definition);
+    }
+};
+
 pub const Catalog = struct {
     binding: ?inventory.Binding = null,
     namespace: publication.Namespace = @splat(0),
@@ -279,6 +301,12 @@ pub const Catalog = struct {
             try result.requireDonorCut(txn, authority, mode);
         }
         return result;
+    }
+
+    pub fn overrideSlot(self: Catalog, name: []const u8) !Override {
+        const entry = self.targets.getEntry(name) orelse return error.UnsupportedTimelineEffect;
+        const binding = self.binding orelse return error.UnsupportedTimelineEffect;
+        return .{ .name = entry.key_ptr.*, .target = entry.value_ptr, .protocol = binding.effect_protocol, .semantic = binding.semantic_digest };
     }
 
     pub fn lookup(self: Catalog, a: Allocator, key: []const u8) !?Target {
@@ -404,6 +432,11 @@ pub fn inspect(a: Allocator, reader: anytype, catalog: Catalog, cut: ?Cut, key: 
     };
 }
 
+pub const Supplied = struct {
+    document: []const u8,
+    name: []const u8,
+};
+
 const Pending = struct {
     donor: proof_batch.DonorIdentity,
     generation: u64,
@@ -421,6 +454,7 @@ pub const Prepared = struct {
     catalog: Catalog = .{},
     cut: ?Cut = null,
     records: std.ArrayListUnmanaged(Pending) = .empty,
+    supplied: []const Supplied = &.{},
     alloc: Allocator,
     sequence: u64 = 0,
 
@@ -500,6 +534,12 @@ pub const Prepared = struct {
         _ = try @import("guarded_vector_merge.zig").authority(view, namespace, binding);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
+        // The authored participant issues the new receipt. A follower
+        // must also fence local reprocessing even on an override-only page.
+        for (self.supplied) |slot| {
+            _ = arena.reset(.retain_capacity);
+            try requireBaseGeneration(arena.allocator(), view, slot.document, slot.name);
+        }
         for (self.records.items) |record| {
             _ = arena.reset(.retain_capacity);
             const a = arena.allocator();
@@ -811,7 +851,8 @@ fn exerciseGeneratedReissue(sparse_model: bool) !void {
         try authored.targets.put(a, "model", .guarded);
         try authored.targets.put(a, "sparse", .sparse);
         for ([_]contract.TimelineVector{ dense, sparse }) |sidecar| {
-            try testing.expect(try authored.authored(a, sidecar));
+            const direct = (try authored.authored(a, sidecar)) orelse return error.TestExpectedAuthoredVector;
+            try testing.expect(direct.supplied == null);
             try testing.expect(!try sidecar.progressive());
             try testing.expect(try inspect(a, &store, prepared.catalog, prepared.cut, sidecar.key, sidecar.value, document, digest(json), 7) == null);
         }
