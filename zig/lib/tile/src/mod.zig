@@ -84,13 +84,14 @@ pub const kernel_source_owner = @import("kernel_source_owner.zig");
 pub const cuda_execution_contract = @import("cuda_execution_contract.zig");
 pub const quant_cuda_renderer = @import("quant_cuda_renderer.zig");
 pub const quant_metal_renderer = @import("quant_metal_renderer.zig");
+pub const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
 pub const training_attention_replay = @import("training_attention_replay.zig");
 pub const metal_attention_phases = @import("metal_attention_phases.zig");
 /// GPU source owners rendered at run time: each has `path`, `indent`,
 /// `family` and `render(allocator) ![]u8` (formerly quant-kernel-codegen).
 pub const gpu_rendered_owners = boundary_operators.owners ++ .{metal_attention_phases.Owner} ++
     training_attention_replay.metal_owners ++ training_attention_replay.cuda_owners ++
-    .{ @import("quant_cuda_renderer.zig").SharedHelpersOwner, @import("quant_metal_renderer.zig").CompatibilityAttentionOwner };
+    .{ @import("quant_cuda_renderer.zig").SharedHelpersOwner, @import("quant_cuda_renderer.zig").AttentionRegionOwner, @import("quant_metal_renderer.zig").CompatibilityAttentionOwner };
 pub const dense_bf16_projection = @import("dense_bf16_projection.zig");
 pub const dense_q4_0_i8_projection = @import("dense_q4_0_i8_projection.zig");
 pub const sequence_training = @import("sequence_training.zig");

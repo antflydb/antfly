@@ -2230,6 +2230,111 @@ pub const runtime_shared_helpers = [_]SourceFragment{
     helper_q6_k_sub_scale_f32,
 };
 
+/// One kernel of the generated CUDA attention region, by schedule family.
+pub const RuntimeAttentionKernel = union(enum) {
+    decode: AttentionKernelKind,
+    splitk: SplitkOnlineDecodeKernelKind,
+    flash: FlashPrefillKernelKind,
+};
+
+/// The generated CUDA attention region's kernels, in bundle order (the quant
+/// compiler's runtime-wired CUDA attention artifacts must be exactly these).
+pub const runtime_attention_kernels = [_]RuntimeAttentionKernel{
+    .{ .decode = .gqa_decode_split_kv_hd256_f32 },
+    .{ .decode = .gqa_decode_split_kv_hd512_f32 },
+    .{ .decode = .gqa_decode_split2_kv_hd256_f32 },
+    .{ .decode = .gqa_decode_split2_kv_hd512_f32 },
+    .{ .decode = .gqa_decode_split4_kv_hd256_f32 },
+    .{ .decode = .gqa_decode_split4_kv_hd512_f32 },
+    .{ .decode = .gqa_decode_score_prework_hd256_f32 },
+    .{ .decode = .gqa_decode_score_prework_hd512_f32 },
+    .{ .splitk = .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32 },
+    .{ .splitk = .gqa_decode_splitk_online_sm89_hd512_global_f16_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_hd256_swa512_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 },
+    .{ .flash = .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_hd512_global_f32 },
+    .{ .flash = .gqa_prefill_flash_sm89_e4b_hd512_global_f32 },
+    .{ .flash = .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 },
+};
+
+/// The generated CUDA attention region of the runtime bundle: the split and
+/// score-prework common sources, then each kernel with its plan metadata;
+/// repeated bodies are folded. A tile region rendered at generator run time
+/// (formerly quant-kernel-codegen).
+pub fn renderRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, attentionSplitCommonSource());
+    try out.appendSlice(allocator, attentionScorePreworkCommonSource());
+    var flash_common_emitted = false;
+    var splitk_common_emitted = false;
+    for (runtime_attention_kernels, 0..) |kernel, index| {
+        if (index != 0) try out.append(allocator, '\n');
+        const production = switch (kernel) {
+            .decode => |kind| attentionPlanFor(kind).production_enabled,
+            .splitk => |kind| splitkOnlineDecodePlanFor(kind).production_enabled,
+            .flash => |kind| flashPrefillPlanFor(kind).production_enabled,
+        };
+        try out.appendSlice(allocator, if (production)
+            "// Production generated attention route from graph/quant_kernel_compiler.zig.\n"
+        else
+            "// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.\n");
+        switch (kernel) {
+            .flash => |kind| {
+                const plan = flashPrefillPlanFor(kind);
+                try plan.validate();
+                const plan_id = try flashPrefillPlanId(plan, allocator);
+                defer allocator.free(plan_id);
+                if (!flash_common_emitted) {
+                    try out.appendSlice(allocator, flashPrefillCommonSource());
+                    flash_common_emitted = true;
+                }
+                const body = try renderFlashPrefillInstantiationAlloc(allocator, plan);
+                defer allocator.free(body);
+                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
+                try out.appendSlice(allocator, body);
+            },
+            .splitk => |kind| {
+                const plan = splitkOnlineDecodePlanFor(kind);
+                try plan.validate();
+                const plan_id = try splitkOnlineDecodePlanId(plan, allocator);
+                defer allocator.free(plan_id);
+                if (!splitk_common_emitted) {
+                    try out.appendSlice(allocator, splitkOnlineCommonSource());
+                    splitk_common_emitted = true;
+                }
+                const body = try renderSplitkOnlineDecodeInstantiationAlloc(allocator, plan);
+                defer allocator.free(body);
+                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
+                try out.appendSlice(allocator, body);
+            },
+            .decode => |kind| {
+                const plan = attentionPlanFor(kind);
+                const plan_id = try attentionPlanId(plan, allocator);
+                defer allocator.free(plan_id);
+                const body = try renderAttentionInstantiationAlloc(allocator, plan);
+                defer allocator.free(body);
+                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
+                try out.appendSlice(allocator, body);
+                if (kind == .gqa_decode_score_prework_hd512_f32)
+                    try out.appendSlice(allocator, longPagedScorePreworkSource());
+            },
+        }
+    }
+    // Plans bake their shape constants in; share each repeated body.
+    const raw = try out.toOwnedSlice(allocator);
+    defer allocator.free(raw);
+    return @import("cuda_kernel_fold.zig").fold(allocator, raw);
+}
+
+pub const AttentionRegionOwner = struct {
+    pub const path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
+    pub const indent = "";
+    pub const family = "quant_cuda.attention_runtime";
+    pub const render = renderRuntimeAttentionRegion;
+};
+
 /// The shared CUDA helper region of the runtime bundle, a tile region
 /// rendered at generator run time (formerly quant-kernel-codegen).
 pub const SharedHelpersOwner = struct {

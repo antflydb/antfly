@@ -3843,7 +3843,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_scalars_wide_f32(
 }
 // tile-codegen:end attention.gqa_decode_wide.0 family
 
-// quant-kernel-codegen:begin generated CUDA attention kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.attention_runtime family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -7548,7 +7548,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FLASH_KERNEL
 #undef ANTFLY_FLASH_NAMESPACE
 #endif
-// quant-kernel-codegen:end generated CUDA attention kernels
+// tile-codegen:end quant_cuda.attention_runtime family
 
 // Read the device count during execution, including each graph replay.
 __device__ __forceinline__ bool antfly_kv_suffix_start(const unsigned int* decode_scalars,

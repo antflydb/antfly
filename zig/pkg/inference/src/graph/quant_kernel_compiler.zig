@@ -31,7 +31,7 @@ const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const kernel_jit = @import("kernel_jit.zig");
 const small_batch = @import("antfly_tile").quant_metal_small_batch;
 const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
-const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
+const cuda_kernel_fold = @import("antfly_tile").cuda_kernel_fold;
 const metal_renderer = @import("antfly_tile").quant_metal_renderer;
 
 pub const metal_promotion_min_speedup: f64 = 1.02;
@@ -4554,64 +4554,11 @@ pub fn cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact: GeneratedArtifact) b
     };
 }
 
-/// Renders the marker-delimited generated attention region embedded in
-/// `inference_cuda_kernels.cu`. Registry order is authoritative and each entry
-/// carries its plan metadata immediately before the renderer-owned kernel body.
+/// The generated attention region of `inference_cuda_kernels.cu` is the tile
+/// region `quant_cuda.attention_runtime` (lib/tile quant_cuda_renderer); its
+/// kernels are this registry's runtime-wired CUDA attention artifacts, in order.
 pub fn renderCudaRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, cuda_renderer.attentionSplitCommonSource());
-    try out.appendSlice(allocator, cuda_renderer.attentionScorePreworkCommonSource());
-    var emitted: usize = 0;
-    var flash_common_emitted = false;
-    var splitk_common_emitted = false;
-    for (first_generated_attention_artifacts) |artifact| {
-        if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
-        if (emitted != 0) try out.append(allocator, '\n');
-        try out.appendSlice(allocator, if (artifact.production_enabled)
-            "// Production generated attention route from graph/quant_kernel_compiler.zig.\n"
-        else
-            "// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.\n");
-        if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
-            const plan_id = try cuda_renderer.flashPrefillPlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            if (!flash_common_emitted) {
-                try out.appendSlice(allocator, cuda_renderer.flashPrefillCommonSource());
-                flash_common_emitted = true;
-            }
-            const body = try cuda_renderer.renderFlashPrefillInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-        } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-            const plan_id = try cuda_renderer.splitkOnlineDecodePlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            if (!splitk_common_emitted) {
-                try out.appendSlice(allocator, cuda_renderer.splitkOnlineCommonSource());
-                splitk_common_emitted = true;
-            }
-            const body = try cuda_renderer.renderSplitkOnlineDecodeInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-        } else {
-            const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingCudaAttentionRenderPlan;
-            const plan_id = try cuda_renderer.attentionPlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            const body = try cuda_renderer.renderAttentionInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-            if (artifact.cuda_attention_kernel == .gqa_decode_score_prework_hd512_f32)
-                try out.appendSlice(allocator, cuda_renderer.longPagedScorePreworkSource());
-        }
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaAttentionRenderPlan;
-    // Plans bake their shape constants in; share each repeated body.
-    const raw = try out.toOwnedSlice(allocator);
-    defer allocator.free(raw);
-    return cuda_kernel_fold.fold(allocator, raw);
+    return cuda_renderer.renderRuntimeAttentionRegion(allocator);
 }
 
 /// The attention runtime region emits bodies only. Keep the block-reduction
@@ -7496,7 +7443,7 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
 test "quant kernel compiler CUDA attention candidate stays in sync with the runtime bundle" {
     const bundle = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/cuda/artifacts/inference_cuda_kernels.cu", std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(bundle);
-    const attention_marker = "// quant-kernel-codegen:begin generated CUDA attention kernels";
+    const attention_marker = "// tile-codegen:begin quant_cuda.attention_runtime family";
     const attention_region_begin = std.mem.indexOf(u8, bundle, attention_marker) orelse return error.MissingCudaAttentionRuntimeMarker;
     try validateCudaRuntimeAttentionExternalHelpers(bundle[0..attention_region_begin]);
     const unfolded_bundle = try cuda_kernel_fold.unfold(std.testing.allocator, bundle);
@@ -13423,4 +13370,29 @@ test "metal renderer emits the shape-general two-row packed Q4_0 register-tile g
             try std.testing.expectEqual(@as(i32, 0), brace_depth);
         }
     }
+}
+
+test "quant kernel compiler runtime-wired CUDA attention artifacts are the lib/tile attention region kernels" {
+    const kernels = cuda_renderer.runtime_attention_kernels;
+    var index: usize = 0;
+    for (first_generated_attention_artifacts) |artifact| {
+        if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
+        try std.testing.expect(index < kernels.len);
+        switch (kernels[index]) {
+            .decode => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_attention_kernel.?);
+                try std.testing.expect(cudaAttentionRenderPlanForArtifact(artifact) != null);
+            },
+            .splitk => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_splitk_online_decode_kernel.?);
+                try std.testing.expect(cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) != null);
+            },
+            .flash => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_flash_prefill_kernel.?);
+                try std.testing.expect(cudaFlashPrefillRenderPlanForArtifact(artifact) != null);
+            },
+        }
+        index += 1;
+    }
+    try std.testing.expectEqual(kernels.len, index);
 }

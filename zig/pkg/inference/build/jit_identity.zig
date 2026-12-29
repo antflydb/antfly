@@ -105,7 +105,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/backends/generated_kernel_contracts.h",
         "src/ops/gpu/depthwise_program.h",
         "src/ops/gpu/masked_pool_program.h",
-        "src/graph/cuda_kernel_fold.zig",
         "src/tile/source_inputs.zig",
     };
     // Native includes and host ABI consumers affect qualification even when

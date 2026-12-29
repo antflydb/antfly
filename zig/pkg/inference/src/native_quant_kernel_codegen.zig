@@ -181,14 +181,10 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
 const metal_source_owners = [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
 };
-fn validateCudaAttentionHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
-    try quant_kernel_compiler.validateCudaRuntimeAttentionExternalHelpers(split.prefix);
-}
 fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
 }
 const cuda_runtime_source_owners = [_]NativeSourceOwner{
-    .{ .begin = cuda_runtime_attention_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeAttentionRegion, .split = splitCudaRuntimeAttentionRegion, .validate = validateCudaAttentionHelpers },
     .{ .begin = cuda_runtime_dev_matmul_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion, .split = splitCudaRuntimeDevMatmulRegion, .validate = validateCudaDevMatmulHelpers },
 };
 const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
@@ -314,23 +310,6 @@ fn splitSourceRegion(contents: []const u8, comptime begin_marker: []const u8, co
     const begin = std.mem.indexOf(u8, contents, begin_line).? + begin_line.len;
     const end = std.mem.indexOfPos(u8, contents, begin, end_line) orelse return error.SourceRegionMarkerMissing;
     return .{ .prefix = contents[0..begin], .region = contents[begin..end], .suffix = contents[end..] };
-}
-
-const cuda_runtime_attention_region_begin_marker = "// quant-kernel-codegen:begin generated CUDA attention kernels (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const cuda_runtime_attention_region_end_marker = "// quant-kernel-codegen:end generated CUDA attention kernels";
-
-const CudaRuntimeAttentionRegionSplit = SourceRegion;
-
-fn splitCudaRuntimeAttentionRegion(contents: []const u8) !SourceRegion {
-    return splitSourceRegion(contents, cuda_runtime_attention_region_begin_marker, cuda_runtime_attention_region_end_marker) catch |err| switch (err) {
-        error.SourceRegionMarkerDuplicate => error.CudaRuntimeAttentionRegionMarkerDuplicate,
-        else => error.CudaRuntimeAttentionRegionMarkerMissing,
-    };
-}
-
-fn cudaRuntimeAttentionRegionIsCurrent(contents: []const u8, expected: []const u8) !bool {
-    const split = try splitCudaRuntimeAttentionRegion(contents);
-    return std.mem.eql(u8, split.region, expected);
 }
 
 fn readCudaRuntimeSource(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
@@ -685,57 +664,6 @@ test "quant kernel codegen Metal runtime region matches the checked-in runtime s
     const split = try splitMetalRuntimeRegion(contents);
     try std.testing.expectEqualStrings(expected, split.region);
     try checkMetalRuntimeExternalHelpers(std.testing.allocator, split);
-}
-
-test "quant kernel codegen splits the CUDA attention runtime region on marker lines" {
-    const contents = "prefix\n" ++
-        cuda_runtime_attention_region_begin_marker ++ "\n" ++
-        "generated kernel\n" ++
-        cuda_runtime_attention_region_end_marker ++ "\n" ++
-        "suffix\n";
-    const split = try splitCudaRuntimeAttentionRegion(contents);
-    try std.testing.expectEqualStrings("generated kernel\n", split.region);
-    try std.testing.expect(std.mem.startsWith(u8, split.prefix, "prefix\n"));
-    try std.testing.expect(std.mem.startsWith(u8, split.suffix, cuda_runtime_attention_region_end_marker));
-    try std.testing.expectError(error.CudaRuntimeAttentionRegionMarkerMissing, splitCudaRuntimeAttentionRegion("no markers"));
-    try std.testing.expectError(
-        error.CudaRuntimeAttentionRegionMarkerMissing,
-        splitCudaRuntimeAttentionRegion(cuda_runtime_attention_region_begin_marker ++ "\nbody\n"),
-    );
-    try std.testing.expectError(
-        error.CudaRuntimeAttentionRegionMarkerMissing,
-        splitCudaRuntimeAttentionRegion("body\n" ++ cuda_runtime_attention_region_end_marker ++ "\n"),
-    );
-    const reversed = cuda_runtime_attention_region_end_marker ++ "\nbody\n" ++ cuda_runtime_attention_region_begin_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeAttentionRegionMarkerMissing, splitCudaRuntimeAttentionRegion(reversed));
-
-    const duplicate_begin = contents ++ cuda_runtime_attention_region_begin_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeAttentionRegionMarkerDuplicate, splitCudaRuntimeAttentionRegion(duplicate_begin));
-    const duplicate_end = contents ++ cuda_runtime_attention_region_end_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeAttentionRegionMarkerDuplicate, splitCudaRuntimeAttentionRegion(duplicate_end));
-    const orphan_end_before = cuda_runtime_attention_region_end_marker ++ "\n" ++ contents;
-    try std.testing.expectError(error.CudaRuntimeAttentionRegionMarkerDuplicate, splitCudaRuntimeAttentionRegion(orphan_end_before));
-}
-
-test "quant kernel codegen checks CUDA attention runtime region contents" {
-    const expected = "generated kernel\n";
-    const current = "prefix\n" ++
-        cuda_runtime_attention_region_begin_marker ++ "\n" ++
-        expected ++
-        cuda_runtime_attention_region_end_marker ++ "\n" ++
-        "suffix\n";
-    try std.testing.expect(try cudaRuntimeAttentionRegionIsCurrent(current, expected));
-    try std.testing.expect(!try cudaRuntimeAttentionRegionIsCurrent(current, "stale kernel\n"));
-}
-
-test "quant kernel codegen CUDA attention runtime region matches the checked-in bundle" {
-    const expected = try quant_kernel_compiler.renderCudaRuntimeAttentionRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    const contents = try readCudaRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitCudaRuntimeAttentionRegion(contents);
-    try quant_kernel_compiler.validateCudaRuntimeAttentionExternalHelpers(split.prefix);
-    try std.testing.expectEqualStrings(expected, split.region);
 }
 
 test "quant kernel codegen splits the CUDA dev matmul runtime region on exactly one marker pair" {
