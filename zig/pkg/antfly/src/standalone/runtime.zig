@@ -19348,6 +19348,8 @@ test "system catalog standalone paired sequence seed materializes live counters 
         try std.testing.expectEqual(@as(usize, 0), private.value.tables.len);
         const digest = std.fmt.bytesToHex(captured.checkpoint.sha256, .lower);
         const topology: seed.Topology = .{
+            .format_version = seed.topology_format_version,
+            .minimum_artifact_journal_reader = antfly.hot_standby.seed_topology.minimum_artifact_journal_reader,
             .generation = "sequence_seed",
             .catalog = seed.LogicalCatalog.fromExport(logical.value),
             .replicas = &.{},
