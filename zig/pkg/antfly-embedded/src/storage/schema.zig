@@ -670,6 +670,83 @@ pub fn serializeSchema(alloc: Allocator, schema: TableSchema) ![]u8 {
     return serializeSchemaFormat(alloc, schema, storage_format_version);
 }
 
+pub const released_restore_schema_version: u32 = 25;
+
+/// A restored scope commits the complete runtime schema as encoded by its
+/// admitting writer. New plans always pin serializeSchema. During replay of
+/// a released archive job we can also verify the exact v0.3.10–v0.3.12 ASCH
+/// bytes. Never accept a projection that loses a newer schema feature.
+pub fn matchesRestoreSchemaDigest(
+    alloc: Allocator,
+    schema: TableSchema,
+    expected: [32]u8,
+    policy: enum { current, released_archive },
+) !bool {
+    const current = try serializeSchema(alloc, schema);
+    defer alloc.free(current);
+    var actual: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(current, &actual, .{});
+    if (std.mem.eql(u8, &actual, &expected)) return true;
+
+    const released_encoding = released_restore_schema_version;
+    if (policy != .released_archive or requiredReaderVersion(schema) > released_encoding) return false;
+    const previous = try serializeSchemaFormat(alloc, schema, released_encoding);
+    defer alloc.free(previous);
+    std.crypto.hash.Blake3.hash(previous, &actual, .{});
+    if (!std.mem.eql(u8, &actual, &expected)) return false;
+    const decoded = try deserializeSchema(alloc, previous);
+    defer freeSchema(alloc, decoded);
+    const round_trip = try serializeSchema(alloc, decoded);
+    defer alloc.free(round_trip);
+    return std.mem.eql(u8, current, round_trip);
+}
+
+test "relational index system released restore schema pins the v0.3.12 typed frame independently" {
+    // Freeze the ASCH v25 layout independently of serializeSchemaFormat.
+    // Version 7, public relational table, one required BIGINT named id.
+    const released = "ASCH\x19\x00\x00\x00\x07\x00\x00\x00" ++
+        "\x03\x00\x00\x00row\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x0a\x00\x00\x00_timestamp\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x01\x01\x01\x00\x00\x00\x02\x00\x00\x00id\x02\x00\x00\x00id" ++
+        "\x04\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const a = std.testing.allocator;
+    var columns = [_]RelationalColumn{.{ .name = "id", .path = "id", .column_type = .integer, .required = true, .sql_element_type = .int64 }};
+    const schema: TableSchema = .{ .version = 7, .default_type = "row", .storage_mode = .relational, .requires_public_schema = true, .relational_columns = &columns };
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(released, &expected, .{});
+    try std.testing.expect(try matchesRestoreSchemaDigest(a, schema, expected, .released_archive));
+    try std.testing.expect(!try matchesRestoreSchemaDigest(a, schema, expected, .current));
+    // The physical integer tag is unchanged. Its SQL width is still committed.
+    columns[0].sql_element_type = .int32;
+    try std.testing.expect(!try matchesRestoreSchemaDigest(a, schema, expected, .released_archive));
+}
+
+test "relational index system released restore schema accepts only exact archive commitments" {
+    const a = std.testing.allocator;
+    for ([_]TableSchema{ .{}, .{ .storage_mode = .relational, .requires_public_schema = true } }) |schema| {
+        for ([_]u32{ 24, 25, 26, storage_format_version }) |encoding| {
+            const bytes = try serializeSchemaFormat(a, schema, encoding);
+            defer a.free(bytes);
+            var expected: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(bytes, &expected, .{});
+            try std.testing.expectEqual(encoding == storage_format_version, try matchesRestoreSchemaDigest(a, schema, expected, .current));
+            try std.testing.expectEqual(encoding == 25 or encoding == storage_format_version, try matchesRestoreSchemaDigest(a, schema, expected, .released_archive));
+            var changed = schema;
+            changed.version += 1;
+            try std.testing.expect(!try matchesRestoreSchemaDigest(a, changed, expected, .released_archive));
+            if (schema.storage_mode == .relational) {
+                var newer = schema;
+                newer.requires_constant_index_predicates = true;
+                try std.testing.expect(!try matchesRestoreSchemaDigest(a, newer, expected, .released_archive));
+            }
+            expected[0] ^= 1;
+            try std.testing.expect(!try matchesRestoreSchemaDigest(a, schema, expected, .released_archive));
+        }
+    }
+}
+
 /// Compare complete runtime schemas through their canonical durable encoding.
 /// This is intended for cold control-plane paths such as startup and restore,
 /// where accepting a partially matching public/runtime schema pair would make

@@ -1310,6 +1310,16 @@ def test_released_roll_inventory_matches_pytest_collection(monkeypatch):
     assert collected_ids(selector) == [name for name in cases if "[restarted-" in name]
 
 
+def test_released_restore_job_inventory_matches_pytest_collection():
+    cases = collected_ids(
+        "test_backup_restore.py::test_released_plaintext_raft_restore_job_survives_upgrade"
+    )
+    assert len(cases) == 2
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.RESTORE_UPGRADE_FOCUS])
+    )
+
+
 def test_released_transfer_inventory_matches_pytest_collection():
     matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
     cases = collected_ids(
@@ -3731,6 +3741,10 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert len(report["passed"]) == (
             4 if focus == local.DIRECTORY_UPGRADE_FOCUS else 1
         )
+        return
+    if focus == local.RESTORE_UPGRADE_FOCUS:
+        assert report["volume_recovery"]["verified_cases"] == 2
+        assert "verified_remounts" not in report["volume_recovery"]
         return
     if focus == local.ROLL_UPGRADE_FOCUS:
         assert report["volume_recovery"]["verified_cases"] == 32

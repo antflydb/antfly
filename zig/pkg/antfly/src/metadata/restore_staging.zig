@@ -408,13 +408,10 @@ fn foreignGenerationForTableId(alloc: std.mem.Allocator, child: Target, table_id
 }
 
 pub fn runtimeSchemaDigestForTable(alloc: std.mem.Allocator, schema_json: []const u8) !Digest {
-    const api_tables = @import("../api/tables.zig");
-    const runtime_schema = @import("antfly_local_sources").storage_schema;
-    var schema = try api_tables.parseValidatedTableSchema(alloc, schema_json);
-    defer schema.deinit(alloc);
-    const typed = try api_tables.deriveRuntimeTableSchema(alloc, schema);
-    defer runtime_schema.freeSchema(alloc, typed);
-    const encoded = try runtime_schema.serializeSchema(alloc, typed);
+    const local = @import("antfly_local_sources");
+    var prepared = try local.schema_mod.PreparedSchemaDefinition.init(alloc, schema_json);
+    defer prepared.deinit(alloc);
+    const encoded = try local.storage_schema.serializeSchema(alloc, prepared.runtime_schema);
     defer alloc.free(encoded);
     return @import("antfly_local_sources").storage_db_restore_staging_contract.digest(encoded);
 }
@@ -1315,7 +1312,19 @@ pub const Plan = struct {
             if (target.rewrite != null and target.generation_handoffs.len != target.ranges.len)
                 return error.RestoreSourceProofMissing;
             if (target.target_schema_digest) |cached| {
-                if (!std.mem.eql(u8, &cached, &try runtimeSchemaDigestForTable(alloc, table.schema_json))) return error.InvalidRestoreStaging;
+                // Both retained jobs and unapplied entries from a released
+                // Raft log arrive here. Keep the original receipt and scope.
+                const local = @import("antfly_local_sources");
+                const schema_mod = local.storage_schema;
+                var prepared = try local.schema_mod.PreparedSchemaDefinition.init(alloc, table.schema_json);
+                defer prepared.deinit(alloc);
+                const archive = !catalog and self.audience_bindings.len == 0 and
+                    !target.empty_generation and target.rewrite == null and target.population == null and
+                    target.source_artifacts.len != 0 and table.sql_persistence == null and
+                    table.schema_reader_requirements == null and table.storage.primary_key_policy_id == null and
+                    prepared.readerRequirements().semantic_version <= schema_mod.released_restore_schema_version;
+                if (!try schema_mod.matchesRestoreSchemaDigest(alloc, prepared.runtime_schema, cached, if (archive) .released_archive else .current))
+                    return error.InvalidRestoreStaging;
             }
             if ((target.empty_generation and target.schema_only_snapshot == null) or target.generation_handoffs.len != 0) {
                 const old = target.replace orelse return error.InvalidRestoreStaging;
@@ -3275,6 +3284,65 @@ test "relational integrity restore staging binds audiences only across a verifie
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(&changed));
     other[0].cohort_seal.?.fence.attempt += 1;
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(plan.audience_bindings));
+}
+
+test "relational integrity restore staging retains released catalog binding with independent public JSON" {
+    const a = std.testing.allocator;
+    const local = @import("antfly_local_sources");
+    const native = local.storage_db_relational_integrity_json;
+    const table: local.system_catalog_domain.Resource = .{ .kind = .table, .id = 7, .parent_id = 2, .name = "t", .storage_name = "p" };
+    const expected =
+        \\{"native_service":null,"kind":"table","id":7,"parent_id":2,"name":[116],"tablespace_id":0,"storage_name":[112],"placement_policy":{"placement_role":null,"desired_replica_count":null,"min_ranges":null},"location_json":[110,117,108,108],"source_json":[110,117,108,108],"graph_tables":[],"graph_indexes":[],"graph_revision":1}
+    ;
+    var target: Target = .{ .source_table_id = 3, .table = .{ .table_id = 7, .name = "p" }, .ranges = &.{}, .catalog_binding = table };
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    var stream: std.json.Stringify = .{ .writer = &wire.writer, .options = .{} };
+    try native.write(target, &stream);
+    try std.testing.expect(std.mem.indexOf(u8, wire.written(), "\"catalog_binding\":" ++ expected) != null);
+    const public = try std.json.Stringify.valueAlloc(a, table, .{});
+    defer a.free(public);
+    try std.testing.expect(std.mem.indexOf(u8, public, "native_service") == null);
+    try std.testing.expect(std.mem.indexOf(u8, public, "graph_") == null);
+    target.catalog_binding.?.sql_relation_id = 13;
+    var current: std.Io.Writer.Allocating = .init(a);
+    defer current.deinit();
+    var writer: std.json.Stringify = .{ .writer = &current.writer, .options = .{} };
+    try native.write(target, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, current.written(), "\"sql_relation_id\":13") != null);
+    try std.testing.expect(!std.mem.eql(u8, current.written(), wire.written()));
+}
+
+test "relational integrity restore staging retains released native table bytes and binds all extensions" {
+    const a = std.testing.allocator;
+    const native = @import("antfly_local_sources").storage_db_relational_integrity_json;
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
+    var record: records.TableRecord = .{ .table_id = 7, .name = "t" };
+    try native.write(record, &stream);
+    // v0.3.12 reflected all 19 fields. In particular the integrity encoding
+    // includes query_indexes_json and the two default object storage fields.
+    const expected =
+        \\{"relational_retirement_json":[],"lake_index_catalog_json":[],"storage":{"engine":"local","dense_embeddings":"primary_lsm"},"object_storage_generation":0,"object_storage_identity":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"storage_migration":null,"table_id":7,"name":[116],"description":[],"schema_json":[],"read_schema_json":[],"indexes_json":[123,125],"query_indexes_json":[],"replication_sources_json":[91,93],"placement_role":[100,97,116,97],"restore_backup_id":[],"restore_location":[],"desired_replica_count":3,"min_ranges":1}
+    ;
+    try std.testing.expectEqualStrings(expected, output.written());
+    const digest = OwnerContract.digest(expected);
+    record.storage.primary_key_policy_id = .{ .bytes = @splat(9) };
+    record.routing_has_dag = true;
+    record.routing_storage_binding = @splat(2);
+    record.sql_materialized_view_id = 12;
+    record.sql_native_indexes_json = "[]";
+    record.full_text_read_index = "text_3";
+    record.schema_reader_requirements = .{ .encoding_version = 25, .semantic_version = 13 };
+    var bound: std.Io.Writer.Allocating = .init(a);
+    defer bound.deinit();
+    var writer: std.json.Stringify = .{ .writer = &bound.writer, .options = .{} };
+    try native.write(record, &writer);
+    try std.testing.expect(!std.mem.eql(u8, &digest, &OwnerContract.digest(bound.written())));
+    var reread = try std.json.parseFromSlice(records.TableRecord, a, bound.written(), .{});
+    defer reread.deinit();
+    try std.testing.expectEqualDeep(record, reread.value);
 }
 
 test "relational integrity restore staging shares one plan across document and typed tables" {

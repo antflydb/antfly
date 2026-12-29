@@ -276,6 +276,7 @@ STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 ROLL_UPGRADE_FOCUS = "released-raft-rolling"
+RESTORE_UPGRADE_FOCUS = "released-restore-jobs"
 AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
 DIRECTORY_UPGRADE_FOCUS = "released-directory-upgrade"
 INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
@@ -284,6 +285,7 @@ RELEASE_VOLUME_FOCUSES = (
     STANDBY_UPGRADE_FOCUS,
     RAFT_UPGRADE_FOCUS,
     ROLL_UPGRADE_FOCUS,
+    RESTORE_UPGRADE_FOCUS,
     INDEX_UPGRADE_FOCUS,
     TRANSFER_UPGRADE_FOCUS,
 )
@@ -664,6 +666,14 @@ FOCUSED = {
     },
     ROLL_UPGRADE_FOCUS: {
         "test_backup_restore": {RELEASE_ROLL_TEST: tuple(RELEASE_ROLLS)}
+    },
+    RESTORE_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            "test_released_plaintext_raft_restore_job_survives_upgrade": (
+                "portable",
+                "native",
+            )
+        }
     },
     INDEX_UPGRADE_FOCUS: {
         "test_backup_restore": {

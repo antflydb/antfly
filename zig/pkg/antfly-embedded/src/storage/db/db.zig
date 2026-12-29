@@ -55922,6 +55922,15 @@ pub const DB = struct {
         return self.beginRestoreStagingWithMarker(alloc, scope, null, null, null);
     }
 
+    fn requireRestoreSchema(alloc: Allocator, scope: @import("restore_staging.zig").Scope, schema: schema_mod.TableSchema) !void {
+        const archive = scope.preserve_artifacts and scope.audience_bindings.len == 0 and
+            !scope.empty_generation and scope.rewrite == null and scope.population == null and
+            scope.catalog_intent_digest == null and scope.frozen_base == null and
+            !std.mem.allEqual(u8, &scope.source_descriptor_digest, 0);
+        if (!try schema_mod.matchesRestoreSchemaDigest(alloc, schema, scope.target_schema_digest, if (archive) .released_archive else .current))
+            return error.RestoreStagingScopeChanged;
+    }
+
     /// Install the immutable historical read mapping before constructing any
     /// versioned projection. This does not switch the active row schema or
     /// import source-local migration progress. hot-standby begin carries the same mapping
@@ -55945,9 +55954,7 @@ pub const DB = struct {
         if (!scope.target_namespace.eql(self.core.identity_namespace)) return error.RestoreStagingScopeChanged;
         const active = self.core.schema orelse return error.RestoreStagingScopeChanged;
         if (historical.version >= active.version or historical.storage_mode != active.storage_mode) return error.InvalidRestoreMigrationState;
-        const active_encoded = try schema_mod.serializeSchema(alloc, active);
-        defer alloc.free(active_encoded);
-        if (!std.mem.eql(u8, &@import("restore_staging.zig").digest(active_encoded), &scope.target_schema_digest)) return error.RestoreStagingScopeChanged;
+        try requireRestoreSchema(alloc, scope, active);
         var txn = try self.core.store.beginWriteTxn();
         var history_txn_open = true;
         defer if (history_txn_open) txn.abort();
@@ -56018,9 +56025,7 @@ pub const DB = struct {
             else => return err,
         };
         if (!std.mem.eql(u8, public_json, descriptor.schema_json)) return error.RestoreStagingScopeChanged;
-        const native_schema = try schema_mod.serializeSchema(alloc, self.core.schema orelse .{});
-        defer alloc.free(native_schema);
-        if (!std.mem.eql(u8, &staging.digest(native_schema), &descriptor.scope.target_schema_digest)) return error.RestoreStagingScopeChanged;
+        try requireRestoreSchema(alloc, descriptor.scope, self.core.schema orelse .{});
         try txn.put(staging.bootstrap_key, encoded);
         try txn.commit();
         txn_open = false;
@@ -56331,9 +56336,7 @@ pub const DB = struct {
                 if (try cursor.seekAtOrAfter(prefix)) |entry| if (std.mem.startsWith(u8, entry.key, prefix)) return error.RestoreStagingTargetNotEmpty;
             }
         }
-        const schema_bytes = try schema_mod.serializeSchema(alloc, self.core.schema orelse .{});
-        defer alloc.free(schema_bytes);
-        if (!std.mem.eql(u8, &staging.digest(schema_bytes), &scope.target_schema_digest)) return error.RestoreStagingScopeChanged;
+        try requireRestoreSchema(alloc, scope, self.core.schema orelse .{});
         var initial_identity_summary: ?doc_identity.VisibilitySummary = null;
         if (scope.preserve_artifacts or scope.empty_generation) {
             // Native cache pages precede primary rows. Bind a proven-pristine

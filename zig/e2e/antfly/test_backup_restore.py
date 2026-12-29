@@ -22984,7 +22984,144 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
     backup_format: str,
 ) -> None:
     """Verify restored documents, indexed row values, and row versions after crashes."""
-    cluster = three_by_three_backup_cluster
+    _exercise_mixed_restore(three_by_three_backup_cluster, backup_format)
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_released_plaintext_raft_restore_job_survives_upgrade(
+    request, pinned_plaintext_writer, encrypted_owner_workspace, backup_format
+):
+    """Recover the released job on the original plaintext roots without resubmission."""
+    candidate = resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN))
+    )
+    work = encrypted_owner_workspace
+    cluster = ThreeByThreeBackupCluster(
+        pinned_plaintext_writer, backend="raft", root_parent=work
+    )
+    try:
+        _assert_archive_device(work, cluster.root, *cluster.data_volumes)
+        _exercise_mixed_restore(cluster, backup_format, upgrade_to=candidate)
+        cluster.assert_processes_alive()
+        _assert_archive_device(work, cluster.root, *cluster.data_volumes)
+    finally:
+        cluster.stop()
+    record_volume_evidence(request)
+
+
+def _assert_restore_continuity(previous, job, *, pending):
+    # An election can advance the attempt. The admission itself cannot change.
+    for field in ("job_id", "created_at_ms", "idempotency_key", "backup_id", "scope"):
+        assert job[field] == previous[field]
+    assert job["attempt_id"] >= previous["attempt_id"]
+    assert not job["cancel_requested"]
+    if pending:
+        assert job["phase"] in ("queued", "running")
+        assert job["published_table_count"] == job["completed_table_count"] == 0
+    else:
+        assert job["phase"] == "succeeded"
+
+
+def _wait_for_released_restore_plan(cluster, leader, job_id, source_topologies):
+    # A job claim can precede reservation. Each assigned voter receives the
+    # complete immutable plan, even before that voter opens its private owners.
+    endpoint = (
+        cluster.metadata_admin_urls[leader - 1] + "/internal/v1/catalog/provisioning"
+    )
+    node = cluster.data_node_ids[0]
+
+    def digest(raw):
+        value = bytes(raw)
+        assert len(value) == 32 and any(value)
+        return value.hex()
+
+    def probe():
+        try:
+            response = requests.post(
+                endpoint,
+                headers=internal_service_headers(),
+                json={"node_id": node},
+                timeout=3,
+                allow_redirects=False,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            return None
+        if response.status_code in (502, 503, 504):
+            return None
+        assert response.status_code == 200
+        snapshot = response.json()
+        assert snapshot["node_id"] == node
+        jobs = snapshot["catalog"]["jobs_json"]
+        if not jobs:
+            return None
+        # This isolated cluster has only the admitted mixed restore. The ID
+        # embeds its public job and the original staging attempt, which can
+        # precede the current worker attempt after a metadata election.
+        assert len(jobs) == 1
+        job = json.loads(jobs[0])
+        plan = job["plan"]
+        owner, attempt = struct.unpack("<QQ", bytes(plan["id"]))
+        assert owner == int(job_id) and attempt > 0
+        assert job["state"] == "importing" and job["completed_owners"] == 0
+        incarnation = snapshot["metadata_incarnation"]
+        assert re.fullmatch("[0-9a-f]{32}", incarnation)
+        if plan.get("expected_incarnation") is not None:
+            assert bytes(plan["expected_incarnation"]) == incarnation.encode()
+        targets = {}
+        for target in plan["targets"]:
+            source = target["source_table_id"]
+            destination = target["table"]["table_id"]
+            assert source not in targets and source != destination
+            binding = target.get("catalog_binding")
+            catalog = None
+            if binding is not None:
+                assert binding["kind"] == "table" and binding["id"] == destination
+                assert binding["storage_name"] == target["table"]["name"]
+                catalog = (binding["parent_id"], binding["id"])
+            groups = {row["group_id"] for row in target["ranges"]}
+            targets[source] = (
+                destination,
+                groups,
+                digest(target["target_schema_digest"]),
+                catalog,
+            )
+        assert set(targets) == {value[0] for value in source_topologies.values()}
+        assert len({target[2] for target in targets.values()}) == 2
+        # The stored digest can outlive a changed re-encoding. Compare the
+        # nested wire projection too, without retaining locations or bindings.
+        encoded = json.dumps(plan, separators=(",", ":")).encode()
+        return {
+            "catalog": (snapshot["metadata_group_id"], incarnation),
+            "staging": (owner, attempt),
+            "plan_digest": digest(job["plan_digest"]),
+            "cohort_digest": digest(plan["cohort_digest"]),
+            "projection_sha256": hashlib.sha256(encoded).hexdigest(),
+            "targets": targets,
+        }
+
+    pin = wait_until(probe, timeout_s=30, interval_s=0.25)
+    assert pin is not None, "no private mixed restore plan assigned to the data voter"
+    return pin
+
+
+def _assert_mixed_restore_result(job):
+    assert job["result"]["committed_table_count"] == 2, job
+    assert job["result"]["failed_table_count"] == 0, job
+    assert job["published_table_count"] == 2, job
+    assert job["completed_table_count"] == 2, job
+    assert job["durability_pending_table_count"] == 0, job
+
+
+def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
+    if upgrade_to:
+        assert cluster.backend == "raft" and cluster.catalog_incarnation
+        released_roots = {
+            node: cluster._store_root_proof(node, cluster.catalog_incarnation)[
+                "identity"
+            ]
+            for node in cluster.data_node_ids
+        }
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     legacy_tree = backup_format == "native-legacy-tree"
@@ -23187,6 +23324,21 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             == expected_sql_rows
         ), cluster.debug_logs()
 
+        if upgrade_to:
+            # Every source voter must actually hold the released rows. The
+            # filesystem is encrypted, but this drill keeps engine bytes clear.
+            for table, rows in zip(tables, (documents, relational_rows), strict=True):
+                topology = source_topologies[table]
+                _assert_group_local_rows(cluster, topology, rows)
+                for node in cluster.data_node_ids:
+                    for group in topology[1]:
+                        primary = (
+                            cluster._data_volume(node)
+                            / f"data-{node}-replicas/group-{group}/table-db"
+                        )
+                        assert primary.is_dir()
+                        assert not (primary / "directory.key").exists()
+
         backup_dir = Path(
             tempfile.mkdtemp(prefix="mixed-repository-", dir=cluster.root)
         )
@@ -23265,16 +23417,29 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             leader_id = cluster.metadata_stable_leader_id(timeout_s=30)
             assert leader_id is not None, cluster.debug_logs()
             coordinator = leader_id - 1
-        for proc in cluster.data_procs:
+        stopped = tuple(cluster.data_procs)
+        for proc in stopped:
             proc.send_signal(signal.SIGSTOP)
         try:
+            restore_key = f"resume-{suffix}"
             response = session.post(
                 f"{cluster.metadata_public_urls[coordinator]}/restore",
                 json={**repository, "restore_mode": "fail_if_exists"},
+                headers={"Idempotency-Key": restore_key} if upgrade_to else None,
                 timeout=30,
             )
             assert response.status_code == 202, response.text
-            job_id = response.json()["job_id"]
+            admission = response.json()
+            job_id = admission["job_id"]
+            if upgrade_to:
+                location = f"{ANTFLY_PUBLIC_API_ROOT}/restore/jobs/{job_id}"
+                assert response.headers["Location"] == location
+                assert response.headers["Idempotency-Key"] == restore_key
+                assert admission["idempotency_key"] == restore_key
+                assert admission["backup_id"] == backup_id
+                assert admission["scope"] == "cluster"
+                assert int(job_id) > 0 and admission["created_at_ms"] > 0
+                assert admission["phase"] in ("queued", "running")
             cluster.metadata_procs[coordinator].kill()
             cluster.metadata_procs[coordinator].wait(timeout=10)
             if cluster.backend == "quepaxa":
@@ -23290,8 +23455,8 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                 assert successor != coordinator, cluster.debug_logs()
                 successors = [cluster.metadata_public_urls[successor]]
 
-            def read_recovered_job() -> dict | None:
-                for base in successors:
+            def read_recovered_job(bases) -> dict | None:
+                for base in bases:
                     try:
                         result = session.get(f"{base}/restore/jobs/{job_id}", timeout=2)
                     except requests.RequestException:
@@ -23300,15 +23465,51 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                         return _check_response(result)
                 return None
 
-            recovered = wait_until(read_recovered_job, timeout_s=30, interval_s=0.25)
+            def released_attempt():
+                job = read_recovered_job(successors)
+                if job is not None and upgrade_to:
+                    _assert_restore_continuity(admission, job, pending=True)
+                    # Require an actual released worker claim before the cut.
+                    if job["attempt_id"] == 0:
+                        return None
+                return job
+
+            recovered = wait_until(released_attempt, timeout_s=30, interval_s=0.25)
             assert recovered is not None, cluster.debug_logs()
             assert recovered["job_id"] == job_id, recovered
             assert recovered["phase"] not in ("succeeded", "failed", "cancelled"), (
                 recovered
             )
-            cluster.restart_crashed_node(metadata=True, index=coordinator)
+            if upgrade_to:
+                released_plan = _wait_for_released_restore_plan(
+                    cluster, successor_id, job_id, source_topologies
+                )
+                # No released owner can answer on behalf of the new binary.
+                # Verify durable pending work before opening any data voter.
+                cluster.metadata_command_prefix = (upgrade_to, "metadata")
+                cluster.data_command_prefix = (upgrade_to, "data")
+                cluster.cli_binary = upgrade_to
+
+                def before_data(leader):
+                    assert all(proc.poll() is not None for proc in stopped)
+                    base = cluster.metadata_public_urls[leader - 1]
+                    cold = wait_until(
+                        lambda: read_recovered_job([base]),
+                        timeout_s=30,
+                        interval_s=0.25,
+                    )
+                    assert cold is not None, cluster.debug_logs()
+                    _assert_restore_continuity(recovered, cold, pending=True)
+                    reopened = _wait_for_released_restore_plan(
+                        cluster, leader, job_id, source_topologies
+                    )
+                    assert reopened == released_plan
+
+                _cold_restart_raft_roster(cluster, before_data=before_data)
+            else:
+                cluster.restart_crashed_node(metadata=True, index=coordinator)
         finally:
-            for proc in cluster.data_procs:
+            for proc in stopped:
                 if proc.poll() is None:
                     proc.send_signal(signal.SIGCONT)
 
@@ -23338,11 +23539,9 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             f"job={completed} last_restore_observations={last_restore_observations}\n"
             f"{cluster.debug_logs()}"
         )
-        assert completed["result"]["committed_table_count"] == 2, completed
-        assert completed["result"]["failed_table_count"] == 0, completed
-        assert completed["published_table_count"] == 2, completed
-        assert completed["completed_table_count"] == 2, completed
-        assert completed["durability_pending_table_count"] == 0, completed
+        _assert_mixed_restore_result(completed)
+        if upgrade_to:
+            _assert_restore_continuity(recovered, completed, pending=False)
         for table in tables:
             assert wait_until(
                 lambda table=table: cluster.refresh_table_identity(table), timeout_s=30
@@ -23355,6 +23554,11 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             assert current is not None and current[1].isdisjoint(
                 source_topologies[table][1]
             )
+            if upgrade_to:
+                source_id = source_topologies[table][0]
+                assert current == released_plan["targets"][source_id][:2]
+                rows = documents if table == document_table else relational_rows
+                _assert_group_local_rows(cluster, current, rows)
 
         # Crash a real storage process, retain the other two voters, and prove
         # index reads remain available before reopening its physical replicas.
@@ -23409,6 +23613,15 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         survivors = cluster.data_api_urls[1:]
+        if upgrade_to:
+            base = cluster.metadata_leader_public_url()
+            durable = wait_until(
+                lambda: read_recovered_job([base]), timeout_s=30, interval_s=0.25
+            )
+            assert durable is not None, cluster.debug_logs()
+            _assert_restore_continuity(completed, durable, pending=False)
+            _assert_mixed_restore_result(durable)
+            assert durable["attempt_id"] == completed["attempt_id"]
         for base in survivors:
             assert_restored_tables(base)
 
@@ -23479,6 +23692,30 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
             interval_s=0.25,
         )
         assert restored_sql_rows is not None, cluster.debug_logs()
+        if upgrade_to:
+            # Recover and re-open the released job with its historical pins.
+            # A *new* publication requires the same owners to enroll their
+            # ML-DSA verifiers once the complete upgraded roster is available.
+            from publication_rollout import verify_publication_gate
+
+            assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
+            upgraded = {}
+            for node, old in released_roots.items():
+                proof = cluster._store_root_proof(node, cluster.catalog_incarnation)
+                identity = proof["identity"]
+                assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
+                assert identity["pq_key_id"] and proof["mldsa87"]["signature"]
+                cluster._enroll_root_internally(proof)
+                upgraded[node] = identity
+            assert len(
+                {identity["pq_key_id"] for identity in upgraded.values()}
+            ) == len(released_roots)
+            leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None
+            for identity in upgraded.values():
+                verify_publication_gate(
+                    cluster.metadata_admin_urls[leader - 1], identity, activated=True
+                )
         index = "restored_tenant_id_idx"
         ddl = session.post(
             f"{survivors[0]}/sql",
@@ -23742,7 +23979,7 @@ def test_released_plaintext_raft_rolling_upgrade(
     request.node.user_properties.append(("released_roll", json.dumps(evidence)))
 
 
-def _cold_restart_raft_roster(cluster):
+def _cold_restart_raft_roster(cluster, *, before_data=None):
     processes = [*cluster.data_procs, *cluster.metadata_procs]
     for process in processes:
         process.kill()
@@ -23751,7 +23988,10 @@ def _cold_restart_raft_roster(cluster):
     cluster.restart_crashed_nodes(
         metadata=True, indices=range(len(cluster.metadata_procs))
     )
-    assert cluster.metadata_stable_leader_id(timeout_s=30) is not None
+    leader = cluster.metadata_stable_leader_id(timeout_s=30)
+    assert leader is not None
+    if before_data is not None:
+        before_data(leader)
     cluster.restart_crashed_nodes(
         metadata=False, indices=range(len(cluster.data_procs))
     )
