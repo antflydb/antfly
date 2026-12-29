@@ -1788,7 +1788,14 @@ pub fn appendStatementSuccessor(store: *docstore.DocStore, a: std.mem.Allocator,
     {
         var tx = try store.beginReadTxn();
         defer tx.abort();
-        try stageOrderedSuccessor(&tx, a, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, writes);
+        try stageOrderedSuccessor(&tx, a, &cut.plan, &cut.parents, &install.record, writes);
+    }
+    if (cut.plan.kind == .merge) {
+        if (group == cut.plan.destination) {
+            const range = install.record.descriptor.initial_range orelse .{};
+            try appendGroupRangeWrite(a, group, .{ .start = range.start, .end = range.end }, writes, deletes);
+        }
+        return;
     }
     if (group != cut.plan.source) return;
     const state = try currentSplitState(store, a, group) orelse return error.ConflictingSplitTransition;
@@ -1805,14 +1812,15 @@ pub fn appendStatementSuccessor(store: *docstore.DocStore, a: std.mem.Allocator,
 /// from a committed metadata decision. Read all predecessor controls in
 /// one transaction and stage the replacement alongside the Raft watermark.
 /// An initial drain cannot authorize a successor, even on a fresh replica.
-pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, plan: *const @import("../../metadata/storage/statement_activation.zig").Split.Prepared, proof: @import("../../metadata/storage/statement_activation.zig").Split.Frozen, parent_key: [32]u8, sequence: u64, next: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, plan: *const @import("../../metadata/storage/statement_activation.zig").Split.Prepared, parents: *const @import("../../metadata/storage/statement_activation.zig").Split.Parents, next: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
     const group = next.fence.route.group_id;
     try next.verifySplitSide(a, plan, .next);
     const selected = for (plan.next.ranges) |r| {
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
-    const change = try @import("../../metadata/storage/statement_activation.zig").Split.successor(plan, selected, proof, parent_key, sequence, next.copy_predecessor, next.installed);
-    if (group == plan.destination) {
+    const change = try parents.derive(plan, selected, next.copy_predecessor, next.installed);
+    const child = plan.kind == .split and group == plan.destination;
+    if (child) {
         // The raw store cannot validate the native bootstrap receipt.
         // Only an empty owner at the declared boundary is eligible. The
         // native baseline txn checks the exact copy before installing.
@@ -1838,7 +1846,16 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
         // not smuggle a new schema, identity or storage generation.
         var expected = next.target();
         expected.descriptor = before.value.descriptor;
-        if (group == plan.source) expected.descriptor.initial_range = next.descriptor.initial_range;
+        if (plan.kind == .merge and group == plan.destination) {
+            const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+            const interval_key = try groupRangeKeyAlloc(a, group);
+            defer a.free(interval_key);
+            const old = try range_state.decodeRangeBorrowed(try txn.get(interval_key));
+            const enlarged = next.descriptor.initial_range orelse .{};
+            if (!std.meta.eql(digest(old.start, old.end), before.value.bounds) or
+                !std.meta.eql(digest(enlarged.start, enlarged.end), next.bounds)) return error.InvalidTimelineOwner;
+            expected.descriptor.initial_range = next.descriptor.initial_range;
+        } else if (group == plan.source) expected.descriptor.initial_range = next.descriptor.initial_range;
         if (!std.meta.eql(try expected.admissionDigest(a), try next.target().admissionDigest(a))) return error.InvalidTimelineOwner;
         const head = try statementHeadTxn(txn, group);
         if (!std.meta.eql(head.position, change.parent.position) or !std.meta.eql(head.seal, change.parent.seal)) return error.InvalidTimelinePosition;
@@ -1856,7 +1873,7 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
                 .transition_id = plan.transition,
                 .attempt_epoch = plan.attempt,
                 .destination_group_id = plan.destination,
-                .delta_sequence = sequence,
+                .delta_sequence = parents.sequence,
             });
             if (!std.meta.eql(seal, head.seal orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         }
@@ -1885,7 +1902,7 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
         errdefer a.free(key);
         writes.appendAssumeCapacity(.{ .key = key, .value = try next.encode(a, group) });
     }
-    if (group != plan.destination) {
+    if (!child) {
         const old = try txn.get(try std.fmt.bufPrint(&buf, route_key_format, .{group}));
         try RouteLineage.append(txn, a, group, old, writes.items[writes.items.len - 1].value, next.installed, writes);
     } else if ((try RouteLineage.read(txn, group)).len != 0) return error.InvalidTimelineOwner;
@@ -2240,6 +2257,35 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     var route = try statementRouteTxn(txn, alloc, group) orelse return error.MissingTimelineBaseline;
     defer route.deinit();
     return splitSealForRouteTxn(txn, alloc, group, &route.value, request);
+}
+
+/// The native stage is the only copy journal. Check the physical range if
+/// the raw replica has materialized it. An unseeded follower still knows
+/// its immutable bounds from the installation record.
+pub fn checkStatementMergePrefix(store: *docstore.DocStore, a: std.mem.Allocator, group: u64, route: *const statement_route.Record, copy: @import("../statement_entry.zig").MergeCopy.Prefix, previous: StatementPosition, incoming: StatementPosition) !bool {
+    if (route.fence.route.group_id != group or !std.meta.eql(route.bounds, copy.bounds)) return error.InvalidTimelineOwner;
+    if (copy.predecessor.index < route.installed.index or copy.predecessor.term < route.installed.term or
+        (copy.predecessor.index == route.installed.index and copy.predecessor.term != route.installed.term))
+        return error.InvalidTimelinePosition;
+    const current = try copy.current(previous, incoming);
+    var read = try store.beginProbeTxn();
+    defer read.abort();
+    if (try declaredRangeTxn(&read, a, group)) |range| {
+        defer range_state.freeRange(a, range);
+        const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start, range.end);
+        if (!std.meta.eql(digest, route.bounds)) return error.InvalidTimelineOwner;
+    }
+    if (try currentSplitStateTxn(&read, a, group)) |active| {
+        freeSplitState(a, active);
+        return error.ConflictingSplitTransition;
+    }
+    if (try mergeSourceStateAt(&read, a, group)) |source| if (source.phase != .rolled_back) return error.MergeSourceFenced;
+    if (try currentMergeReceiverStateTxn(&read, a, group)) |held| {
+        var receiver = held;
+        defer receiver.deinit(a);
+        if (receiver.phase == .accepting or receiver.phase == .rolling_back) return error.ConflictingMergeTransition;
+    }
+    return current;
 }
 
 /// Fold a source transition at the exact raw prefix shared by the
@@ -6544,7 +6590,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     const binding_command = activation.Split.Decision{ .prior = intent, .split = split, .sequence = 0, .proofs = &.{proof} };
                     const committed_cut = try binding_command.encode(a);
                     defer a.free(committed_cut);
-                    const successor_bytes = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, successor_route.target(), 0);
+                    const successor_bytes = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, null, successor_route.target(), 0);
                     defer a.free(successor_bytes);
                     try @import("apply_store.zig").checkStatementSuccessor(&projection, &successor_route, successor_bytes);
                     const handoff = try statement_route.decodeInstall(a, 91, successor_route.installed, successor_bytes);
@@ -6554,7 +6600,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     try std.testing.expectEqualDeep(successor_route, handoff.record);
                     try std.testing.expectError(error.InvalidTimelinePosition, statement_route.decodeInstall(a, 91, point.position, successor_bytes));
                     try std.testing.expectError(error.InvalidTimelineRecord, statement_route.decodeInstall(a, 92, successor_route.installed, successor_bytes));
-                    const wrong_parent = try statement_route.encodeSuccessor(a, committed_cut, @splat(2), successor_route.target(), 0);
+                    const wrong_parent = try statement_route.encodeSuccessor(a, committed_cut, @splat(2), null, successor_route.target(), 0);
                     defer a.free(wrong_parent);
                     try std.testing.expectError(error.InvalidTimelineOwner, statement_route.decodeInstall(a, 91, successor_route.installed, wrong_parent));
                     var changes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
@@ -6564,15 +6610,15 @@ test "shard state snapshot recovers the installed statement route after owner re
                         defer prior_tx.abort();
                         var forged = proof;
                         forged.progress.position.index += 1;
-                        try std.testing.expectError(error.InvalidTimelineOwner, stageOrderedSuccessor(&prior_tx, a, &prepared, forged, key.public_key, 0, &successor_route, &changes));
+                        try std.testing.expectError(error.InvalidTimelineOwner, stageOrderedSuccessor(&prior_tx, a, &prepared, &@import("../../metadata/storage/statement_activation.zig").Split.Parents.single(&forged, key.public_key, 0), &successor_route, &changes));
                         try std.testing.expectEqual(0, changes.items.len);
                         var swapped = handoff.record;
                         swapped.descriptor.lsm_root_generation += 1;
-                        try std.testing.expectError(error.InvalidTimelineOwner, stageOrderedSuccessor(&prior_tx, a, &verified.plan, verified.proof, verified.parent_key, verified.sequence, &swapped, &changes));
+                        try std.testing.expectError(error.InvalidTimelineOwner, stageOrderedSuccessor(&prior_tx, a, &verified.plan, &verified.parents, &swapped, &changes));
                         try std.testing.expectEqual(0, changes.items.len);
-                        try stageOrderedSuccessor(&prior_tx, a, &verified.plan, verified.proof, verified.parent_key, verified.sequence, &handoff.record, &changes);
+                        try stageOrderedSuccessor(&prior_tx, a, &verified.plan, &verified.parents, &handoff.record, &changes);
                         try std.testing.expectEqual(4, changes.items.len);
-                        try std.testing.expectError(error.InvalidTimelinePosition, stageOrderedSuccessor(&prior_tx, a, &prepared, proof, key.public_key, 0, &successor_route, &changes));
+                        try std.testing.expectError(error.InvalidTimelinePosition, stageOrderedSuccessor(&prior_tx, a, &prepared, &@import("../../metadata/storage/statement_activation.zig").Split.Parents.single(&proof, key.public_key, 0), &successor_route, &changes));
                     }
                     var finalized_writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
                     defer freeOwnedWrites(a, &finalized_writes);
@@ -6601,7 +6647,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     defer raw_read.abort();
                     const installed_route = (try statementRouteTxn(&raw_read, a, 91)).?;
                     defer installed_route.deinit();
-                    const reconstructed = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, installed_route.value.target(), installed_route.value.copy_predecessor);
+                    const reconstructed = try statement_route.encodeSuccessor(a, committed_cut, key.public_key, null, installed_route.value.target(), installed_route.value.copy_predecessor);
                     defer a.free(reconstructed);
                     try std.testing.expectEqualSlices(u8, successor_bytes, reconstructed);
                     const replaced = try statementHeadTxn(&raw_read, 91);

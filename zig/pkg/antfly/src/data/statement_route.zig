@@ -286,25 +286,24 @@ const SuccessorWire = struct {
     descriptor: Descriptor,
     decision: []const u8,
     parent_key: [32]u8,
+    other_parent_key: ?[32]u8 = null,
 };
 
 pub const Replacement = struct {
     plan: Split.Prepared,
-    proof: Split.Frozen,
-    parent_key: [32]u8,
-    sequence: u64,
+    parents: Split.Parents,
 };
 
 /// Only the data leader may propose these bytes after matching SSD1 and
 /// the enrolled parent key under a linearizable metadata read. Replicas
 /// use the committed copy, including arbitrary binary partition keys.
-pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, target: Target, copy_predecessor: u64) ![]u8 {
+pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, other_parent_key: ?[32]u8, target: Target, copy_predecessor: u64) ![]u8 {
     try target.validate();
     if (committed.len > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
     defer a.free(encoded);
-    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = install_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = install_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key, .other_parent_key = other_parent_key }, .{});
     errdefer a.free(bytes);
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     return bytes;
@@ -328,20 +327,16 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     decoder.decode(body, raw.decision) catch return error.InvalidTimelineRecord;
     const cut = try Split.Decision.read(arena, body);
     const plan = try cut.split.prepare(arena, Activation.Receipt.from(cut.prior), cut.prior);
-    const parent = if (group == plan.destination) plan.source else group;
-    const ordinal = for (plan.prior.ranges, 0..) |r, i| {
-        if (r.group == parent) break i;
-    } else return error.InvalidTimelineOwner;
+    const parents = try Split.Parents.select(&plan, group, &cut, raw.parent_key, raw.other_parent_key);
     const mounted = for (plan.next.ranges) |r| {
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
-    const proof = cut.proofs[ordinal];
-    const successor = try Split.successor(&plan, mounted, proof, raw.parent_key, cut.sequence, raw.copy_predecessor, position);
+    const successor = try parents.derive(&plan, mounted, raw.copy_predecessor, position);
     const target = Target{ .table = raw.table, .fence = &raw.fence, .descriptor = raw.descriptor };
     var record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
     record.copy_predecessor = raw.copy_predecessor;
     if (raw.fence.topology_epoch != plan.next_epoch) return error.InvalidTableTransitionFence;
-    return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .proof = proof, .parent_key = raw.parent_key, .sequence = cut.sequence } };
+    return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .parents = parents } };
 }
 
 pub const Installation = struct {
@@ -393,8 +388,8 @@ pub const Installation = struct {
             // Before first apply the source still owns the entire parent.
             // Only the exact frozen head may enter the rebase path.
             const cut = self.replacement orelse return err;
-            if (err != error.InvalidTimelineOwner or lease.group != cut.plan.source) return err;
-            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
+            if (err != error.InvalidTimelineOwner or lease.group != (if (cut.plan.kind == .merge) cut.plan.destination else cut.plan.source)) return err;
+            const change = try cut.parents.derive(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed);
             const old = try lease.replayHead(lineage, change.parent.seal.?.bounds) orelse return err;
             if (!std.meta.eql(old, change.parent)) return error.InvalidTimelineBaseline;
             break :blk null;
@@ -402,8 +397,8 @@ pub const Installation = struct {
         if (observed) |head| {
             if (head.position.index > self.record.installed.index) {
                 const floor = if (self.replacement) |cut| blk: {
-                    const change = try Split.successor(&cut.plan, selected, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
-                    break :blk try local.storage_db_apply_receipts.visibility.successorFloor(change.entry.owner, &.{change.parent});
+                    const change = try cut.parents.derive(&cut.plan, selected, self.record.copy_predecessor, self.record.installed);
+                    break :blk try local.storage_db_apply_receipts.visibility.successorFloor(change.entry.owner, change.parents());
                 } else @FieldType(@TypeOf(head), "closed").tick(intent.baseline);
                 if (head.position.term < self.record.installed.term or @backingInt(head.closed) < @backingInt(floor)) return error.InvalidTimelinePosition;
                 return;
@@ -441,7 +436,7 @@ pub const Installation = struct {
             .quepaxa = config,
         };
         if (self.replacement) |cut| {
-            const change = try Split.successor(&cut.plan, mounted, cut.proof, cut.parent_key, cut.sequence, self.record.copy_predecessor, self.record.installed);
+            const change = try cut.parents.derive(&cut.plan, mounted, self.record.copy_predecessor, self.record.installed);
             return change.apply(lease);
         }
         return self.intent.installReplica(a, mounted, lease, self.record.installed, self.predecessor);

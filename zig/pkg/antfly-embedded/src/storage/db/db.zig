@@ -10258,6 +10258,77 @@ pub const DB = struct {
         return row_commit;
     }
 
+    fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange) !void {
+        try self.core.shard_manager.requireUnsealedRange();
+        try self.requireSupportedRelationalTopology();
+        if (self.sql_persistence != null or self.core.table_catalog.storage_mode != .document)
+            return error.UnsupportedTimelineEffect;
+        var manager = try self.core.initTxnManager();
+        defer manager.deinit();
+        if (try manager.hasSchemaLeases()) return error.SchemaInUse;
+        try @import("artifact_reconcile_intent.zig").requireAbsent(txn);
+        try @import("relational/integrity/topology.zig").requireUnfenced(txn);
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+        try @import("../source_pin_state.zig").requireNoPrepared(txn, namespace);
+        if (try @import("../retained_effects.zig").load(txn)) |retained| {
+            if (retained.active() and std.meta.eql(retained.namespace, namespace)) return error.IntegrityTopologyBusy;
+        }
+        const durable = try range_state_mod.loadRangeTxn(self.alloc, txn);
+        defer range_state_mod.freeRange(self.alloc, durable);
+        if (!std.mem.eql(u8, active.start, durable.start) or !std.mem.eql(u8, active.end, durable.end))
+            return error.InvalidTimelineOwner;
+    }
+
+    // Only replicated checkpoints move this fence. Pages use the ordinary
+    // ordered mutation pipeline for identity and index maintenance but never
+    // alter range ownership or publish a user-visible row timestamp.
+    fn applyTimelineMergeCheckpoint(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
+        const visibility = apply_receipts.visibility;
+        const checkpoint = req.merge_checkpoint orelse return error.InvalidBatchRequest;
+        const context = req.merge_replication orelse return error.InvalidBatchRequest;
+        const incoming = opts.ordered_apply_receipt orelse return error.InvalidTimelinePosition;
+        const lineage = opts.timeline_clock.?.lineage;
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        var replication = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer if (replication) |*lease| lease.release();
+        if (!opts.bypass_replication_write_gate) try self.enforceReplicationWriteGate();
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
+        try local_mutation.lockOrderedApply(self, opts.ordered_worker);
+        defer self.core.unlockApply();
+        const binding = self.statementBinding();
+        if (!binding.namespace.eql(context.identity_namespace)) return error.DocIdentityNamespaceMismatch;
+        var txn = try self.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var receipt: visibility.MetadataReceipt = .{};
+        const writes = try receipt.prepareBoundControl(&txn, incoming, binding, lineage) orelse {
+            txn.abort();
+            return;
+        };
+        const active = self.core.byteRange();
+        const next = try TimelineCopy.fromCheckpoint(checkpoint, context, active);
+        var prior = try TimelineCopy.load(self.alloc, &txn);
+        defer if (prior) |*held| held.state.deinit(self.alloc);
+        if (prior) |held| try held.requireSame(next);
+        if (checkpoint.kind == .rollback) {
+            // Cancellation may race a lost begin acknowledgment. Never drop
+            // a different attempt, or a receiver already sealed for a decision.
+            if (prior != null) try txn.delete(TimelineCopy.key);
+        } else {
+            if (checkpoint.kind == .bootstrap_complete and prior == null) return error.MergeCopyFenced;
+            try self.requireTimelineMergeRange(&txn, active);
+            _ = try visibility.drainedParent(&txn, .{
+                .lineage = lineage,
+                .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+            });
+            if (checkpoint.kind == .bootstrap_complete)
+                try verifyTimelineMergeRows(self.alloc, &txn, next, active);
+            try next.store(self.alloc, &txn);
+        }
+        for (writes) |write| try txn.put(write.key, write.value);
+        try txn.commit();
+    }
+
     /// Apply a committed Raft entry and its receipt in one primary batch.
     /// Crash replay skips transforms and derived work.
     pub fn applyOrderedCommittedMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, bypass_write_gate: bool) anyerror!void {
@@ -10849,7 +10920,9 @@ pub const DB = struct {
     }
 
     fn installOrderedTimeline(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, install: TimelineInstall) !apply_receipts.visibility.InstalledBaseline {
-        if (install == .successor and install.successor.receiver == .split_source) {
+        if (install == .successor and (install.successor.receiver == .split_source or
+            (install.successor.receiver == .retained and install.successor.parents.len == 2)))
+        {
             const cut = install.successor;
             var change = SourceRebase{ .entry = entry, .bounds = bounds, .parents = cut.parents, .receiver = cut.receiver };
             return change.install(self, cut.probe);
@@ -10875,6 +10948,13 @@ pub const DB = struct {
             .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
             .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, bounds, cut.parents, cut.receiver),
         };
+        if (disposition == .apply and install == .seal and install.seal.action == .freeze) {
+            if (try TimelineCopy.load(self.alloc, &txn)) |held| {
+                var copy = held;
+                defer copy.state.deinit(self.alloc);
+                if (!std.meta.eql(install.seal.value.copy, try copy.sealCopy(active))) return error.InvalidTimelineBaseline;
+            }
+        }
         // Check the destination inside the baseline write transaction.
         // After installation the marker can be cleaned up. Retries use
         // the exact copy receipt embedded in the ordered head instead.
@@ -14749,6 +14829,10 @@ pub const DB = struct {
             try req.requireAtomicIntentShape();
             return self.batchNativeAtomic(req, profile, opts);
         }
+        if (opts.timeline_clock) |clock| if (req.merge_checkpoint != null or req.merge_replication != null) {
+            if (clock.physical == 0 or clock.history_commit_ns != null) return error.InvalidTimelinePosition;
+            try req.requireTimelineMerge();
+        };
         if (req.sql_lock != null) return self.applySqlLockBatch(req, opts);
         // Only a committed group adapter supplies the actual group and index.
         if (req.relational_index_owner_control != null) return error.InvalidBatchRequest;
@@ -14910,6 +14994,8 @@ pub const DB = struct {
         if (req.relational_topology != null or req.split_transition != null) {
             return self.applyRelationalTopologyBatch(req, opts, backup_lineage);
         }
+        if (opts.timeline_clock != null and req.merge_checkpoint != null)
+            return self.applyTimelineMergeCheckpoint(req, opts);
         return self.commitPreparedRequest(req, profile, opts, &policy_opts);
     }
 
@@ -86336,6 +86422,34 @@ fn rebaseRangeCoverageMetadata(
     return commitRangeCoverage(alloc, store, index_manager, byte_range, extra_writes, null);
 }
 
+const TimelineCopy = @import("merge_contract.zig").TimelineCopy;
+
+/// Verify the actual primary rows, not the sender's page count or log
+/// watermark. A missed delete, an orphan or a changed byte fails the cut.
+fn verifyTimelineMergeRows(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, copy: TimelineCopy, active: types.ByteRange) !void {
+    const donor = try copy.donorRange(active);
+    const lower = try internal_keys.documentRangeLowerAlloc(alloc, donor.start);
+    defer alloc.free(lower);
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, donor.end);
+    defer if (upper) |bytes| alloc.free(bytes);
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    var scratch = std.ArrayListUnmanaged(u8).empty;
+    defer scratch.deinit(alloc);
+    var hash = @import("merge_contract.zig").CopyHasher.init();
+    var item = try cursor.seekAtOrAfter(lower);
+    while (item) |row| : (item = try cursor.next()) {
+        if (upper) |end| if (!std.mem.lessThan(u8, row.key, end)) break;
+        if (!internal_keys.isInternalUserKey(row.key)) break;
+        if (internal_keys.isRelationalRowKey(row.key) or internal_keys.isGroupSourceRowKey(row.key))
+            return error.UnsupportedTimelineEffect;
+        const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse continue;
+        if (!donor.contains(document)) return error.KeyOutOfRange;
+        hash.update(document, row.value);
+    }
+    if (!std.meta.eql(hash.final(), copy.donor_copy)) return error.InvalidTimelineBaseline;
+}
+
 // The source uses the same history, graph ownership and index coverage
 // transition as ordinary range finalization. Its ordered receipt is the
 // successor itself. Never insert a second entry between seal and install.
@@ -86345,6 +86459,7 @@ const SourceRebase = struct {
     parents: []const apply_receipts.visibility.Progress,
     receiver: apply_receipts.visibility.Receiver,
     progress: ?apply_receipts.visibility.Progress = null,
+    merge: ?struct { copy: *const TimelineCopy, catalog: *table_catalog_mod.Catalog } = null,
 
     fn install(self: *@This(), db: *DB, checking: bool) !apply_receipts.visibility.InstalledBaseline {
         var mutation = if (checking)
@@ -86359,6 +86474,7 @@ const SourceRebase = struct {
         const binding = db.statementBinding();
         if (!std.meta.eql(self.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
+        if (self.receiver == .retained) return self.installMerge(db, checking, binding);
         const source = self.receiver.split_source;
         const active = db.core.byteRange();
         const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
@@ -86382,6 +86498,49 @@ const SourceRebase = struct {
         const marker = source.cut.marker;
         try db.finalizeRangeLocked(.{ .kind = .finalize, .transition_id = marker.transition_id, .attempt_epoch = marker.attempt_epoch, .destination_group_id = marker.destination_group_id, .split_key = source.key }, .{ .term = self.entry.term, .index = self.entry.index }, null, null, self);
         db.retireTimelineCutsLocked();
+        return .{ .binding = binding, .progress = self.progress.? };
+    }
+
+    fn installMerge(self: *@This(), db: *DB, checking: bool, binding: apply_receipts.visibility.Binding) !apply_receipts.visibility.InstalledBaseline {
+        const active = db.core.byteRange();
+        var copy = proof: {
+            var probe = try db.core.store.beginWriteTxn();
+            defer probe.abort();
+            const disposition = try apply_receipts.stageSuccessor(&probe, self.entry, self.bounds, self.parents, self.receiver);
+            if (disposition == .already_applied) {
+                const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+                if (!std.meta.eql(self.bounds, digest)) return error.InvalidTimelineOwner;
+                return .{ .binding = binding, .progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner) };
+            }
+            try db.requireTimelineMergeRange(&probe, active);
+            var staged = try TimelineCopy.load(db.alloc, &probe) orelse return error.MergeCopyFenced;
+            errdefer staged.state.deinit(db.alloc);
+            try staged.verifyParents(active, self.bounds, self.parents, self.receiver.retained);
+            if (checking) {
+                try db.core.index_manager.validateRangeTransition(staged.state.merged_range.?);
+                try verifyTimelineMergeRows(db.alloc, &probe, staged, active);
+                const progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner);
+                staged.state.deinit(db.alloc);
+                return .{ .binding = binding, .progress = progress };
+            }
+            break :proof staged;
+        };
+        defer copy.state.deinit(db.alloc);
+        const range = copy.state.merged_range.?;
+        const encoded = try range_state_mod.encodeRangeAlloc(db.alloc, range);
+        defer db.alloc.free(encoded);
+        self.merge = .{ .copy = &copy, .catalog = &db.core.table_catalog };
+        defer self.merge = null;
+        try commitRangeCoverage(db.alloc, db.core.store, db.core.index_manager, range, &.{.{
+            .key = range_state_mod.range_key,
+            .value = encoded,
+        }}, self);
+        // The decoded range is owned. Transfer it without a fallible operation
+        // after commit, keeping existing pinned cuts valid on the old range.
+        copy.state.merged_range = null;
+        db.core.adoptRangeInMemoryOwned(@constCast(range.start), @constCast(range.end));
+        db.retireTimelineCutsLocked();
+        db.noteGeneratedRangeCut() catch |err| std.log.warn("dense merge projection discovery deferred err={s}", .{@errorName(err)});
         return .{ .binding = binding, .progress = self.progress.? };
     }
 };
@@ -86605,9 +86764,31 @@ fn commitRangeCoverage(
         errdefer txn.abort();
         if (try apply_receipts.stageSuccessor(&txn, source.entry, source.bounds, source.parents, source.receiver) != .apply)
             return error.InvalidTimelinePosition;
+        var published: ?table_catalog_mod.Catalog = null;
+        if (source.merge) |merge| {
+            // The stage and the old bounds are consumed in the same
+            // transaction as both parent receipts, counts and expanded range.
+            var copy = try TimelineCopy.load(alloc, &txn) orelse return error.MergeCopyFenced;
+            defer copy.state.deinit(alloc);
+            try copy.requireSame(merge.copy.*);
+            const active = try range_state_mod.loadRangeTxn(alloc, &txn);
+            defer range_state_mod.freeRange(alloc, active);
+            try copy.verifyParents(active, source.bounds, source.parents, source.receiver.retained);
+            try verifyTimelineMergeRows(alloc, &txn, copy, active);
+            try txn.delete(TimelineCopy.key);
+            if (merge.catalog.row_count != @as(u64, @intFromBool(document_count != 0))) {
+                var next = merge.catalog.*;
+                next.row_count = @intFromBool(document_count != 0);
+                next.generation +|= 1;
+                const encoded = try next.encodeDurable();
+                try txn.put(table_catalog_mod.key, encoded.slice());
+                published = next;
+            }
+        }
         try stageRangeCoverage(alloc, &txn, byte_range, writes.items, markers);
         const progress = try apply_receipts.visibility.Progress.load(&txn, source.entry.owner);
         try txn.commit();
+        if (published) |next| source.merge.?.catalog.* = next;
         source.progress = progress;
         return;
     }
@@ -181600,6 +181781,267 @@ test "db replicated split bootstrap requires and preserves begin barrier" {
     var found = (try db.lookup(alloc, "doc:z", .{})) orelse return error.TestExpectedEqual;
     defer found.deinit(alloc);
     try std.testing.expectEqualStrings("{\"v\":1}", found.json);
+}
+
+const TimelineMergeTest = struct {
+    const visibility = apply_receipts.visibility;
+    const time = @import("../statement_timeline.zig").Time;
+    const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
+    const namespace = doc_identity.Namespace{ .table_id = 3, .shard_id = 11, .range_id = 11 };
+    const options = OpenOptions{
+        .identity_namespace = namespace,
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .ttl_cleanup = .{ .enabled = false },
+        .start_independent_maintenance = false,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    const clock = visibility.RowClock{ .lineage = @splat(1), .physical = 70 };
+    const donor_position = OrderedApplyReceipt{ .term = 9, .index = 41 };
+    const plan: [32]u8 = @splat(5);
+    const left_range = types.ByteRange{ .start = "", .end = "m" };
+    const right_range = types.ByteRange{ .start = "m", .end = "" };
+    const payload = "{\"title\":\"donor\"}";
+
+    base: types.ByteRange,
+    donor: types.ByteRange,
+    doc: []const u8,
+    source: doc_identity.Namespace,
+    proof: [32]u8,
+    context: types.MergeReplicationContext,
+
+    fn init(retain_left: bool) @This() {
+        const doc: []const u8 = if (retain_left) "x" else "b";
+        var hash = @import("merge_contract.zig").CopyHasher.init();
+        hash.update(doc, payload);
+        return .{
+            .base = if (retain_left) left_range else right_range,
+            .donor = if (retain_left) right_range else left_range,
+            .doc = doc,
+            // Split siblings share their identity namespace. Independently
+            // created ranges may have different shard and range identities.
+            .source = if (retain_left) namespace else .{ .table_id = 3, .shard_id = 12, .range_id = 12 },
+            .proof = hash.final(),
+            .context = .{
+                .transition_id = 4,
+                .donor_group_id = 12,
+                .receiver_group_id = 11,
+                .identity_namespace = namespace,
+                .copy_attempt = .{ .donor_term = donor_position.term, .sequence = 3 },
+            },
+        };
+    }
+
+    fn control(f: @This(), kind: types.MergeReplicationCheckpoint.Kind) types.BatchRequest {
+        return .{
+            .sync_level = .write,
+            .timestamp_ns = 20,
+            .merge_replication = f.context,
+            .merge_checkpoint = .{
+                .kind = kind,
+                .transition_id = f.context.transition_id,
+                .donor_group_id = f.context.donor_group_id,
+                .receiver_group_id = f.context.receiver_group_id,
+                .copy_attempt = f.context.copy_attempt,
+                .receiver_base_start = f.base.start,
+                .receiver_base_end = f.base.end,
+                .merged_start = "",
+                .merged_end = "",
+                .page_source = .{ .namespace = f.source, .applied_index = donor_position.index, .pin_digest = f.proof },
+                .page_receiver_namespace = namespace,
+                .bootstrap_applied_index = if (kind == .bootstrap_complete) donor_position.index else 0,
+            },
+        };
+    }
+
+    fn seal(f: @This()) !visibility.SourceSeal {
+        const bounds = digest(f.base.start, f.base.end);
+        return .{
+            .plan = plan,
+            .bounds = bounds,
+            .copy = try visibility.SourceSeal.mergeCopy(f.context.transition_id, f.context.copy_attempt.sequence, f.context.donor_group_id, f.context.receiver_group_id, digest(f.donor.start, f.donor.end), bounds, digest("", ""), donor_position.index, f.proof),
+        };
+    }
+
+    fn apply(db: *DB, index: u64, request: types.BatchRequest) !void {
+        const receipt = OrderedApplyReceipt{ .term = if (index < 4) 1 else if (index < 7) 2 else 3, .index = index };
+        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, receipt, clock, false, true) == null);
+    }
+
+    fn start(f: @This(), db: *DB) !visibility.Progress {
+        try db.updateRange(f.base);
+        const owner: visibility.Owner = .{ .lineage = clock.lineage, .incarnation = db.statementBinding().domain().? };
+        return (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, time.tick(10), digest(f.base.start, f.base.end))).progress;
+    }
+};
+
+test "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |retain_left| {
+        var dir = try TestDirectory.init("timeline-merge");
+        defer dir.cleanup();
+        const f = F.init(retain_left);
+        const seal = try f.seal();
+        const stale: []const u8 = if (retain_left) "z" else "a";
+        const live: []const u8 = if (retain_left) "c" else "w";
+        const page: types.BatchRequest = .{
+            .sync_level = .write,
+            .timestamp_ns = 21,
+            .merge_replication = f.context,
+            .writes = &.{.{ .key = f.doc, .value = F.payload }},
+        };
+        const baseline = blk: {
+            var db = try DB.open(a, dir.path(), F.options);
+            defer db.close();
+            // Retained physical rows left by a prior split are not a copy.
+            try db.batch(.{ .writes = &.{ .{ .key = live, .value = "{}" }, .{ .key = stale, .value = "{}" } } });
+            const initial = try f.start(&db);
+            try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 2, page));
+            try F.apply(&db, 2, f.control(.begin_copy));
+            var outside = page;
+            outside.writes = &.{.{ .key = live, .value = F.payload }};
+            try std.testing.expectError(error.KeyOutOfRange, F.apply(&db, 3, outside));
+            try F.apply(&db, 3, page);
+            try std.testing.expectError(error.InvalidTimelineBaseline, F.apply(&db, 4, f.control(.bootstrap_complete)));
+            break :blk initial;
+        };
+        const frozen = blk: {
+            var db = try DB.open(a, dir.path(), F.options);
+            defer db.close();
+            var foreign = f.control(.begin_copy);
+            foreign.merge_checkpoint.?.page_source.?.namespace.range_id += 1;
+            try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 4, foreign));
+            var stale_page = page;
+            stale_page.merge_replication.?.copy_attempt.donor_term += 1;
+            try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 4, stale_page));
+            try F.apply(&db, 4, .{ .deletes = &.{stale}, .sync_level = .write, .timestamp_ns = 22, .merge_replication = f.context });
+            try F.apply(&db, 5, f.control(.bootstrap_complete));
+            try F.apply(&db, 5, f.control(.bootstrap_complete));
+            try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 6, page));
+            try std.testing.expectEqualDeep(f.base, db.getRange());
+            try std.testing.expectEqual(@as(u64, 1), (try range_cardinality.load(a, db.core.store)).?);
+            try std.testing.expectEqual(@as(u64, 1), try db.scanPrimaryDocCount(db.getRange()));
+            const next: F.visibility.Entry = .{ .owner = baseline.owner, .term = 2, .index = 6, .predecessor = 5 };
+            var wrong = seal;
+            wrong.copy[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSeal(next, 2, .freeze, wrong));
+            const receipt = try db.applyOrderedTimelineSeal(next, 2, .freeze, seal);
+            try std.testing.expectEqual(baseline.last, receipt.progress.last);
+            try std.testing.expectEqual(baseline.closed, receipt.progress.closed);
+            try std.testing.expectError(error.TimelineSealed, F.apply(&db, 7, f.control(.rollback)));
+            break :blk receipt.progress;
+        };
+        const other = F.visibility.Progress{
+            .owner = .{ .lineage = baseline.owner.lineage, .incarnation = @splat(4) },
+            .position = F.donor_position,
+            .last = F.time.tick(80),
+            .closed = F.time.tick(90),
+            .seal = .{ .plan = F.plan, .bounds = F.digest(f.donor.start, f.donor.end), .copy = f.proof },
+        };
+        const parents = if (retain_left) [2]F.visibility.Progress{ frozen, other } else [2]F.visibility.Progress{ other, frozen };
+        const receiver = F.visibility.Receiver{ .retained = @intFromBool(!retain_left) };
+        const entry = F.visibility.Entry{ .owner = baseline.owner, .term = 3, .index = 7, .predecessor = 6 };
+        const union_digest = F.digest("", "");
+        {
+            var db = try DB.open(a, dir.path(), F.options);
+            defer db.close();
+            var invalid = parents;
+            invalid[1 - receiver.retained].position.index += 1;
+            try std.testing.expectError(error.InvalidTimelineBaseline, db.checkOrderedTimelineSuccessor(entry, union_digest, &invalid, receiver));
+            invalid = parents;
+            invalid[1 - receiver.retained].position.term += 1;
+            try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, union_digest, &invalid, receiver));
+            // Simulate an orphan overwrite after the completion receipt.
+            const key = try internal_keys.documentKeyAlloc(a, f.doc);
+            defer a.free(key);
+            try db.core.store.put(key, "{}");
+            try std.testing.expectError(error.InvalidTimelineBaseline, db.checkOrderedTimelineSuccessor(entry, union_digest, &parents, receiver));
+            try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver));
+            try db.core.store.put(key, F.payload);
+            try db.checkOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+            try std.testing.expectEqualDeep(f.base, db.getRange());
+            try std.testing.expectEqualDeep(frozen, try db.captureOrderedTimelineParent(baseline.owner, seal.bounds));
+            const installed = try db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+            try std.testing.expectEqual(other.closed, installed.progress.last);
+            try std.testing.expectEqual(entry.index, installed.progress.position.index);
+        }
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const recovered = try db.verifyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+        const replay = try db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+        try std.testing.expectEqualDeep(recovered.progress, replay.progress);
+        try std.testing.expectEqualDeep(types.ByteRange{ .start = "", .end = "" }, db.getRange());
+        try std.testing.expectEqual(@as(u64, 2), (try range_cardinality.load(a, db.core.store)).?);
+        try std.testing.expectEqual(@as(u64, 2), try db.scanPrimaryDocCount(db.getRange()));
+        const value = (try db.get(a, f.doc)) orelse return error.TestUnexpectedResult;
+        defer a.free(value);
+        try std.testing.expectEqualStrings(F.payload, value);
+        try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 8, page));
+    }
+}
+
+test "db ordered timeline merge cancellation releases only the matching unsealed copy" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-cancel");
+    defer dir.cleanup();
+    var f = F.init(true);
+    var empty = @import("merge_contract.zig").CopyHasher.init();
+    f.proof = empty.final();
+    const seal = try f.seal();
+    const initial = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const baseline = try f.start(&db);
+        try F.apply(&db, 2, f.control(.begin_copy));
+        try std.testing.expectError(error.MergeCopyFenced, db.applyOrderedTimelineSeal(.{ .owner = baseline.owner, .term = 1, .index = 3, .predecessor = 2 }, 1, .freeze, seal));
+        try F.apply(&db, 3, f.control(.bootstrap_complete));
+        _ = try db.applyOrderedTimelineSeal(.{ .owner = baseline.owner, .term = 2, .index = 4, .predecessor = 3 }, 1, .freeze, seal);
+        break :blk baseline;
+    };
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try std.testing.expectError(error.TimelineSealed, F.apply(&db, 5, f.control(.rollback)));
+    _ = try db.applyOrderedTimelineSeal(.{ .owner = initial.owner, .term = 2, .index = 5, .predecessor = 4 }, 2, .release, seal);
+    var other = f;
+    other.context.copy_attempt.sequence += 1;
+    try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 6, other.control(.rollback)));
+    try F.apply(&db, 6, f.control(.rollback));
+    try F.apply(&db, 6, f.control(.rollback));
+    try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 7, f.control(.bootstrap_complete)));
+    try std.testing.expectEqualDeep(f.base, db.getRange());
+    const parent = try db.captureOrderedTimelineParent(initial.owner, seal.bounds);
+    try std.testing.expect(parent.seal == null);
+    try std.testing.expectEqual(initial.last, parent.last);
+    try std.testing.expectEqual(initial.closed, parent.closed);
+    try F.apply(&db, 7, other.control(.begin_copy));
+}
+
+test "db ordered timeline merge admission retains unresolved vote debt" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-debt");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    const f = F.init(false);
+    const initial = try f.start(&db);
+    const id: [16]u8 = @splat(4);
+    const vote = try initial.propose(30, F.time.tick(0));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try apply_receipts.stageVisibility(&txn, .{ .owner = initial.owner, .term = 1, .index = 2, .predecessor = 1 }, .{ .prepare = .{ .id = id, .vote = vote } });
+        try txn.commit();
+    }
+    try std.testing.expectError(error.TimelineDrainRequired, F.apply(&db, 3, f.control(.begin_copy)));
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqual(vote.proposed, try F.visibility.reservation(&read, id));
+    try std.testing.expectEqual(@as(u64, 2), (try F.visibility.Progress.load(&read, initial.owner)).position.index);
+    try std.testing.expect(try TimelineCopy.load(a, &read) == null);
 }
 
 test "db replicated merge checkpoints persist phase range and watermark across reopen" {

@@ -663,6 +663,40 @@ pub const BatchRequest = struct {
         return owner;
     }
 
+    /// An ordered range copy is not an ordinary document write. Permit only
+    /// a checkpoint or one kind of raw page under the explicit copy fence.
+    pub fn requireTimelineMerge(self: @This()) !void {
+        const context = self.merge_replication orelse return error.InvalidBatchRequest;
+        if (self.timestamp_ns == 0 or self.sync_level != .write or self.transaction != null or
+            context.transition_id == 0 or context.donor_group_id == 0 or context.receiver_group_id == 0 or
+            context.donor_group_id == context.receiver_group_id or context.copy_attempt.sequence == 0 or
+            context.copy_attempt.donor_term == 0) return error.InvalidBatchRequest;
+        var rest = self;
+        rest.merge_checkpoint = null;
+        rest.merge_replication = null;
+        rest.writes = &.{};
+        rest.deletes = &.{};
+        if (rest.source_producer == .ordinary) rest.source_producer = .unlabelled;
+        if (!rest.hasNoExternalControlEffects()) return error.InvalidBatchRequest;
+        if (self.merge_checkpoint) |checkpoint| {
+            if (self.writes.len != 0 or self.deletes.len != 0) return error.InvalidBatchRequest;
+            _ = try @import("merge_contract.zig").TimelineCopy.fromCheckpoint(checkpoint, context, .{
+                .start = checkpoint.receiver_base_start,
+                .end = checkpoint.receiver_base_end,
+            });
+            return;
+        }
+        if ((self.writes.len == 0) == (self.deletes.len == 0)) return error.InvalidBatchRequest;
+        const keys = @import("../internal_keys.zig");
+        for (self.deletes) |document| if (keys.isMutationMetadataKey(document) or keys.isControlRecordKey(document))
+            return error.InvalidBatchRequest;
+        for (self.writes, 0..) |row, i| {
+            if (keys.isMutationMetadataKey(row.key) or keys.isControlRecordKey(row.key) or
+                row.prepared_domain != null or row.json_null_fields.len != 0 or
+                (i != 0 and !std.mem.lessThan(u8, self.writes[i - 1].key, row.key))) return error.InvalidBatchRequest;
+        }
+    }
+
     pub fn validateMergeCutoverReceipt(self: @This()) !bool {
         const checkpoint = self.merge_checkpoint orelse return false;
         if (checkpoint.kind != .qualify_cutover) return false;

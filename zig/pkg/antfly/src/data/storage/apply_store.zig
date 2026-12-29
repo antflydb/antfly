@@ -1199,9 +1199,17 @@ pub const ApplyStore = struct {
     fn checkHandoffAtPrefix(prefix: StatementPrefix, a: std.mem.Allocator, entry: replication_apply.DecodedCommittedEntry) !void {
         const action = @import("../statement_entry.zig").sealAction(entry.data);
         const source_control = @import("../statement_entry.zig").sourceControl(entry.data);
-        if (!source_control and action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
+        const merge_copy = @import("../statement_entry.zig").isMergeCopy(entry.data);
+        if (!source_control and !merge_copy and action == null and !statement_control.changesRoute(entry.data)) return error.InvalidTimelineRecord;
         const decoded = try describeDecodedEntries(prefix, a, &.{entry}, entry.index - 1, true, null);
         defer freeEntryMetadata(a, decoded);
+        if (merge_copy) {
+            const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
+            if (effect.index != entry.index or effect.term != entry.term or !decoded.invalidate_projection)
+                return error.InvalidTimelinePosition;
+            if (decoded.operations.len != 0 or decoded.statement_seal != null) return error.InvalidTimelineRecord;
+            return;
+        }
         if (source_control) {
             const effect = decoded.statement_effect orelse return error.InvalidTimelinePosition;
             if (effect.index != entry.index or effect.term != entry.term or decoded.statement_seal != null) return error.InvalidTimelineRecord;
@@ -1237,7 +1245,7 @@ pub const ApplyStore = struct {
         defer shard_state_store.freeOwnedWrites(a, &scratch);
         var tx = try prefix.store.beginReadTxn();
         defer tx.abort();
-        try shard_state_store.stageOrderedSuccessor(&tx, a, &cut.plan, cut.proof, cut.parent_key, cut.sequence, &install.record, &scratch);
+        try shard_state_store.stageOrderedSuccessor(&tx, a, &cut.plan, &cut.parents, &install.record, &scratch);
     }
 
     pub fn statementRouteBytesForEntry(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) ![]u8 {
@@ -3717,6 +3725,10 @@ pub const ApplyStore = struct {
                         if (installation != null or existing_route != null) return error.InvalidTimelinePosition;
                         installation = try statement_control.decodeInstall(alloc, owner.group, .{ .term = entry.term, .index = entry.index }, entry.data);
                         if (installation.?.replacement) |cut| {
+                            // A former split can leave physical rows behind.
+                            // Require native reconciliation even for an empty
+                            // donor before treating the enlarged image as raw.
+                            if (cut.plan.kind == .merge and cut.plan.destination == owner.group) invalidate_projection = true;
                             if (cut.plan.prior.usesQuePaxa() or cut.plan.next.usesQuePaxa()) {
                                 const floor = @import("../../common/data_raft_protocol.zig").mounted_statement_floor;
                                 if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
@@ -3794,6 +3806,12 @@ pub const ApplyStore = struct {
                                 },
                             }
                         } else if (statement_seal != null) return error.TimelineSealed;
+                        if (stamped.merge_copy) |copy| {
+                            // Never project a hidden donor page as a user write.
+                            // A stale command only advances the ordered cursor.
+                            const current = try shard_state_store.checkStatementMergePrefix(owner.store, alloc, owner.group, record, copy, statement_effect orelse return error.MissingTimelineBaseline, .{ .term = entry.term, .index = entry.index });
+                            invalidate_projection = invalidate_projection or current;
+                        }
                         statement_effect = .{ .term = entry.term, .index = entry.index };
                         invalidate_projection = invalidate_projection or stamped.participant_commit != null;
                         if (stamped.rows) |rows| {
@@ -5789,6 +5807,49 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     try std.testing.expectEqualStrings("b", metadata.operations[1].delete);
     try std.testing.expectEqual(31, metadata.operations[2].flush_split_delta);
     try std.testing.expect(!metadata.invalidate_projection);
+    {
+        // A receiver copy consumes the ordered position and retires the
+        // projection certificate, but introduces no user row or split delta.
+        const prior = @import("antfly_local_sources").storage_db_apply_receipts.visibility.Progress{
+            .owner = .{ .lineage = lineage, .incarnation = @splat(5) },
+            .position = route.installed,
+            .last = @fromBackingInt(1 << 84),
+            .closed = @fromBackingInt(1 << 86),
+        };
+        const ns = route.fence.route.identity_namespace;
+        const copy_request = db_types.BatchRequest{
+            .merge_replication = .{
+                .transition_id = 65,
+                .receiver_group_id = 91,
+                .donor_group_id = 92,
+                .identity_namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
+                .copy_attempt = .{ .donor_term = 4, .sequence = 2 },
+            },
+            .sync_level = .write,
+            .timestamp_ns = 20,
+            .writes = &.{.{ .key = "hidden", .value = "{}" }},
+        };
+        const staged = try ordered.MergeCopy.encode(alloc, target, prior, route.bounds, copy_request);
+        defer alloc.free(staged);
+        var effect = replication_apply.DecodedCommittedEntry{ .term = 2, .index = 31, .entry_type = .normal, .data = staged };
+        try ApplyStore.checkHandoffAtPrefix(prefix, alloc, effect);
+        const fresh = try ApplyStore.describeDecodedEntries(prefix, alloc, &.{effect}, 30, true, null);
+        defer ApplyStore.freeEntryMetadata(alloc, fresh);
+        try std.testing.expect(fresh.invalidate_projection);
+        try std.testing.expectEqual(0, fresh.operations.len);
+        try std.testing.expectEqual(31, fresh.statement_effect.?.index);
+        const wrong = try ordered.MergeCopy.encode(alloc, target, prior, @splat(2), copy_request);
+        defer alloc.free(wrong);
+        effect.data = wrong;
+        try std.testing.expectError(error.InvalidTimelineOwner, ApplyStore.checkHandoffAtPrefix(prefix, alloc, effect));
+        effect.data = staged;
+        effect.index = 32;
+        const late = try ApplyStore.describeDecodedEntries(prefix, alloc, &.{ entries[0], effect }, 30, true, null);
+        defer ApplyStore.freeEntryMetadata(alloc, late);
+        try std.testing.expect(!late.invalidate_projection);
+        try std.testing.expectEqual(32, late.statement_effect.?.index);
+        try std.testing.expectEqualDeep(metadata.operations, late.operations);
+    }
     const SingleOwner = struct {
         fn prepared(instant: u128) ordered.ParticipantProbe {
             var vote = ordered.ParticipantProbe{ .phase = .prepared, .count = 1, .timestamp = 1 };

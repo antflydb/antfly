@@ -1388,6 +1388,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             const Receipt = @import("../statement_range.zig").MetadataReceipt;
+            const timeline_merge = opts.timeline_clock != null and incoming_req.merge_replication != null;
+            if (timeline_merge) {
+                // Structural controls have a separate ordered transaction.
+                if (incoming_req.merge_checkpoint != null) return error.InvalidBatchRequest;
+                try incoming_req.requireTimelineMerge();
+            }
             var timeline_receipt: Receipt = .{};
             var ordered_writes: []const docstore_mod.KVPair = &.{};
             if (opts.timeline_clock != null and (opts.timeline_assignment != null or opts.ordered_apply_receipt == null or opts.transaction_resolution != null))
@@ -1402,6 +1408,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
+                else if (timeline_merge)
+                    .{ .control = opts.timeline_clock.?.lineage }
                 else
                     .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
                 ordered_writes = (try timeline_receipt.prepareAt(S.ownerField(self, "core").*.store, identity, effect, .{
@@ -1470,7 +1478,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 effective_req.merge_artifacts.len != 0 or req.transforms.len != 0 or
                 req.graph_writes.len != 0 or req.graph_deletes.len != 0))
                 return error.InvalidBatchRequest;
-            if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
+            if (timeline_merge) {
+                const core = S.ownerField(self, "core").*;
+                var read = try core.store.beginProbeTxn();
+                defer read.abort();
+                try @import("merge_contract.zig").TimelineCopy.requirePage(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
+            } else if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
                 const raw = try merge_state_mod.loadRawAlloc(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
                 defer if (raw) |value| S.ownerField(self, "alloc").*.free(value);
                 var state = if (raw) |value| try merge_state_mod.decodeAlloc(S.ownerField(self, "alloc").*, value) else null;
@@ -3520,14 +3533,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (rollback.next != null) plan.state.phase = .rolling_back;
                 } else if (prior.phase == .rolling_back) return error.InvalidMergeState;
             };
-            const merge_count_prepared = try @import("merge_cardinality.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, effective_req, if (merge_plan) |plan| plan.applies_checkpoint else false, write_buffers.identity_upsert_keys.items, effective_req.deletes, identity_live_before, if (pending_identity_visibility_summary) |summary| summary.live_ordinals else identity_live_before, &write_buffers.identity_writes);
+            // Staged identities are live only outside the mounted range.
+            // Successor publication recomputes the authoritative union count.
+            const merge_count_prepared = !timeline_merge and try @import("merge_cardinality.zig").prepare(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, effective_req, if (merge_plan) |plan| plan.applies_checkpoint else false, write_buffers.identity_upsert_keys.items, effective_req.deletes, identity_live_before, if (pending_identity_visibility_summary) |summary| summary.live_ordinals else identity_live_before, &write_buffers.identity_writes);
             if (!merge_count_prepared) if (pending_identity_visibility_summary) |summary| {
                 try range_cardinality.appendIdentityTransitionAlloc(
                     S.ownerField(self, "alloc").*,
                     S.ownerField(self, "core").*.store,
                     S.ownerField(self, "core").*.byteRange(),
                     identity_live_before,
-                    summary.live_ordinals,
+                    if (timeline_merge) identity_live_before else summary.live_ordinals,
                     &write_buffers.identity_writes,
                 );
             };

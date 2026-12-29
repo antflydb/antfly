@@ -2077,8 +2077,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (!binding.namespace.eql(.{ .table_id = scope.table_id, .shard_id = mounted.shard, .range_id = mounted.range })) return error.InvalidTimelineOwner;
             mounted.primary_root = binding.root;
             const change = try Activation.Split.successor(&plan, mounted, decision.proofs[parent], delivery.parent_key, decision.sequence, route.copy_predecessor, route.installed);
-            _ = try verifier.verifyOrderedTimelineSuccessor(change.entry, change.bounds, &.{change.parent}, change.receiver);
-            const bytes = try @import("statement_route.zig").encodeSuccessor(temp, delivery.decision, delivery.parent_key, route.target(), route.copy_predecessor);
+            _ = try verifier.verifyOrderedTimelineSuccessor(change.entry, change.bounds, change.parents(), change.receiver);
+            const bytes = try @import("statement_route.zig").encodeSuccessor(temp, delivery.decision, delivery.parent_key, delivery.other_parent_key, route.target(), route.copy_predecessor);
             const Capture = struct {
                 mount: *Self,
                 group: u64,
@@ -2454,7 +2454,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = selected.group;
             const plan = install.plan;
-            if (group == plan.destination) {
+            if (plan.kind == .split and group == plan.destination) {
                 const split = self.binding.split_binding orelse return error.InvalidTimelineOwner;
                 if (split.destination_group != group or split.reservation.transition_id != plan.transition or
                     split.reservation.attempt_epoch != plan.attempt or split.reservation.source_group_id != plan.source)
@@ -2504,7 +2504,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     } else c.prefix = try peer.appliedPrefixLocked(index);
                 }
             };
-            var capture = Capture{ .mount = self, .expected = config, .member = mounted.placement.node, .parent = if (group == plan.destination) null else install.frozen };
+            var capture = Capture{ .mount = self, .expected = config, .member = mounted.placement.node, .parent = if (plan.kind == .split and group == plan.destination) null else install.parents.proofs[if (install.parents.proofs.len == 2) plan.receiver_slot else 0] };
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             const previous = try runtime.DataServer.storePriorTarget(a, store, group, plan);
             if (!previous.installed) {
@@ -2512,7 +2512,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // A hidden destination has only the bootstrap protocol.
                 // Probe the complete roster before the successor atomically
                 // raises its durable decoder floor with the new route.
-                const required = if (group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_statement_floor;
+                const required = if (plan.kind == .split and group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.mounted_statement_floor;
                 if (active < required or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
                 if (active < protocol.mounted_statement_floor)
                     try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
@@ -2525,10 +2525,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Reconstruct with the original route, including its catalog
             // revision. A later route observation is not the chosen command.
             capture.slot = record.value.installed.index;
-            capture.command = try @import("statement_route.zig").encodeSuccessor(a, install.delivery.decision, install.delivery.parent_key, record.value.target(), record.value.copy_predecessor);
+            capture.command = try @import("statement_route.zig").encodeSuccessor(a, install.delivery.decision, install.delivery.parent_key, install.delivery.other_parent_key, record.value.target(), record.value.copy_predecessor);
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             const prefix = Activation.QuePaxaPrefix{ .config = config, .index = capture.slot, .hash = capture.prefix.cut.hash };
-            const receipt = try Activation.Split.Installed.recoverAt(a, plan, mounted, install.frozen, install.delivery.parent_key, install.sequence, &record.value, verifier, signer, prefix);
+            const receipt = try install.parents.recover(a, plan, mounted, &record.value, verifier, signer, prefix);
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             if (!std.meta.eql(prefix.hash, capture.prefix.cut.hash)) return error.PrefixChanged;
             return receipt;

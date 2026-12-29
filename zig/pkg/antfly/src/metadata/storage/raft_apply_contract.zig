@@ -484,6 +484,7 @@ pub const SplitBasis = struct {
 };
 
 pub const StatementSplitStepCheck = struct {
+    merge: bool = false,
     require_unfrozen: bool = false,
     freeze: ?[32]u8 = null,
     table: u64,

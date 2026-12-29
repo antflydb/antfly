@@ -22,6 +22,33 @@ const std = @import("std");
 const db_types = @import("types.zig");
 const doc_identity = @import("doc_identity_namespace.zig");
 
+/// Hash the full frozen donor interval in logical key order. Lengths make
+/// the proof independent of page boundaries, including an empty interval.
+pub const CopyHasher = struct {
+    hash: std.crypto.hash.Blake3,
+
+    pub fn init() CopyHasher {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/merge-rows/v1");
+        return .{ .hash = hash };
+    }
+
+    pub fn update(self: *CopyHasher, key: []const u8, value: []const u8) void {
+        for ([_][]const u8{ key, value }) |bytes| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, bytes.len, .big);
+            self.hash.update(&length);
+            self.hash.update(bytes);
+        }
+    }
+
+    pub fn final(self: *CopyHasher) [32]u8 {
+        var digest: [32]u8 = undefined;
+        self.hash.final(&digest);
+        return digest;
+    }
+};
+
 pub const Phase = enum(u8) {
     none = 0,
     accepting = 1,
@@ -58,6 +85,136 @@ pub const State = struct {
             alloc.free(@constCast(merged.end));
         }
         self.* = undefined;
+    }
+};
+
+/// A statement receiver keeps the original live range throughout staging.
+/// The legacy accepting/finalize record changes ownership immediately and
+/// must never be used to authorize or expose these rows.
+pub const TimelineCopy = struct {
+    const visibility = @import("../statement_range.zig");
+    const rangeDigest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
+    pub const key = &visibility.merge_copy_key;
+
+    state: State,
+    donor_namespace: doc_identity.Namespace,
+    donor_copy: [32]u8,
+
+    /// The caller owns the checkpoint slices. A restart must supply the same
+    /// source cut even if the leader's current term has changed.
+    pub fn fromCheckpoint(checkpoint: db_types.MergeReplicationCheckpoint, context: db_types.MergeReplicationContext, active: db_types.ByteRange) !TimelineCopy {
+        const source = checkpoint.page_source orelse return error.InvalidMergeCheckpoint;
+        try source.validate();
+        if (source.retention != null or source.integrity != null or source.artifact_catalog != null or
+            source.provenance_required or source.dag_enrollment != null or checkpoint.page_source_catalogs != null or
+            checkpoint.allow_doc_identity_reassignment or checkpoint.receiver_identity_reassignment_namespace != null)
+            return error.InvalidMergeCheckpoint;
+        const dest = checkpoint.page_receiver_namespace orelse return error.InvalidMergeCheckpoint;
+        if (!dest.eql(context.identity_namespace) or dest.table_id != source.namespace.table_id or
+            dest.shard_id == 0 or dest.range_id == 0) return error.DocIdentityNamespaceMismatch;
+        const complete = switch (checkpoint.kind) {
+            .begin_copy, .rollback => false,
+            .bootstrap_complete => true,
+            else => return error.InvalidMergeCheckpoint,
+        };
+        if (checkpoint.bootstrap_applied_index != (if (complete) source.applied_index else @as(u64, 0)))
+            return error.InvalidMergeCheckpoint;
+        var state = stateFromCheckpoint(checkpoint, .accepting, false, source.applied_index);
+        if (!copyAllowed(state, context)) return error.MergeCopyFenced;
+        state.bootstrap_complete = complete;
+        const copy = TimelineCopy{ .state = state, .donor_namespace = source.namespace, .donor_copy = source.pin_digest };
+        _ = try copy.donorRange(active);
+        return copy;
+    }
+
+    pub fn requireSame(self: TimelineCopy, requested: TimelineCopy) !void {
+        const a = self.state;
+        const b = requested.state;
+        if (!self.donor_namespace.eql(requested.donor_namespace) or !std.meta.eql(self.donor_copy, requested.donor_copy) or
+            a.transition_id != b.transition_id or a.receiver_group_id != b.receiver_group_id or a.donor_group_id != b.donor_group_id or
+            a.copy_attempt.order(b.copy_attempt) != .eq or a.bootstrap_applied_index != b.bootstrap_applied_index or
+            !rangesEqual(a.receiver_base_range, b.receiver_base_range) or !rangesEqual(a.merged_range.?, b.merged_range.?))
+            return error.MergeCopyFenced;
+    }
+
+    pub fn donorRange(self: TimelineCopy, active: db_types.ByteRange) !db_types.ByteRange {
+        const s = self.state;
+        const merged = s.merged_range orelse return error.InvalidMergeCheckpoint;
+        if (s.phase != .accepting or s.transition_id == 0 or s.donor_group_id == 0 or s.receiver_group_id == 0 or
+            s.donor_group_id == s.receiver_group_id or s.copy_attempt.sequence == 0 or s.copy_attempt.donor_term == 0 or
+            s.bootstrap_applied_index == 0 or !rangesEqual(s.receiver_base_range, active) or
+            !validRange(active) or !validRange(merged) or !rangeContains(merged, active)) return error.InvalidMergeCheckpoint;
+        const same_start = std.mem.eql(u8, merged.start, active.start);
+        const same_end = std.mem.eql(u8, merged.end, active.end);
+        if (same_start == same_end) return error.InvalidMergeCheckpoint;
+        return if (same_start)
+            .{ .start = active.end, .end = merged.end }
+        else
+            .{ .start = merged.start, .end = active.start };
+    }
+
+    pub fn sealCopy(self: TimelineCopy, active: db_types.ByteRange) ![32]u8 {
+        const donor = try self.donorRange(active);
+        const s = self.state;
+        if (!s.bootstrap_complete) return error.MergeCopyFenced;
+        const merged = s.merged_range.?;
+        return visibility.SourceSeal.mergeCopy(s.transition_id, s.copy_attempt.sequence, s.donor_group_id, s.receiver_group_id, rangeDigest(donor.start, donor.end), rangeDigest(active.start, active.end), rangeDigest(merged.start, merged.end), s.bootstrap_applied_index, self.donor_copy);
+    }
+
+    pub fn verifyParents(self: TimelineCopy, active: db_types.ByteRange, bounds: [32]u8, parents: []const visibility.Progress, slot: usize) !void {
+        const donor_range = try self.donorRange(active);
+        const merged = self.state.merged_range.?;
+        if (parents.len != 2 or slot != @as(usize, @intFromBool(!std.mem.eql(u8, active.start, merged.start))) or
+            !std.meta.eql(bounds, rangeDigest(merged.start, merged.end))) return error.InvalidTimelineOwner;
+        const donor = parents[1 - slot];
+        const donor_seal = donor.seal orelse return error.InvalidTimelineOwner;
+        const receiver_seal = parents[slot].seal orelse return error.InvalidTimelineOwner;
+        if (donor.position.index != self.state.bootstrap_applied_index or donor.position.term != self.state.copy_attempt.donor_term or
+            !std.meta.eql(donor_seal.bounds, rangeDigest(donor_range.start, donor_range.end)) or
+            !std.meta.eql(donor_seal.copy, self.donor_copy) or
+            !std.meta.eql(receiver_seal.bounds, rangeDigest(active.start, active.end)) or
+            !std.meta.eql(receiver_seal.copy, try self.sealCopy(active))) return error.InvalidTimelineBaseline;
+    }
+
+    pub fn store(self: TimelineCopy, alloc: std.mem.Allocator, txn: anytype) !void {
+        var buffer = std.ArrayListUnmanaged(u8).empty;
+        defer buffer.deinit(alloc);
+        try buffer.append(alloc, 1);
+        try buffer.appendSlice(alloc, &self.donor_copy);
+        const ns = self.donor_namespace;
+        for ([_]u64{ ns.table_id, ns.shard_id, ns.range_id }) |id|
+            try buffer.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u64, id)));
+        try encode(&buffer, alloc, self.state);
+        try txn.put(key, buffer.items);
+    }
+
+    pub fn load(alloc: std.mem.Allocator, txn: anytype) !?TimelineCopy {
+        const bytes = txn.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (bytes.len <= 57 or bytes[0] != 1 or std.mem.allEqual(u8, bytes[1..33], 0)) return error.InvalidMergeState;
+        const ns = doc_identity.Namespace{
+            .table_id = std.mem.readInt(u64, bytes[33..41], .little),
+            .shard_id = std.mem.readInt(u64, bytes[41..49], .little),
+            .range_id = std.mem.readInt(u64, bytes[49..57], .little),
+        };
+        if (ns.table_id == 0 or ns.shard_id == 0 or ns.range_id == 0) return error.InvalidMergeState;
+        var state = try decodeAlloc(alloc, bytes[57..]);
+        errdefer state.deinit(alloc);
+        const copy = TimelineCopy{ .state = state, .donor_namespace = ns, .donor_copy = bytes[1..33].* };
+        _ = try copy.donorRange(state.receiver_base_range);
+        return copy;
+    }
+
+    pub fn requirePage(alloc: std.mem.Allocator, txn: anytype, active: db_types.ByteRange, namespace: doc_identity.Namespace, req: db_types.BatchRequest) !void {
+        var copy = try load(alloc, txn) orelse return error.MergeCopyFenced;
+        defer copy.state.deinit(alloc);
+        const context = req.merge_replication orelse return error.InvalidBatchRequest;
+        if (!context.identity_namespace.eql(namespace) or !copyAllowed(copy.state, context)) return error.MergeCopyFenced;
+        const donor = try copy.donorRange(active);
+        for (req.writes) |row| if (!donor.contains(row.key)) return error.KeyOutOfRange;
+        for (req.deletes) |document| if (!donor.contains(document)) return error.KeyOutOfRange;
     }
 };
 

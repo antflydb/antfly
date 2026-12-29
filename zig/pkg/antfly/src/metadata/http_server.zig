@@ -1041,7 +1041,8 @@ pub const AdminSource = struct {
         const record = try store.getTable(alloc, svc.metadata_group_id, input.table) orelse return error.InvalidTableTransitionFence;
         if (record.table_id != input.table or record.statement_timeline == null or !std.mem.eql(u8, record.name, input.name))
             return error.InvalidTableTransitionFence;
-        const reply = try routes.StatementSplitReply.encode(alloc, receiver, delivery.decision, delivery.parent_key);
+        var reply = try routes.StatementSplitReply.encode(alloc, receiver, delivery.decision, delivery.parent_key);
+        reply.other_parent_key = delivery.other_parent_key;
         if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return reply;

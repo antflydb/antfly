@@ -32,6 +32,7 @@ const decision_prefix = prefix ++ [_]u8{3};
 // primary has changed since the ordered receipt was written.
 // One slot per range suffices because apply publishes receipts in order.
 pub const rejection_key = prefix ++ [_]u8{4};
+pub const merge_copy_key = prefix ++ [_]u8{5};
 
 pub const Rejection = enum(u8) {
     intent_conflict = 0,
@@ -281,6 +282,27 @@ pub const SourceSeal = struct {
     pub fn validate(self: SourceSeal) !void {
         if (std.mem.allEqual(u8, &self.plan, 0) or std.mem.allEqual(u8, &self.bounds, 0))
             return error.InvalidTimelineOwner;
+    }
+
+    /// Bind the receiver to exactly one ordered donor cut, including its
+    /// contents. Either retained slot has the same role-ordered encoding.
+    pub fn mergeCopy(transition: u64, attempt: u64, source: u64, destination: u64, donor_bounds: [32]u8, receiver_bounds: [32]u8, destination_bounds: [32]u8, sequence: u64, donor_copy: [32]u8) ![32]u8 {
+        if (transition == 0 or attempt == 0 or source == 0 or destination == 0 or
+            source == destination or sequence == 0) return error.InvalidTimelineOwner;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/merge-copy/v1");
+        for ([_]u64{ transition, attempt, source, destination, sequence }) |number| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, number, .big);
+            hash.update(&bytes);
+        }
+        for ([_][32]u8{ donor_bounds, receiver_bounds, destination_bounds, donor_copy }) |digest| {
+            if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineOwner;
+            hash.update(&digest);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
     }
 
     pub fn splitCopy(bounds: [32]u8, progress: split_state.SplitImportProgress) ![32]u8 {
@@ -892,6 +914,7 @@ pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: 
     }
     const progress = try drainedParent(txn, owner);
     if (progress.seal != null) return error.TimelineSealed;
+    if (try raw(txn, &merge_copy_key) != null) return error.MergeCopyFenced;
 
     // Never mutate beneath the cursor or discard an unknown journal family.
     // The drain above checked each outcome against its delivery journal.

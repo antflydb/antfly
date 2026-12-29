@@ -632,7 +632,7 @@ pub const split_vector_bootstrap_version: u16 = 391;
 pub const guarded_vector_merge_version: u16 = 392;
 /// 393..396 were partial pre-release statement decoders. The single
 /// native contract includes complete parent reservations and both cuts.
-pub const statement_version: u16 = 397;
+pub const statement_version: u16 = 398;
 pub const current_version: u16 = statement_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
@@ -885,9 +885,6 @@ pub const Activation = struct {
     // The complete statement decoder requires an all-member observation.
     // Raft checks the versioned header and QuePaxa its own enrollment.
     statement_decoder_v1: bool = false,
-    // Decoder support alone cannot authorize a mounted split.
-    mounted_split_v1: bool = false,
-
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (.{ "version", "incarnation", "member_count", "membership_fingerprint" }) |key| {
@@ -898,25 +895,15 @@ pub const Activation = struct {
             try writer.objectField("statement_decoder_v1");
             try writer.write(true);
         }
-        if (self.mounted_split_v1) {
-            try writer.objectField("mounted_split_v1");
-            try writer.write(true);
-        }
         try writer.endObject();
     }
 
     pub fn validStatementVotes(self: @This()) bool {
-        return if (self.statement_decoder_v1) self.version >= statement_version else !self.mounted_split_v1;
+        return !self.statement_decoder_v1 or self.version >= statement_version;
     }
 
-    pub fn supportsMountedSplit(self: @This()) bool {
-        return self.mounted_split_v1 and self.validStatementVotes();
-    }
-
-    /// A compatible number alone does not establish a vote or roster.
     pub fn satisfies(self: @This(), required: @This()) bool {
         if (!self.validStatementVotes() or !required.validStatementVotes()) return false;
-        if (required.mounted_split_v1 and !self.mounted_split_v1) return false;
         return (!required.statement_decoder_v1 or self.statement_decoder_v1) and
             self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
@@ -942,39 +929,36 @@ test "metadata raft apply store statement frontier mounted split requires statem
     }, .{});
     defer a.free(old);
     try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
-    var mounted = statement;
-    mounted.mounted_split_v1 = true;
-    var obsolete = mounted;
+    var obsolete = statement;
     obsolete.version = statement_version - 1;
-    try std.testing.expect(!obsolete.supportsMountedSplit());
     try std.testing.expect(!obsolete.satisfies(obsolete));
-    try std.testing.expect(!obsolete.satisfies(mounted));
-    try std.testing.expect(!mounted.satisfies(obsolete));
+    try std.testing.expect(!obsolete.satisfies(statement));
+    try std.testing.expect(!statement.satisfies(obsolete));
     const stale = try std.json.Stringify.valueAlloc(a, obsolete, .{});
     defer a.free(stale);
     try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, stale));
-    for ([_]Activation{ statement, mounted }) |activation| {
+    {
+        const activation = statement;
         const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
         defer a.free(bytes);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "statement_decoder_v1") != null);
-        try std.testing.expectEqual(activation.mounted_split_v1, std.mem.indexOf(u8, bytes, "mounted_split_v1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "mounted_split_v1") == null);
         const parsed = try std.json.parseFromSlice(Activation, a, bytes, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value.satisfies(statement));
-        try std.testing.expectEqual(activation.mounted_split_v1, parsed.value.satisfies(mounted));
     }
-    var other = mounted;
+    var other = statement;
     other.membership_fingerprint[0] ^= 1;
-    try std.testing.expect(!other.satisfies(mounted));
-    other = mounted;
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
     other.incarnation[0] = 'a';
-    try std.testing.expect(!other.satisfies(mounted));
-    other = mounted;
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
     other.statement_decoder_v1 = false;
-    try std.testing.expect(!other.supportsMountedSplit());
-    other = mounted;
+    try std.testing.expect(!other.satisfies(statement));
+    other = statement;
     other.version = statement_version - 1;
-    try std.testing.expect(!other.supportsMountedSplit());
+    try std.testing.expect(!other.satisfies(statement));
 }
 
 pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {

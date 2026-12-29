@@ -574,7 +574,7 @@ pub const MetadataHttpClient = struct {
         } else return error.InvalidTableTransitionFence;
         try cut.proofs[ordinal].verify(&plan, ordinal, cut.sequence, reply.value.parent_key);
         try ensureRoutingBudget(budget);
-        return .{ .decision = decision, .parent_key = reply.value.parent_key };
+        return .{ .decision = decision, .parent_key = reply.value.parent_key, .other_parent_key = reply.value.other_parent_key };
     }
 
     pub fn fetchStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, digest: [32]u8, budget: RequestBudget) !std.json.Parsed(@import("storage/statement_activation.zig").Intent) {

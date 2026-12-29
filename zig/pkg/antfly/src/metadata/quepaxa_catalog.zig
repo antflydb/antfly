@@ -1324,7 +1324,6 @@ pub fn Group(comptime Peer: type) type {
         fn mountedSplitActivation(self: *const Self) topology_protocol.Activation {
             var value = self.topologyActivation(topology_protocol.statement_version);
             value.statement_decoder_v1 = true;
-            value.mounted_split_v1 = true;
             return value;
         }
 
@@ -1492,10 +1491,10 @@ pub fn Group(comptime Peer: type) type {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const needs_timeline = switch (command) {
                 .prepare_statement_timeline, .activate_statement_timeline => true,
-                .advance_statement_split, .decide_statement_split, .publish_statement_split => blk: {
+                .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => blk: {
                     // Check the payload before admission. A mounted split also
                     // needs its roster-bound topology authorization.
-                    if (try command.requiresMountedSplitDecoder(self.peer.alloc) and !try self.mountedSplitReady())
+                    if (!try self.mountedSplitReady())
                         return error.ApplicationDecoderUnavailable;
                     break :blk true;
                 },
@@ -1551,12 +1550,12 @@ pub fn Group(comptime Peer: type) type {
                 const activation = parsed.value;
                 // Only mountedSplitActivation can certify statement support
                 // on this backend. Numeric activation cannot confer it.
-                if ((activation.statement_decoder_v1 or activation.mounted_split_v1) and
+                if (activation.statement_decoder_v1 and
                     !std.meta.eql(activation, self.mountedSplitActivation())) return error.WrongCatalogCut;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null) return error.WrongCatalogCut;
-                    if (activation.mounted_split_v1) {
+                    if (activation.statement_decoder_v1) {
                         if (!try self.decoderCapabilityReady(statement_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
                     } else if (!std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {

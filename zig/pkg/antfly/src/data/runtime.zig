@@ -27568,25 +27568,24 @@ pub const DataServer = struct {
         authority: SplitAuthority,
         delivery: ActivationControl.Split.Delivery,
         plan: *const ActivationControl.Split.Prepared,
-        frozen: ActivationControl.Split.Frozen,
-        sequence: u64,
+        parents: ActivationControl.Split.Parents,
         expected: [32]u8,
         request: antfly.public_api.operation.RequestContext,
 
         pub fn refresh(self: @This(), a: std.mem.Allocator, table: []const u8, group: u64) !void {
             try self.request.ensureActive();
             const latest = try self.authority.load(a, table, self.plan.next.table, group, self.expected, self.request);
-            if (!std.meta.eql(latest.parent_key, self.delivery.parent_key) or
+            if (!std.meta.eql(latest.parent_key, self.delivery.parent_key) or !std.meta.eql(latest.other_parent_key, self.delivery.other_parent_key) or
                 !std.mem.eql(u8, latest.decision, self.delivery.decision)) return error.InvalidTableTransitionFence;
         }
 
         pub fn preflight(self: @This(), a: std.mem.Allocator, store: anytype, verifier: anytype, target: @import("statement_entry.zig").Target, mounted: ActivationControl.Range, term: u64, applied: u64) ![]const u8 {
             if (applied == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
-            const predecessor = if (mounted.group == self.plan.destination) try verifier.predecessor() else 0;
-            const bytes = try @import("statement_route.zig").encodeSuccessor(a, self.delivery.decision, self.delivery.parent_key, target, predecessor);
-            const change = try ActivationControl.Split.successor(self.plan, mounted, self.frozen, self.delivery.parent_key, self.sequence, predecessor, .{ .term = term, .index = applied + 1 });
+            const predecessor = if (self.plan.kind == .split and mounted.group == self.plan.destination) try verifier.predecessor() else 0;
+            const bytes = try @import("statement_route.zig").encodeSuccessor(a, self.delivery.decision, self.delivery.parent_key, self.delivery.other_parent_key, target, predecessor);
+            const change = try self.parents.derive(self.plan, mounted, predecessor, .{ .term = term, .index = applied + 1 });
             try store.checkStatementHandoff(a, mounted.group, term, applied + 1, bytes);
-            try verifier.checkOrderedTimelineSuccessor(change.entry, change.bounds, &.{change.parent}, change.receiver);
+            try verifier.checkOrderedTimelineSuccessor(change.entry, change.bounds, change.parents(), change.receiver);
             try self.refresh(a, target.table, mounted.group);
             return bytes;
         }
@@ -27612,12 +27611,12 @@ pub const DataServer = struct {
         const decision = try ActivationControl.Split.Decision.read(a, delivery.decision);
         const prior = decision.prior;
         const plan = try decision.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-        const child = group == plan.destination;
+        const child = plan.kind == .split and group == plan.destination;
         const parent = if (child) plan.source else group;
         const ordinal = for (prior.ranges, 0..) |r, i| {
             if (r.group == parent) break i;
         } else return error.InvalidTimelineOwner;
-        const frozen = decision.proofs[ordinal];
+        const parents = try ActivationControl.Split.Parents.select(&plan, group, &decision, delivery.parent_key, delivery.other_parent_key);
         const catalog = self.write_source.catalog;
         const until = catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         var snapshot = try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, table, until) orelse return error.TopologyChanged;
@@ -27638,6 +27637,10 @@ pub const DataServer = struct {
                 .doc_identity_shard_id = destination.shard,
                 .doc_identity_range_id = destination.range,
             };
+        } else if (plan.kind == .merge and group == plan.destination) {
+            const pair = snapshot.ranges[plan.parent_start..][0..2];
+            projected.start_key = pair[0].start_key;
+            projected.end_key = pair[1].end_key;
         } else if (group == plan.source) projected.end_key = decision.split.boundary;
         var fence = snapshot.fenceForRoute(snapshot.routeForRange(&projected));
         fence.topology_epoch = plan.next_epoch;
@@ -27665,8 +27668,7 @@ pub const DataServer = struct {
             .authority = authority,
             .delivery = delivery,
             .plan = &plan,
-            .frozen = frozen,
-            .sequence = decision.sequence,
+            .parents = parents,
             .expected = expected,
             .request = request,
         };
@@ -27727,7 +27729,7 @@ pub const DataServer = struct {
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
-        const ack = try ActivationControl.Split.Installed.recover(a, &plan, mounted, frozen, delivery.parent_key, decision.sequence, &record.value, verifier, signer);
+        const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, signer, null);
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         try request.ensureActive();
         if (authority == .local and try authority.local.svc.statementLeaderTerm(request) != authority.local.term) return error.NotLeader;
@@ -28107,7 +28109,7 @@ pub const DataServer = struct {
 
     pub fn storePriorTarget(a: std.mem.Allocator, store: anytype, group: u64, plan: *const ActivationControl.Split.Prepared) !PriorTarget {
         const route = store.installedStatementRoute(a, group) catch |err| {
-            if (err == error.MissingTimelineBaseline and group == plan.destination) return .{};
+            if (err == error.MissingTimelineBaseline and plan.kind == .split and group == plan.destination) return .{};
             return err;
         };
         defer route.deinit();
@@ -28115,7 +28117,7 @@ pub const DataServer = struct {
             try route.value.verifySplitSide(a, plan, .next);
             return .{ .installed = true };
         }
-        if (group == plan.destination) return error.InvalidTimelineOwner;
+        if (plan.kind == .split and group == plan.destination) return error.InvalidTimelineOwner;
         try route.value.verifySplitSide(a, plan, .prior);
         return .{ .target = try route.value.target().admissionDigest(a) };
     }

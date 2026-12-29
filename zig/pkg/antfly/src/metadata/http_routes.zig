@@ -93,12 +93,13 @@ pub const StatementParentReply = struct {
     }
 };
 
-/// SSD1 contains arbitrary binary partition keys. Bound decoded bytes
+/// Successor decisions contain arbitrary binary partition keys. Bound decoded bytes
 /// independently of JSON overhead and echo the receiver of this proof.
 pub const StatementSplitReply = struct {
     receiver: u64,
     decision_base64: []const u8,
     parent_key: [32]u8,
+    other_parent_key: ?[32]u8 = null,
 
     const limit = 4 * 1024 * 1024;
     pub const wire_limit = std.base64.standard.Encoder.calcSize(limit) + 1024;
