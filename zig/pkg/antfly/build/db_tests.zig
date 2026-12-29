@@ -983,6 +983,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "text late visibility",
             "text query drops hits",
             "text live visibility",
+            "optional numeric range disjunction",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),

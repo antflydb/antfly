@@ -1820,6 +1820,9 @@ pub const RangeFilter = struct {
     min_val: ?f64 = null,
     max_val: ?f64 = null,
     exact_bounds: ?ExactBounds = null,
+    // A compiled OR of closed points uses the same cursor and scoped probes
+    // as a single range. exact_bounds selects typed vs legacy f64 comparison.
+    points: []const typed_dv.NumericValue = &.{},
     require_numeric_column: bool = false,
     inclusive_min: bool = true,
     inclusive_max: bool = false,
@@ -1893,7 +1896,54 @@ pub const RangeFilter = struct {
         return self.matchesNumeric(value);
     }
 
+    fn closedPoint(self: RangeFilter) ?typed_dv.NumericValue {
+        if (!self.inclusive_min or !self.inclusive_max or self.points.len != 0) return null;
+        if (self.exact_bounds) |bounds| {
+            const min = bounds.min orelse return null;
+            const max = bounds.max orelse return null;
+            if (typed_dv.compareNumericValues(min, max) != .eq) return null;
+            return min;
+        }
+        const min = self.min_val orelse return null;
+        if (!std.math.isFinite(min) or min != (self.max_val orelse return null)) return null;
+        return .{ .f64_val = min };
+    }
+
+    fn pointLess(_: void, a: typed_dv.NumericValue, b: typed_dv.NumericValue) bool {
+        return typed_dv.compareNumericValues(a, b) == .lt;
+    }
+
+    /// Only membership with one required vote may discard duplicate clauses.
+    pub fn fusePointsArena(arena: Allocator, clauses: []const Filter) !?RangeFilter {
+        if (clauses.len < 2 or clauses[0] != .range) return null;
+        var result = clauses[0].range;
+        for (clauses) |clause| {
+            if (clause != .range) return null;
+            const candidate = clause.range;
+            if (!std.mem.eql(u8, result.field, candidate.field) or
+                (result.exact_bounds != null) != (candidate.exact_bounds != null) or
+                result.require_numeric_column != candidate.require_numeric_column or
+                candidate.closedPoint() == null) return null;
+        }
+        const points = try arena.alloc(typed_dv.NumericValue, clauses.len);
+        for (clauses, points) |clause, *point| point.* = clause.range.closedPoint().?;
+        std.sort.pdq(typed_dv.NumericValue, points, {}, pointLess);
+        var len: usize = 0;
+        for (points) |point| {
+            if (len != 0 and typed_dv.compareNumericValues(points[len - 1], point) == .eq) continue;
+            points[len] = point;
+            len += 1;
+        }
+        result.points = points[0..len];
+        return result;
+    }
+
     fn matchesNumeric(self: RangeFilter, value: typed_dv.NumericValue) bool {
+        if (self.points.len != 0) {
+            const key: typed_dv.NumericValue = if (self.exact_bounds != null) value else .{ .f64_val = typed_dv.numericValueAsF64(value) };
+            if (key == .f64_val and std.math.isNan(key.f64_val)) return false;
+            return std.sort.binarySearch(typed_dv.NumericValue, self.points, key, typed_dv.compareNumericValues) != null;
+        }
         return if (self.exact_bounds) |bounds|
             self.matchesExact(value, bounds)
         else
