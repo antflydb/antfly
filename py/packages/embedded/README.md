@@ -78,7 +78,17 @@ has no suffix requirement.
 `backup()` returns **plaintext** bytes even from a keyed database. The SDK
 borrows immutable archive bytes during `restore()` and `import_backup()`.
 `backup_to_file("copy.afb")` streams plaintext and atomically replaces the
-destination. Older libraries buffer the full archive. For encrypted backups,
+destination. Older libraries without `antfly_db_backup_file` buffer the
+full export and require a new path. They raise `UnsupportedError` if
+the target already exists, leaving the original file intact.
+To import the plaintext file into an empty database with its own storage
+keys, use `db.import_backup_file("copy.afb", source_sha256=digest)`. The
+optional digest is the trusted SHA-256 of the entire file in hex. This
+streaming import requires a library with `antfly_db_import_backup_file`.
+Keep the archive and keyrings outside the destination directory because
+import replaces that directory.
+
+For encrypted backups,
 stream an `.afe` file with a separate keyring
 and import into a new keyed destination.
 

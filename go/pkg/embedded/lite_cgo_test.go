@@ -2939,6 +2939,77 @@ func TestPortableArchiveBuffers(t *testing.T) {
 	if err := RestoreFile(target, file, RestoreOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("MountedFile", func(t *testing.T) {
+		ring := filepath.Join(dir, "destination-keys.afb")
+		keys := fmt.Sprintf(`{"active":"k","keys":[{"id":"k","key":"%s"}]}`, strings.Repeat("ab", 32))
+		if err := os.WriteFile(ring, []byte(keys), 0600); err != nil {
+			t.Fatal(err)
+		}
+		opts := OpenOptions{FileKeyring: ring}
+		path := filepath.Join(dir, "mounted.aflite")
+		mounted, err := CreateWithOptions(path, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mounted.Close()
+		if err := mounted.BackupToFile(ring); !errors.Is(err, InvalidArgument) {
+			t.Fatalf("backup over mounted keyring: %v", err)
+		}
+		if data, err := os.ReadFile(ring); err != nil || string(data) != keys {
+			t.Fatalf("mounted keyring changed after rejected backup: %v", err)
+		}
+		for _, bad := range []string{file + "\x00suffix.afb", file + ".afe"} {
+			if err := mounted.ImportBackupFile(bad); !errors.Is(err, InvalidArgument) {
+				t.Fatalf("invalid path: %v", err)
+			}
+		}
+		for _, bad := range []string{"", strings.Repeat("a", 63), strings.Repeat("z", 64), strings.Repeat("0", 64)} {
+			if err := mounted.ImportBackupFilePinned(file, bad); !errors.Is(err, InvalidArgument) {
+				t.Fatalf("invalid or mismatched pin: %v", err)
+			}
+		}
+		if _, err := mounted.LookupJSON("row"); !errors.Is(err, NotFound) {
+			t.Fatalf("archive row visible after failed pin: %v", err)
+		}
+		stream, err := os.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := sha256.New()
+		_, copyErr := io.Copy(hash, stream)
+		if err := errors.Join(copyErr, stream.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := mounted.ImportBackupFilePinned(file, fmt.Sprintf("%X", hash.Sum(nil))); err != nil {
+			t.Fatal(err)
+		}
+		if err := mounted.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if unkeyed, err := Open(path); err == nil {
+			unkeyed.Close()
+			t.Fatal("imported database opened without its destination key")
+		}
+		reopened, err := OpenWithOptions(path, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		if row, err := reopened.LookupJSON("row"); err != nil || !bytes.Contains(row, []byte("roundtrip")) {
+			t.Fatalf("reopen after pinned import: %v", err)
+		}
+		plain, err := Create(filepath.Join(dir, "unpinned.aflite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plain.Close()
+		if err := plain.ImportBackupFile(file); err != nil {
+			t.Fatal(err)
+		}
+		if row, err := plain.LookupJSON("row"); err != nil || !bytes.Contains(row, []byte("roundtrip")) {
+			t.Fatalf("unpinned import: %v", err)
+		}
+	})
 	for _, scoped := range []bool{false, true} {
 		var archive []byte
 		if scoped {
