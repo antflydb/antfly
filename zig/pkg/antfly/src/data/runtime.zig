@@ -23448,6 +23448,7 @@ pub const DataServer = struct {
                 .group_leader_node_id = dataReadRouterGroupLeaderNodeId,
                 .node_status = dataReadRouterNodeStatus,
                 .node_base_uri = dataReadRouterNodeBaseUri,
+                .node_base_uri_controlled = dataReadRouterNodeBaseUriControlled,
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
                 .resolve_group_routes = dataReadRouterResolveGroupRoutes,
@@ -24616,13 +24617,26 @@ pub const DataServer = struct {
     }
 
     fn dataReadRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        return dataReadRouterNodeBaseUriControlled(ptr, alloc, node_id, .{});
+    }
+
+    fn dataReadRouterNodeBaseUriControlled(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.remote_metadata) |metadata| {
-            const peers = try metadata.acquireControlReadGeneration(.{});
+            const peers = try metadata.acquireControlReadGeneration(budget);
             defer peers.release();
-            return peers.nodeUri(alloc, node_id);
+            if (try peers.nodeUri(alloc, node_id)) |uri| return uri;
+            // A newly registered SQL owner may have published its connection
+            // after this gateway cached the peer list. Refresh the list before
+            // dispatch. Keep the healthy endpoint requirement on both views.
+            const fresh = try metadata.refreshControlReadGenerationAfterMiss(peers, budget);
+            defer fresh.release();
+            return fresh.nodeUri(alloc, node_id);
         }
-        var snapshot = try self.read_source.catalog.adminSnapshot();
+        const catalog = self.read_source.catalog;
+        var limits = catalog.budget(catalog.deadlineFrom(budget.clock));
+        limits.cancellation = budget.cancellation orelse budget.clock.cancellation;
+        var snapshot = try catalog.adminSnapshotWithBudget(limits);
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         const store = findSnapshotStoreByNodeId(snapshot.stores, node_id) orelse return null;
         if (!store.live or !std.mem.eql(u8, store.health_class, "healthy") or store.api_url.len == 0)
@@ -77219,8 +77233,22 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), fake.captures);
             // A real compact routing revision bypasses cooldown immediately.
             source.cached_routing_snapshot = try RemoteMetadataSource.RoutingSnapshotCacheEntry.create(alloc, .{ .metadata_group_id = 9, .metadata_incarnation = snapshot.status.metadata_incarnation, .catalog_revision = 2, .tables = &.{}, .ranges = &.{} });
-            const revised = try source.refreshControlReadGenerationAfterMiss(refreshed, .{});
-            defer revised.release();
+            // The new SQL owner has already registered. The ingress still
+            // has a warm peer list that predates its registration.
+            server.remote_metadata = &source;
+            const router = server.dataReadGroupRouter();
+            var joined = [_]antfly.metadata.StoreRecord{
+                stores[0],
+                .{ .store_id = 11, .node_id = 2, .api_url = "http://joined", .role = "data", .health_class = "healthy", .live = true },
+            };
+            fake.snapshot.stores = &joined;
+            try std.testing.expect(!refreshed.nodes.contains(2));
+            try std.testing.expectError(error.Timeout, router.withBudget(.{ .clock = .{ .deadline_ns = 0 } }).nodeBaseUri(alloc, 2));
+            try std.testing.expectEqual(@as(usize, 1), fake.captures);
+            const endpoint = (try router.nodeBaseUri(alloc, 2)) orelse return error.TestUnexpectedResult;
+            defer alloc.free(endpoint);
+            try std.testing.expectEqualStrings("http://joined", endpoint);
+            try std.testing.expect((try router.nodeBaseUri(alloc, 3)) == null);
             try std.testing.expectEqual(@as(usize, 2), fake.captures);
             // Concurrent invalidation/publication wins over the in-flight
             // observation; the older capture cannot overwrite its epoch.

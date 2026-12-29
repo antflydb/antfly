@@ -78,6 +78,7 @@ pub const HostedGroupRouter = struct {
         prefer_projection_worker: bool = false,
         projection_work_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, budget: RouteBudget) anyerror!?GroupRoute = null,
         observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
+        node_base_uri_controlled: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: RouteBudget) anyerror!?[]u8 = null,
     };
 
     pub fn observeReadEndpointFailure(self: HostedGroupRouter, uri: []const u8, err: anyerror) bool {
@@ -123,6 +124,9 @@ pub const HostedGroupRouter = struct {
     }
 
     pub fn nodeBaseUri(self: HostedGroupRouter, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        try self.budget.check();
+        if (self.vtable.node_base_uri_controlled) |resolve|
+            return Boundary.call("node_base_uri_controlled", self.boundary_dispatch, resolve, .{ self.ptr, alloc, node_id, self.budget });
         return Boundary.call("node_base_uri", self.boundary_dispatch, self.vtable.node_base_uri, .{ self.ptr, alloc, node_id });
     }
 

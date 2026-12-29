@@ -16576,9 +16576,16 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn resolveSqlPeerEndpoint(self: *ApiHttpServer, owner: u64, context: api_operation.RequestContext) !?[]u8 {
-        try context.ensureActive();
-        const router = self.cfg.session_router orelse return null;
-        const result = try router.nodeBaseUri(self.alloc, owner);
+        const caller = try context.platformDeadline();
+        const router = (self.cfg.session_router orelse return null).withBudget(.{
+            .clock = .{ .deadline_ns = caller.deadline_ns },
+            .cancellation = caller.cancellation,
+        });
+        const result = router.nodeBaseUri(self.alloc, owner) catch |err| {
+            try context.ensureActive();
+            if (metadata_authority.isRetryableError(err) or err == error.Timeout) return null;
+            return err;
+        };
         errdefer if (result) |uri| self.alloc.free(uri);
         try context.ensureActive();
         return result;

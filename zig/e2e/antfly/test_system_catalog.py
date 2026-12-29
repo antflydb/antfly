@@ -3992,6 +3992,60 @@ def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_
 
 
 @both_replication_backends
+def test_sql_connection_directory_across_gateways(three_by_three_backup_cluster):
+    """Unrelated SQL connections can share one replicated directory."""
+    cluster = three_by_three_backup_cluster
+    gateways = cluster.data_api_urls
+    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def together(pool, action):
+        ready = threading.Barrier(len(gateways), timeout=10)
+
+        def run(index):
+            ready.wait()
+            return action(index)
+
+        return list(pool.map(run, range(len(gateways))))
+
+    def connect(index):
+        response = requests.post(
+            gateways[index] + "/sql/connections", auth=auth, json={}, timeout=20
+        )
+        assert response.ok, (response.status_code, response.text, cluster.debug_logs())
+        result = response.json()
+        assert int(result["owner_node_id"]) == cluster.data_node_ids[index]
+        return result["connection_id"]
+
+    def query(index):
+        return requests.post(
+            gateways[(index + 1) % len(gateways)] + "/sql",
+            auth=auth,
+            json={"connection_id": connections[index], "statement": "SELECT 1"},
+            timeout=20,
+        )
+
+    def close(index):
+        response = requests.delete(
+            gateways[index] + "/sql/connections/" + connections[index],
+            auth=auth,
+            timeout=35,
+        )
+        assert response.status_code in (200, 204), (response.text, cluster.debug_logs())
+
+    # No client retries. Each gateway must preserve other gateways' entries
+    # while claiming and releasing its own connection.
+    with ThreadPoolExecutor(max_workers=len(gateways)) as pool:
+        connections = together(pool, connect)
+        assert len(set(connections)) == len(gateways)
+        for response in together(pool, query):
+            assert response.ok, (response.text, cluster.debug_logs())
+            assert response.json()["rows"] == [["1"]]
+        together(pool, close)
+        for response in together(pool, query):
+            assert not response.ok and response.json()["code"] == "08003", response.text
+
+
+@both_replication_backends
 def test_distributed_catalog_receipts_and_pagination(
     three_by_three_backup_cluster, replicated_api
 ):
