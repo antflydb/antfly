@@ -70348,7 +70348,7 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_vision_hd64_q32_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_VISION_SDPA_HD64_Q32"));
         const BOOL use_hd72 = qwen3vl_vision_flash == 2u && !bias_mode && !has_mask && layout == 1u &&
-            head_dim == 72u && seq_len >= 256u && seq_len <= 4096u &&
+            head_dim == 72u && seq_len >= 256u && seq_len <= ANTFLY_VISION_QKV_MAX_ROWS &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q8"));
         const BOOL use_hd72_q24 = use_hd72 && runtime->sdpa_f32_hd72_q24_pipeline.threadExecutionWidth == 32u &&
             runtime->sdpa_f32_hd72_q24_pipeline.maxTotalThreadsPerThreadgroup >= 384u &&
@@ -70369,10 +70369,11 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
         id<MTLComputePipelineState> vision_flash_q32 = qwen3vl_vision_flash == 3u
             ? runtime->sdpa_f32_vision_hd64_flash_q32_full_pipeline
             : runtime->sdpa_f32_vision_hd64_flash_q32_pipeline;
-        // Qwen full-page vision can exceed 4096 patches before spatial merging.
+        // Vision towers exceed 4,096 patches (full Qwen pages, Gemma 4 images
+        // at budget 1120: 10,080); the key loop has no length limit.
         const BOOL use_vision_hd64_flash_q32 = bias_mode == 0u && has_mask == 0u && layout == 1u &&
             head_dim == ANTFLY_VISION_QKV_HEAD_DIM && seq_len >= ANTFLY_VISION_QKV_MIN_ROWS &&
-            (seq_len <= 4096u || (qwen3vl_vision_flash == 1u && seq_len <= ANTFLY_VISION_QKV_MAX_ROWS)) &&
+            seq_len <= ANTFLY_VISION_QKV_MAX_ROWS &&
             vision_flash_q32 != nil &&
             vision_flash_q32.threadExecutionWidth == 32u &&
             vision_flash_q32.maxTotalThreadsPerThreadgroup >= 256u &&
