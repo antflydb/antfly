@@ -51,6 +51,9 @@ pub const regions = r.regions(&.{
     r.shared(r.cudaFamily("attention.relative_helpers", @import("native/attention_programs.zig").cuda_relative), &.{.{ .operation = "projection.ordered_products", .source = "../../lib/tile/src/native_projection.zig", .scope = .phase, .precision = "F32 combined relative products and probability VJP dot", .schedule = "ordered scalar coordinates; forward and backward share the identical score helper" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule0", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule1", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
+    r.nativeFamily("src/ops/cuda/kernels/gliner25_attention_fp32.cuh", "", "attention.disentangled_rows_f32", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").disentangled_attention_rows.cuda_source, .cuda);
+    }),
     r.nativeFamily("src/ops/cuda/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").grouped_flash_attention.cuda_source, .cuda);
     }),
