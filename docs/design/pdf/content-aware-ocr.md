@@ -233,6 +233,21 @@ bound to the alternate reader and the original render dimensions. Leave
 primary regions and captions empty. Review clients must verify the recovery
 receipt, reader and geometry before showing it.
 
+A complete grounded read can describe four or more images while missing
+all the labels. A footer alone or a few isolated scan marks can conceal
+this gap. For a short native page or a garbled, suspect hidden layer,
+record `grounded_sheet_gap` when the literal read ends in one identifier
+and contains fewer numbered photo labels than images. Require evidence of
+a sheet, a bare footer or the bounded mark pattern. Ordinary prose alone
+does not qualify. The hidden-layer rule also recognizes up to four isolated
+lines consisting of a single `I`, `i` or parenthesis. Keep those characters
+intact. A timeout cannot authorize this fallback. A new complete read owns
+the receipt so reopening an old publication preserves its task inventory.
+For a bound preservation reference, compare the ordered sequence of
+printed filenames, including repeats. A duplicate can replace another
+filename without changing the count. Skip synthetic link targets. If
+retention is unsafe, keep the disagreement visible for review.
+
 If a contact sheet with at least four numbered photo filenames truncates
 and the band planner finds no safe split, a configured detector can still
 identify labels for review. Require matching detector and render geometry.

@@ -95,7 +95,7 @@ type ocrFailure struct {
 
 // Older manifests only recorded the warning. Match the exact code and never
 // copy arbitrary provider text into diagnostics.
-func (f ocrFailure) guidance() string {
+func (f ocrFailure) code() string {
 	code := f.Code
 	if code == "" {
 		for _, prefix := range []string{"ocr_text failed: ", "pdf_ocr failed: "} {
@@ -105,6 +105,11 @@ func (f ocrFailure) guidance() string {
 			}
 		}
 	}
+	return code
+}
+
+func (f ocrFailure) guidance() string {
+	code := f.code()
 	var advice string
 	// Decode only known outcomes. Provider messages can contain private data.
 	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
@@ -122,6 +127,8 @@ func (f ocrFailure) guidance() string {
 		advice = "The previous publication was retained. Compare an isolated producer against the original before switching"
 	case "InvalidReadResultCount":
 		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
+	case "InvalidVisualDescription":
+		advice = "Inspect the original and the alternate reading before replacing rejected visual output"
 	case "DocumentUnresolved":
 		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
 	case "ReadOutputTruncated":
@@ -188,6 +195,8 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	V1Text           string `json:"v1_text_change,omitempty"`
+	Recovery         string `json:"recovery_result,omitempty"`
 	Accepted         uint64 `json:"accepted_sequence,omitempty"`
 	ErrorCode        string `json:"error_code,omitempty"`
 	VerificationOnly bool   `json:"verification_only,omitempty"`
@@ -846,11 +855,12 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
-			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool, primaryIssue string) {
-				if solidPanel {
+			report = &failureReport{pages: failedPages, add: func(n int, issue literalIssue) {
+				if issue.SolidPanel {
 					panelFailures++
 				}
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel, V1Issue: primaryIssue})
+				issue.ID, issue.Page, issue.Generation = record.ID, int(first)+n-1, artifact.Generation
+				*issues = append(*issues, issue)
 			}}
 		}
 		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report, availableV1)
