@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
-const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
 const metal_param_abi = @import("antfly_tile").metal_param_abi;
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");

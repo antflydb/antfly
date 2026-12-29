@@ -94,7 +94,7 @@ struct antfly_q8_legacy {
     static __device__ __forceinline__ void store_sum(unsigned char* bp, float sum) { bp[2] = 0u; bp[3] = 0u; }
 };
 
-#include "../../../graph/templates/cuda_q4_q8_projection.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_q4_q8_projection.cuh"
 
 
 extern "C" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1(

@@ -27,7 +27,7 @@ const tensor_types = @import("../gguf/tensor_types.zig");
 const gpt = @import("../models/gpt.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const compiler = @import("quant_kernel_compiler.zig");
-const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const aot_catalog = @import("quant_kernel_catalog.zig");
 const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 

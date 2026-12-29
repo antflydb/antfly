@@ -51,7 +51,7 @@ static_assert(ANTFLY_FLASH_V3_MIN_BLOCKS_PER_SM == 0 ||
 #define ANTFLY_FLASH_REFERENCE_KERNEL antfly_gqa_attention_prefill_reference_f16_hd256_swa512_f32_prototype
 #define ANTFLY_FLASH_HEAD_DIM 256
 #define ANTFLY_FLASH_SLIDING_WINDOW 512
-#include "../../../graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_gqa_flash_prefill_f16_sm89.cuh"
 #undef ANTFLY_FLASH_SLIDING_WINDOW
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_REFERENCE_KERNEL
@@ -61,7 +61,7 @@ static_assert(ANTFLY_FLASH_V3_MIN_BLOCKS_PER_SM == 0 ||
 #define ANTFLY_FLASH_REFERENCE_KERNEL antfly_gqa_attention_prefill_reference_f16_hd512_global_f32_prototype
 #define ANTFLY_FLASH_HEAD_DIM 512
 #define ANTFLY_FLASH_SLIDING_WINDOW 0
-#include "../../../graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_gqa_flash_prefill_f16_sm89.cuh"
 #undef ANTFLY_FLASH_SLIDING_WINDOW
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_REFERENCE_KERNEL

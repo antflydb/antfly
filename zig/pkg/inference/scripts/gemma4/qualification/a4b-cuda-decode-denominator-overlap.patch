@@ -1,5 +1,5 @@
---- a/src/graph/templates/cuda_gqa_score_prework_f32.cuh
-+++ b/src/graph/templates/cuda_gqa_score_prework_f32.cuh
+--- a/lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh
++++ b/lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh
 @@ -177,7 +177,7 @@
      const unsigned int head = blockIdx.x;
      const unsigned int output_tile = blockIdx.y;

@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const metal_renderer = @import("../../graph/quant_kernel_metal_renderer.zig");
-const cuda_renderer = @import("../../graph/quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 
 pub fn read(path: []const u8) ![]u8 {
     const allocator = std.testing.allocator;

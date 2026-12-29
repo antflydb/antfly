@@ -22,12 +22,12 @@
 //! silently diverge in support code.
 
 const std = @import("std");
-const kernel_reduction = @import("../ops/kernel_reduction.zig");
-const kernel_math = @import("antfly_tile").native_math;
+const kernel_reduction = @import("kernel_reduction.zig");
+const kernel_math = @import("native_math.zig");
 const quant_recipe = @import("quant_recipe.zig");
-const quant_matmul = @import("quant_matmul.zig");
-const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
-const q4_0_projection_rows = @import("antfly_tile").q4_0_projection_rows;
+const quant_matmul = @import("quant_dispatch.zig");
+const quant_kernel_op = @import("quant_kernel_op.zig");
+const q4_0_projection_rows = @import("q4_0_projection_rows.zig");
 
 pub const EpilogueKind = quant_kernel_op.Epilogue;
 
@@ -625,7 +625,7 @@ pub const generated_flash_prefill_page_size_tokens: u16 = 16;
 pub const generated_flash_prefill_threads: u16 = 256;
 pub const generated_flash_prefill_format_f16: u32 = 2;
 
-pub const FlashPrefillQueryLengthPolicy = @import("antfly_tile").quant_kernel_schedule.FlashPrefillQueryLengthPolicy;
+pub const FlashPrefillQueryLengthPolicy = @import("quant_kernel_schedule.zig").FlashPrefillQueryLengthPolicy;
 
 pub fn generatedFlashPrefillDynamicSharedBytes(head_dim: u16) ?u32 {
     if (head_dim != 256 and head_dim != 512) return null;
@@ -1651,7 +1651,9 @@ fn assembledAttentionTemplate(comptime source: []const u8) []const u8 {
     }
 }
 
-const flash_prefill_f16_sm89_template = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_flash_prefill_f16_sm89.cuh"));
+/// The flash prefill template as checked in, for the standalone prototype harness.
+pub const flash_prefill_f16_sm89_template_source = @embedFile("templates/cuda_gqa_flash_prefill_f16_sm89.cuh");
+const flash_prefill_f16_sm89_template = assembledAttentionTemplate(flash_prefill_f16_sm89_template_source);
 
 pub fn flashPrefillPlanId(plan: FlashPrefillRenderPlan, allocator: std.mem.Allocator) ![]u8 {
     try plan.validate();
@@ -2020,7 +2022,7 @@ const helper_antfly_block_reduce_sum_f32 = SourceFragment{
 
 const helper_attention_scalar_phases = SourceFragment{
     .name = "ANTFLY_CAUSAL_KEY_WINDOW",
-    .source = @import("antfly_tile").native_attention.CausalWindow.cudaSource() ++ @import("antfly_tile").native_attention.DecodeReplay.cudaSource(),
+    .source = @import("native_attention.zig").CausalWindow.cudaSource() ++ @import("native_attention.zig").DecodeReplay.cudaSource(),
 };
 
 pub const attention_runtime_external_helpers = [_]SourceFragment{
@@ -2056,7 +2058,7 @@ const helper_antfly_tq_decode_polar4_at = SourceFragment{
 
 const helper_antfly_tq_physical_token = SourceFragment{
     .name = "antfly_tq_physical_token",
-    .source = @import("antfly_tile").source_template.render(
+    .source = @import("source_template.zig").render(
         \\__device__ __forceinline__ unsigned int antfly_tq_physical_token(
         \\    unsigned int logical_token,
         \\    const unsigned int* block_table,
@@ -2066,7 +2068,7 @@ const helper_antfly_tq_physical_token = SourceFragment{
         \\) {
         \\{{page_body}}
         \\}
-    , .{ .page_body = std.mem.trimEnd(u8, (@import("antfly_tile").layout.PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }), "\n") }),
+    , .{ .page_body = std.mem.trimEnd(u8, (@import("layout.zig").PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }), "\n") }),
 };
 
 const helper_antfly_tq_f16_value = SourceFragment{
@@ -2138,7 +2140,7 @@ const helper_q4_0_word_u16 = SourceFragment{
 
 // One four-DP4A traversal. Acquisition and scale correction are static
 // profiles: aligned centered words, aligned GGML words, or legacy byte pairs.
-const helper_q4_0_q8_dot16 = SourceFragment{ .name = "antfly_q4_0_q8_dot16", .source = @import("antfly_tile").q4_0_q8_1_dot.source(.centered_words) };
+const helper_q4_0_q8_dot16 = SourceFragment{ .name = "antfly_q4_0_q8_dot16", .source = @import("q4_0_q8_1_dot.zig").source(.centered_words) };
 
 const q8_legacy_policy = SourceFragment{ .name = "antfly_q8_legacy", .source = q4_0_projection_rows.legacy_policy };
 const q4_q8_projection_native = SourceFragment{ .name = "antfly_q4_q8_projection_native", .source = q4_0_projection_rows.ffn_schedules };
@@ -3279,12 +3281,12 @@ test "E4B Flash bounds and plan identity keep E2B qualification separate" {
 }
 
 const native_source_owners = [_]@import("kernel_source_owner.zig").NativeOwner{
-    .{ .source = helper_attention_scalar_phases.source, .include_path = "../../../graph/templates/cuda_attention_scalar_phases.cuh" },
-    .{ .source = flash_prefill_f16_sm89_template, .include_path = "../../../graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh" },
-    .{ .source = splitk_online_decode_sm89_template, .include_path = "../../../graph/templates/cuda_gqa_decode_splitk_online_sm89.cuh" },
-    .{ .source = attention_split_source, .include_path = "../../../graph/templates/cuda_gqa_split_decode_f32.cuh" },
-    .{ .source = attention_score_prework_source, .include_path = "../../../graph/templates/cuda_gqa_score_prework_f32.cuh" },
-    .{ .source = q4_q8_projection_native.source, .include_path = "../../../graph/templates/cuda_q4_q8_projection.cuh" },
+    .{ .source = helper_attention_scalar_phases.source, .include_path = "../../../../../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh" },
+    .{ .source = flash_prefill_f16_sm89_template, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_flash_prefill_f16_sm89.cuh" },
+    .{ .source = splitk_online_decode_sm89_template, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_decode_splitk_online_sm89.cuh" },
+    .{ .source = attention_split_source, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_split_decode_f32.cuh" },
+    .{ .source = attention_score_prework_source, .include_path = "../../../../../../lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh" },
+    .{ .source = q4_q8_projection_native.source, .include_path = "../../../../../../lib/tile/src/templates/cuda_q4_q8_projection.cuh" },
 };
 
 pub fn expandNativeSourceFile(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {

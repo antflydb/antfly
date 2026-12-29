@@ -26,7 +26,7 @@
 #include <math.h>
 #endif
 
-#include "../../../graph/templates/cuda_attention_scalar_phases.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh"
 
 
 __device__ __forceinline__ float antfly_device_warp_reduce_sum_f32(float value) {
@@ -50,7 +50,7 @@ __device__ __forceinline__ float antfly_block_reduce_sum_f32(float value, float*
     return value;
 }
 
-#include "../../../graph/templates/cuda_gqa_split_decode_f32.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_gqa_split_decode_f32.cuh"
 extern "C" __global__ void antfly_gqa_attention_decode_scalars_split4_hd512_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
     antfly_gqa_serial<512u, 512u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
 }

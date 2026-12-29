@@ -20,15 +20,17 @@ output_dir=${1:-"$inference_dir/.zig-cache/ordered-denominator-overlap"}
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)
 source_dir="$output_dir/source"
-for path in src/graph/templates/{cuda_gqa_score_prework_f32,cuda_attention_scalar_phases}.cuh \
-            src/ops/cuda/generated/attention_decode_score_prework_hd{256,512}.cu; do
+# The copy mirrors zig/ so the generated sources' relative template includes resolve.
+zig_dir=$(cd "$inference_dir/../.." && pwd)
+for path in lib/tile/src/templates/{cuda_gqa_score_prework_f32,cuda_attention_scalar_phases}.cuh \
+            pkg/inference/src/ops/cuda/generated/attention_decode_score_prework_hd{256,512}.cu; do
     mkdir -p "$source_dir/$(dirname "$path")"
-    cp "$inference_dir/$path" "$source_dir/$path"
+    cp "$zig_dir/$path" "$source_dir/$path"
 done
 (cd "$source_dir" && patch -F 0 -p1 < "$inference_dir/scripts/gemma4/qualification/a4b-cuda-decode-denominator-overlap.patch")
 for width in 256 512; do
     "${NVCC:-nvcc}" -O3 -cubin -arch=sm_121 \
-        "$source_dir/src/ops/cuda/generated/attention_decode_score_prework_hd$width.cu" \
+        "$source_dir/pkg/inference/src/ops/cuda/generated/attention_decode_score_prework_hd$width.cu" \
         -o "$output_dir/overlap-$width.cubin"
 done
 

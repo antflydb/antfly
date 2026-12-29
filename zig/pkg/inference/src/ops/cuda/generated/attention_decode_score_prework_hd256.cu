@@ -29,7 +29,7 @@
 #endif
 #include <cuda_fp16.h>
 
-#include "../../../graph/templates/cuda_attention_scalar_phases.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh"
 
 
 __device__ __forceinline__ float antfly_device_warp_reduce_sum_f32(float value) {
@@ -90,7 +90,7 @@ __device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, u
     return __half2float(__ushort_as_half(raw));
 }
 
-#include "../../../graph/templates/cuda_gqa_score_prework_f32.cuh"
+#include "../../../../../../lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh"
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1(ANTFLY_GQA_SCORE_PARAMS) {
     antfly_gqa_score_prework<256u, 256u, 16u, 32u, 128u, 4096u>(ANTFLY_GQA_SCORE_ARGS);
 }

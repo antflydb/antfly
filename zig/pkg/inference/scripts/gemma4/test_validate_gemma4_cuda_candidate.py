@@ -918,7 +918,9 @@ class CandidateParityTest(unittest.TestCase):
             }
             for index, path in enumerate(paths.values(), start=1):
                 path.write_bytes(f"artifact-{index}".encode())
-            (graph / "quant_kernel_cuda_renderer.zig").write_bytes(b"renderer")
+            tile = root / "zig/lib/tile/src"
+            tile.mkdir(parents=True)
+            (tile / "quant_cuda_renderer.zig").write_bytes(b"renderer")
             (graph / "quant_kernel_compiler.zig").write_bytes(b"compiler")
             first = candidate_cuda_artifact_provenance(root)
             paths["runtime_ptx"].write_bytes(b"changed-ptx")

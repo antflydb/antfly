@@ -18,7 +18,7 @@
 
 const std = @import("std");
 const compiler = @import("quant_kernel_compiler.zig");
-const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const op = @import("antfly_tile").quant_kernel_op;
 
 pub const cuda_sm89_target = compiler.cuda_sm89_promotion_target;
@@ -838,7 +838,7 @@ comptime {
 /// This is execution support, independent of the GPU named by benchmark
 /// evidence. Loaded-symbol and operation ABI checks remain at the call site.
 pub fn portableCudaDeviceSupported(major: i32, minor: i32) bool {
-    return @import("cuda_execution_contract.zig").CudaExecutionContract.portable_simt_sm75.supportsDevice(major, minor);
+    return @import("antfly_tile").cuda_execution_contract.CudaExecutionContract.portable_simt_sm75.supportsDevice(major, minor);
 }
 
 fn executionSupported(entry: compiler.CatalogEntry, major: i32, minor: i32) bool {

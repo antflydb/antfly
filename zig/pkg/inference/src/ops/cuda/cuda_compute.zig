@@ -8303,7 +8303,7 @@ pub const CudaCompute = struct {
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.gemma4.native_plan == null) return null;
         return if (self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
-            @import("../../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens()
+            @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens()
         else
             32768;
     }
@@ -8435,7 +8435,7 @@ pub const CudaCompute = struct {
         // Media embeddings otherwise run as a single query. Keep each chunk
         // within the generated Q16 Flash schedule, including the final tail.
         if (self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled and self.kernels.q16_flash_prefill == .dense_q16) {
-            const limit = @import("../../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_2048_256k.maxQueryRows();
+            const limit = @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_2048_256k.maxQueryRows();
             const rows = if (requested_rows == 0) limit else @min(requested_rows, limit);
             if (prompt_rows > rows) return rows;
         }

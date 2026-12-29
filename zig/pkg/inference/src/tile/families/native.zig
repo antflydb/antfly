@@ -39,7 +39,7 @@ fn pairedProjectionUse(index: usize, entry: []const u8) r.ProgramUse {
 }
 
 pub const regions = r.regions(&.{
-    r.shared(r.nativeFamily("src/graph/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
+    r.shared(r.nativeFamily("../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
         pub const source_0 = @import("antfly_tile").native_attention.CausalWindow.cudaSource() ++ @import("antfly_tile").native_attention.DecodeReplay.cudaSource();
     }), &.{.{ .operation = "attention.window_replay", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "native wrapping U32 bounds and ordered device scalar acquisition", .schedule = "caller-owned guards; scalar and first/last-query tile bounds" }}),
     r.shared(r.metalFamily("training.adamw", metal_phases.adamw), &.{.{ .operation = "training.adamw", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32 ordered moments and decay", .schedule = "pointwise; preserve aliasing, gradient clear and optional flag" }}),

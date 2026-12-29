@@ -30,7 +30,7 @@ const tensor_types = @import("../gguf/tensor_types.zig");
 const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const kernel_jit = @import("kernel_jit.zig");
 const small_batch = @import("antfly_tile").quant_metal_small_batch;
-const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
 const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
 const metal_renderer = @import("quant_kernel_metal_renderer.zig");
 

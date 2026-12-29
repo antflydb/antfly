@@ -1830,7 +1830,7 @@ test "CUDA sources contain real WMMA kernels and no production fallback call" {
     const wrapper = @embedFile("ops/cuda/prototypes/gqa_flash_prefill_f16_sm89.cu");
     const v2 = @embedFile("ops/cuda/prototypes/gqa_flash_prefill_v2_sm89.cu");
     const v3 = @embedFile("ops/cuda/prototypes/gqa_flash_prefill_v3_gqa2_sm89.cu");
-    const template = @embedFile("graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh");
+    const template = @import("antfly_tile").quant_cuda_renderer.flash_prefill_f16_sm89_template_source;
     try std.testing.expect(std.mem.indexOf(u8, wrapper, flash_hd256) != null);
     try std.testing.expect(std.mem.indexOf(u8, wrapper, flash_hd512) != null);
     try std.testing.expect(std.mem.indexOf(u8, wrapper, reference_hd256) != null);
@@ -1849,7 +1849,7 @@ test "CUDA sources contain real WMMA kernels and no production fallback call" {
 }
 
 test "prototype entry points expose the production F32-Q ABI without status arguments" {
-    const source = @embedFile("graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh");
+    const source = @import("antfly_tile").quant_cuda_renderer.flash_prefill_f16_sm89_template_source;
     try std.testing.expect(std.mem.indexOf(u8, source, "const float* q") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "unsigned total_sequence_len") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "unsigned value_format") != null);

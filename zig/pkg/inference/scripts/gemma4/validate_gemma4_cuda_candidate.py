@@ -1268,7 +1268,7 @@ def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict
     files.update(
         {
             "renderer_source": _required_file_provenance(
-                graph / "quant_kernel_cuda_renderer.zig"
+                repo / "zig/lib/tile/src/quant_cuda_renderer.zig"
             ),
             "compiler_source": _required_file_provenance(
                 graph / "quant_kernel_compiler.zig"
