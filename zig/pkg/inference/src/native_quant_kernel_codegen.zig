@@ -16,21 +16,12 @@
 const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
 const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
-const cpu_q8_renderer = @import("graph/quant_kernel_cpu_q8_renderer.zig");
-const cpu_k_projection_renderer = @import("graph/quant_kernel_cpu_k_projection_renderer.zig");
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
 const gpu_training_renderer = @import("graph/quant_kernel_gpu_training_attention_renderer.zig");
 const gpu_operator_renderer = @import("graph/quant_kernel_gpu_operator_renderer.zig");
 const metal_attention_phases = @import("graph/quant_kernel_metal_attention_phases.zig");
 const metal_param_abi = @import("graph/quant_kernel_metal_param_abi.zig");
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
-const cpu_activation_renderer = @import("graph/quant_kernel_cpu_activation_pipeline_renderer.zig");
-const cpu_q8_dot_renderer = @import("graph/quant_kernel_cpu_q8_dot_renderer.zig");
-const cpu_panel_dot_renderer = @import("graph/quant_kernel_cpu_panel_dot_renderer.zig");
-const cpu_legacy_renderer = @import("graph/quant_kernel_cpu_legacy_renderer.zig");
-const cpu_grouped_renderer = @import("graph/quant_kernel_cpu_grouped_renderer.zig");
-const cpu_renderer = @import("graph/quant_kernel_cpu_renderer.zig");
-const cpu_schedule_renderer = @import("graph/quant_kernel_cpu_schedule_renderer.zig");
 const quant_kernel_compiler_renderer = @import("graph/quant_kernel_metal_renderer.zig");
 const quant_kernel_model_catalog = @import("graph/quant_kernel_model_catalog.zig");
 
@@ -174,10 +165,6 @@ const cuda_runtime_source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.
 const cuda_shared_helpers_begin = "// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)";
 const cuda_shared_helpers_end = "// quant-kernel-codegen:end shared CUDA helpers";
 
-const cpu_source_owner_types = cpu_renderer.owners ++
-    .{ cpu_renderer.Q6ProjectionOwner, cpu_renderer.Q8KProjectionOwner } ++
-    cpu_renderer.q4_triple_owners ++ cpu_schedule_renderer.owners ++
-    cpu_grouped_renderer.owners ++ cpu_k_projection_renderer.owners ++ cpu_q8_renderer.owners ++ cpu_legacy_renderer.owners ++ cpu_panel_dot_renderer.owners ++ cpu_q8_dot_renderer.owners ++ cpu_activation_renderer.owners;
 const NativeSourceOwner = struct {
     begin: []const u8,
     render: *const fn (std.mem.Allocator) anyerror![]u8,
@@ -196,7 +183,6 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
     for (owner_types, 0..) |Owner, index| result[index] = nativeSourceOwner(Owner.begin, Owner.end, Owner.render);
     return result;
 }
-const cpu_source_owners = nativeSourceOwners(cpu_source_owner_types);
 const metal_source_owners = nativeSourceOwners(.{ gpu_operator_renderer.owners[0], metal_attention_phases.Owner } ++ gpu_training_renderer.metal_owners) ++ [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
     nativeSourceOwner("           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)", "           // quant-kernel-codegen:end compatibility Metal attention", quant_kernel_compiler.renderMetalRuntimeCompatibilityAttentionRegion),
@@ -216,7 +202,6 @@ const cuda_runtime_source_owners = [_]NativeSourceOwner{
 };
 const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
     .{ .path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu", .owners = &cuda_runtime_source_owners },
-    .{ .path = "src/ops/native_compute.zig", .owners = &cpu_source_owners },
     .{ .path = "src/backends/metal_kernels.m", .owners = &metal_source_owners },
     .{ .path = "src/ops/cuda/kernels/ragged_boundary_programs.cuh", .owners = &cuda_boundary_source_owners },
     .{ .path = "src/ops/cuda/kernels/relative_attention_training.cuh", .owners = &cuda_training_source_owners },
@@ -262,7 +247,9 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
         errdefer allocator.free(hash);
         try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
     }
-    return inventory.render(allocator, &@import("tile/families.zig").regions, entries.items);
+    const tile_regions = try @import("tile/families.zig").allRegions(allocator);
+    defer @import("tile/families.zig").freeRegions(allocator, tile_regions);
+    return inventory.render(allocator, tile_regions, entries.items);
 }
 
 fn processNativeOwnedSources(allocator: std.mem.Allocator, io: std.Io, write: bool) !void {

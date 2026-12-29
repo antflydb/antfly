@@ -366,6 +366,7 @@ test {
     _ = @import("quant_format.zig");
     _ = @import("quant_recipe.zig");
     _ = @import("quant_metal_small_batch.zig");
+    _ = @import("quant_cpu.zig");
     _ = @import("dense_bf16_projection.zig");
     _ = @import("dense_q4_0_i8_projection.zig");
     _ = @import("sequence_training.zig");

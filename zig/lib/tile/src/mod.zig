@@ -72,6 +72,7 @@ pub const q4_0_projection_rows = @import("q4_0_projection_rows.zig");
 pub const quant_format = @import("quant_format.zig");
 pub const quant_recipe = @import("quant_recipe.zig");
 pub const quant_metal_small_batch = @import("quant_metal_small_batch.zig");
+pub const quant_cpu = @import("quant_cpu.zig");
 pub const dense_bf16_projection = @import("dense_bf16_projection.zig");
 pub const dense_q4_0_i8_projection = @import("dense_q4_0_i8_projection.zig");
 pub const sequence_training = @import("sequence_training.zig");

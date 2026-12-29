@@ -102,14 +102,13 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_cached_attention_turbo3.wgsl", .data = web_attention.source(web_attention.cached_turbo3) },
 };
 
-/// Generated regions inside hand-maintained files, by family.
-const regions = @import("families.zig").regions;
-
 const opencl_source = gpu_model.renderModule(whisper_model.kernels, .opencl, "src/tile/whisper_model.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = init.arena.allocator();
+    // Generated regions inside hand-maintained files, by family.
+    const regions = try @import("families.zig").allRegions(allocator);
     const args = try init.minimal.args.toSlice(allocator);
     var write = false;
     const cwd = std.Io.Dir.cwd();
@@ -133,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--inventory") and i + 1 < args.len) {
             i += 1;
-            const data = try @import("inventory.zig").render(allocator, &regions, &.{});
+            const data = try @import("inventory.zig").render(allocator, regions, &.{});
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = data });
             return;
         } else if (std.mem.eql(u8, arg, "--emit-portable") and i + 1 < args.len) {

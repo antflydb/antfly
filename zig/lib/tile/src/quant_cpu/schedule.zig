@@ -18,7 +18,7 @@
 //! context construction and completion have one owner. Expansion adds no work
 //! to worker execution and preserves each qualified compiler token sequence.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 // Worker context fields have one binding contract. Exceptional acquisition
 // layouts use explicit tags; field order remains a property of each schedule.
 const Field = enum {

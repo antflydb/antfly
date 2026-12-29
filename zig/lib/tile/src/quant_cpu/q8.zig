@@ -17,7 +17,7 @@
 //! Input values and scales remain outside projection loops, so sharing the
 //! source retains the qualified reuse, accumulation and publication order.
 const std = @import("std");
-const native = @import("quant_kernel_cpu_source.zig");
+const native = @import("source.zig");
 const Emitter = native.Emitter;
 const Rows = native.Rows;
 const suffix = native.rowSuffix;

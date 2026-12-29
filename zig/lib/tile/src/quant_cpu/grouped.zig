@@ -17,7 +17,7 @@
 //! Projection order, panel acquisition, arithmetic and publication stay native;
 //! row widths and column widths share traversal and tail ownership.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 
 pub const owners = .{ Q6GroupedOwner, Q8GroupedOwner, K16GroupedOwner, Q3GroupedOwner, SingleK16Rows, SingleK16Panel16Rows };
 pub const Q6GroupedOwner = GroupedOwner(false);

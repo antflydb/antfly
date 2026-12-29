@@ -17,7 +17,7 @@
 //! panel acquisition and native call arguments while retaining the qualified
 //! scalar/vector registers, prepared-sum branches and static block schedules.
 const std = @import("std");
-const native = @import("quant_kernel_cpu_source.zig");
+const native = @import("source.zig");
 const Emitter = native.Emitter;
 const Rows = native.Rows;
 

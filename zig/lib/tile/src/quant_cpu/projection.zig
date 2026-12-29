@@ -16,7 +16,7 @@
 //! Integer-dot ABI adapters call one native compile-time arithmetic owner.
 //! Entry signatures and inlining policy remain specialized for each consumer.
 const std = @import("std");
-const native_source = @import("quant_kernel_cpu_source.zig");
+const native_source = @import("source.zig");
 
 const Result = enum { tuple, array, row_vectors, vector };
 const Tile = struct {

@@ -17,7 +17,7 @@
 //! preserves each function's lexical stack frame, allocator, defer and phase
 //! boundaries; dispatch admission and compute policy stay with the caller.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 const Consumer = enum { inline_quantization, prepared_pair, prepared_single };
 const Pipeline = struct { name: []const u8, allocator: []const u8, allocation_len: []const u8, indent: usize, else_branch: bool, quantified: bool, consumer: Consumer = .inline_quantization, assigned_workspace: bool = false, compute: []const u8 = "" };
 pub const owners = .{ Owner(0), Owner(1), Owner(2), Owner(3), Owner(4), Owner(5), Owner(6), Owner(7) };

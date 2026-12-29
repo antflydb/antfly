@@ -16,7 +16,7 @@
 //! Native CPU source emission and row-register naming shared by tile owners.
 const std = @import("std");
 
-pub const Emitter = @import("quant_kernel_native_source.zig").Emitter;
+pub const Emitter = @import("emitter.zig").Emitter;
 pub const Rows = struct {
     buffers: [4][64]u8 = undefined,
     pub fn row(self: *Rows, mr: usize, r: usize) []const u8 {

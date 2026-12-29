@@ -16,7 +16,7 @@
 //! Native panel-dot geometry. Q6 integer scale accumulation and K16 min
 //! correction remain separate arithmetic policies over the same static rows.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 const Emitter = cpu.Emitter;
 const Kind = enum { q6_panel8, q6_panel16, k16_panel8, q4q5_panel16 };
 pub const owners = .{

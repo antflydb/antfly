@@ -16,7 +16,7 @@
 //! Prepared legacy quantization traversal, lowered with the original native
 //! register layout and scale/min arithmetic for each row geometry.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 const Emitter = cpu.Emitter;
 pub const owners = .{ SingleRows, GroupedRows, RangeRows };
 pub const SingleRows = struct {

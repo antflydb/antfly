@@ -16,7 +16,7 @@
 //! Q8_K row/column dot schedules. Scalar integer registers, fused SDOT lanes
 //! and packed panels are static source policies; scaling retains native order.
 const std = @import("std");
-const cpu = @import("quant_kernel_cpu_source.zig");
+const cpu = @import("source.zig");
 const Emitter = cpu.Emitter;
 const Layout = enum { blocks4, fused4, panel4, panel8, panel16, blocks8 };
 pub const owners = .{
