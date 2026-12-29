@@ -4513,6 +4513,11 @@ pub const NativeGenerationPipeline = struct {
                     const remaining = max_tokens - tokens_generated;
                     const step_k = if (planned_mtp != null and planned_mtp.?.pending != null)
                         planned_mtp.?.pending.?.k
+                    else if (planned_policy != null and planned_mtp.?.activation == null)
+                        // A round without drafts seeds the next one's activation
+                        // (after prefill or plain steps); the policy's choice,
+                        // a probe included, waits for that round.
+                        0
                     else if (planned_policy) |*policy|
                         policy.choose(remaining)
                     else if (use_gemma4_mtp)
@@ -4551,7 +4556,9 @@ pub const NativeGenerationPipeline = struct {
                             native_work_enabled,
                         );
                         const stepped = plain.tokens_generated - tokens_generated;
-                        policy.observePlain(stepped, @as(f64, @floatFromInt(mtpProfileElapsedNs(true, self.io, plain_started_at))) / std.time.ns_per_s);
+                        const plain_ns = mtpProfileElapsedNs(true, self.io, plain_started_at);
+                        if (enableGemma4MtpVerifyTrace()) std.debug.print("mtp-plain-trace: tokens={d} us={d} probe_after={d}\n", .{ stepped, plain_ns / std.time.ns_per_us, policy.probe_after });
+                        policy.observePlain(stepped, @as(f64, @floatFromInt(plain_ns)) / std.time.ns_per_s);
                         speculative_stats.planned_plain_tokens += stepped;
                         tokens_generated = plain.tokens_generated;
                         // The next round seeds itself from the newest token.

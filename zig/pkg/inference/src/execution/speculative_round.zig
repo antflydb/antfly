@@ -55,7 +55,14 @@ pub const Adaptive = struct {
     /// first forward records its plan and runs unguided).
     seen: [max_drafts + 1]usize = @splat(0),
     plain_streak: usize = 0,
+    /// Plain steps between probes: doubles (to `max_probe_after`) each time a
+    /// probe finds drafting still slower, and returns to `min_probe_after`
+    /// when it pays.
     probe_after: usize = 16,
+    min_probe_after: usize = 16,
+    max_probe_after: usize = 256,
+    /// The last round was a probe.
+    probed: bool = false,
     probe_k: usize = 2,
     /// EMA weight of a new sample.
     weight: f64 = 0.3,
@@ -97,8 +104,13 @@ pub const Adaptive = struct {
                 best = k;
             }
         }
+        if (self.probed) {
+            self.probed = false;
+            self.probe_after = if (best == 0) @min(self.probe_after * 2, self.max_probe_after) else self.min_probe_after;
+        }
         if (best == 0 and self.plain_streak >= self.probe_after) {
             self.plain_streak = 0;
+            self.probed = true;
             return @min(self.probe_k, limit);
         }
         return best;
@@ -178,6 +190,10 @@ test "adaptive draft length drafts while it pays and steps plainly when it does 
         policy.observe(0, 0, 0.010);
     }
     try std.testing.expectEqual(policy.probe_k, policy.choose(100));
+    // A probe that finds drafting still slower doubles the wait for the next.
+    policy.observe(policy.probe_k, 0, 0.018);
+    try std.testing.expectEqual(@as(usize, 0), policy.choose(100));
+    try std.testing.expectEqual(@as(usize, 32), policy.probe_after);
     // Never more drafts than tokens left after the newest.
     policy.acceptance = 0.95;
     try std.testing.expect(policy.choose(2) <= 1);
