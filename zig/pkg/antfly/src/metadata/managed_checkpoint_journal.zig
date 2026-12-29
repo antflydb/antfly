@@ -112,6 +112,12 @@ pub const Store = struct {
         return self.retryAt(source, a, context, null);
     }
 
+    /// A caller that already observed the cursor must not dispatch a
+    /// different outbox entry if another operator advances the journal.
+    pub fn retryObserved(self: *Store, source: anytype, a: A, context: Context, expected: plan.Preview) !plan.Result {
+        return self.retryAt(source, a, context, expected);
+    }
+
     fn retryAt(self: *Store, source: anytype, a: A, context: Context, expected: ?plan.Preview) !plan.Result {
         if (!context.setting_admin) return error.Forbidden;
         try context.ensureActive();

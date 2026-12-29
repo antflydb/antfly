@@ -413,6 +413,7 @@ class Replacement:
                 "start",
                 "collect",
                 "publish",
+                "retry",
             ):
                 # The operator may resume the exact command pinned in its
                 # authenticated journal. Never resubmit the original body.
@@ -721,10 +722,9 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
 
 
 def _resume_pending_checkpoint(invoke, action, previous, report):
-    """Recover one lost metadata reply using only the independent binding."""
+    """Recover repeated unknown outcomes using the saved binding and journal."""
     assert action in ("start", "collect", "publish")
     assert report["failure"] == "MetadataMutationOutcomeUnknown"
-    assert report.get("confirmed") is None
     before = previous["next"]
     assert before["phase"] == action and not before["paused"]
     assert before.get("pending_command") is None
@@ -734,21 +734,29 @@ def _resume_pending_checkpoint(invoke, action, previous, report):
     assert isinstance(pending, (list, str))
     digest = _binary_hex(pending)
     assert len(digest) == 64 and digest != "00" * 32
-    expected = {
-        **previous,
-        "generation": generation,
-        "next": {**before, "generation": generation, "pending_command": pending},
-    }
-    assert {k: report[k] for k in expected} == expected
-    # Reopen the journal in a separate CLI process first. Bind retry to the
-    # same command, cohort, key envelope and high-water mark.
-    pin = {"binding": previous["binding"], "generation": generation}
-    observed = invoke("preview", pin)
-    assert observed.get("failure") is None and observed.get("confirmed") is None
-    assert {k: observed[k] for k in expected} == expected
-    result = invoke("retry", pin)
-    assert result["generation"] > generation
-    return result
+    # A retry pins the same command in one new journal generation before
+    # dispatch. Even a second lost response cannot authorize a fresh action.
+    # Reopen independently before every attempt and compare the whole cursor.
+    for _ in range(3):
+        expected = {
+            **previous,
+            "generation": generation,
+            "next": {**before, "generation": generation, "pending_command": pending},
+        }
+        assert report.get("confirmed") is None
+        assert {k: report[k] for k in expected} == expected
+        pin = {"binding": previous["binding"], "generation": generation}
+        observed = invoke("preview", pin)
+        assert observed.get("failure") is None and observed.get("confirmed") is None
+        assert {k: observed[k] for k in expected} == expected
+        report = invoke("retry", pin)
+        if report.get("failure") is None:
+            assert report["generation"] == generation + 2
+            assert _binary_hex(report["confirmed"]["command_sha256"]) == digest
+            return report
+        assert report["failure"] == "MetadataMutationOutcomeUnknown"
+        generation += 1
+    pytest.fail(f"checkpoint {action} remains unconfirmed after three pinned retries")
 
 
 @pytest.mark.parametrize("phase", ["start", "collect", "publish"])
@@ -776,7 +784,11 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
     def invoke(action, body):
         assert body == {"binding": before["binding"], "generation": 9}
         calls.append(action)
-        return observed if action == "preview" else {"generation": 11}
+        return (
+            observed
+            if action == "preview"
+            else {"generation": 11, "confirmed": {"command_sha256": [5] * 32}}
+        )
 
     for changed in (
         {"binding": {"ref": {"data_group": 43}}},
@@ -799,6 +811,47 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
             _resume_pending_checkpoint(invoke, phase, before, invalid)
     assert not calls
     assert _resume_pending_checkpoint(invoke, phase, before, lost)["generation"] == 11
+    assert calls == ["preview", "retry"]
+
+    def again(action, body):
+        generation = 9 + len(calls) // 2
+        assert body == {"binding": before["binding"], "generation": generation}
+        calls.append(action)
+        if action == "retry" and generation == 10:
+            return {"generation": 12, "confirmed": {"command_sha256": [5] * 32}}
+        if action == "retry":
+            generation += 1
+        return {
+            **after,
+            "generation": generation,
+            "next": {**after["next"], "generation": generation},
+            "failure": None if action == "preview" else lost["failure"],
+        }
+
+    calls.clear()
+    assert _resume_pending_checkpoint(again, phase, before, lost)["generation"] == 12
+    assert calls == ["preview", "retry", "preview", "retry"]
+
+    def changed_retry(action, body):
+        result = again(action, body)
+        if action == "retry":
+            result["next"]["pending_command"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_retry, phase, before, lost)
+    assert calls == ["preview", "retry"]
+
+    def changed_confirmation(action, body):
+        result = invoke(action, body)
+        if action == "retry":
+            result["confirmed"]["command_sha256"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_confirmation, phase, before, lost)
     assert calls == ["preview", "retry"]
 
 

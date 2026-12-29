@@ -189,8 +189,10 @@ Use `preview` locally with the independently saved `binding` and
 `generation`. A higher local generation can result from a lost reply.
 Inspect the authenticated cursor and save its generation before continuing.
 
-- If `next.pending_command` is present, use remote `retry` with the same
-  binding and generation. It replays the recorded command. Avoid starting
+- If `next.pending_command` is present, use remote `retry` with the binding
+  and exact generation from the latest preview. It replays the recorded
+  command. If the retry also has an unknown outcome, preview again and
+  verify the same command digest before using the new generation. Avoid starting
   another reservation or changing candidate files.
 - Use local `pause` and `resume` at a confirmed boundary. Pausing keeps the
   reservation and the committed prefix intact.
