@@ -1479,6 +1479,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "query merge rejects exact sorting for hierarchy unit groups",
             "query merge bounds hierarchy unit selection by page instead of shard fanout",
             "encode query request preserves hierarchy unit navigation contract",
+            "hierarchy navigation validates revisions without building a tree for every coordinate",
             "hierarchy navigation hydration validates the planned unit fingerprint",
             "hosted hierarchy navigation routes projection-safe hydration and advances cursors",
             "routed internal reads require an explicit peer fence acknowledgement",
