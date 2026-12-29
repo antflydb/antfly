@@ -1,6 +1,6 @@
 {
   "antfly-embedded/src/common/backup_files.zig": [
-    ["publishTemporaryFileNoReplace", "hardLink"]
+    ["linkTemporaryFile", "hardLink"]
   ],
   "antfly-embedded/src/storage/background_runtime.zig": [
     [null, "IoStorage"],
