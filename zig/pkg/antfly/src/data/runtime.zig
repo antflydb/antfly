@@ -30593,29 +30593,34 @@ pub const DataServer = struct {
                 });
             }
         }
-        if (context.deadline_ns == null)
-            return self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
-                .discovery = .cached,
-                .visibility_cancellation = context.cancellation,
-            });
-        const leader_wait_ns = preDecisionLeaderWaitNs(context) orelse return error.PreDecisionDeadlineExceeded;
-        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
+        const leader_wait_ns = if (context.deadline_ns == null)
+            data_raft_batch_leader_wait_ns
+        else
+            preDecisionLeaderWaitNs(context) orelse return error.PreDecisionDeadlineExceeded;
+        const cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
         try self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             group_id,
             table_name,
             req,
-            .{
-                // This is public 2PC ingress, not an already-forwarded hop.
-                // Use the same leader-aware catalog discovery as ordinary
-                // table writes; topology_epoch still fences the participant.
-                .discovery = .catalog,
-                .write_route_fence = context.route_fence,
-                .cancellation = if (context.cancellation.ptr != null) &cancellation else null,
-                .visibility_cancellation = context.cancellation,
-            },
+            preDecisionRaftRoute(context, &cancellation),
             leader_wait_ns,
         );
+    }
+
+    fn preDecisionRaftRoute(
+        context: antfly.public_api.distributed_txn.PreDecisionContext,
+        cancellation: *const antfly.raft.transport.http_common.RequestCancellation,
+    ) DataRaftBatchRoute {
+        // A local participant may forward BEGIN or PREPARE to a different
+        // leader. Its local admission cannot protect that leader's proposal
+        // against a table replacement, even when the caller has no deadline.
+        return .{
+            .discovery = if (context.deadline_ns != null or context.route_fence != null) .catalog else .cached,
+            .write_route_fence = context.route_fence,
+            .cancellation = if (context.cancellation.ptr != null) cancellation else null,
+            .visibility_cancellation = context.cancellation,
+        };
     }
 
     fn localRaftTxnStatusGroupAuthoritativeLocal(
@@ -80724,6 +80729,43 @@ fn consumerTests() type {
             // perform synchronous logging.
             try std.testing.expect(mutex.tryLock());
             mutex.unlock();
+        }
+
+        test "transaction pre-decision Raft ingress retains route and cancellation without a deadline" {
+            const Cancellation = antfly.raft.transport.http_common.RequestCancellation;
+            const fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat('1'),
+                .catalog_revision = 2,
+                .topology_epoch = 3,
+                .table_id = 7,
+                .route = .{
+                    .group_id = 9,
+                    .range_id = 10,
+                    .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 },
+                },
+            };
+            try fence.validate();
+            for ([_]?u64{ null, 2 * std.time.ns_per_s }) |deadline| {
+                var request: Cancellation = .{};
+                const context: antfly.public_api.distributed_txn.PreDecisionContext = .{
+                    .deadline_ns = deadline,
+                    .route_fence = fence,
+                    .cancellation = request.token(),
+                };
+                const cancellation = Cancellation.fromToken(context.cancellation);
+                const route = DataServer.preDecisionRaftRoute(context, &cancellation);
+                try std.testing.expectEqualDeep(context.route_fence, route.write_route_fence);
+                try std.testing.expectEqual(DataRaftMutationDiscovery.catalog, route.discovery);
+                try std.testing.expect(!route.cancellation.?.isCancelled());
+                request.cancel();
+                try std.testing.expect(route.cancellation.?.isCancelled());
+                try std.testing.expect(route.visibility_cancellation.isCancelled());
+            }
+            const none: Cancellation = .{};
+            const legacy = DataServer.preDecisionRaftRoute(.{}, &none);
+            try std.testing.expectEqual(DataRaftMutationDiscovery.cached, legacy.discovery);
+            try std.testing.expect(legacy.cancellation == null);
         }
 
         test "transaction pre-decision Raft wait consumes admission delay and preserves response time" {

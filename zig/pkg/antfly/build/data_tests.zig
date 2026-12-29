@@ -297,7 +297,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft forwarding distinguishes safe retries from ambiguous outcomes",
         "data raft forwarding progresses while the control executor is saturated",
         "expired data raft deadline snapshots never wait and release before returning",
-        "transaction pre-decision Raft wait consumes admission delay and preserves response time",
+        "transaction pre-decision Raft",
         "data raft batch forwarding bounds",
         "internal batch forwarding headers are all-or-none and strictly parsed",
         "metadata http client never replays ambiguous lifecycle writes",
