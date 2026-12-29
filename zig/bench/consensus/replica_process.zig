@@ -910,11 +910,25 @@ fn metadataCommand(jobs: *MetadataGroup, api: *PublicApi, root: []const u8, line
         const result = try api.research_job_store.finish(arena.allocator(), record, .{ .state = .succeeded, .phase = "done", .request = record.request, .result = "{}" });
         return out.print("{s}\n", .{@tagName(result.state)});
     }
-    if (std.mem.eql(u8, verb, "poll")) {
+    const queued = std.mem.eql(u8, verb, "queued-record");
+    if (queued or std.mem.eql(u8, verb, "poll")) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
+        const alloc = arena.allocator();
         const principal = words.next() orelse return error.InvalidCommand;
-        const record = try api.loadAgentJob(.research, arena.allocator(), job_id, .{ .username = try arena.allocator().dupe(u8, principal) }) orelse return out.writeAll("null\n");
+        const instance = try std.fmt.parseInt(u8, words.next() orelse "1", 10);
+        const identity: antfly.public_api.http_server.AuthenticatedIdentity = .{
+            .username = try alloc.dupe(u8, principal),
+            .user_instance_id = @splat(instance),
+        };
+        if (queued) {
+            // Bind the exact bytes published by each incarnation to the same
+            // authenticated read scope used by the public admission path.
+            const attribution = try PublicApi.agentJobAttribution(alloc, identity);
+            const record = api.research_job_store.queuedRecord(job_id, PublicApi.agentJobOwner(identity), "", "{}", attribution, null);
+            return out.print("{s}\n", .{try std.json.Stringify.valueAlloc(alloc, record, .{})});
+        }
+        const record = try api.loadAgentJob(.research, alloc, job_id, identity) orelse return out.writeAll("null\n");
         return out.print("{s}\n", .{@tagName(record.state)});
     }
     if (std.mem.eql(u8, verb, "read")) {
