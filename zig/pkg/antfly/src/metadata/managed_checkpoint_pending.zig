@@ -509,16 +509,39 @@ pub const testing = if (@import("builtin").is_test) struct {
             .collect = .{ .ref = prior.ref, .ballot = .{ .decision = decision, .converted_manifest = commit.converted_manifest } },
         });
         try collect.applyRows(&revised);
-        const message = try changed[0].message(decision.cut);
-        const proof: activation.Approval = .{
-            .classical = try roots[signer].sign(&message),
-            .pq = try pq[signer].sign(&message, activation.context),
-        };
-        const vote = try change.prepare(owner, &revised, group, auth, prior.start, &.{
-            .approve = .{ .ref = prior.ref, .node = changed[0].node, .cut = decision.cut, .proof = proof },
-        });
-        try vote.applyRows(&revised);
-        const recovered = try load(a, owner, &revised, bounds, data, null);
-        try t.expectEqual(3 + c.voters.len, recovered.rows);
+        // Resume from durable rows after each approval. A lost reply must
+        // not duplicate a vote, and a restart must not let the refreshed
+        // cohort publish before every voter has approved this cut.
+        var recovered = try load(a, owner, &revised, bounds, data, null);
+        var resumed = recovered.authority;
+        resumed.commit_index = auth.commit_index;
+        const publish: change.Command = .{ .publish = .{ .ref = recovered.ref, .decision = recovered.ballot.?.ballot.decision } };
+        for (0..changed.len) |i| {
+            try t.expectError(error.IncompleteCheckpointActivation, change.prepare(owner, &revised, group, resumed, recovered.start, &publish));
+            const voter = resumed.voters[i];
+            const node: usize = @intCast(voter.node - 1);
+            const message = try voter.message(decision.cut);
+            const proof: activation.Approval = .{
+                .classical = try roots[node].sign(&message),
+                .pq = try pq[node].sign(&message, activation.context),
+            };
+            const vote: change.Command = .{ .approve = .{ .ref = recovered.ref, .node = voter.node, .cut = decision.cut, .proof = proof } };
+            const plan = try change.prepare(owner, &revised, group, resumed, recovered.start, &vote);
+            try plan.applyRows(&revised);
+            recovered = try load(a, owner, &revised, bounds, data, null);
+            try t.expectEqual(3 + c.voters.len + i, recovered.rows);
+            resumed = recovered.authority;
+            resumed.commit_index = auth.commit_index;
+            const retry = try change.prepare(owner, &revised, group, resumed, recovered.start, &vote);
+            try t.expectEqual(0, retry.changes.items.len);
+        }
+        const ready = try change.prepare(owner, &revised, group, resumed, recovered.start, &publish);
+        const publication = ready.publication.?;
+        try t.expectEqual(resumed.voters.len, publication.approvals.len);
+        try t.expectEqualDeep(@as([]const activation.Voter, changed), publication.current.voters);
+        try t.expectEqual(decision.cut.cohort, publication.published.cohort);
+        try t.expectEqual(resumed.commit_index, publication.published.revision);
+        try ready.applyRows(&revised);
+        try t.expectEqual(0, revised.rows.count());
     }
 } else struct {};
