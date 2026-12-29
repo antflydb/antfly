@@ -9472,10 +9472,25 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def mapped_label(key, marker):
+            # Only the preserved record ID is bound. The nullable label ID
+            # follows from n.id and m.public_ref. Neither hidden ON predicate
+            # can discard a record, even when both public inputs matched.
+            return reads.execute(
+                f"SELECT n.score, m._id, r.notes, l.visits {bridge}"
+                "LEFT JOIN range_labels l ON l._id = m.public_ref "
+                "AND m.notes = %s AND l.notes = %s WHERE r._id = %s",
+                (marker, label_marker, key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def check_link_denied():
             for key in (rows[0][0], split_key):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     private_links(key, link_rows[0][2])
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    mapped_label(key, link_rows[0][2])
 
         def check_links(read_mixed):
             assert read_mixed(lambda: composite_link(rows[0][0], link_rows[0][2])) == []
@@ -9499,6 +9514,16 @@ def test_clustered_managed_relational_range_reads(
                 ) == [(expected_links[i][0], link, expected_private[i][1])]
             assert read_mixed(lambda: private_links(split_key, link_rows[0][2])) == []
             assert read_mixed(lambda: private_links(rows[0][0], link_rows[1][2])) == []
+            assert read_mixed(lambda: mapped_label(rows[0][0], link_rows[0][2])) == [
+                (9, "z-link", rows[0][2], 13)
+            ]
+            assert read_mixed(lambda: mapped_label(rows[0][0], link_rows[1][2])) == [
+                (9, "z-link", rows[0][2], None)
+            ]
+            assert read_mixed(lambda: mapped_label(rows[-1][0], link_rows[1][2])) == [
+                (11, "0-link", rows[-1][2], None)
+            ]
+            assert read_mixed(lambda: mapped_label(split_key, identity_link[2])) == []
             assert read_mixed(lambda: optional_links(rows[-1][0])) == [
                 (9, "z-link", None),
                 expected_links[1],

@@ -254,6 +254,8 @@ const State = struct {
         parent: ?*PublicKey = null,
         size: u16 = 1,
         managed_ids: u64 = 0,
+        // Nullable leaves receive bounds but never join the equality class.
+        nullable_targets: u64 = 0,
 
         fn root(self: *PublicKey) *PublicKey {
             // Joining smaller classes to larger ones doubles the class on
@@ -271,6 +273,7 @@ const State = struct {
             second.parent = first;
             first.size += second.size;
             first.managed_ids |= second.managed_ids;
+            first.nullable_targets |= second.nullable_targets;
         }
     };
 
@@ -409,10 +412,21 @@ const State = struct {
                 // from the preserved input. Leave the full residual in SQL.
                 if (join.kind != .right) self.bindJoinBounds(left, right);
                 if (join.kind != .left) self.bindJoinBounds(right, left);
+                if (join.kind != .inner) {
+                    // Children precede parents. A preserved mapping column
+                    // can already have equivalent public keys in its inner
+                    // subtree. Export that class in one direction only.
+                    const from = if (join.kind == .left) left else right;
+                    const to = if (join.kind == .left) right else left;
+                    if (!self.canNarrowId(to)) continue;
+                    const key = self.join_inputs[from.scan].public_keys.get(from.column) orelse continue;
+                    key.root().nullable_targets |= @as(u64, 1) << @intCast(to.scan);
+                    continue;
+                }
                 // Two scans can still form a chain across several equalities,
                 // e.g. m.public_ref = s.item AND m._id = s.item. A single
                 // pair on two scans needs only the direct binding above.
-                if (join.kind == .inner and (self.join_inputs.len > 2 or join.left_keys.len > 1)) {
+                if (self.join_inputs.len > 2 or join.left_keys.len > 1) {
                     // Direct primary-key edges already use the scan bitmap.
                     if (self.canNarrowId(left) and self.canNarrowId(right)) continue;
                     const first = (try self.publicKey(left)) orelse continue;
@@ -447,13 +461,24 @@ const State = struct {
             if (input.public_keys.count() == 0) continue;
             try checkpoint(self);
             if (input.public_keys.get("_id")) |key| {
-                const ids = key.root().managed_ids;
-                if (ids & (@as(u64, 1) << @intCast(index)) != 0) input.id_targets |= ids;
+                const root = key.root();
+                if (root.managed_ids & (@as(u64, 1) << @intCast(index)) != 0) {
+                    input.id_targets |= root.managed_ids | root.nullable_targets;
+                }
             }
             for (input.terms.items) |term| {
                 const key = input.public_keys.get(term.column) orelse continue;
-                const ids = key.root().managed_ids;
-                if (ids != 0) self.join_inputs[@ctz(ids)].narrow(term);
+                const root = key.root();
+                if (root.managed_ids != 0) {
+                    self.join_inputs[@ctz(root.managed_ids)].narrow(term);
+                } else {
+                    // A class of mapping columns alone has no managed ID
+                    // to relay this term. Never use a mapping row's own ID.
+                    var targets = root.nullable_targets;
+                    while (targets != 0) : (targets &= targets - 1) {
+                        self.join_inputs[@ctz(targets)].narrow(term);
+                    }
+                }
             }
         }
         // The relation graph caps physical scans at 64. Close the _id edges
@@ -1236,6 +1261,46 @@ test "SQL relation access narrows a nullable managed leaf from a preserved mixed
     }
 }
 
+test "SQL relation access relays preserved public mapping bounds only to nullable IDs" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    // Neither preserved operand is a managed ID. Both hidden inputs are
+    // still needed to decide if SQL emits the match or a null extension.
+    var query = try @import("compiler.zig").compile(a,
+        \\SELECT m.visits, r.visits FROM scores s JOIN records m ON s.item=m.public_ref
+        \\LEFT JOIN records r ON r._id=m.public_ref AND r.notes=m.notes
+        \\WHERE s.item>'a' AND s.item<='g'
+    , .{});
+    defer query.deinit();
+    const bound = try @import("describe.zig").bind(owned, backend, &query, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    try std.testing.expectEqual(3, scans.len);
+    for (scans, bound.relation.?.scans, 0..) |scan, original, index| {
+        try std.testing.expect(scan.request.primary_key == null);
+        try std.testing.expectEqualDeep(original.request.fields, scan.request.fields);
+        const range = scan.request.managed_primary_bounds;
+        if (index != 2) {
+            try std.testing.expect(range.lower == null and range.upper == null);
+        } else {
+            const lower = range.lower orelse return error.MissingManagedLowerBound;
+            const upper = range.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expectEqualStrings("a", lower.key);
+            try std.testing.expectEqualStrings("g", upper.key);
+            try std.testing.expect(!lower.inclusive and upper.inclusive);
+        }
+        if (index == 0) continue;
+        try std.testing.expectEqual(0, scan.request.conditions.len);
+        try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+        for (scan.request.fields) |field| {
+            if (std.mem.eql(u8, field, "notes")) break;
+        } else return error.MissingManagedJoinInput;
+    }
+}
+
 test "SQL relation access narrows managed joins across public mapping columns only" {
     var fixture: u8 = 0;
     const backend = managedJoinBackend(&fixture);
@@ -1489,6 +1554,12 @@ test "SQL relation access bounds managed join chains with explicit public operan
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id OR r.visits=5 WHERE s.item='k'", .left = "k", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id AND r._id='k'", .left = null, .right = "k" },
         .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l.private_tag=r._id WHERE s.item='k'", .left = "k", .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON s.item=r._id AND l.notes=r.notes WHERE l._id='k'", .left = "k", .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id WHERE s.item='k'", .left = null, .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id WHERE s.other_item='k'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON l.public_ref=r._id OR l.visits=5 WHERE s.item='k'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.public_ref LEFT JOIN records r ON lower(l.public_ref)=r._id WHERE s.item='K'", .left = null, .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l.private_tag LEFT JOIN records r ON l.private_tag=r._id WHERE s.item='k'", .left = null, .right = null },
         .{ .sql = "SELECT r.notes FROM scores s LEFT JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id WHERE s.item='k'", .left = "k", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id RIGHT JOIN records r ON l._id=r._id WHERE r._id='k'", .left = null, .right = "k" },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id WHERE s.item=lower('K')", .left = null, .right = null },
