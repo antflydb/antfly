@@ -13305,7 +13305,11 @@ def _check_voter_fleet(
         # Even an otherwise valid inventory cannot stand in for the
         # independently approved, resumable rotation of every voter.
         stale = json.loads(plan.read_bytes())
-        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = "0" * 64
+        # A zero pin is malformed and rejected before the fleet is evaluated.
+        # Supply a valid digest of the wrong document to exercise stale evidence.
+        rotation = stale["scopes"][0]["voter_rotations"][0]
+        assert rotation["completion_sha256"] != rotation["plan_sha256"]
+        rotation["completion_sha256"] = rotation["plan_sha256"]
         stale_path = inventory.parent / "stale-rotation.json"
         stale_path.write_text(json.dumps(stale))
         rejected = subprocess.run(
