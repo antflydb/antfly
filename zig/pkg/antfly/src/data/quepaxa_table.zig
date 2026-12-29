@@ -2986,15 +2986,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .windowed => |window| {
                         if (read.evidence != .decision) return error.InvalidRequestIdentity;
                         try window.key.requireScope(group, prefix.config.incarnation);
-                        // Expiry is authoritative only after quorum recovery.
-                        // Recover the outcome before freezing a new packet.
-                        const receipts: LogReceipts = .{ .owner = self, .a = alloc, .identity = key, .scope = .{ .mounted = .{
-                            .read = read,
-                            .rows = &action.mutation.rows,
-                            .target = target,
-                        } } };
-                        if (try receipts.recover(prefix.cut.index)) |index| return index;
                     },
+                }
+                // An earlier position in this same prefix may precede the
+                // mounted primary baseline. A window belongs to the log.
+                // For durable identities only a proven storage miss can
+                // consult that log. Pending and rejected votes stay final
+                // for this attempt.
+                if (key == .windowed or probe.client_history == .absent) {
+                    if (!try admission.admitsProposal(&read.fence, expected.proof, probe.binding, probe.progress, now))
+                        return error.ReadUnavailable;
+                    const receipts: LogReceipts = .{ .owner = self, .a = alloc, .identity = key, .scope = .{ .mounted = .{
+                        .read = read,
+                        .rows = &write.rows,
+                        .target = target,
+                    } } };
+                    if (try receipts.recover(prefix.cut.index)) |index| return index;
                 }
             }
             if (!std.meta.eql(read.participant, try commands.transactionId(write.rows))) return error.InvalidTimelineVote;
@@ -3141,13 +3148,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
-                if (purpose == .client) {
-                    const record = catalog.findTableByName(routing.snapshot.value.tables, read.table) orelse return error.TopologyChanged;
-                    try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .{ .graph = routing.has_dag }, record.schema_json, rows);
-                }
-                const reserve = purpose == .client and purpose.client == .reserve_graph;
+                const record = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
+                if (purpose == .client)
+                    try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .routed(routing, rows), record.schema_json, rows);
+                const reserve = purpose == .client and purpose.client != .rows;
                 const proposal = purpose != .committed_receipt and !reserve;
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
                 if (predecessor) |private| {
                     if (private.* != .rewrite or !proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
@@ -4341,7 +4346,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var req = incoming;
             req.seed_report = null;
             const identity = try key.bind(a, fence.route.group_id, table, req);
-            if (identity.intent() == .reserve_graph and self.binding.native_first) return error.IdentifiedBatchUnsupported;
+            if (identity.intent() != .rows and self.binding.native_first) return error.IdentifiedBatchUnsupported;
             return self.batchRouted(a, fence, table, req, cancellation, null, false, identity, null, null);
         }
 
@@ -4375,8 +4380,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var gate: ?writes.ProvisionedTableWriteSource.RoutedWriteAdmission = switch (self.scope) {
                     .mounted => |scope| try self.owner.admitStatement(self.a, scope.read, scope.rows, scope.target, .committed_receipt),
                     .routed => |scope| blk: {
-                        try checkRouteScope(scope.fence, scope.routing);
-                        try checkRowKeys(scope.routing, scope.fence, scope.rows);
+                        _ = try self.owner.checkRouting(self.owner.binding.table, scope.fence, scope.routing, scope.rows, null, true);
                         break :blk null;
                     },
                 };
@@ -5022,18 +5026,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             error.PrefixChanged => continue,
                             else => return err,
                         }) |_| return;
-                        if (!self.binding.native_first) {
-                            const definition = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-                            try @import("statement_entry.zig").MutationAttempt.validateFreshClient(a, identity.intent(), .{ .graph = routing.has_dag }, definition.schema_json, req);
-                        }
                     }
-                    const reserve = work.identity != null and work.identity.?.intent() == .reserve_graph;
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or reserve);
-                    if (reserve) {
-                        try checkRowKeys(&routing, fence, req);
-                        if (prefix == 0) return error.GraphConstraintNotReady;
+                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or work.identity != null);
+                    if (work.identity) |identity| {
+                        if (!self.binding.native_first)
+                            try @import("statement_entry.zig").MutationAttempt.validateFreshClient(a, identity.intent(), .routed(routing, req), record.schema_json, req);
+                        if (identity.intent() != .rows and prefix == 0) return error.GraphConstraintNotReady;
                     }
+                    const reserve = work.identity != null and work.identity.?.intent() != .rows;
                     if (req.resolver_review) |command| {
                         const key = try command.ownerDocumentAlloc(a);
                         defer a.free(key);
@@ -5252,7 +5253,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
-                        encoded = try request_identity.addToBatch(a, if (reserve) request_identity.graphReservation(identity.digest()) else identity.digest(), batch);
+                        encoded = try request_identity.addToBatch(a, identity.intent().admittedDigest(identity.digest()), batch);
                     }
                     if (shared) self.peer.validateProposalSize(encoded.len) catch |err| {
                         a.free(encoded);

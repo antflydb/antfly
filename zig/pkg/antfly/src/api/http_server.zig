@@ -12611,11 +12611,11 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         if (writes.len == 0) return;
         const owner_prepares = if (self.table_writes) |owner| owner.prepares_rows_atomically else false;
-        // A durable retry can predate the current document schema. Only a
+        // A durable or windowed retry can predate the current schema. Only a
         // routed owner with receipt-first admission may defer the primary
         // check. Access and extension data policies still run on ingress.
-        const check_primary = context.batch_identity == null or context.batch_identity.?.windowed_incarnation != null or
-            self.table_writes == null or !self.table_writes.?.validates_identified_at_owner;
+        const check_primary = context.batch_identity == null or self.table_writes == null or
+            !self.table_writes.?.validates_identified_at_owner;
         if (self.source.vtable.system_catalog != null) {
             const bytes = try self.source.systemCatalog(self.alloc, context, .{ .write_validation = table_name });
             defer self.alloc.free(bytes);
@@ -17162,7 +17162,7 @@ pub const ApiHttpServer = struct {
     ) !transactions_api.CommitConflict {
         var base = transactions_api.conflictFromOutcome(conflict);
         base.table_name = req.logicalName(conflict.table_name);
-        if (base.kind != .version_conflict) return base;
+        if (base.kind != .version_conflict or base.key.len == 0) return base;
         var enriched = transactions_api.versionConflict(
             base.table_name,
             base.key,

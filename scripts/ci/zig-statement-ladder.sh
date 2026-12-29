@@ -964,7 +964,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_statement_consistency concurrent-statements test_replication_conformance 4
         run_case test_standalone_identified_increment_recovers_after_restart local-reopen test_standalone_identified_batch
-        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_insert_replays_after_schema_change receipt-schema test_replication_conformance 3
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_insert_replays_after_schema_change receipt-schema test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_backfill_publishes_existing_edges predicate-guard test_graph 2
         run_case test_standby_promotion_recovers_lost_identified_increment_reply standby-fenced test_standby_identified_batch
         run_case test_standby_identified_receipts_track_independent_acknowledgements standby-acknowledgements test_standby_identified_batch

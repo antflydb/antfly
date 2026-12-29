@@ -177,11 +177,22 @@ authoritative owner. Ingress keeps extension and access checks.
 Read dependencies are participants too. A guarded read on a graph table
 and an update to a second table require a predicate vote on the first
 and a row vote on the second. Only changed graph sources enlist graph
-authority. Retain the exact predicates in the existing frozen PREPARE
-packet, validate their digest and reject hidden write effects. Standalone
-row stamps cannot contain predicates. For an identified graph operation,
-both fresh planning and recovered manifests require exactly one source
-on the claimed group and one table across source and authority votes.
+authority. Bind the exact predicates into the ordered PREPARE body
+and retain their read guards through transaction resolution. A read-only
+participant produces no enrichment packet. Validate the version and
+digest fields before ordering. Reject hidden write effects or a
+substituted read set. Standalone row stamps cannot contain predicates.
+For an identified graph operation, both fresh planning and recovered
+manifests require exactly one source on the claimed group and one table
+across source and authority votes.
+
+The catalog planner and the conditional owner check use
+`Constraints.routed` on the request and their own route. Only the planner
+constructs the participant set. An owner that observes a changed route
+rejects the incompatible intent before dispatch. The ordered participant
+format still names the authority that must validate its effects. Adding
+a constraint that needs a new durable vote also requires defining how
+to validate and recover that vote.
 
 For a time-limited key the authoritative history is the issuing quorum
 log. Both local and forwarded writes use the same stamped statement
@@ -190,6 +201,14 @@ against the recovered prefix before freezing rows. Recheck the prefix
 and configuration atomically when ordering the command. The log owns
 the result for its retry window. Applying this stamp creates no permanent
 client marker and cannot reserve graph authority.
+
+A mounted primary can follow already applied entries in the same
+QuePaxa group. On proven absence of a durable client marker, check the
+issuing log through the recovered prefix. Never substitute log history
+for an unavailable, pending or rejected primary result. Validate the
+current restore namespace, route and key ownership before returning any
+replay or payload conflict. An older durable request can replay after
+the baseline even if the table schema has since changed.
 
 ### Return to Raft
 

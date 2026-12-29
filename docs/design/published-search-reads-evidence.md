@@ -53,6 +53,20 @@ when a new regression runs on a prior binary.
   the broad API target matched no runnable test. Use
   `antfly-api-execution-budget-test` for that case.
 
+* 766adecb2a with the expanded schema fixture returned HTTP 400 on
+  both distributed retries. 68b302ec84 passed all three durable
+  schema cases, the bounded retry through the nonvoter and four cases
+  each for lost responses, simultaneous retries and split receipts.
+  The standalone graph invocation failed its storage headroom check.
+  Both distributed guarded transactions returned HTTP 500 at PREPARE.
+  A pure read guard has no producer postimage to freeze.
+* 68b302ec84 passed 22 metadata checks, 15 ordered apply checks, 5 Raft
+  cancellation checks, 69 text checks, 168 query and executor checks
+  and 310 admission checks. One of 11 adapter tests failed after a cold
+  return. The authoritative fixture defaulted to a zero catalog
+  revision. Require the current revision before any sealed replay and
+  reject a newer requested revision without advancing the log.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.

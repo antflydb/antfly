@@ -78,6 +78,16 @@ pub const Constraints = struct {
     participants: bool = false,
     source: bool = false,
 
+    /// Both planning and the final owner admission derive reservations
+    /// from the actual source effects at their own authoritative route.
+    pub fn routed(route: anytype, rows: anytype) Constraints {
+        return .{ .graph = route.has_dag and mutatesSource(rows) };
+    }
+
+    pub fn reservation(self: Constraints) Intent {
+        return if (self.graph) .reserve_graph else .rows;
+    }
+
     pub fn coordinated(self: Constraints) bool {
         return self.graph or self.integrity or self.participants or self.source;
     }
@@ -138,6 +148,13 @@ pub const Claim = enum { ordinary_applied, graph_reserved };
 pub const Intent = enum {
     rows,
     reserve_graph,
+
+    pub fn admittedDigest(self: Intent, fingerprint: Digest) Digest {
+        return switch (self) {
+            .rows => fingerprint,
+            .reserve_graph => graphReservation(fingerprint),
+        };
+    }
 
     pub fn applied(self: Intent) Claim {
         return switch (self) {
@@ -211,7 +228,7 @@ pub const ReceiptResolver = struct {
 /// Both an applied quorum prefix and a handed-off prefix certify an exact
 /// command result. The digest must match before exposing a terminal error.
 /// Raw entries with no client digest have no authority over a logical retry.
-pub fn replayOutcome(fingerprint: Digest, original: ?Digest, outcome: anytype) !Claim {
+fn replayOutcome(fingerprint: Digest, original: ?Digest, outcome: anytype) !Claim {
     const durable = original orelse return error.RequestConflict;
     const claim = try recorded(decide(fingerprint, .{ .committed = durable }, .{})) orelse
         return error.RaftBatchWriteOutcomeUnknown;
@@ -280,6 +297,11 @@ test "mutation admission preserves original outcomes across constraint and leade
     try expect(!std.meta.eql(scope.key, (try ClientReceipt.init("docs", 5, 8, id)).key));
     try std.testing.expectError(error.InvalidRequestIdentity, ClientReceipt.init("docs", 4, 0, id));
     try expect(decide(id, .absent, .{}) == .ordinary);
+    inline for ([_]Intent{ .rows, .reserve_graph }) |intent| {
+        const stored = intent.admittedDigest(id);
+        try expect((try recorded(decide(id, .{ .committed = stored }, .{}))).? == intent.applied());
+        try expect(decide(fingerprintOf("different"), .{ .committed = stored }, .{}) == .conflict);
+    }
     try expect(try recorded(decide(id, .absent, .{})) == null);
     try expect(try recorded(decide(id, .{ .committed = id }, .{ .graph = true })) == .ordinary_applied);
     try expect(try recorded(decide(id, .{ .committed = graphReservation(id) }, .{})) == .graph_reserved);

@@ -39936,11 +39936,11 @@ pub const DataServer = struct {
                                 returned_mount = host.runtime_host.group_incarnations.get(group_id) orelse return error.TopologyChanged;
                             };
                             if (fence.statement_timeline != null) {
-                                client_constraints = .{ .graph = point.has_dag };
+                                client_constraints = antfly.db.types.mutation_admission.Constraints.routed(point, incoming_req);
                             } else {
                                 if (client.submission.intent != .rows) return error.IdentifiedBatchUnsupported;
                                 const table = antfly.public_api.table_catalog.findTableByName(point.snapshot.value.tables, table_name) orelse return error.TopologyChanged;
-                                try StatementMutation.validateFreshClient(alloc, .rows, .{ .graph = point.has_dag }, table.schema_json, incoming_req);
+                                try StatementMutation.validateFreshClient(alloc, .rows, .routed(point, incoming_req), table.schema_json, incoming_req);
                             }
                         }
                         if (req.group_source) |command|

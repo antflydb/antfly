@@ -50,13 +50,12 @@ workloads and report outliers separately from correctness failures.
 ## Current evidence
 
 [Mutation admission and handoff](published-search-reads-evidence.md#main-runs-2127m93-onward)
-at 850ede6a1e passed 26 public cases, including all 16 shared scenarios
-and four split recoveries. The follow-up probes reproduced two additional
-failures on that binary. 766adecb2a passed the bounded retry,
-standalone schema and independent standby acknowledgement probes. The
-mixed predicate and write case reproduced a graph readiness failure and
-then a PREPARE rejection. Requalify the revised vote, distributed schema
-replay, owner binding and handoff tests on the same candidate.
+at 68b302ec84 passed durable schema replay on three backends, all four
+lost-reply cases, all four competing-key cases and four split recoveries.
+Both distributed engines rejected a cross-table guard during PREPARE.
+The returned-owner test had no authoritative catalog revision. Requalify
+both fixes, a retry through the issuing window, and admission before and
+after mounting a primary on the same candidate.
 
 [The preceding regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
 require independently versioned vector receipts, one retry owner per
@@ -94,7 +93,7 @@ target on the same build before release.
 
 Require the following on the complete main candidate.
 
-- [ ] Require one typed submission for rows and reservations, identical replay through local and forwarded requests, no new proposal after ambiguous delivery, identical conflicts and original terminal outcomes after handoff. Run all 16 common checks, three schema-change cases, two predicate-only guard cases and both moved and retained source splits on Raft and QuePaxa. Verify incomplete external decisions block the split.
+- [ ] Require one typed submission for rows and reservations, identical replay through local and forwarded requests, no new proposal after ambiguous delivery, identical conflicts and original terminal outcomes after handoff. Run all 16 common checks, four schema-change cases including a windowed retry, two predicate-only guard cases and both moved and retained source splits on Raft and QuePaxa. Verify incomplete external decisions block the split.
 - [ ] Use one transition driver per range. Fail public lifecycle, split and merge simulations on internal 500s even when a later request succeeds. Distinguish a busy applied prefix from an invalid ownership proof.
 - [ ] Complete scoped DROP and document TRUNCATE with a fresh physical owner. Reopen both quorums, preserve unrelated scopes, reject stale fences and replay a refused position with the same decision. Validate cycle rejection and successful reparenting after DAG activation and coordinator replacement.
 

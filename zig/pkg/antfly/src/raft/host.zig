@@ -1378,15 +1378,6 @@ pub const Host = struct {
 
     pub const ReturnedRequest = returned.ReturnedRequest;
 
-    /// Call under the Raft owner lock after authenticating the request.
-    /// The currently mounted guard selects the authoritative receipt set.
-    pub fn lookupReturnedRequest(self: *Host, group_id: u64, request_id: u128) !?ReturnedRequest {
-        if (!self.isLocalLeader(group_id)) return error.NotLeader;
-        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
-        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return null;
-        return guard.lookup(request_id, .history);
-    }
-
     /// Borrowed while the mounted replica and the proposal route are
     /// fenced. The sealed prefix already includes application results.
     pub const ReturnedHistory = struct {
@@ -1395,7 +1386,11 @@ pub const Host = struct {
         id: u128,
 
         pub fn lookup(self: @This()) !?ReturnedRequest {
-            return self.host.lookupReturnedRequest(self.group, self.id);
+            if (!self.host.isLocalLeader(self.group)) return error.NotLeader;
+            const group = self.host.runtime_host.group(self.group) orelse return error.UnknownGroup;
+            // An unavailable history is never evidence of request absence.
+            const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return error.IncompleteHandoff;
+            return guard.lookup(self.id, .history);
         }
         pub fn position(_: @This(), row: ReturnedRequest) u64 {
             return row.outcome.applied_index;

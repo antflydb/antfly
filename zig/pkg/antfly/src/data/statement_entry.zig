@@ -447,19 +447,28 @@ pub const Participant = struct {
     }
 
     fn validatePreparedInput(a: std.mem.Allocator, rows: anytype, deletes: []const []const u8, prepared: visibility.PreparedVoteV1, keys: *std.StringHashMapUnmanaged(void)) !void {
-        const bytes = prepared.prepared_enrichments_json;
-        if (bytes.len == 0 or bytes.len > max_bytes or prepared.document_version_scheme != .revision_v1)
-            return error.InvalidTimelineVote;
         for (prepared.transforms) |transform| {
             if (transform.key.len == 0 or transform.key[0] == 0 or transform.operations.len == 0) return error.InvalidTimelineVote;
             // Multiple operations on one document resolve to one intent.
             try keys.put(a, transform.key, {});
         }
+        // This envelope carries optimistic document reads only. SQL INSERT
+        // reservations and row policy proof require their own admitted owner.
+        // Reject malformed votes before consuming a consensus position.
+        if (prepared.predicates.len > local.storage_transactions.max_read_guards_per_transaction)
+            return error.TransactionTooLarge;
         for (prepared.predicates) |predicate| {
-            if (predicate.key.len == 0 or predicate.key[0] == 0 or predicate.row_policy_requirement != .native)
+            if (predicate.key.len == 0 or predicate.key[0] == 0 or predicate.row_policy_requirement != .native or
+                predicate.unique_absence or (predicate.expected_version == 0 and predicate.expected_content_digest != null))
                 return error.InvalidTimelineVote;
+            if (predicate.expected_mutation_revision) |revision|
+                if (revision == 0 or predicate.expected_content_digest == null) return error.InvalidTimelineVote;
         }
 
+        // hasInput admits packet-free guards only with literal keys.
+        // The statement digest already binds their complete predicate set.
+        const bytes = prepared.prepared_enrichments_json orelse return;
+        if (bytes.len > max_bytes) return error.InvalidTimelineVote;
         const Packet = local.storage_db_execution_resources.PreparedEnrichments;
         const parsed = try std.json.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
@@ -468,11 +477,6 @@ pub const Participant = struct {
             packet.graph_writes.len != 0 or packet.graph_deletes.len != 0 or
             (packet.mode == .seeds and packet.producers.len != 0)) return error.InvalidTimelineVote;
 
-        // A predicate-only shard owns a read dependency. Its frozen
-        // packet can carry guards, never hidden producer or row effects.
-        if (keys.count() == 0 and (packet.artifact_writes.len != 0 or packet.artifact_deletes.len != 0 or
-            packet.pending.len != 0 or packet.pending_children or packet.coverage.len != 0 or packet.producers.len != 0 or
-            packet.seed_only_documents.len != 0 or packet.seeds.len != 0)) return error.InvalidTimelineVote;
         // The private packet cannot introduce a second primary key space
         // or duplicate an intent.
         if (packet.deletes.len != deletes.len) return error.InvalidTimelineVote;
@@ -1920,7 +1924,8 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
     try requireLiteralControl(p);
     if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
     if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != target.fence.route.group_id) return error.InvalidTimelineVote;
-    if (ordinary.prepared_enrichments_json != null) return try visibility.PreparedVoteV1.capture(ordinary);
+    if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0)
+        return try visibility.PreparedVoteV1.capture(ordinary);
     try check(.{ .rows = clock }, ordinary);
     return null;
 }
@@ -3016,30 +3021,45 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         // set on this participant still owns its ordered predicate vote.
         var guard = req;
         guard.transforms = &.{};
-        var frozen = packet;
-        frozen.writes = &.{};
-        frozen.seed_only_documents = &.{};
-        frozen.request_digest = try Packet.requestDigest(a, guard);
-        const bytes = try std.json.Stringify.valueAlloc(a, frozen, .{});
-        defer a.free(bytes);
-        guard.prepared_enrichments_json = bytes;
-        const encoded = try encodePrepare(a, target, probe, clock, guard, observed);
-        defer a.free(encoded.bytes);
-        var reader = try decode(a, target, encoded.bytes);
-        defer reader.deinit(a);
-        try std.testing.expect(reader.participant_effect == .frozen_prepare);
-        const unbound = try literalEnvelope(guard);
-        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&unbound));
+        guard.prepared_enrichments_json = null;
+        var staged = try StagedPrepare.init(a, target, proof, probe, clock, guard, observed);
+        defer staged.deinit(a);
+        const catalog = try target.catalogDigest(a);
         var invalid = guard;
+        invalid.predicates = &.{.{ .key = "x", .expected_version = 3 }};
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(target, ready, 7, invalid, catalog));
         invalid.predicates = &.{};
         try std.testing.expectError(error.UnsupportedTimelineEffect, encodePrepare(a, target, probe, clock, invalid, observed));
-        invalid.predicates = &.{.{ .key = "x", .expected_version = 3 }};
+        invalid = guard;
+        invalid.prepared_enrichments_json = json;
         try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, invalid, observed));
-        frozen.pending_children = true;
-        const hidden = try std.json.Stringify.valueAlloc(a, frozen, .{});
-        defer a.free(hidden);
-        guard.prepared_enrichments_json = hidden;
-        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, guard, observed));
+        invalid = guard;
+        invalid.transforms = req.transforms;
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, invalid, observed));
+
+        for ([_]local.storage_db_types.TransactionVersionPredicate{
+            .{ .key = "x", .expected_version = 0, .expected_content_digest = @splat(3) },
+            .{ .key = "x", .expected_version = 1, .expected_mutation_revision = 3 },
+            .{ .key = "x", .expected_version = 1, .expected_content_digest = @splat(3), .expected_mutation_revision = 0 },
+            .{ .key = "x", .expected_version = 0, .unique_absence = true },
+        }) |bad| {
+            invalid = guard;
+            invalid.predicates = &.{bad};
+            try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, invalid, observed));
+        }
+        const bytes = try staged.take(target, ready, 7, guard, catalog);
+        defer a.free(bytes);
+        var reader = try decode(a, target, bytes);
+        defer reader.deinit(a);
+        try std.testing.expect(reader.participant_effect == .frozen_prepare);
+        try checkPrepareRejection(a, target, probe, &reader.stamp, reader.participant_body.?);
+        const checked = try Participant.parse(a, target.fence, (try Stamp.decode(&reader.stamp, target.fence)).participant, reader.participant_body.?);
+        defer checked.deinit();
+        const checked_vote = checked.value.operation.prepare.prepared_v1.?;
+        try std.testing.expect(checked_vote.prepared_enrichments_json == null);
+        try std.testing.expectEqualDeep(guard.predicates, checked_vote.predicates);
+        const unbound = try literalEnvelope(guard);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&unbound));
     }
     // PREPARE-specific validation must not open the generic metadata envelope.
     const isolated = try literalEnvelope(req);

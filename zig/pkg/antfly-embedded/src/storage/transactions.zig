@@ -2521,8 +2521,16 @@ pub const TxnManager = struct {
         } else null;
         if (external == null) {
             if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
-            if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0 or extra_batch.publication_prepare_sink != null or
-                extra_batch.external_decision_owner != null or record.dag_source_required)) return error.InvalidTimelineVote;
+            if (extra_batch.timeline_vote) |vote| {
+                if (!first_prepare or extra_batch.publication_prepare_sink != null or
+                    extra_batch.external_decision_owner != null or record.dag_source_required) return error.InvalidTimelineVote;
+                // A predicate-only participant reserves its read keys until
+                // resolution. It cannot carry producer or graph mutations.
+                if (intents.len == 0 and (predicates.len == 0 or vote.roster == null or vote.ordinal == null or
+                    extra_batch.graph_sources.len != 0 or extra_batch.prepared_enrichments_json != null or
+                    extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional or
+                    extra_batch.writes.len != 0 or extra_batch.deletes.len != 0)) return error.InvalidTimelineVote;
+            }
         }
         if (extra_batch.timeline_vote != null and record.coordinator) {
             const resolved = try self.getResolvedParticipants(self.alloc, txn_id);
@@ -10913,6 +10921,84 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
         errdefer w.abort();
         _ = try visibility_receipts.stageVisibility(&w, .{ .owner = Harness.owner(0), .term = 8, .index = 8, .predecessor = 7 }, .{ .close = tl.Time.tick(11) });
         try w.commit();
+    }
+}
+
+test "docstore statement timeline guard-only vote survives restart and releases the writer on both outcomes" {
+    const a = std.testing.allocator;
+    const T = @import("statement_timeline.zig").Time;
+    const owner = range_visibility.Owner{ .lineage = @splat(8), .incarnation = @splat(17) };
+    const entry = struct {
+        fn at(index: u64) range_visibility.Entry {
+            return .{ .owner = owner, .term = if (index < 3) 1 else 2, .index = index, .predecessor = index - 1 };
+        }
+    }.at;
+    const reader: TxnId = @splat(71);
+    const writer: TxnId = @splat(72);
+    const roster = [_][]const u8{ "writing-shard", "guarded-shard" };
+    const key = "guarded";
+    const guard = [_]VersionPredicate{.{ .key = key, .expected_version = 0 }};
+    const rows = [_]WriteIntent{.{ .key = key, .value = "after" }};
+    for ([_]bool{ false, true }) |commit| {
+        const path = try tempTestPath(a, "ordered-read-guard");
+        defer a.free(path);
+        cleanupTestDir(path);
+        defer cleanupTestDir(path);
+        {
+            var store = try DocStore.open(a, path, .{});
+            defer store.close();
+            var mgr = try TxnManager.init(a, &store);
+            defer mgr.deinit();
+            {
+                var txn = try store.beginWriteTxn();
+                errdefer txn.abort();
+                _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = T.tick(1) });
+                try txn.commit();
+            }
+            try mgr.initTransactionWithParticipantsCreatedAtAndRole(reader, 100, 100, &roster, false);
+            const prepare: MutationExtraBatch = .{ .timeline_vote = .{
+                .entry = entry(2),
+                .roster = &roster,
+                .ordinal = 1,
+                .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(3) },
+            } };
+            try std.testing.expectError(error.InvalidTimelineVote, mgr.writeIntentsExtraBatch(reader, &.{}, &.{}, prepare));
+            var hidden = prepare;
+            hidden.writes = &.{.{ .key = key, .value = "forbidden" }};
+            try std.testing.expectError(error.InvalidTimelineVote, mgr.writeIntentsExtraBatch(reader, &.{}, &guard, hidden));
+            try std.testing.expect(!try mgr.hasIntents(reader));
+            try mgr.writeIntentsExtraBatch(reader, &.{}, &guard, prepare);
+            try std.testing.expect(try mgr.hasSharedReadDependency(reader, key));
+        }
+
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var mgr = try TxnManager.init(a, &store);
+        defer mgr.deinit();
+        try std.testing.expect(try mgr.hasIntents(reader));
+        try mgr.initTransaction(writer, 101);
+        var contender: MutationExtraBatch = .{ .timeline_vote = .{
+            .entry = entry(3),
+            .assignment = .{ .physical = 5, .dependency = T.tick(4), .proposed = T.tick(6) },
+        } };
+        try std.testing.expectError(error.IntentConflict, mgr.writeIntentsExtraBatch(writer, &rows, &.{}, contender));
+        try std.testing.expect(!try mgr.hasIntents(writer));
+        const decision: TimelineDecision = .{
+            .entry = entry(3),
+            .route = .{ .roster = &roster, .ordinal = 1 },
+            .commit = if (commit) T.tick(4) else null,
+        };
+        _ = try mgr.resolveIntentsWithExtraBatch(reader, if (commit) .committed else .aborted, 200, .{ .timeline_decision = decision });
+        try verifyDecisionReplay(&store, reader, 200, decision);
+        try std.testing.expect(!try mgr.hasIntents(reader));
+        try std.testing.expect(!try mgr.hasSharedReadDependency(reader, key));
+        try mgr.checkVersionPredicates(&guard, null);
+        contender.timeline_vote.?.entry = entry(4);
+        try mgr.writeIntentsExtraBatch(writer, &rows, &.{}, contender);
+        _ = try mgr.resolveIntentsWithExtraBatch(writer, .committed, 201, .{
+            .timeline_decision = .{ .entry = entry(5), .commit = T.tick(6) },
+        });
+        try std.testing.expectError(error.VersionConflict, mgr.checkVersionPredicates(&guard, null));
     }
 }
 

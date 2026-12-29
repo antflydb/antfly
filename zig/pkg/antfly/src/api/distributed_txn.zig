@@ -1145,6 +1145,24 @@ fn crossTableFixtureForTest() ![2]ParticipantTxn {
     };
 }
 
+test "retained read client search cohort attaches enrichment requirements only to row votes" {
+    const a = std.testing.allocator;
+    var members = try crossTableFixtureForTest();
+    const part = &members[0];
+    defer part.deinit(a);
+    part.commit_requires = .direct_enrichments;
+    try std.testing.expect(part.intentRequest().commit_requires == .direct_enrichments);
+    try part.predicates.append(a, .{ .key = "doc", .expected_version = 7 });
+    try std.testing.expect(part.intentRequest().commit_requires == null);
+    try std.testing.expectEqual(@as(u64, 7), part.intentRequest().predicates[0].expected_version);
+    const original = part.route_fence;
+    part.route_fence.?.statement_timeline = null;
+    try std.testing.expect(part.intentRequest().commit_requires == .direct_enrichments);
+    part.route_fence = original;
+    try part.deletes.append(a, "doc");
+    try std.testing.expect(part.intentRequest().commit_requires == .direct_enrichments);
+}
+
 test "retained read client search cohort authenticates cross-table participant lineages" {
     const a = std.testing.allocator;
     const members = try crossTableFixtureForTest();
@@ -5934,11 +5952,18 @@ const ParticipantTxn = struct {
     /// One complete intent mapping feeds both legacy participants and the
     /// immutable retained-history PREPARE compiler.
     fn intentRequest(self: *const ParticipantTxn) db_mod.types.TransactionIntentRequest {
+        // Table-level enrichment requirements follow the affected rows.
+        // A routed document read guard has no producer work. Preserve
+        // requirements for barriers, writes, DAG and external votes.
+        const read_only = self.predicates.items.len != 0 and self.route_fence != null and
+            self.route_fence.?.statement_timeline != null and self.source_producer == .ordinary and
+            self.relational_schema_version == null and self.dag_domains.len == 0 and self.graph_preparation == null and
+            self.trigger_receipts.len == 0 and !db_mod.types.mutation_admission.mutatesSource(self.*);
         return .{
             .document_revision_handoff = self.document_revision_handoff,
             .document_version_scheme = if (self.document_revision_handoff != null) .revision_v1 else .admit_current,
             .trigger_receipts = self.trigger_receipts,
-            .commit_requires = self.commit_requires,
+            .commit_requires = if (read_only) null else self.commit_requires,
             .completion_ordinary_producer = self.source_producer == .ordinary,
             .completion_legacy_producer = self.source_producer == .legacy_cdc,
             .row_policy_principal_proof = self.row_policy_principal_proof,
@@ -9465,7 +9490,9 @@ fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConfl
     if (participant.predicates.items.len > 0) {
         return .{
             .table_name = participant.table_name,
-            .key = participant.predicates.items[0].key,
+            // The durable rejection identifies the participant. It
+            // carries no ordinal for a particular predicate in its set.
+            .key = if (participant.predicates.items.len == 1) participant.predicates.items[0].key else "",
             .message = "version conflict",
             .group_id = participant.group_id,
             .phase = .prepare,
@@ -12853,6 +12880,11 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("version conflict", stale.message);
             try std.testing.expectEqualStrings("first", stale.key);
             try std.testing.expect(!stale.retryable);
+            try participant.predicates.append(std.testing.allocator, .{ .key = "second", .expected_version = 3 });
+            const ambiguous = participantConflict(participant, error.VersionConflict);
+            try std.testing.expectEqualStrings("", ambiguous.key);
+            try std.testing.expectEqualStrings("version conflict", ambiguous.message);
+            try std.testing.expect(!ambiguous.retryable);
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {

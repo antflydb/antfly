@@ -411,8 +411,7 @@ pub const CatalogSource = struct {
         errdefer plan.deinit(alloc);
         for (tables) |table| {
             const view = try routes.tableRoutingView(table.table_name, routing_budget);
-            // The overwhelmingly common one-table native path needs no roster.
-            if (tables.len != 1 or view.has_dag) try plan.include(alloc, table, view);
+            try plan.include(alloc, table, view, tables.len);
         }
         return plan;
     }
@@ -939,7 +938,7 @@ test "retained read client search cohort binds only mutation sources to their cl
     };
     var plan: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan = .{};
     defer plan.deinit(a);
-    try plan.include(a, .{ .table_name = "docs", .deletes = &.{"key"} }, .{ .table_id = 7, .has_dag = true });
+    try plan.include(a, .{ .table_name = "docs", .deletes = &.{"key"} }, .{ .table_id = 7, .has_dag = true }, 4);
     const claim: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan.Claim = .{ .table = 7, .group = 71 };
     const single: Sample = .{ .dag = .{ .role = .source_and_authority }, .route = .{ .route = .{ .group_id = 71 } } };
     const source: Sample = .{ .dag = .{ .role = .source }, .route = single.route };
@@ -953,18 +952,18 @@ test "retained read client search cohort binds only mutation sources to their cl
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, moved }, claim));
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{replaced}, claim));
     try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{vote}, claim));
-    try plan.include(a, .{ .table_name = "more", .deletes = &.{"other"} }, .{ .table_id = 8, .has_dag = true });
+    try plan.include(a, .{ .table_name = "more", .deletes = &.{"other"} }, .{ .table_id = 8, .has_dag = true }, 4);
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{single}, null));
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, replaced }, null));
     const more: Sample = .{ .table_name = "more", .dag = source.dag, .route = replaced.route };
     const missing: Sample = .{ .table_name = "more", .dag = null, .route = more.route };
     try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{ single, missing }, null));
     try plan.validate(&[_]Sample{ single, more }, null);
-    try plan.include(a, .{ .table_name = "audit", .predicates = &.{.{ .key = "old", .expected_version = 3 }} }, .{ .table_id = 9, .has_dag = false });
+    try plan.include(a, .{ .table_name = "audit", .predicates = &.{.{ .key = "old", .expected_version = 3 }} }, .{ .table_id = 9, .has_dag = false }, 4);
     const audit: Sample = .{ .table_name = "audit", .dag = null, .route = .{ .table_id = 9, .route = .{ .group_id = 90 } } };
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more }, null));
     try plan.validate(&[_]Sample{ single, more, audit }, null);
-    try plan.include(a, .{ .table_name = "barrier", .commit_requires = .direct_enrichments }, .{ .table_id = 10, .has_dag = false });
+    try plan.include(a, .{ .table_name = "barrier", .commit_requires = .direct_enrichments }, .{ .table_id = 10, .has_dag = false }, 4);
     const barrier: Sample = .{ .table_name = "barrier", .dag = null, .route = .{ .table_id = 10, .route = .{ .group_id = 100 } } };
     try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more, audit }, null));
     try plan.validate(&[_]Sample{ single, more, audit, barrier }, null);

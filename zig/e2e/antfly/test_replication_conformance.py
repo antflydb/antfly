@@ -91,7 +91,9 @@ class ReplicationBackend:
         return None
 
     def batch(self, payload, *, key=None, lose_reply=False):
-        headers = {"Idempotency-Key": f"{self.group}:{key}"} if key else None
+        if key and not key.startswith("windowed-v1."):
+            key = f"{self.group}:{key}"
+        headers = {"Idempotency-Key": key} if key else None
         if lose_reply:
             return withhold_batch_reply(
                 self.session, self.api_url, self.table, payload, headers=headers
@@ -309,12 +311,37 @@ def test_identified_increment_survives_lost_reply_and_restart(replication_backen
 
 # The hot standby fixture does not support online schema changes.
 @pytest.mark.parametrize(
-    "replication_backend", ["standalone", "raft", "quepaxa"], indirect=True
+    "replication_backend,windowed",
+    [
+        ("standalone", False),
+        ("raft", False),
+        ("quepaxa", False),
+        ("quepaxa", True),
+    ],
+    indirect=["replication_backend"],
 )
-def test_identified_insert_replays_after_schema_change(replication_backend):
+def test_identified_insert_replays_after_schema_change(replication_backend, windowed):
     backend = replication_backend
     original = {"sync_level": "write", "inserts": {"source": {"title": 1}}}
-    lost = backend.batch(original, key="before", lose_reply=True)
+
+    def identity(name):
+        if not windowed:
+            return name
+        issued = backend.session.post(
+            f"{backend.api_url}/tables/{backend.table}/batch",
+            headers={"Idempotency-Key": f"issue:{backend.group}"},
+            json=original,
+            timeout=30,
+        )
+        assert issued.status_code == 200, issued.text
+        token = issued.json()["idempotency_key"]
+        assert token.startswith("windowed-v1.")
+        return token
+
+    first_key = identity("before")
+    fresh_key = identity("fresh")
+    assert fresh_key != first_key
+    lost = backend.batch(original, key=first_key, lose_reply=True)
     assert lost.status_code == 201, lost.text
     assert backend.lookup("source")[0] == {"title": 1}
 
@@ -337,20 +364,20 @@ def test_identified_insert_replays_after_schema_change(replication_backend):
         backend.api_url = backend.owner.data_api_urls[1]
     before = backend.lookup("source")
     assert before[0] == current
-    replay = backend.batch(original, key="before")
+    replay = backend.batch(original, key=first_key)
     assert replay.status_code == 201, replay.text
     assert replay.content == lost.content
     assert backend.lookup("source") == before
 
     changed = {"sync_level": "write", "inserts": {"source": {"title": 2}}}
-    _assert_payload_conflict(backend.batch(changed, key="before"))
-    fresh = backend.batch(original, key="fresh")
+    _assert_payload_conflict(backend.batch(changed, key=first_key))
+    fresh = backend.batch(original, key=fresh_key)
     assert fresh.status_code == 400, fresh.text
     assert fresh.text == "invalid batch request"
     assert backend.lookup("source") == before
     # A schema rejection must not consume an id or reserve an authority.
     valid = {"sync_level": "write", "inserts": {"source": {"title": "ok"}}}
-    accepted = backend.batch(valid, key="fresh")
+    accepted = backend.batch(valid, key=fresh_key)
     assert accepted.status_code == 201, accepted.text
     assert backend.lookup("source")[0] == {"title": "ok"}
 

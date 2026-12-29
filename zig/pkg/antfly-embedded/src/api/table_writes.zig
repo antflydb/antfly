@@ -1543,7 +1543,7 @@ pub const ParticipantPlan = struct {
     const policy = db_mod.types.mutation_admission;
     const Requirement = struct {
         table: []const u8,
-        authority: enum { native, dag } = .native,
+        authority: policy.Intent = .rows,
         seen: bool = false,
         captured: bool = false,
     };
@@ -1556,7 +1556,10 @@ pub const ParticipantPlan = struct {
         self.tables.deinit(alloc);
     }
 
-    pub fn include(self: *@This(), alloc: std.mem.Allocator, table: distributed_txn.TableCommitRequest, route: anytype) !void {
+    pub fn include(self: *@This(), alloc: std.mem.Allocator, table: distributed_txn.TableCommitRequest, route: anytype, table_count: usize) !void {
+        const required = policy.Constraints.routed(route, table).reservation();
+        // A single ordinary table needs no external roster allocation.
+        if (table_count == 1 and required == .rows) return;
         const changed = policy.mutatesSource(table);
         // Schema and owner proofs alone do not create a participant. An
         // explicit direct-enrichment barrier does, even for an empty table.
@@ -1568,9 +1571,9 @@ pub const ParticipantPlan = struct {
         const entry = try self.tables.getOrPut(alloc, route.table_id);
         if (!entry.found_existing) entry.value_ptr.* = .{ .table = table.table_name };
         if (!std.mem.eql(u8, entry.value_ptr.table, table.table_name)) return error.TopologyChanged;
-        if (changed and route.has_dag) {
-            entry.value_ptr.authority = .dag;
-            self.authority = .reserve_graph;
+        if (required != .rows) {
+            entry.value_ptr.authority = required;
+            self.authority = required;
         }
     }
 
@@ -1619,14 +1622,14 @@ pub const ParticipantPlan = struct {
             if (!std.mem.eql(u8, part.table_name, entry.table)) return error.TopologyChanged;
             entry.seen = true;
             const dag = part.dag orelse continue;
-            if (entry.authority != .dag) return error.GraphConstraintNotReady;
+            if (entry.authority != .reserve_graph) return error.GraphConstraintNotReady;
             if (!dag.capturesSource()) continue;
             entry.captured = true;
         }
         var requirements = self.tables.valueIterator();
         while (requirements.next()) |entry| {
             if (!entry.seen) return error.TopologyChanged;
-            if (entry.authority == .dag and !entry.captured) return error.GraphConstraintNotReady;
+            if (entry.authority != .rows and !entry.captured) return error.GraphConstraintNotReady;
         }
     }
 };

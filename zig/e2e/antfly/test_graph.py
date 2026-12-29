@@ -1495,13 +1495,14 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
 
         original = observed(table, "source")
 
-        def guarded_write(n):
+        def guarded_write(n, additional_reads=()):
             return session.post(
                 f"{cluster.data_api_urls[0]}/transactions/commit",
                 json={
                     "sync_level": "write",
                     "read_set": [
-                        {"table": table, "key": "source", "version": original[1]}
+                        *additional_reads,
+                        {"table": table, "key": "source", "version": original[1]},
                     ],
                     "tables": {audit: {"inserts": {"accepted": {"n": n}}}},
                 },
@@ -1564,6 +1565,20 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
         assert (conflict["table"], conflict["key"]) == (table, "source")
         assert str(conflict["expected_version"]) == original[1]
         assert str(conflict["current_version"]) == current[1]
+        assert observed(audit, "accepted") == accepted
+
+        # A participant-level rejection does not identify which guard
+        # failed. Do not blame the first (current) document in the set.
+        target_version = observed(table, "target")[1]
+        multi = guarded_write(
+            3, [{"table": table, "key": "target", "version": target_version}]
+        )
+        assert multi.status_code == 409, multi.text
+        reason = multi.json()["conflict"]
+        assert reason["kind"] == "version_conflict", reason
+        assert reason["table"] == table and not reason.get("key"), reason
+        assert reason.get("expected_version") is None, reason
+        assert reason.get("current_version") is None, reason
         assert observed(audit, "accepted") == accepted
 
         cluster.restart_cold_majority(metadata=True)

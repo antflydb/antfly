@@ -261,30 +261,32 @@ pub const RowClock = struct {
 };
 
 /// Immutable, private part of a prepared participant. The original
-/// writes/deletes share the earlier PREPARE fields. Keep the transform
-/// inputs and their version predicates too: the packet authenticates the
-/// *input*, and seed-only transforms preserve the primary row on commit.
+/// writes/deletes share the earlier PREPARE fields. A producer packet
+/// authenticates its original input. A literal version guard has no
+/// producer output. Its predicates belong to the ordered participant body.
 /// No fields here are accepted on a public write or an idle close.
 pub const PreparedVoteV1 = struct {
     const types = @import("db/types.zig");
 
     document_version_scheme: types.DocumentVersionScheme,
     commit_requires: ?types.CommitRequires = null,
-    prepared_enrichments_json: []const u8,
+    prepared_enrichments_json: ?[]const u8 = null,
     transforms: @FieldType(types.BatchRequest, "transforms"),
     predicates: @FieldType(types.BatchRequest, "predicates"),
 
     /// Predicates are durable PREPARE inputs even on a shard with no
     /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
-        if (writes != 0 or deletes != 0) return true;
-        const vote = prepared orelse return false;
-        return vote.transforms.len != 0 or vote.predicates.len != 0;
+        const vote = prepared orelse return writes != 0 or deletes != 0;
+        if (vote.document_version_scheme != .revision_v1) return false;
+        if (vote.prepared_enrichments_json) |packet|
+            return packet.len != 0 and (writes != 0 or vote.transforms.len != 0 or deletes != 0);
+        // A predicate may accompany literal deletes. No row, transform
+        // or direct enrichment may evade frozen postimage validation.
+        return vote.predicates.len != 0 and writes == 0 and vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
     }
 
     pub fn capture(input: types.BatchRequest) !PreparedVoteV1 {
-        const packet = input.prepared_enrichments_json orelse return error.InvalidTimelineVote;
-        if (packet.len == 0 or input.document_version_scheme != .revision_v1) return error.InvalidTimelineVote;
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
@@ -292,26 +294,30 @@ pub const PreparedVoteV1 = struct {
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
             literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
             literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
-        return .{
+        const vote: PreparedVoteV1 = .{
             .document_version_scheme = input.document_version_scheme,
             .commit_requires = input.commit_requires,
-            .prepared_enrichments_json = packet,
+            .prepared_enrichments_json = input.prepared_enrichments_json,
             .transforms = input.transforms,
             .predicates = input.predicates,
         };
+        if (!hasInput(input.writes.len, input.deletes.len, vote)) return error.InvalidTimelineVote;
+        return vote;
     }
 
     /// A staged attempt borrows immutable slices, not the caller's report
     /// callback. Never digest a large packet under proposal serialization.
     pub fn sameInput(self: PreparedVoteV1, other: PreparedVoteV1) bool {
+        const left = self.prepared_enrichments_json orelse "";
+        const right = other.prepared_enrichments_json orelse "";
         return self.document_version_scheme == other.document_version_scheme and self.commit_requires == other.commit_requires and
-            self.prepared_enrichments_json.ptr == other.prepared_enrichments_json.ptr and self.prepared_enrichments_json.len == other.prepared_enrichments_json.len and
+            left.ptr == right.ptr and left.len == right.len and
             self.transforms.ptr == other.transforms.ptr and self.transforms.len == other.transforms.len and
             self.predicates.ptr == other.predicates.ptr and self.predicates.len == other.predicates.len;
     }
 
     pub fn restore(self: PreparedVoteV1, req: *types.TransactionIntentRequest) !void {
-        if (self.document_version_scheme != .revision_v1 or self.prepared_enrichments_json.len == 0) return error.InvalidTimelineVote;
+        if (!hasInput(req.writes.len, req.deletes.len, self)) return error.InvalidTimelineVote;
         req.document_version_scheme = self.document_version_scheme;
         req.commit_requires = self.commit_requires;
         req.prepared_enrichments_json = self.prepared_enrichments_json;
