@@ -424,13 +424,28 @@ test "storage.hot_standby generated DAG journal seals a cold replica before prom
         } }, .{ .term = 1, .index = 7 }, false);
 
         const transaction = upload.transactionId();
-        const preview = try effects.PreparedSource.decode(arena, (try source.previewStagedDagPublication(arena, .{
-            .namespace = namespace,
-            .publication_digest = upload.digest,
-            .created_index = upload.created_index,
-            .manifest_root = upload.root,
-            .max_packet_bytes = effects.PreparedSource.max_packet_bytes,
-        }, .{})).?);
+        // Use the same bounded topology control as the remote DAG owner.
+        const maximum = effects.PreparedSource.max_packet_bytes;
+        const preview_json = try std.json.Stringify.valueAlloc(arena, .{
+            .mode = @as(enum { dag_staged_publication_preview }, .dag_staged_publication_preview),
+            .dag_publication_preview = local.storage_db_dag_activation_contract.StagedPublicationPreviewRequest{
+                .namespace = namespace,
+                .publication_digest = upload.digest,
+                .created_index = upload.created_index,
+                .manifest_root = upload.root,
+                .max_packet_bytes = maximum,
+            },
+        }, .{ .emit_strings_as_arrays = true });
+        var control = (try source.lookup(a, "", .{ .relational_topology_json = preview_json })) orelse return error.TestUnexpectedResult;
+        defer control.deinit(a);
+        try std.testing.expect(control.json.len <= std.base64.standard.Encoder.calcSize(maximum) + 2);
+        const encoded = (try std.json.parseFromSliceLeaky(?[]const u8, arena, control.json, .{})) orelse return error.TestUnexpectedResult;
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        try std.testing.expect(size <= maximum);
+        const packet_bytes = try arena.alloc(u8, size);
+        try decoder.decode(packet_bytes, encoded);
+        const preview = try effects.PreparedSource.decode(arena, packet_bytes);
         try std.testing.expectEqual(transaction, preview.transaction);
         try std.testing.expectEqual(remote, preview.changes[0].authority_namespace.?);
         const owner: engine.test_support.transactions_mod.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = transaction, .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };

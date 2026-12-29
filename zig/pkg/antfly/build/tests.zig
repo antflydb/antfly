@@ -4875,6 +4875,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.hot_standby chaos primary restart preserves synchronous acknowledgement boundaries",
         "storage.hot_standby chaos lag retention forces reseed and former primary cannot rewind expired WAL",
         "storage.hot_standby chaos network partition requires fence before standby promotion",
+        "storage.hot_standby statement audience primary effects",
+        "storage.hot_standby DAG control records",
+        "storage.hot_standby generated DAG journal",
     };
     const lib_standby_chaos_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

@@ -4957,13 +4957,16 @@ def test_standby_promotion_preserves_artifact_source_access(
         },
     )
     source = {"org": "permitted", "title": "protected title", "layout": 1}
-    documents = ("seeded", "current", "stale", "denied")
+    documents = ("seeded", "current", "stale", "denied", "rebound")
+    publications = {}
 
     def publish(keys, *, replicated):
         for table, rows in (
             ("inputs", {key: source for key in keys}),
             ("outputs", {key: {"source": key, "body": key} for key in keys}),
         ):
+            if table == "outputs" and "rebound" in rows:
+                rows["rebound"]["body"] = "initial binding"
             payload = {
                 "inserts": rows,
                 "sync_level": "write" if table == "inputs" else "enrichments",
@@ -5174,10 +5177,23 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             if allowed:
                 assert report.status_code == 200, report.text
-                expected_versions = 2 if key == "current" else 1
-                versions = report.json()["versions"]
+                expected_versions = 2 if key in ("current", "rebound") else 1
+                data = report.json()
+                versions = data["versions"]
                 assert len(versions) == expected_versions
                 assert "row_digest" not in report.text
+                # Compare immutable manifests, not just counts reconstructed
+                # independently from the promoted reader's reverse index.
+                retained_versions = publications.setdefault(key, versions)
+                assert versions == retained_versions, key
+                latest = versions[0]
+                assert latest["version"] == data["freshness"]["version"] > 0
+                assert all(version["generation"] > 0 for version in versions)
+                if key == "rebound":
+                    assert versions[1] == original
+                    assert latest["version"] > original["version"]
+                    assert latest["output_digest"] != original["output_digest"]
+                    assert latest["inputs"] == original["inputs"]
                 retained[key] = sorted(version["version"] for version in versions)
             else:
                 assert report.status_code == 403, report.text
@@ -5186,20 +5202,22 @@ def test_standby_promotion_preserves_artifact_source_access(
                 )
         return retained
 
+    def hidden_history(client, key):
+        for suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
+            response = client.request_raw(
+                "GET",
+                f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+                + suffix,
+            )
+            assert response.status_code == 404, response.text
+            assert "versions" not in response.text and "pending" not in response.text
+
     def check_lineage(client, retained, *, scoped):
         # The refreshed point value is readable. Its older input image
         # cannot be proved against today's row, so the full report is not.
         if scoped:
-            for suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
-                response = client.request_raw(
-                    "GET",
-                    "/tables/outputs/documents/current/artifacts/brief/dependencies"
-                    + suffix,
-                )
-                assert response.status_code == 404, response.text
-                assert (
-                    "versions" not in response.text and "pending" not in response.text
-                )
+            for key in ("current", "rebound"):
+                hidden_history(client, key)
         # Reverse impact can release each authorized edge independently.
         # Keep a seeded control so an empty reverse index cannot pass.
         for key in documents:
@@ -5217,7 +5235,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             )
             impact = response.json()
             expected = retained[key]
-            if scoped and key == "current":
+            if scoped and key in ("current", "rebound"):
                 expected = expected[-1:]
             if scoped and key == "stale":
                 expected = []
@@ -5283,7 +5301,7 @@ def test_standby_promotion_preserves_artifact_source_access(
                 _as(client, credential, credential)
             denied_derived(client)
             check_lineage(client, retained, scoped=True)
-            for key in ("seeded", "current"):
+            for key in ("seeded", "current", "rebound"):
                 assert projection(client, key) == accepted[key], key
             for key in ("stale", "denied"):
                 assert projection(client, key) == {"body": key}
@@ -5314,17 +5332,61 @@ def test_standby_promotion_preserves_artifact_source_access(
         assert "protected title" in json.dumps(accepted[key]), key
         assert projection(api, key) == accepted[key], key
 
+    def replace(table, key, row):
+        response = api.request_raw(
+            "POST",
+            f"/tables/{table}/batch",
+            json={
+                "inserts": {key: row},
+                "sync_level": "write" if table == "inputs" else "enrichments",
+            },
+            timeout=60,
+        )
+        _wait_for_batch_durability(cluster, response)
+
+    # Change only a field outside the projection. The same scoped key,
+    # predicate and selected title must not authorize the old publication.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    dependencies = "/tables/outputs/documents/rebound/artifacts/brief/dependencies"
+    (original,) = api.get(dependencies)["versions"]
+    (bound_input,) = original["inputs"]
+    assert bound_input["key"] == "rebound" and bound_input["revision"]
+    scoped_header = f"Bearer {reader_key['encoded']}"
+    api.s.headers["Authorization"] = scoped_header
+    assert projection(api, "rebound") == accepted["rebound"]
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    changed_row = {**source, "layout": 2}
+    replace("inputs", "rebound", changed_row)
+    assert projection(api, "rebound") == accepted["rebound"]
+    api.s.headers["Authorization"] = scoped_header
+    assert (
+        api.get("/tables/inputs/documents/rebound?fields=org,title,layout")
+        == changed_row
+    )
+    assert projection(api, "rebound") == {"body": "initial binding"}
+    hidden_history(api, "rebound")
+
+    # Force a new publication by changing the owner body, without changing
+    # the source projection revision. It must survive replay with no model.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    replace("outputs", "rebound", {"source": "rebound", "body": "rebound"})
+    assert _wait_until(
+        lambda: (_statement(api, "outputs", "rebound", "brief") or "").startswith(
+            "rebound\n"
+        ),
+        timeout=30,
+    )
+    accepted["rebound"] = projection(api, "rebound")
+    assert "protected title" in json.dumps(accepted["rebound"])
+    api.s.headers["Authorization"] = scoped_header
+    assert projection(api, "rebound") == accepted["rebound"]
+    hidden_history(api, "rebound")
+
     # Replace one streamed publication before the outage. The artifact ID
     # stays the same, so also check the indexed contents after promotion.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     updated = {**source, "title": "protected title refreshed"}
-    update = api.request_raw(
-        "POST",
-        "/tables/inputs/batch",
-        json={"inserts": {"current": updated}, "sync_level": "write"},
-        timeout=60,
-    )
-    _wait_for_batch_durability(cluster, update)
+    replace("inputs", "current", updated)
     assert _wait_until(
         lambda: "refreshed" in (_statement(api, "outputs", "current", "brief") or ""),
         timeout=30,
