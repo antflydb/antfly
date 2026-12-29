@@ -447,6 +447,78 @@ def test_external_maintenance_controller_protocol_and_restart(tmp_path, provider
     )
 
 
+def _assert_source_matches(call, dense_request, sparse_request):
+    # A directly matched source still has one real match when
+    # there is no passage. Use a separate projection for it.
+    for request, count in (
+        ({"full_text_search": {"match": "comet", "field": "body"}}, 1),
+        (dense_request, 3),
+        (sparse_request, 3),
+    ):
+        for fields in ([], ["amount"]):
+            rows = call(
+                "POST",
+                "/tables/hn/query",
+                dict(
+                    request,
+                    fields=["body"],
+                    limit=10,
+                    hierarchy={
+                        "group_by": {
+                            "level": "source",
+                            "matches": {"limit": 2, "fields": fields},
+                        }
+                    },
+                ),
+            )["responses"][0]["hits"]["hits"]
+            assert len(rows) == count, rows
+            amounts = []
+            for row in rows:
+                assert set(row["_source"]) == {"body"}, row
+                matches = row["hierarchy"]["matches"]
+                assert len(matches) == 1, row
+                match = matches[0]
+                assert match["_id"] == row["_id"], row
+                assert match["_score"] == row["_score"], row
+                if fields:
+                    assert set(match["_source"]) == {"amount"}, match
+                    amounts.append(match["_source"]["amount"])
+                else:
+                    assert "_source" not in match, match
+            if fields:
+                assert sorted(amounts) == ([1] if count == 1 else [1, 3, 4]), rows
+
+    # The row with an empty body has only a direct vector.
+    # The other two groups have actual passages instead.
+    mixed = call(
+        "POST",
+        "/tables/hn/query",
+        {
+            "embeddings": {"managed_chunks": [1, 0], "dense_native": [1, 0]},
+            "indexes": ["managed_chunks", "dense_native"],
+            "limit": 10,
+            "fields": ["amount"],
+            "hierarchy": {
+                "group_by": {
+                    "level": "source",
+                    "matches": {"fields": ["body", "text"], "limit": 2},
+                }
+            },
+        },
+    )["responses"][0]["hits"]["hits"]
+    assert sorted(row["_source"]["amount"] for row in mixed) == [1, 3, 4], mixed
+    for row in mixed:
+        matches = row["hierarchy"]["matches"]
+        if row["_source"]["amount"] == 4:
+            assert len(matches) == 1 and matches[0]["_id"] == row["_id"], row
+            assert matches[0]["_source"] == {"body": ""}, row
+        else:
+            assert len(matches) == 2, row
+            assert all(
+                m["_id"] != row["_id"] and m["_source"]["text"] for m in matches
+            ), row
+
+
 @pytest.mark.parametrize("mode", ["managed", "rest"])
 @pytest.mark.parametrize("native_rows", [False, True, "delete_first", "overlay"])
 def test_native_catalog_file_commit_read_and_restart(
@@ -1184,7 +1256,9 @@ def test_native_catalog_file_commit_read_and_restart(
                     assert (
                         deleted.get("responses", [deleted])[0]["hits"]["hits"] == []
                     ), deleted
+                _assert_source_matches(call, dense_request, sparse_request)
                 chunk_requests = []
+                direct_members = {}
                 first_chunk_revisions = None
                 for name in ("managed_chunks", "managed_chunks_second"):
                     chunk_query = {
@@ -1226,6 +1300,9 @@ def test_native_catalog_file_commit_read_and_restart(
                         hit["_source"]["text"] and hit["_source"]["_id"] == hit["_id"]
                         for hit in members["hits"]["hits"]
                     ), members
+                    direct_members.update(
+                        {hit["_id"]: hit for hit in members["hits"]["hits"]}
+                    )
                     # A source-only page identifies its winning unit even
                     # when no descendant bodies were requested.
                     for parent in parents["hits"]["hits"]:
@@ -1287,6 +1364,41 @@ def test_native_catalog_file_commit_read_and_restart(
                                 ), match
                     if first_chunk_revisions is None:
                         first_chunk_revisions = revisions
+                    # The v0.3 include spelling asks for the same unit
+                    # document without opting into a match body.
+                    for include_unit in (False, True):
+                        legacy = call(
+                            "POST",
+                            "/tables/hn/query",
+                            dict(
+                                chunk_query,
+                                fields=["amount"],
+                                hierarchy={
+                                    "return_level": "source",
+                                    "rollup": "source",
+                                    "include": ["unit", "chunk"]
+                                    if include_unit
+                                    else ["chunk"],
+                                    "max_children_per_parent": 2,
+                                },
+                            ),
+                        )["responses"][0]
+                        assert len(legacy["hits"]["hits"]) == 2, legacy
+                        for group in legacy["hits"]["hits"]:
+                            chunks = group["hierarchy"]["chunks"]
+                            assert len(chunks) == 2, group
+                            for hit in chunks:
+                                assert hit["_id"] in by_id, hit
+                                assert "_source" not in hit, hit
+                                ancestors = hit["hierarchy"]["ancestors"]
+                                unit = ancestors["unit"]
+                                assert ("document" in unit) == include_unit, hit
+                                if include_unit:
+                                    document = unit["document"]
+                                    assert document["text"], hit
+                                    assert (
+                                        "_artifact_unit_fingerprint" not in document
+                                    ), hit
                     # Both accepted replacements and archived chunks must use
                     # the pinned lake producer state during revision shaping.
                     for amount in (1, 3):
@@ -1330,7 +1442,7 @@ def test_native_catalog_file_commit_read_and_restart(
                         hit["_source"]["text"] and hit["_source"]["_id"] == hit["_id"]
                         for hit in units["hits"]["hits"]
                     ), units
-                    # Check the second page after the native candidate window
+                    # Check a one-hit page after the native candidate window
                     # and the archive/WAL merge have both selected their rows.
                     for full, hierarchy, fields in (
                         (members, {}, ["text", "_id"]),
@@ -1344,11 +1456,21 @@ def test_native_catalog_file_commit_read_and_restart(
                                 chunk_query,
                                 hierarchy=hierarchy,
                                 fields=fields,
-                                offset=1,
                                 limit=1,
                             ),
                         )["responses"][0]
-                        assert page["hits"]["hits"] == full["hits"]["hits"][1:2], page
+                        selected = page["hits"]["hits"]
+                        assert len(selected) == 1, page
+                        if full is members:
+                            # The mock embeds every chunk as [1, 0]. Raw ANN
+                            # ties can change with k. Compare the entire hit
+                            # at the winning ID and require the top score.
+                            winner = selected[0]
+                            assert winner["_score"] == full["hits"]["hits"][0]["_score"]
+                            assert winner["_id"] in by_id, winner
+                            assert winner == direct_members[winner["_id"]], winner
+                        else:
+                            assert selected == full["hits"]["hits"][:1], page
                     # Both the archive and the pending overlay must project
                     # the parent independently of the unit's text fields.
                     projected = call(
@@ -1371,6 +1493,50 @@ def test_native_catalog_file_commit_read_and_restart(
                         {"amount": 1},
                         {"amount": 3},
                     ], documents
+                # Fusion must carry the winning groups' descendants across
+                # both index workers, then hydrate just the selected matches.
+                indexes = [request["indexes"][0] for request in chunk_requests]
+                for level, count in (("source", 2), ("unit", 4)):
+                    fused = call(
+                        "POST",
+                        "/tables/hn/query",
+                        {
+                            "indexes": indexes,
+                            "embeddings": {index: [1, 0] for index in indexes},
+                            "fields": ["amount" if level == "source" else "text"],
+                            "limit": 10,
+                            "hierarchy": {
+                                "group_by": {
+                                    "level": level,
+                                    "matches": {"limit": 2, "fields": ["text", "_id"]},
+                                }
+                            },
+                        },
+                    )["responses"][0]["hits"]["hits"]
+                    assert len(fused) == count, fused
+                    for group in fused:
+                        children = group["hierarchy"]["matches"]
+                        assert (
+                            len({item["_id"] for item in children})
+                            == len(children)
+                            == 2
+                        )
+                        names = set()
+                        for child in children:
+                            direct = direct_members[child["_id"]]
+                            assert child["_source"] == direct["_source"], child
+                            artifact = child["hierarchy"]["artifact"]
+                            assert artifact == direct["hierarchy"]["artifact"], child
+                            names.add(artifact["name"])
+                            parent = child["hierarchy"]["parent_doc_key"]
+                            assert parent == group["hierarchy"]["parent_doc_key"]
+                        if level == "source":
+                            assert names == {f"{index}_chunks" for index in indexes}
+                        else:
+                            producer = group["hierarchy"]["artifact"]["name"]
+                            assert names == {
+                                producer.removesuffix("_sources") + "_chunks"
+                            }
                 first_members = call(
                     "POST",
                     "/tables/hn/query",

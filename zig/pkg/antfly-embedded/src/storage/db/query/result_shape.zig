@@ -47,9 +47,9 @@ pub const VisibleHitEvaluator = struct {
 };
 
 pub const ChunkParentResultShaper = struct {
-    /// A native provider can derive an owned unit key and fingerprint from
-    /// borrowed record bytes without assembling the complete stored body.
-    resolve_unit_identity: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror!ChunkUnitIdentity = null,
+    /// A native provider can read just the unit markers for a ranked
+    /// window. Each populated output belongs to the caller, even on error.
+    resolve_unit_identities: ?*const fn (?*anyopaque, Allocator, []const types.SearchHit, []?ChunkUnitIdentity) anyerror!void = null,
     ctx: ?*anyopaque,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     resolve_parent_id: *const fn (
@@ -171,7 +171,7 @@ pub const StoredPatternFilterExecutor = struct {
 };
 
 pub const SearchResultPostprocessor = struct {
-    resolve_unit_identity: @FieldType(ChunkParentResultShaper, "resolve_unit_identity") = null,
+    resolve_unit_identities: @FieldType(ChunkParentResultShaper, "resolve_unit_identities") = null,
     /// When present, the payload and parent callbacks share a read view
     /// across batches. Visibility and ordinal lookups keep their own context.
     pinned_read_ctx: ?*anyopaque = null,
@@ -533,11 +533,18 @@ pub fn reshapeChunkBackedResult(
     // contribute to its best score and revision check.
     const previous = try scratch.alloc(u32, if (with_children) raw.hits.len else 0);
     defer scratch.free(previous);
+    const native = if (group_by_unit) shaper.resolve_unit_identities else null;
+    const buffer = try scratch.alloc(?ChunkUnitIdentity, if (native != null) @min(raw.hits.len, member_batch_size) else 0);
+    defer scratch.free(buffer);
     var start: usize = 0;
-    while (start < raw.hits.len) : (start += 256) {
+    while (start < raw.hits.len) : (start += member_batch_size) {
         try control.check();
-        const window = raw.hits[start..@min(start + 256, raw.hits.len)];
-        const payloads = if (group_by_unit and shaper.resolve_unit_identity == null)
+        const window = raw.hits[start..@min(start + member_batch_size, raw.hits.len)];
+        const identities = buffer[0..@min(buffer.len, window.len)];
+        @memset(identities, null);
+        defer for (identities) |*slot| if (slot.*) |*identity| identity.deinit(scratch);
+        if (native) |resolve| try resolve(shaper.ctx, scratch, window, identities);
+        const payloads = if (group_by_unit and native == null)
             try loadMissingUnitChunkPayloads(scratch, window, shaper)
         else
             null;
@@ -547,10 +554,11 @@ pub fn reshapeChunkBackedResult(
             const index: u32 = @intCast(start + local);
             var identity = if (!group_by_unit)
                 ChunkUnitIdentity{ .key = try shaper.resolve_parent_id(shaper.ctx, scratch, hit) }
-            else if (shaper.resolve_unit_identity) |resolve|
-                try resolve(shaper.ctx, scratch, hit.id)
-            else
-                try resolveHitUnitIdentity(scratch, hit, hit.stored_data orelse payloads.?[local] orelse return error.StoredDocMissing);
+            else if (native != null) take: {
+                const row = identities[local] orelse return error.StoredDocMissing;
+                identities[local] = null;
+                break :take row;
+            } else try resolveHitUnitIdentity(scratch, hit, hit.stored_data orelse payloads.?[local] orelse return error.StoredDocMissing);
             defer identity.deinit(scratch);
             // Intersect the shard's ranked units with the globally selected
             // keys before paging. A second unit of the same source must
@@ -2435,7 +2443,7 @@ fn candidateFilters(processor: SearchResultPostprocessor, chunk_backed: bool) St
 fn candidateShaper(processor: SearchResultPostprocessor) ChunkParentResultShaper {
     return .{
         .ctx = processor.pinned_read_ctx orelse processor.ctx,
-        .resolve_unit_identity = processor.resolve_unit_identity,
+        .resolve_unit_identities = processor.resolve_unit_identities,
         .resolve_parent_id = processor.resolve_parent_id,
         .worker_stop = processor.worker_stop,
         .load_parent_stored = processor.load_parent_stored,
