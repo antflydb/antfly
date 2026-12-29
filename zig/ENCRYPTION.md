@@ -18295,9 +18295,12 @@ source lease after a durable restore, and exercised cancellation with
 one data voter offline across a metadata leader restart. After the
 offline voter returned, it acknowledged closure and a same-name retry
 restored the document into a new table identity. The test cancelled
-before range admission. Packaged cancellation after admission,
-cross-range batches, policy-aware mutations, search and typed
-relational serving remain open.
+before range admission. Separate [signed cold-worker cases](../docs/plans/encryption-follow-up.md#signed-cancellation-after-range-admission)
+cancelled after admission and verified the original ordered cleanup
+fence for all three voters after name reuse and a cold metadata restart.
+Those cases use Raft file cohorts with both Raft and QuePaxa catalogs.
+They do not cover cross-range batches, policy-aware mutations, search
+or typed relational serving.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

@@ -3643,6 +3643,44 @@ def _check_manifest_policy(job, policy):
         )
 
 
+def _check_retained_restore_cancellation(cluster, admitted, drained, policy, successor):
+    """Rejoin each old owner to its cancellation after the name has been reused."""
+    original = drained["cancellation"]
+    assert original["source"] == admitted["request"]["source"]
+    assert bytes(original["destination_policy_id"]).hex() == policy
+    assert original["reservation"] == admitted["reservation"]
+    assert original["transition_generation"] == admitted["transition_generation"]
+    assert successor["reservation"] != original["reservation"]
+    assert successor["transition_generation"] == original["transition_generation"] + 1
+    assert drained["fenced"]["plan"] == admitted["range"]["plan"]
+
+    # Only a complete set of voter acknowledgements permits a reclaim cut.
+    # Compare the enrolled voter identities, as advertised URLs can change.
+    expected = {
+        endpoint["target"]["store_id"]: endpoint["target"]
+        for endpoint in admitted["endpoints"]
+    }
+    assert set(expected) == set(cluster.data_node_ids)
+    targets = [endpoint["target"] for endpoint in drained["endpoints"]]
+    assert len(targets) == len(expected)
+    assert {target["store_id"]: target for target in targets} == expected
+    for replica_id, target in enumerate(targets, 1):
+        request = {"data_group": admitted["range"]["group_id"], "target": target}
+        cut = wait_until(
+            lambda request=request: cluster.catalog_read(
+                {"native_primary_canceled_restore_reclaim_cut": request}
+            ),
+            timeout_s=30,
+        )
+        assert cut is not None, (target["store_id"], cluster.debug_logs())
+        assert cut["request"] == request
+        assert cut["replica_id"] == replica_id
+        assert cut["range_id"] == admitted["range"]["range_id"]
+        assert cut["cancellation"] == original
+        assert cut["intent"] == drained["intent"]
+        assert cut["fence"] == drained["fenced"]
+
+
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY"),
     reason="set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path",
@@ -4815,6 +4853,16 @@ def test_native_encrypted_document_lifecycle(
         replacement = wait_until(observe_replacement, timeout_s=100)
         assert replacement is not None, cluster.debug_logs()
         _check_manifest_policy(replacement, active_policy)
+        if admitted_cancel_route is not None:
+            # Recover both the replacement and the old cleanup obligation
+            # from persisted metadata after the old directories are gone.
+            cluster.cold_restart_metadata_voters()
+            retained = wait_until(lambda: request_restore_job(pending_id), timeout_s=30)
+            assert retained is not None, cluster.debug_logs()
+            assert retained["job_id"] == pending_id
+            assert retained["phase"] == "cancelled"
+            assert retained["published_table_count"] == 0
+            _check_manifest_policy(retained, active_policy)
         replacement_route = wait_until(
             lambda: cluster.catalog_read(
                 {
@@ -4831,6 +4879,14 @@ def test_native_encrypted_document_lifecycle(
         assert (
             int(replacement_route["publication"]["table_id"]) != original_destination_id
         )
+        if admitted_cancel_route is not None:
+            _check_retained_restore_cancellation(
+                cluster,
+                admitted_cancel_route,
+                drained,
+                cancelled_policy,
+                replacement_route["publication"],
+            )
         replacement_row = session.get(cancelled_document, timeout=10)
         replacement_row.raise_for_status()
         assert replacement_row.json() == {"secret": private_value}

@@ -439,6 +439,19 @@ advance past a retired owner without publishing again. A missing proof
 left a timed-out delivery pending. Changing the scope or supplying a
 separately signed image with a different physical root failed.
 
+### Signed cancellation after range admission
+
+The two signed cold-worker cases in
+[managed enrollment](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 205 seconds on the stripped Debug macOS arm64 CLI
+`246e66a5cdbb` and OpenSSL 3.5.9. They used separate Raft and QuePaxa
+catalogs and a protected Raft file cohort. Each restored under the
+same name with a fresh reservation and the next transition generation.
+After all metadata voters restarted, the original job still reported
+zero published tables and the original manifest policy. Each of the
+three enrolled voters retained its exact cancellation, cleanup intent,
+physical range and ordered fence. The replacement document was readable.
+
 ### Plaintext downloads and protected staging
 
 The stripped macOS arm64 Debug build of `antfly-api-restore-owner-test`
