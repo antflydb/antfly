@@ -2,7 +2,7 @@
   {
     "family": "attention_inputs",
     "file": "attention_inputs_partial_mrope_f32.ptx",
-    "entry": "lighton_qk_norm_partial_mrope_gate",
+    "entry": "antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256",
     "producer": "attention_inputs_partial_mrope_f32.cu",
     "exports": [],
     "nvcc_flags": [

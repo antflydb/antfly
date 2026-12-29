@@ -17,6 +17,7 @@
 pub const paths = [_][]const u8{
     "../../lib/tile/src/attention.zig",
     "../../lib/tile/src/attention_gpu.zig",
+    "../../lib/tile/src/attention_inputs_partial_mrope.zig",
     "../../lib/tile/src/attention_tests.zig",
     "../../lib/tile/src/bf16_mirror_epilogues.zig",
     "../../lib/tile/src/bf16_rows_projection.zig",
