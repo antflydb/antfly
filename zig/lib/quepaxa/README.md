@@ -1872,6 +1872,27 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC managed checkpoint publication
+
+Opening a SQL session can advance the catalog between checkpoint approval
+and publication. The [catalog session](../../pkg/antfly/src/metadata/catalog_session.zig)
+allows a signed publication to follow unrelated decisions. QuePaxa checks
+the original certified prefix, incarnation and decoder activation before
+submission. At application the state machine checks the predecessor and
+the approved decision against the live policy. A stale comparison leaves
+the policy unchanged. The operator must observe the exact publication to
+report success. Worker proposals still require the immediate successor of
+their ownership proof.
+
+The [encrypted checkpoint suite](../../e2e/antfly/test_managed_checkpoint_replacement.py)
+passed all six cases on encrypted APFS volumes with Raft and QuePaxa
+catalogs. Each catalog completed a replacement during concurrent pgwire
+queries, superseded an earlier decision after an election, and sealed a
+surviving voter. Cold reopening verified the replacement, a later write
+and grant revocation. The managed files use a Raft cohort in both profiles.
+The stripped arm64 macOS Debug server had local inference disabled and
+SHA-256 `b2cf4fb05738dab513e3bc6bb76be7888f1de51ba5437f04d3f5d64c327a90af`.
+
 ### December 29 UTC partition owner loss
 
 The [partition fixture](../../bench/consensus/README.md) passed with Raft,
