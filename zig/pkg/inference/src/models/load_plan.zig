@@ -921,7 +921,15 @@ fn strictDenseF32CudaLoadPlan(man: manifest_mod.ModelManifest, encoded: usize, p
         if ((try decision.effectiveWeightQuantization()) != .none or decision.packing.enabled()) return null;
     } else if (!span) return null;
     const cuda_weights = @import("cuda_weights.zig");
-    const architecture: @import("../architectures/model_definition.zig").ArchConfig = if (span) .{ .gliner_modern_bert = cfg } else .{ .modern_bert = cfg };
+    const model_definition = @import("../architectures/model_definition.zig");
+    // A pruned dev build without these families has no payload to build.
+    const architecture: model_definition.ArchConfig = if (span) arch: {
+        if (comptime !model_definition.hasPayload(.gliner_modern_bert)) return null;
+        break :arch .{ .gliner_modern_bert = cfg };
+    } else arch: {
+        if (comptime !model_definition.hasPayload(.modern_bert)) return null;
+        break :arch .{ .modern_bert = cfg };
+    };
     const profile = cuda_weights.cudaProfileForArch(architecture, if (span) .extractor else .classifier, &man) orelse return null;
     // These actual uploader profiles prohibit packed expansion of dense source
     // tensors. Explicit F16/BF16 encoder uploads only reduce this F32 bound.
