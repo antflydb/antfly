@@ -24,12 +24,15 @@ class DocumentArtifactReprocessStatus:
 
         Attributes:
             requested_generation (int): Target generation recorded by the accepted request.
-            status (DocumentArtifactReprocessStatusStatus): Published has a manifest receipt for the accepted request and
-                can include extraction failures. Pending has no matching publication. Superseded means the configured producer
-                changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent
-                whose target generation was reached without a publication receipt.
+            status (DocumentArtifactReprocessStatusStatus): Published has a matching manifest and can include failed pages.
+                Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous
+                generation remains available for inspection or guarded repair. Superseded means the configured producer changed
+                or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without
+                a matching receipt.
             accepted_sequence (int | Unset): Replay sequence committed with the request in the accepting shard, when
                 available.
+            error_code (str | Unset): Terminal error for this accepted sequence when status is failed. Worker diagnostics
+                can refer to other requests.
             worker (DocumentArtifactReprocessWorker | Unset): Sample of the owning shard's enrichment worker, when present.
                 The worker services multiple documents and producers. Sequence values use the shard's enrichment replay sequence
                 space.
@@ -41,6 +44,7 @@ class DocumentArtifactReprocessStatus:
     requested_generation: int
     status: DocumentArtifactReprocessStatusStatus
     accepted_sequence: int | Unset = UNSET
+    error_code: str | Unset = UNSET
     worker: DocumentArtifactReprocessWorker | Unset = UNSET
     last_retry: DocumentArtifactReprocessRetry | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -51,6 +55,8 @@ class DocumentArtifactReprocessStatus:
         status = self.status.value
 
         accepted_sequence = self.accepted_sequence
+
+        error_code = self.error_code
 
         worker: dict[str, Any] | Unset = UNSET
         if not isinstance(self.worker, Unset):
@@ -70,6 +76,8 @@ class DocumentArtifactReprocessStatus:
         )
         if accepted_sequence is not UNSET:
             field_dict["accepted_sequence"] = accepted_sequence
+        if error_code is not UNSET:
+            field_dict["error_code"] = error_code
         if worker is not UNSET:
             field_dict["worker"] = worker
         if last_retry is not UNSET:
@@ -89,6 +97,8 @@ class DocumentArtifactReprocessStatus:
 
         accepted_sequence = d.pop("accepted_sequence", UNSET)
 
+        error_code = d.pop("error_code", UNSET)
+
         _worker = d.pop("worker", UNSET)
         worker: DocumentArtifactReprocessWorker | Unset
         if isinstance(_worker, Unset):
@@ -107,6 +117,7 @@ class DocumentArtifactReprocessStatus:
             requested_generation=requested_generation,
             status=status,
             accepted_sequence=accepted_sequence,
+            error_code=error_code,
             worker=worker,
             last_retry=last_retry,
         )

@@ -1506,17 +1506,26 @@ within 2,880 pixels and six megapixels. Both share the existing per-page
 call budget. A crop, barcode or generated description is only evidence
 for review.
 
-To find migration blockers before building the candidate indexes, run
+To include quality warnings in the review queue before building the candidate indexes, run
 
 ```sh
 grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
   --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
 ```
 
+Add `--coverage available` for a private list of v3 blockers against
+serving v1. This checks both frozen readings and the review journal. It
+counts advisory pages separately and uses the same page policy as
+`migrate validate --coverage available`. The diagnostic skips index
+readiness and never authorizes a promotion. A rejected refresh adds a
+`refresh_failed` entry with the accepted sequence and terminal error.
+The previous generation remains available for inspection and guarded
+correction. Retry or repair the affected record before qualifying again.
+
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
 candidate generation. One page can have multiple reasons. A preserved v3
-window with a complete list of terminal OCR failures reports `failed_ocr`
+window under complete coverage with a full inventory of terminal OCR failures reports `failed_ocr`
 on each affected page alongside any literal differences. Repair those
 failures before reviewing the window. The queue still checks the other
 pages against both baselines. Inconsistent manifests, retryable failures

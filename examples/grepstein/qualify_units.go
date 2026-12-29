@@ -324,6 +324,20 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 
 			if profile.Evidence == pdfPageEvidence {
 				p := unit.Provenance
+				// A page can fail quality or identifier checks without
+				// invalidating the source, cursor or numbering of its siblings.
+				// Keep walking only for a diagnostic sink. Emit fixed codes,
+				// never upstream error strings or page text.
+				if unit.Provenance.Page != units+1 {
+					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, p.Page)
+				}
+				reportPage := func(code string) bool {
+					if len(comparisons) == 0 || comparisons[0].report == nil || comparisons[0].report.add == nil {
+						return false
+					}
+					comparisons[0].report.add(units+1, code, false, "")
+					return true
+				}
 				var reason string
 				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
 					// Only retain the original literal evidence. A generated replacement
@@ -337,7 +351,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					var valid bool
 					reason, valid = literalQuality(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
 					if !valid {
-						return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+						if !reportPage("invalid_literal_quality") {
+							return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+						}
+						reason = ""
 					}
 				}
 				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
@@ -349,15 +366,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 				}
 				if !visual && unitsArtifact != corpusUnits && !(baseline != nil && unitsArtifact == secondaryUnits) {
-					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
+					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) && !reportPage("invalid_photo_stamp") {
 						return 0, fmt.Errorf("%s: unverified photo candidate on page %d", id, units+1)
 					}
-					if err := candidateEvidence(id, units+1, text); err != nil {
+					if err := candidateEvidence(id, units+1, text); err != nil && !reportPage("invalid_literal_evidence") {
 						return 0, err
 					}
-				}
-				if unit.Provenance.Page != units+1 {
-					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
 				plain := p.Method == "pdf_text" && p.OCRUsed != nil && !*p.OCRUsed && p.Tasks.Native == "completed"
 				if visit != nil {
@@ -457,7 +471,14 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								continue
 							}
 						}
-						if report.includes(units + 1) {
+						// Inherited failures keep the journal and fragment checks
+						// of the serving-v1 policy, even during diagnostics.
+						failed := report.includes(units + 1)
+						if failed && comparisons[0].availableV1 {
+							_, fresh := slices.BinarySearch(comparisons[0].primary.newFailures, units+1)
+							failed = fresh || issue != "" || human
+						}
+						if failed {
 							// The normal failed-page checks above require retained, nonempty
 							// native text. Even additions to that text require separate review.
 							if report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
@@ -514,6 +535,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					// v1 failure inventory and literal evidence checks above.
 					retained := proof.allowMissing && p.Status == "failed_ocr"
 					if review == nil || (reason != "" && !nativeReview && !attemptedReview && !retained) {
+						if reportPage(reason) {
+							units++
+							continue
+						}
 						return 0, blocked
 					}
 					if attemptedReview && p.Quality.Status == "needs_review" && p.Method != "ocr_retained" {

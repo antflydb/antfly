@@ -9281,10 +9281,12 @@ export interface components {
              */
             accepted_sequence?: number;
             /**
-             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+             * @description Published has a matching manifest and can include failed pages. Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous generation remains available for inspection or guarded repair. Superseded means the configured producer changed or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without a matching receipt.
              * @enum {string}
              */
-            status: "pending" | "published" | "superseded" | "unverified";
+            status: "pending" | "published" | "superseded" | "unverified" | "failed";
+            /** @description Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests. */
+            error_code?: string;
             worker?: components["schemas"]["DocumentArtifactReprocessWorker"];
             last_retry?: components["schemas"]["DocumentArtifactReprocessRetry"];
         };

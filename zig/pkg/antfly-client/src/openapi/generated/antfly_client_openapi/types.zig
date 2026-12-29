@@ -12985,8 +12985,10 @@ pub const DocumentArtifactReprocessStatus = struct {
     requested_generation: u64,
     /// Replay sequence committed with the request in the accepting shard, when available.
     accepted_sequence: ?u64 = null,
-    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded means the configured producer changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+    /// Published has a matching manifest and can include failed pages. Pending awaits publication. Failed means the accepted request ended without publishing its target. The previous generation remains available for inspection or guarded repair. Superseded means the configured producer changed or a newer source revision replaced a pending model input. Unverified means a legacy target was reached without a matching receipt.
     status: []const u8,
+    /// Terminal error for this accepted sequence when status is failed. Worker diagnostics can refer to other requests.
+    error_code: ?[]const u8 = null,
     worker: ?DocumentArtifactReprocessWorker = null,
     last_retry: ?DocumentArtifactReprocessRetry = null,
 
@@ -12995,6 +12997,7 @@ pub const DocumentArtifactReprocessStatus = struct {
         .{ "requested_generation", "requested_generation", false },
         .{ "accepted_sequence", "accepted_sequence", true },
         .{ "status", "status", false },
+        .{ "error_code", "error_code", true },
         .{ "worker", "worker", true },
         .{ "last_retry", "last_retry", true },
     };
@@ -13017,6 +13020,10 @@ pub const DocumentArtifactReprocessStatus = struct {
         }
         try jw.objectField("status");
         try jw.write(self.status);
+        if (self.error_code) |value| {
+            try jw.objectField("error_code");
+            try jw.write(value);
+        }
         if (self.worker) |value| {
             try jw.objectField("worker");
             try jw.write(value);

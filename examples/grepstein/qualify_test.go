@@ -637,9 +637,9 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	t.Setenv("GREPSTEIN_REVIEW_TABLE", "")
 	digest := strings.Repeat("a", 64)
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
-	record := corpusRecord{ID: "pdf", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0}}}
+	record := corpusRecord{ID: "pdf", Document: map[string]any{"mime_type": "application/pdf", "url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0, "original_pages": 48.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "solid_panel", "hybrid", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
+	for _, problem := range []string{"", "solid_panel", "hybrid", "rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			inherited := strings.HasPrefix(problem, "inherited")
@@ -669,6 +669,13 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 					}
 					raw, _ := json.Marshal(m)
 					m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
+					if name == correctedUnits && (problem == "rejected" || problem == "moving_rejection") {
+						seq := 9
+						if problem == "moving_rejection" {
+							seq += loads
+						}
+						m["reprocess"] = map[string]any{"accepted_sequence": seq, "requested_generation": 4, "status": "failed", "error_code": "OcrEvidenceRegression"}
+					}
 					json.NewEncoder(w).Encode(m)
 				case r.URL.Path == "/query":
 					payload, _ := io.ReadAll(r.Body)
@@ -714,6 +721,9 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 								}
 							}
 						}
+						if problem == "two_bad_pages" && candidate {
+							text = "![image](image_1.png)"
+						}
 						hits = append(hits, map[string]any{"_id": fmt.Sprint(page), "_source": map[string]any{"text": text, "provenance": p}})
 					}
 					json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
@@ -724,6 +734,40 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			defer srv.Close()
 			var issues []literalIssue
 			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, false, corpusUnits, &issues)
+			if problem == "moving_rejection" {
+				if err == nil || !strings.Contains(err.Error(), "refresh changed") {
+					t.Fatalf("accepted changed refresh %v", err)
+				}
+				return
+			}
+			if problem == "two_bad_pages" {
+				var pages []int
+				for _, i := range issues {
+					if i.Reason == "invalid_literal_evidence" {
+						pages = append(pages, i.Page)
+					}
+				}
+				if err != nil || fmt.Sprint(pages) != "[26 27]" || q.Complete {
+					t.Fatalf("missed a sibling %+v %v", issues, err)
+				}
+				return
+			}
+			if problem == "rejected" {
+				if err != nil || q.Complete || len(issues) != 3 || issues[0].Reason != "refresh_failed" || issues[0].Accepted != 9 || issues[1].Page != 26 || issues[2].Page != 27 {
+					t.Fatalf("lost diagnostics: %+v %v", issues, err)
+				}
+				if _, err := inspectRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, true, corpusUnits); err == nil || !strings.Contains(err.Error(), "OcrEvidenceRegression") {
+					t.Fatalf("accepted rejected attempt: %v", err)
+				}
+				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
+				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
+				var view reviewComparison
+				binding, _, err := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 26, reviewEvent{}, &view, true)
+				if err != nil || binding == nil || view.Repair == nil {
+					t.Fatalf("failed predecessor unavailable for correction: %+v %v", view, err)
+				}
+				return
+			}
 			if inherited {
 				if err != nil || q.Complete || q.OCRFailed != 1 {
 					t.Fatalf("unexpected queue %+v %v", q, err)
