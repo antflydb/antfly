@@ -7,6 +7,33 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m62 to 2127m65
+
+Use the commands in [the ladder](../../scripts/ci/zig-statement-ladder.sh).
+Run one stripped Zig target at a time with -Dstrip=true -j1.
+The encrypted tests use real server processes and independent data roots.
+
+- 6c03f9508a passed 265 merge storage cases, seven sparse reader cases
+  and 45 frontier cases. A sparse receipt requires actual terms and
+  weights, or a proven removal, under the matching projection identity.
+- ad63460b59 passed 266 merge storage cases, the four targeted public
+  lifecycle simulations and both partitioned split simulations. A lost
+  reply forced a new coordinator and leadership transfers for both
+  receiving storage and metadata. The same install receipt and position
+  had to survive recovery and donor retirement. The encrypted suite found
+  a pre-dispatch catalog deferral becoming HTTP 500 both directly and
+  through a forwarded request. A remote unsupported grouping lost its
+  HTTP 422 status. One QuePaxa cold merge rolled back after unclassified
+  prefix races. Raft default-text publication stalled before revocation.
+- f6bf024e28 passed 77 reader tests, eight owner recovery cases, 266 merge
+  storage cases and both split simulations. Both encrypted sparse merges
+  passed, along with the Raft generated-page refusal, rollback and changed
+  donor retry. Both sorted first-page and both typed member cursor cases
+  passed using the full reduction window. Three of four targeted lifecycle
+  simulations passed. The non-host merge case exhausted 512 simulated turns
+  in round 15 with an existing root refresh still active and no outstanding
+  HTTP or Raft requests. Keep this failure open despite the prior pass.
+
 ## Main runs 2127m59 to 2127m61
 
 - `94c0802a22` passed encrypted direct-vector cold rejoin, mixed

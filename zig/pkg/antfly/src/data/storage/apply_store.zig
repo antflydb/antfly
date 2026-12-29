@@ -3881,6 +3881,13 @@ pub const ApplyStore = struct {
                         statement_effect = .{ .term = entry.term, .index = entry.index };
                         invalidate_projection = invalidate_projection or stamped.participant_commit != null;
                         if (stamped.rows) |rows| {
+                            if (rows.req.prepared_enrichments_json != null) {
+                                // A conditional postimage is authoritative only
+                                // after native apply. Rebuild this projection from
+                                // that cut, just like a resolved participant.
+                                invalidate_projection = true;
+                                continue;
+                            }
                             const start = operations.items.len;
                             try appendProjectedRows(alloc, rows.req, &operations);
                             if (operations.items.len > start) try operations.append(alloc, .{ .flush_split_delta = entry.index });

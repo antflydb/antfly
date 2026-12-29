@@ -89,6 +89,8 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge admission retains unresolved vote debt"
         "db ordered timeline merge successor credits only verified generated outputs"
         "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence"
+        "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
+        "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery"
         "ordered merge pages bind bounds, ordering, versions and binary values"
         "ordered merge refusal must still belong to the observed parent prefix"
         "metadata VOPR statement activation requires the exact stable voter roster"
@@ -903,6 +905,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             fi
             run_case test_default_text_rechecks_generated_chunk_source_grants mixed-member-access test_context_sources_auth 2
             run_case test_distributed_member_sort_cursor_keeps_both_identities sorted-members test_distributed_query_finalization 2
+            run_case test_distributed_direct_enrichment_gate prepared-direct-commit test_commit_requirements 2
             run_case test_encrypted_direct_merge_cold_restart direct-vector-merge test_encrypted_direct_merge 2
             run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 5
             run_case test_encrypted_guarded_merge_adoption_restarts generated-vector-seal test_encrypted_mixed_merge

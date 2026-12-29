@@ -1763,6 +1763,9 @@ pub const IndexManager = struct {
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
+    // An exemption is valid only for this exact catalog generation. It grants
+    // no producer authority and never makes a failed index runnable.
+    vector_ingress_exempt_generation: std.atomic.Value(u64) = .init(0),
     cached_default_text_members: std.atomic.Value(bool) = .init(false),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
@@ -18503,26 +18506,37 @@ pub const IndexManager = struct {
         return false;
     }
 
-    // Inspect the opened entry so retry and repair use exactly the same
-    // criteria as catalog load without reparsing text or graph definitions.
+    // Opened entries and unopened durable definitions use the same producer
+    // rules. Only cold catalog admission parses a quarantined definition.
     fn isGeneratedEnrichmentTarget(self: *const IndexManager, entry: anytype, excluded: ?ExcludedEnrichment) !bool {
+        return self.generatedTarget(entry.config, entry, excluded);
+    }
+
+    fn generatedTarget(self: *const IndexManager, cfg: types.IndexConfig, entry: anytype, excluded: ?ExcludedEnrichment) !bool {
         switch (@TypeOf(entry.*)) {
-            DenseIndex, SparseIndex => {
-                const parseGenerator = if (@TypeOf(entry.*) == DenseIndex) parseDenseGeneratorConfig else parseSparseGeneratorConfig;
-                if (try parseGenerator(self.alloc, entry.config.config_json)) |generator| {
+            DenseIndex, SparseIndex, DenseConfig, SparseConfig => {
+                const parseGenerator = if (@TypeOf(entry.*) == DenseIndex or @TypeOf(entry.*) == DenseConfig) parseDenseGeneratorConfig else parseSparseGeneratorConfig;
+                if (try parseGenerator(self.alloc, cfg.config_json)) |generator| {
                     generator.deinit(self.alloc);
                     return true;
                 }
-                if (entry.embedding_name) |name| {
+                // Sparse open defaults a single unnamed source to the index
+                // name, unless the definition selected a list of sources.
+                const single: ?[]const u8 = if (@TypeOf(entry.*) == SparseConfig and entry.embedding_name == null and entry.embedding_names.len == 0)
+                    cfg.name
+                else
+                    entry.embedding_name;
+                if (single) |name| {
                     if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
                 }
                 for (entry.embedding_names) |name| {
                     if (self.getEnrichmentExcluding(.embedding, name, excluded) != null) return true;
                 }
             },
-            TextIndex => {
-                if (!textEntryHasExplicitArtifactSources(entry)) return self.hasDefaultTextChunk(excluded);
-                if (entry.chunk_name) |name| {
+            TextIndex, TextConfig => {
+                const chunk_name = if (@TypeOf(entry.*) == TextConfig) entry.source_artifact_name else entry.chunk_name;
+                if (chunk_name == null and entry.source_artifact_names.len == 0) return self.hasDefaultTextChunk(excluded);
+                if (chunk_name) |name| {
                     const chunk = self.getEnrichmentExcluding(.chunk, name, excluded) orelse return false;
                     if (try self.plansDocumentChunk(chunk)) return true;
                 }
@@ -18531,13 +18545,67 @@ pub const IndexManager = struct {
                         self.getEnrichmentExcluding(.asset, name, excluded) != null) return true;
                 }
             },
-            GraphIndex => for (entry.artifact_sources) |source| {
+            GraphIndex, GraphConfig => for (entry.artifact_sources) |source| {
                 if (self.getEnrichmentExcluding(.chunk, source.artifact_name, excluded) != null or
                     self.getEnrichmentExcluding(.asset, source.artifact_name, excluded) != null) return true;
             },
             AlgebraicIndex => {},
             else => unreachable,
         }
+        return false;
+    }
+
+    fn unopenedIndexGenerates(self: *const IndexManager, cfg: types.IndexConfig) !bool {
+        switch (cfg.kind) {
+            inline .dense_vector, .sparse_vector, .full_text => |kind| {
+                const parse = switch (kind) {
+                    .dense_vector => parseDenseConfig,
+                    .sparse_vector => parseSparseConfig,
+                    .full_text => parseTextConfig,
+                    else => unreachable,
+                };
+                const parsed = try parse(self.alloc, cfg.config_json);
+                defer parsed.deinit(self.alloc);
+                return self.generatedTarget(cfg, &parsed, null);
+            },
+            .graph => {
+                var parsed = try parseGraphConfig(self.alloc, cfg.config_json);
+                defer parsed.deinit(self.alloc);
+                return self.generatedTarget(cfg, &parsed, null);
+            },
+            .algebraic => return false,
+        }
+    }
+
+    /// Caller holds catalog_mutex. A failed open leaves the declaration
+    /// durable. An unreadable definition cannot prove producer absence.
+    pub fn hasDurableGeneratedTargetsLocked(self: *const IndexManager) !?bool {
+        if (self.hasGeneratedEnrichmentTargets()) return true;
+        var complete = true;
+        for (self.status_only_index_configs) |cfg| {
+            const generates = self.unopenedIndexGenerates(cfg) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    complete = false;
+                    continue;
+                },
+            };
+            if (generates) return true;
+        }
+        return if (complete) false else null;
+    }
+
+    pub fn vectorIngressNeedsAuthority(self: *IndexManager, generation: u64) !bool {
+        if (self.vector_ingress_exempt_generation.load(.acquire) == generation) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        if (self.writePlanGeneration() != generation) return error.StorageOwnerAdmissionPending;
+        const vectors = self.dense_indexes.items.len != 0 or self.sparse_indexes.items.len != 0 or
+            for (self.status_only_index_configs) |cfg| {
+                if (cfg.kind == .dense_vector or cfg.kind == .sparse_vector) break true;
+            } else false;
+        if (vectors and ((try self.hasDurableGeneratedTargetsLocked()) orelse return error.StorageOwnerAdmissionPending)) return true;
+        self.vector_ingress_exempt_generation.store(generation, .release);
         return false;
     }
 

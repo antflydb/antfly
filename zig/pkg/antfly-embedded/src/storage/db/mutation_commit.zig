@@ -463,6 +463,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         };
 
+        // Only failures of the frozen input check before a row can be
+        // written admit a durable rejection. A later I/O failure must be
+        // replayed and an incomplete local catalog must catch up.
+        fn frozenInputError(timeline: bool, err: anyerror) anyerror {
+            if (!timeline) return err;
+            return switch (err) {
+                error.VersionConflict, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => error.StalePreparedTimelineVote,
+                else => err,
+            };
+        }
+
         noinline fn batchInternalPreparedOwned(
             self: *S.PreparedBatchOwner,
             incoming_req: types.BatchRequest,
@@ -1098,7 +1109,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 break :capture;
                             };
                         }
-                        preparation.generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else try restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows, preparation.write_plan.?.plan(), packet.value) else try prepareGeneratedEnrichments(
+                        preparation.generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else (restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows, preparation.write_plan.?.plan(), packet.value) catch |err| return frozenInputError(opts.timeline_clock != null, err)) else try prepareGeneratedEnrichments(
                             self,
                             preparation_alloc,
                             effective_req,
@@ -1195,7 +1206,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             try doc_plan.appendIndexFieldEmbeddingsFromParsedToExtractedWrite(preparation_alloc, write.key, value, &extracted_rows[i]);
                         }
                     }
-                    preparation.document_generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else try restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows[0..extracted_rows_initialized], preparation.write_plan.?.plan(), packet.value) else try prepareGeneratedEnrichments(
+                    preparation.document_generated = if (decoded_prepared) |packet| if (opts.transaction_resolution != null) try restorePreparedEnrichments(preparation_alloc, packet.value) else (restorePreparedEnrichmentsForRows(self, preparation_alloc, effective_req, extracted_rows[0..extracted_rows_initialized], preparation.write_plan.?.plan(), packet.value) catch |err| return frozenInputError(opts.timeline_clock != null, err)) else try prepareGeneratedEnrichments(
                         self,
                         preparation_alloc,
                         effective_req,
@@ -1819,7 +1830,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             if (opts.transaction_resolution == null) if (decoded_prepared) |packet| {
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
-                try validatePreparedEnrichments(self, preparation_alloc, packet.value, preparation.write_plan.?.plan());
+                validatePreparedEnrichments(self, preparation_alloc, packet.value, preparation.write_plan.?.plan()) catch |err|
+                    return frozenInputError(opts.timeline_clock != null, err);
             };
             const use_preprepared_rows = blk: {
                 const rows = preparation.rows orelse break :blk false;

@@ -14822,21 +14822,24 @@ pub const DataServer = struct {
             defer timer.end(.admission_probe_ns);
             break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, if (delivered) .projection else .decision, probe_deadline, route.visibility_cancellation, first_point);
         };
+        // Sample the exact data prefix *before* checking metadata. A split
+        // may leave the route and epoch unchanged. Its barrier invalidates
+        // an earlier check through admitMutation's no-suffix requirement.
+        // In either case raw split deltas cannot represent the mutation.
+        const begins = req.transaction != null and req.transaction.? == .begin;
+        if (begins or (req.transaction == null and req.prepared_enrichments_json != null)) {
+            const source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
+            var budget = source.catalog.budget(null);
+            budget.deadline_ns = budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+            budget.cancellation = route.visibility_cancellation;
+            if (begins)
+                try antfly.public_api.table_catalog.validateRaftBegin(source.catalog, table_name, fence, req.transaction.?.begin.topology_epoch, budget)
+            else
+                try antfly.public_api.table_catalog.validateRaftDecision(source.catalog, table_name, fence, budget);
+        }
         if (req.transaction) |txn| {
             const id = transaction_id.?;
             const held = sample.participant orelse return error.ReadUnavailable;
-            if (txn == .begin) {
-                // Capture the exact data prefix *before* checking transition
-                // admission. A split can leave the route and epoch unchanged.
-                // Its ordered parent barrier invalidates any earlier positive
-                // check through admitMutation's no-suffix requirement. Never
-                // refresh this sample without rechecking metadata.
-                const source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                var budget = source.catalog.budget(null);
-                budget.deadline_ns = budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
-                budget.cancellation = route.visibility_cancellation;
-                try antfly.public_api.table_catalog.validateRaftBegin(source.catalog, table_name, fence, txn.begin.topology_epoch, budget);
-            }
             if (route.expired_coordinator) |expected| {
                 const local_authority = if (sample.before.quepaxa != null)
                     route.required_local_work == null and sample.before.term == 0
@@ -39247,7 +39250,7 @@ pub const DataServer = struct {
                 const paired_begin = phase == .begin and admission_source.catalog.vtable.table_routing_snapshot_with_budget != null;
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
-                    (paired_begin or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
+                    (paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                         req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or req.context_dependency != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);

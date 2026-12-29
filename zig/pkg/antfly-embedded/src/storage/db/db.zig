@@ -10255,6 +10255,16 @@ pub const DB = struct {
                 opts.ordered_history_commit_time_ns = stamp;
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
+        if (request.prepared_enrichments_json != null) {
+            // A retry of an applied packet must never validate its old
+            // sources against their own postimages. Verify lineage and
+            // position first. The real commit repeats this check atomically.
+            if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
+            defer self.core.unlockApplyShared();
+            var early: apply_receipts.visibility.MetadataReceipt = .{};
+            if (try early.prepareAt(self.core.store, identity, .{ .rows = .{ .batch = &request, .clock = clock } }, self.statementBinding()) == null)
+                return null;
+        }
         try self.batchInternal(request, null, opts);
         return row_commit;
     }
@@ -42041,15 +42051,10 @@ pub const DB = struct {
     pub fn requireVectorIngressAuthority(self: *DB) !void {
         const exec = self.local_execution;
         const manager = self.core.index_manager;
-        if (exec.artifact_publication_dispatcher == null or !manager.hasGeneratedEnrichmentTargets()) return;
+        if (exec.artifact_publication_dispatcher == null) return;
         const generation = manager.writePlanGeneration();
         if (exec.producer_catalog_generation.load(.acquire) == generation) return;
-        {
-            manager.catalog_mutex.lockShared();
-            defer manager.catalog_mutex.unlockShared();
-            if (manager.writePlanGeneration() != generation) return error.StorageOwnerAdmissionPending;
-            if (manager.dense_indexes.items.len == 0 and manager.sparse_indexes.items.len == 0) return;
-        }
+        if (!try manager.vectorIngressNeedsAuthority(generation)) return;
         try self.enqueueGeneratedArtifactCatalog();
         if (manager.writePlanGeneration() != generation or exec.producer_catalog_generation.load(.acquire) != generation)
             return error.StorageOwnerAdmissionPending;
@@ -42076,7 +42081,10 @@ pub const DB = struct {
             manager.catalog_mutex.lockShared();
             defer manager.catalog_mutex.unlockShared();
             if (manager.writePlanGeneration() != generation) return;
-            break :blk self.core.hasGeneratedEnrichmentTargets() or manager.resolvers.items.len != 0;
+            if (manager.resolvers.items.len != 0) break :blk true;
+            // Leave an unclassifiable catalog available for repair. It
+            // cannot earn the no-producer generation credit below.
+            break :blk (try manager.hasDurableGeneratedTargetsLocked()) orelse return;
         };
         if (!has_producers) {
             var read = try self.core.store.beginReadTxn();
@@ -185954,6 +185962,16 @@ const TimelineMergeTest = struct {
 };
 
 test "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority" {
+    try exerciseVectorIngressAuthority(.live);
+}
+
+test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
+    try exerciseVectorIngressAuthority(.cold_direct);
+    try exerciseVectorIngressAuthority(.cold_dense);
+    try exerciseVectorIngressAuthority(.cold_sparse);
+}
+
+fn exerciseVectorIngressAuthority(mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
     const alloc = std.testing.allocator;
     const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const Capture = struct {
@@ -185969,23 +185987,65 @@ test "db ordered timeline merge blocks direct ingress until the generated catalo
     };
     var dir = try TestDirectory.init("timeline-merge-authority");
     defer dir.cleanup();
-    var db = try DB.open(alloc, dir.path(), .{
+    const options: OpenOptions = .{
         .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 14 },
         .online_source_authority = .raft,
         .primary_backend = .{ .lsm = .{} },
         .start_optional_runtimes = false,
         .start_index_workers = false,
-    });
+    };
+    const direct: types.IndexConfig = .{ .name = "direct", .kind = .dense_vector, .config_json = "{\"field\":\"direct\",\"dims\":3,\"external\":true}" };
+    const generated: types.IndexConfig = if (mode == .cold_sparse)
+        .{ .name = "generated", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse_embedding\",\"generator\":{\"kind\":\"sparse_embedding\",\"source_field\":\"body\"}}" }
+    else
+        .{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"from_body\"}}" };
+    if (mode != .live) {
+        var initial = try DB.open(alloc, dir.path(), options);
+        defer initial.close();
+        try initial.setSchemaJson(alloc, "{}");
+        try initial.addIndex(direct);
+        if (mode != .cold_direct) try initial.addIndex(generated);
+    }
+    defer index_manager_mod.test_inject_index_open_error = null;
+    if (mode != .live) index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+    var db = try DB.open(alloc, dir.path(), options);
     defer db.close();
-    try db.setSchemaJson(alloc, "{}");
-    try db.addIndex(.{ .name = "direct", .kind = .dense_vector, .config_json = "{\"field\":\"direct\",\"dims\":3,\"external\":true}" });
+    index_manager_mod.test_inject_index_open_error = null;
+    if (mode == .live) {
+        try db.setSchemaJson(alloc, "{}");
+        try db.addIndex(direct);
+    }
     var recorded: Capture = .{};
     defer if (recorded.bytes) |bytes| alloc.free(bytes);
     db.local_execution.artifact_publication_dispatcher = .{ .ptr = &recorded, .enqueue = Capture.enqueue };
     defer db.local_execution.artifact_publication_dispatcher = null;
-    try db.requireVectorIngressAuthority();
-    try std.testing.expectEqual(0, recorded.calls);
-    try db.addIndex(.{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"from_body\"}}" });
+    if (mode == .live) {
+        try db.requireVectorIngressAuthority();
+        try std.testing.expectEqual(0, recorded.calls);
+        try db.addIndex(generated);
+    } else {
+        const manager = db.core.index_manager;
+        try std.testing.expect(manager.loadFailure("direct") != null);
+        try std.testing.expect(!manager.hasGeneratedEnrichmentTargets());
+        // The owner opens before its first public write. This observation
+        // must not credit an empty catalog if its producer is quarantined.
+        try db.enqueueGeneratedArtifactCatalog();
+        if (mode == .cold_direct) {
+            try db.requireVectorIngressAuthority();
+            try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("direct", true)).recovered);
+            try db.requireVectorIngressAuthority();
+            try std.testing.expectEqual(0, recorded.calls);
+            return;
+        }
+        try std.testing.expect(manager.loadFailure("generated") != null);
+        try std.testing.expect(recorded.calls != 0);
+        try std.testing.expectError(error.StorageOwnerAdmissionPending, db.requireVectorIngressAuthority());
+        try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("direct", true)).recovered);
+        try std.testing.expect(!manager.hasGeneratedEnrichmentTargets());
+        try std.testing.expectError(error.StorageOwnerAdmissionPending, db.requireVectorIngressAuthority());
+        try std.testing.expectEqual(1, (try db.retryQuarantinedIndexLoad("generated", true)).recovered);
+        try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
+    }
     // The first user row reaches the leader ahead of the maintenance turn.
     // Enqueuing a catalog is insufficient evidence to admit that row.
     try std.testing.expectError(error.StorageOwnerAdmissionPending, db.requireVectorIngressAuthority());

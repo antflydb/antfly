@@ -193,7 +193,7 @@ pub const PreparedVoteV1 = struct {
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
-        try MetadataReceipt.requireRowEffect(&literal);
+        try MetadataReceipt.requireLiteralRowEffect(&literal);
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
             literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
             literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
@@ -630,6 +630,16 @@ pub const MetadataReceipt = struct {
     // Only classify commands on activated roots. New controls must
     // participate explicitly before they can advance a visibility floor.
     pub fn requireRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
+        // A frozen row has the same effect contract as a prepared vote.
+        // Controls and unprepared mutations keep the narrower envelope.
+        if (batch.prepared_enrichments_json != null) {
+            _ = try PreparedVoteV1.capture(batch.*);
+            return;
+        }
+        try requireLiteralRowEffect(batch);
+    }
+
+    fn requireLiteralRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
         if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0) return error.UnsupportedTimelineEffect;
         if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
         try requireEnvelope(batch);

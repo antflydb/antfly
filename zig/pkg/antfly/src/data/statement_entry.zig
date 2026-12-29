@@ -313,7 +313,7 @@ pub const Participant = struct {
         if (key.len == 0 or key[0] == 0 or (try keys.getOrPut(a, key)).found_existing) return error.InvalidTimelineVote;
     }
 
-    fn validatePreparedInput(a: std.mem.Allocator, rows: []const Write, deletes: []const []const u8, prepared: visibility.PreparedVoteV1, keys: *std.StringHashMapUnmanaged(void)) !void {
+    fn validatePreparedInput(a: std.mem.Allocator, rows: anytype, deletes: []const []const u8, prepared: visibility.PreparedVoteV1, keys: *std.StringHashMapUnmanaged(void)) !void {
         const bytes = prepared.prepared_enrichments_json;
         if (bytes.len == 0 or bytes.len > max_bytes or prepared.document_version_scheme != .revision_v1)
             return error.InvalidTimelineVote;
@@ -635,11 +635,23 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
     if (rows == null or rows.?.artifact_catalog != null)
         return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
-    if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
+    const frozen = rows.?.prepared_enrichments_json != null;
+    if (try db.timelineRejection(receipt, lineage)) |reason| switch (reason) {
+        .intent_conflict => return error.IntentConflict,
+        .version_conflict => return if (frozen) error.TimelineVersionConflict else error.InvalidTimelineRecord,
+        else => return error.InvalidTimelineRecord,
+    };
     return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
-        if (err != error.IntentConflict) return err;
-        try db.recordTimelineConflictWithAdmission(receipt, lineage, worker);
-        return error.IntentConflict;
+        // Only a frozen precondition failure can consume the position
+        // without its postimages. Never classify a storage failure or
+        // an unknown outcome as a failed condition.
+        const rejected: visibility.Rejection = switch (err) {
+            error.IntentConflict => .intent_conflict,
+            error.StalePreparedTimelineVote => if (frozen) .version_conflict else return err,
+            else => return err,
+        };
+        try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, worker);
+        return if (rejected == .version_conflict) error.TimelineVersionConflict else error.IntentConflict;
     };
 }
 
@@ -1220,6 +1232,20 @@ fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !
             if (payload != .rows) return error.UnsupportedTimelineEffect;
             return visibility.ArtifactEffect.requireIsolated(a, req, payload.rows);
         }
+        if (req.prepared_enrichments_json != null) {
+            // This path owns the leader-resolved postimages. It never
+            // projects the original writes as an ordinary split delta.
+            if (payload != .rows) return error.UnsupportedTimelineEffect;
+            const prepared = try visibility.PreparedVoteV1.capture(req);
+            var keys: std.StringHashMapUnmanaged(void) = .empty;
+            defer keys.deinit(a);
+            for (req.writes) |row| {
+                if (row.prepared_domain != null or row.json_null_fields.len != 0) return error.InvalidTimelineVote;
+                try Participant.checkKey(&keys, a, row.key);
+            }
+            for (req.deletes) |key| try Participant.checkKey(&keys, a, key);
+            return Participant.validatePreparedInput(a, req.writes, req.deletes, prepared, &keys);
+        }
     }
     try check(payload, rows);
 }
@@ -1696,7 +1722,13 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
         try admitMutation(target, before, probe, now, last_index, clock);
         return (BackupControl{ .fence = control.fence, .action = control.action }).encode(a, target);
     }
-    const transaction = rows.transaction orelse return proposeRows(a, target, before, probe, now, clock, rows);
+    const transaction = rows.transaction orelse {
+        // Like a participant, a frozen packet depends on the observed
+        // primary prefix. A split start can keep the same route and epoch.
+        if (rows.prepared_enrichments_json != null)
+            try admitMutation(target, before, probe, now, last_index, clock);
+        return proposeRows(a, target, before, probe, now, clock, rows);
+    };
     const observed = readback orelse return error.ReadUnavailable;
     try admitMutation(target, before, probe, now, last_index, clock);
     const ordinary = try literalEnvelope(rows);
@@ -2084,6 +2116,33 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     // PREPARE-specific validation must not open the generic metadata envelope.
     const isolated = try literalEnvelope(req);
     try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireEnvelope(&isolated));
+    {
+        // The single-owner path uses the same frozen representation as
+        // PREPARE. A transform binds the input and exact output key set.
+        var direct = isolated;
+        direct.commit_requires = .direct_enrichments;
+        direct.transforms = &.{.{ .key = "x", .operations = &.{.{ .op = .set, .path = "$.value", .value_json = "2" }} }};
+        direct.predicates = &.{};
+        var resolved = packet;
+        resolved.mode = .direct;
+        resolved.version = 1;
+        resolved.seed_only_documents = &.{};
+        resolved.request_digest = try Packet.requestDigest(a, direct);
+        const frozen = try std.json.Stringify.valueAlloc(a, resolved, .{});
+        defer a.free(frozen);
+        direct.prepared_enrichments_json = frozen;
+        try visibility.MetadataReceipt.requireRowEffect(&direct);
+        try std.testing.expectError(error.ReadUnavailable, proposeMutation(a, target, proof, probe, ready, 8, clock, direct, null, null));
+        const bytes = try proposeMutation(a, target, proof, probe, ready, 7, clock, direct, null, null);
+        defer a.free(bytes);
+        var decoded = try decode(a, target, bytes);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualStrings(frozen, decoded.rows.?.req.prepared_enrichments_json.?);
+        direct.transforms = &.{.{ .key = "x", .operations = &.{.{ .op = .set, .path = "$.value", .value_json = "3" }} }};
+        try std.testing.expectError(error.InvalidTimelineVote, encode(a, target, .{ .rows = clock }, direct));
+        direct.prepared_enrichments_json = null;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, .{ .rows = clock }, direct));
+    }
     var pending = try StagedPrepare.init(a, target, proof, probe, clock, req, observed);
     defer pending.deinit(a);
     const owner = try target.catalogDigest(a);

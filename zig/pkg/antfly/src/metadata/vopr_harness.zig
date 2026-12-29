@@ -7105,6 +7105,10 @@ pub const MetadataAdminVoprSource = struct {
                 .linearizable_head = linearizableHead,
                 .linearizable_snapshot = linearizableSnapshot,
                 .status = status,
+                // As in the QuePaxa adapter, both views come from the same
+                // owner. Control transfers must nevertheless use their own
+                // production admission budget, including during root refresh.
+                .control_snapshot = adminSnapshot,
                 .admin_snapshot = adminSnapshot,
                 .routing_snapshot = routingSnapshot,
                 .table_routing_snapshot = tableRoutingSnapshot,

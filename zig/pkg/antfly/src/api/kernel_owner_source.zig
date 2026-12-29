@@ -7506,17 +7506,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         return {};
     }
 
-    fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
+    fn documentPreflight(result: anyerror!bool) !bool {
         // No row has been proposed. The ordinary pre-dispatch classifier
         // can retry a fresh identity, while a resumed decision stays
         // uncertain. Preserve the raw pending signal on ordered apply.
         // A follower may also defer a catalog activation proposal to
         // its leader. This says nothing about leadership of the user batch.
-        const grouped = lease.owner().preflightDocumentAdmission(table_name) catch |err| switch (err) {
-            error.StorageOwnerAdmissionPending, error.NotLeader => return error.StorageReadTemporarilyUnavailable,
-            else => return err,
+        return result catch |err| switch (err) {
+            error.StorageOwnerAdmissionPending, error.NotLeader => error.StorageReadTemporarilyUnavailable,
+            else => err,
         };
-        if (!grouped) return;
+    }
+
+    fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
+        if (!try documentPreflight(lease.owner().preflightDocumentAdmission(table_name))) return;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
@@ -19206,6 +19209,16 @@ test "committed owner apply bounds periodic inspection deferral during artifact 
     for (1..25) |n| Source.reserveArtifactReplayAt(&entry, n * 50 * ms);
     try std.testing.expectEqual(150 * ms, entry.artifact_replay_until_ns.load(.acquire));
     try std.testing.expectEqual(1050 * ms, entry.artifact_inspection_after_ns.load(.acquire));
+}
+
+test "committed owner apply preserves ambiguous outcomes at the earlier producer gate" {
+    const preflight = ProvisionedKernelOwnerSource.documentPreflight;
+    try std.testing.expect(try preflight(true));
+    try std.testing.expect(!try preflight(false));
+    for ([_]anyerror{ error.StorageOwnerAdmissionPending, error.NotLeader }) |err|
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, preflight(err));
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.CommitVisibilityNotSatisfied, error.Canceled, error.RowPolicyDenied }) |err|
+        try std.testing.expectError(err, preflight(err));
 }
 
 test "committed owner apply queues one catalog refresh for a blocked statement publication" {

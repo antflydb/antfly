@@ -2946,6 +2946,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return original.index;
                 }
             }
+            // Keep the original identity above. Admission must see the
+            // actual packet whose postimages will enter the log.
+            var ordered: ?types.BatchRequest = null;
             var frozen_vote: ?[]u8 = null;
             defer if (frozen_vote) |packet| alloc.free(packet);
             const plain = switch (action) {
@@ -2957,23 +2960,29 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // Freeze outside admission. chooseAtPrefix invalidates this
                     // proposal if another operation changed the applied prefix.
                     var request = write.rows;
-                    if (request.transaction != null and request.transaction.? == .prepare and request.prepared_enrichments_json == null) {
+                    const prepare = request.transaction != null and request.transaction.? == .prepare;
+                    if ((request.transaction == null or prepare) and request.prepared_enrichments_json == null and request.relational_topology == null) {
                         const requirements = try runtime.DataServer.sharedBatchRequirements(alloc, request);
-                        const freeze = switch (requirements.seed_preparation) {
+                        const freeze = request.commit_requires == .direct_enrichments or switch (requirements.seed_preparation) {
                             .none => false,
-                            .vote => true,
+                            .vote => if (!prepare) return error.InvalidTimelineVote else true,
+                            .explicit => if (prepare) return error.InvalidTimelineVote else true,
                             .check_mappings => try read.owner.hasSeedMappings(group, read.table),
-                            .explicit => return error.InvalidTimelineVote,
                         };
                         if (freeze) {
                             try read.cancellation.check();
                             request.document_version_scheme = .revision_v1;
-                            frozen_vote = try read.owner.prepareEnrichments(alloc, group, read.table, request, read.deadline_ns, read.cancellation);
+                            frozen_vote = read.owner.prepareEnrichments(alloc, group, read.table, request, read.deadline_ns, read.cancellation) catch |err| switch (err) {
+                                error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
+                                else => return err,
+                            };
                             request.prepared_enrichments_json = frozen_vote;
+                            if (try runtime.DataServer.preparedSeedProtocol(request) > active) return error.UnsupportedRaftBatchProtocolVersion;
                             try read.cancellation.check();
                         }
                     }
                     const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical);
+                    ordered = admitted;
                     break :blk try commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision);
                 },
                 .close => |goal| blk: {
@@ -2989,7 +2998,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const id: StatementProposal = if (identity) |request| .{ .identified = request.key.id() } else .{ .fresh = random.int(u128) | 1 };
-            return self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
+            return self.chooseStatement(alloc, read, if (ordered) |*rows| rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
                 error.MountedVoteRejected => return if (frozen_vote != null) error.StaleMountedVote else error.VersionConflict,
                 else => return err,
             };
@@ -3086,7 +3095,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The structural digest intentionally ignores indexes. A
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
-                if (read.control) |control| {
+                const frozen_rows = rows.transaction == null and rows.prepared_enrichments_json != null;
+                if (read.control != null or frozen_rows) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
                     defer state.deinit(alloc);
@@ -3097,13 +3107,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (!receiver.cutover_qualified and !mergeReceiverRoutePublished(&routing, read.fence, receiver)))
                             return error.TopologyChanged;
                     }
-                    try control.command.requireOwner(alloc, source.catalog, read.table, read.fence, checked.descriptor, .{
+                    if (read.control) |control| try control.command.requireOwner(alloc, source.catalog, read.table, read.fence, checked.descriptor, .{
                         .deadline_ns = deadline,
                         .deadline_io = source.catalog.budget(null).io,
                         .cancellation = read.cancellation,
                     });
                 }
-                if (read.control != null or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
+                if (read.control != null or frozen_rows or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
                     try requireCurrentProjection(target.fence.catalog_revision, target.descriptor.indexes_json, routing.snapshot.value.catalog_revision, checked.descriptor.indexes_json);
                 } else if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
                     return error.StorageReadTemporarilyUnavailable;
@@ -4410,7 +4420,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn validateTransaction(self: *Self, req: types.BatchRequest, fence: metadata.CatalogRouteFence, allow_cleanup: bool) !void {
             const txn = req.transaction orelse return error.UnsupportedTableCommand;
-            if (self.binding.native_first or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
+            if (self.binding.native_first or req.restore_staging_scope != null or
+                (req.commit_requires == .direct_enrichments and txn != .prepare))
                 return error.UnsupportedTableCommand;
             // Phase-two delivery can acknowledge consensus before local
             // application. The coordinator keeps the participant enlisted

@@ -46,13 +46,15 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main runs 2127m59–61](published-search-reads-evidence.md#main-runs-2127m59-to-2127m61)
-include upstream through `a41203f0dc`. Both partitioned splits and lost
-installation acknowledgment across coordinator and leader replacement
-passed on `c30168a50f`. The non-host forwarding case exceeded the
-maintenance bound. Direct and mixed-vector rejoin passed separately.
-Resolve the stalled producer census, sparse retirement and sorted page
-results, then repeat together on one build.
+[Main runs 2127m62–65](published-search-reads-evidence.md#main-runs-2127m62-to-2127m65)
+include upstream through `a41203f0dc`. Both partitioned splits and recovery
+from a lost installation receipt passed through coordinator and leader
+replacement. Non-host publication maintenance timed out again on the
+next run. The Raft and QuePaxa sparse-vector merges and sorted first
+pages passed on `f6bf024e28`. Keep the full encrypted restart matrix, the
+non-host scheduler and frozen input replay open until the same candidate
+passes all three.
+
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.

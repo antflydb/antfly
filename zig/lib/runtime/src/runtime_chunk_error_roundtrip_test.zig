@@ -48,6 +48,8 @@ const statement_failures = [_]anyerror{
     error.Canceled,
     error.QueryCanceled,
     error.DeadlineExceeded,
+    error.PrefixChanged,
+    error.PublishedOwnerDisplaced,
 };
 
 fn fail(index: u8) anyerror!u64 {

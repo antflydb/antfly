@@ -4834,6 +4834,11 @@ test "enrichment voter handoff cannot park a document or bypass the pipeline ret
         scope.enter(101);
         runtime.active_failure_fingerprint = 101;
         runtime.retry_error_has_request_identity = true;
+        var scheduler = ScopedReplay{ .state = .{ .scanned_sequence = 2 } };
+        defer scheduler.deinit(runtime.alloc);
+        runtime.retry_scheduler = &scheduler;
+        const request = enrichment_types.GeneratedEnrichmentRequest{ .kind = .asset, .index_name = "asset", .doc_key = "doc", .source_field = "body", .sequence = 2 };
+        try std.testing.expect(!try scheduleScannerRetry(&runtime, request, err));
         try std.testing.expectEqual(EnrichmentErrorDisposition.retryable_request, enrichmentErrorDisposition(err));
         try std.testing.expectEqual(err, FailureScope.assetPublicationFailure(&scope, err));
         try std.testing.expect(!scope.publication_failed);
@@ -54165,10 +54170,8 @@ fn publishLocalAssetOnce(runtime: *EnrichmentRuntime, writes: []const KVPair, va
         const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
         const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
         if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
-        if (dependency.publish.resolution.statement_coverage) {
-            const statements = reader.statement_audience_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
-            if (!try statements(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
-        }
+        if (dependency.publish.resolution.statement_coverage and !try reader.statementAudienceReady(runtime.alloc))
+            return error.TableTopologyProtocolUpgradeRequired;
         if (dependency.publish.resolution.inherited_rows.len != 0) {
             const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;

@@ -1503,6 +1503,8 @@ pub const Detail = enum(c_int) {
     query_delivery_failed = 1371,
     inference_request_too_large = 1372,
     write_failed = 1373,
+    prefix_changed = 1374,
+    published_owner_displaced = 1375,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2941,6 +2943,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.QueryDeliveryFailed => status(.internal, .query_delivery_failed),
         error.InferenceRequestTooLarge => status(.invalid_argument, .inference_request_too_large),
         error.WriteFailed => status(.internal, .write_failed),
+        // Both are observed during captures. Preserve their distinction:
+        // only admission can discard a cover, never delivery or execution.
+        error.PrefixChanged => status(.retryable, .prefix_changed),
+        error.PublishedOwnerDisplaced => status(.retryable, .published_owner_displaced),
         error.InvalidTableTransitionFence => status(.conflict, .invalid_table_transition_fence),
         error.StatementPlacementChanged => status(.conflict, .statement_placement_changed),
         error.NativeSnapshotRequired => status(.unavailable, .native_snapshot_required),
@@ -3464,6 +3470,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .query_delivery_failed => "QueryDeliveryFailed",
         .inference_request_too_large => "InferenceRequestTooLarge",
         .write_failed => "WriteFailed",
+        .prefix_changed => "PrefixChanged",
+        .published_owner_displaced => "PublishedOwnerDisplaced",
         .invalid_table_transition_fence => "InvalidTableTransitionFence",
         .statement_placement_changed => "StatementPlacementChanged",
         .native_snapshot_required => "NativeSnapshotRequired",
@@ -5507,6 +5515,8 @@ test "ranked and timeline callbacks retain typed owner failures" {
         error.QueryDeliveryFailed,
         error.InferenceRequestTooLarge,
         error.WriteFailed,
+        error.PrefixChanged,
+        error.PublishedOwnerDisplaced,
         error.InvalidTableTransitionFence,
         error.StatementPlacementChanged,
         error.NativeSnapshotRequired,

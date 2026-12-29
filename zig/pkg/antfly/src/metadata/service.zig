@@ -12132,6 +12132,7 @@ pub const MetadataHttpService = struct {
                     if (!merging or (route.group != descriptor.frozen.split.source and route.group != descriptor.frozen.split.destination.group))
                         return error.InvalidTimelineOwner;
                     try reply.ineligible.verifyIneligible(id, table, route, key);
+                    std.log.warn("statement rollback group={d} reason=ineligible_copy", .{route.group});
                     return beginParentRollback(self, term, descriptor, row, request);
                 } else if (reply == .moved or reply == .advanced) {
                     // A missing reply leaves the round retryable.
@@ -12153,6 +12154,12 @@ pub const MetadataHttpService = struct {
                 break;
             } else {
                 if (retire or route.quepaxa == null) return failure;
+                // A reply from the original signer proves it was present.
+                // A concurrent append can change the cut again during the
+                // reprobe. Picking a faster follower then needlessly unwinds
+                // a valid freeze. Retry on the next bounded recovery turn.
+                if (failure == error.PrefixChanged or failure == error.StorageBusy or
+                    failure == error.RaftApplyWriterUnavailable) return failure;
                 // SSF2 pins the original signer. Reinspect it first, then
                 // try the other enrolled voters. A missing reply alone
                 // cannot replace a freeze or certify an ordered release.
@@ -12160,6 +12167,7 @@ pub const MetadataHttpService = struct {
                 const driver = ActivationDriverFor(@TypeOf(self.*)){ .service = self, .term = term, .installer = inspector, .request = request };
                 const observed = try driver.discoverOwner(name, table, route.group, prior.logicalDigest(), placements, stores, false, .{ .selected = route }) orelse return failure;
                 if (!try prior.alternateParent(route.group, observed)) return failure;
+                std.log.warn("statement rollback group={d} reason=alternate_parent cause={s}", .{ route.group, @errorName(failure) });
                 return beginParentRollback(self, term, descriptor, row, request);
             }
         }
