@@ -651,6 +651,12 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
+                if (ready == topology_protocol.statement_version) {
+                    // Numeric activation alone does not prove statement
+                    // support for this incarnation and voting membership.
+                    if (!try self.group.mountedSuccessorReady()) return error.TableTopologyProtocolUpgradeRequired;
+                    return;
+                }
                 if (ready <= Catalog.table_topology_version) return;
                 if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == topology_protocol.parent_boot_loss_version) {
                     const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
@@ -712,6 +718,18 @@ fn AdapterFor(comptime Group: type) type {
             pub const lifecycle_activation = Catalog.lifecycle_activation;
 
             pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
+                if (required == topology_protocol.statement_version) {
+                    // The first multi-group write can precede any split. An
+                    // activation may append, so acquire the mutation cut only
+                    // afterwards. Never refresh an already validated cut.
+                    Catalog.prepareStatementActivation(self.group, request) catch |err| switch (err) {
+                        error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                        error.PrefixChanged => return error.MetadataMutationNotApplied,
+                        else => return err,
+                    };
+                    try self.ensureCatalogMutationReadWithContext(request);
+                    return self.validateTableTopologyProtocolReadinessWithContext(request, required);
+                }
                 try self.ensureCatalogMutationReadWithContext(request);
                 _ = try self.ensureDecoderActivation(if (required == topology_protocol.sql_external_completion_version) Catalog.graph_topology_version else required);
             }

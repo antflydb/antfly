@@ -3963,6 +3963,8 @@ fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
 /// Unsupported primary key policies and allocation failures abort admission.
 pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const wire = @import("schema_reader_wire.zig");
+    if (encoded == .apply_sql_prepared_transaction and wire.requiresStatementTransaction(encoded.apply_sql_prepared_transaction))
+        return metadata_topology_protocol.statement_version;
     if (encoded == .apply_fk_generation_publication and wire.requiresHistoricalReferences(encoded.apply_fk_generation_publication) and
         wire.requiresSqlRelationPersistence(encoded.apply_fk_generation_publication)) return metadata_topology_protocol.native_fk_loss_version;
     const ledger = @import("schema_validation/ledger.zig");
@@ -12078,12 +12080,13 @@ pub const MetadataHttpService = struct {
         const proofs = try a.alloc(Split.Frozen, if (retire) 0 else ranges.len);
         const replies = try a.alloc(TimelineActivation.Ack, if (retire) ranges.len else 0);
         const name = row.table_contract.table_name;
-        // Seal the donor before its receiver. On rollback remove private
-        // receiver state before the donor is allowed to accept writes.
+        // The receiver is last to seal and first to retire. When its
+        // acknowledgment is lost all other certificates, including the
+        // donor's, are already recoverable from durable local state.
         // Keep certificates in cover order, independent of delivery order.
         var sequence: u64 = if (descriptor == .frozen) descriptor.frozen.sequence else 0;
         const first = if (merging) for (ranges, 0..) |route, index| {
-            if (route.group == (if (retire) row.receiver_group_id else row.donor_group_id)) break index;
+            if (route.group == row.receiver_group_id) break if (retire) index else (index + 1) % ranges.len;
         } else return error.InvalidTimelineOwner else 0;
         for (0..ranges.len) |offset| {
             const ordinal = (first + offset) % ranges.len;
@@ -12091,7 +12094,15 @@ pub const MetadataHttpService = struct {
             const verifies_image = merging and !retire and (route.group == row.donor_group_id or route.group == row.receiver_group_id);
             var delivery = SplitDeliveryBudget.init(&request, verifies_image);
             var failure: anyerror = error.InvalidTimelineOwner;
-            for (placements) |member| {
+            // An election does not invalidate an already applied seal. Give
+            // the enrolled voter the first opportunity to return it. Only
+            // seek a replacement proof if that voter is gone or confirms a
+            // topology change. A dropped receipt is not evidence of either.
+            const preferred = if (!retire and route.quepaxa == null) for (placements, 0..) |member, index| {
+                if (member.record.group_id == route.group and member.record.local_node_id == route.placement.node) break index;
+            } else 0 else 0;
+            for (0..placements.len) |candidate_index| {
+                const member = placements[(preferred + candidate_index) % placements.len];
                 if (!StatementActivationDriver.Selection.accepts(.{ .selected = route }, member, route.group)) continue;
                 if (route.quepaxa != null and (!retire or descriptor == .aborting) and
                     member.record.local_node_id != route.placement.node) continue;
@@ -12108,6 +12119,8 @@ pub const MetadataHttpService = struct {
                 else
                     rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, attempt, retire)) catch |err| {
                     if (err == error.OutOfMemory) return err;
+                    if (!retire and route.quepaxa == null and candidate.node_id == route.placement.node and
+                        err != error.TopologyChanged) return err;
                     failure = err;
                     continue;
                 };
@@ -12148,6 +12161,7 @@ pub const MetadataHttpService = struct {
                     } else {
                         if (route.quepaxa != null or reply.moved.drained or std.meta.eql(actual, route.placement)) return error.InvalidTimelineOwner;
                         try reply.moved.verify(id, table, route.group, key);
+                        std.log.warn("statement rollback group={d} reason=parent_moved", .{route.group});
                     }
                     return beginParentRollback(self, term, descriptor, row, request);
                 } else {

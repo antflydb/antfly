@@ -323,6 +323,15 @@ pub fn requiresSqlPreparedPublicationCapture(bytes: []const u8) bool {
     return requiresMarker(bytes, "publication_capture") or requiresMarker(bytes, "publication_capacity") or requiresMarker(bytes, "publication_vote");
 }
 
+/// The catalog must be able to replay both a marked participant roster
+/// and the later operation assigning its common decision time. Match
+/// non-null wire fields, never text embedded in an application value.
+pub fn requiresStatementTransaction(bytes: []const u8) bool {
+    if (requiresMarker(bytes, "prepare_statement")) return true;
+    return requiresMarker(bytes, "statement_timeline") and
+        (requiresMarker(bytes, "admit") or requiresMarker(bytes, "cancel_admission"));
+}
+
 pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
     const protocol = @import("topology_protocol.zig");
     const required = if (requiresSqlPreparedPublicationAbortFence(bytes))

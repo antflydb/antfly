@@ -797,6 +797,8 @@ def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fa
 @pytest.mark.slow
 @both_replication_backends
 def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cluster):
+    from test_hourly_statement import statement_read_time
+
     cluster = three_by_three_backup_cluster
     table = "dag_leader_loss"
     with requests.Session() as session:
@@ -931,7 +933,9 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
         assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
             result.text
         )
-        result = write({middle: {}, last: {"parents": first}})
+        # This edge also existed before failover. Distinguish the new commit.
+        reparented = {"parents": first, "marker": "after-cycle"}
+        result = write({middle: {}, last: reparented})
         assert result.status_code in (201, 202), result.text
         outcome = result.json()
         assert outcome["inserted"] == 2, result.text
@@ -949,11 +953,43 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
             assert response.status_code == 200, (response.text, cluster.debug_logs())
             return response.json().get("parents") == expected_parent
 
+        # Point reads can succeed while an unresolved vote still caps the
+        # statement time. The whole roster must publish the later commit.
+        expected_groups = {int(shard["group_id"]) for shard in ranges}
+
+        def published_reparent(voter):
+            response = session.post(
+                f"{cluster.data_api_urls[voter - 4]}{path}/query",
+                json={
+                    "query": {"match_all": {}},
+                    "fields": ["parents", "marker"],
+                    "limit": 3,
+                    "profile": True,
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+            (page,) = response.json()["responses"]
+            assert page["status"] == 200, response.text
+            statement_read_time(page, 3, "published")
+            assert {s["group_id"] for s in page["shard_reads"]} == expected_groups
+            rows = {h["_id"]: h.get("_source") or {} for h in page["hits"]["hits"]}
+            assert not (
+                rows.get(middle, {}).get("parents") == last
+                and rows.get(last, {}).get("parents") == first
+            ), rows
+            if "marker" not in rows.get(last, {}):
+                return False
+            assert rows == {first: {"parents": middle}, middle: {}, last: reparented}
+            return True
+
         # A committed-pending response must converge without resubmitting.
         for voter in live_voters:
             assert wait_until(
                 lambda: (
-                    row_visible(voter, middle, None) and row_visible(voter, last, first)
+                    row_visible(voter, middle, None)
+                    and row_visible(voter, last, first)
+                    and published_reparent(voter)
                 ),
                 timeout_s=90,
             ), cluster.debug_logs()

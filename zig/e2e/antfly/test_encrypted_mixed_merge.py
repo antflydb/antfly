@@ -205,7 +205,7 @@ class _ParentReplies:
         self.fault.reply_dropped.set()
         return True
 
-    def captured(self):
+    def captured(self, backend):
         with self.fault.lock:
             assert not self.changed, "different seal for the same parent"
             proofs = [
@@ -215,12 +215,24 @@ class _ParentReplies:
                 return None
         (first, left), (second, right) = proofs
         assert first == second and len(first) == 32 and any(first)
+        # FrozenWire signs the committed prefix only for QuePaxa. Raft
+        # signs the ordered term/index and explicitly sends a null prefix.
+        assert backend in ("raft", "quepaxa")
+        widths = {"plan": 32, "bounds": 32, "copy": 32, "signature": 64}
+        if backend == "quepaxa":
+            widths["prefix_hash"] = 32
+        for proof in (left, right):
+            assert isinstance(proof, dict)
+            assert proof["index"] > 0 and proof["term"] > 0
+            if backend == "raft":
+                assert proof["prefix_hash"] is None
+            for field, width in widths.items():
+                value = proof[field]
+                assert isinstance(value, list) and len(value) == width, field
+                assert all(type(b) is int and 0 <= b <= 255 for b in value), field
+                assert any(value), field
         assert left["plan"] == right["plan"] and left["lineage"] == right["lineage"]
         assert left["bounds"] != right["bounds"] and left["copy"] != right["copy"]
-        for proof in (left, right):
-            assert proof["index"] > 0 and proof["term"] > 0
-            for field in ("plan", "copy", "prefix_hash", "signature"):
-                assert any(proof[field])
         return proofs
 
     def resumed(self):
@@ -381,7 +393,7 @@ def _merge_ranges(
                 current = states()
                 assert "finalized" not in current
                 if all(state == "cutover_pending" for state in current):
-                    return replies.captured()
+                    return replies.captured(cluster.backend)
                 return None
 
             seal = wait_until(held, timeout_s=180, interval_s=0.25)

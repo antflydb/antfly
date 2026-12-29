@@ -193,6 +193,20 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, proposed)).seed_preparation);
     const seed_floor = @import("common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
     try std.testing.expectEqual(seed_floor, try Server.requiredRaftBatchProtocolVersion(a, proposed));
+    // Replaying a statement may project the same update to another
+    // range. Its input has to be frozen even without an artifact mapping.
+    var increment: Request = .{
+        .sync_level = .write,
+        .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .set, .path = "counter", .value_json = "1" }} }},
+    };
+    try std.testing.expect(!(try Server.sharedBatchRequirements(a, plain)).needsStatementPacket(plain));
+    try std.testing.expect((try Server.sharedBatchRequirements(a, increment)).needsStatementPacket(increment));
+    try std.testing.expect((try Server.raftBatchRequirements(a, increment)).needsStatementPacket(increment));
+    increment.sync_level = .propose;
+    try std.testing.expect(!(try Server.sharedBatchRequirements(a, increment)).needsStatementPacket(increment));
+    increment.sync_level = .write;
+    increment.prepared_enrichments_json = "{}";
+    try std.testing.expect(!(try Server.sharedBatchRequirements(a, increment)).needsStatementPacket(increment));
     const escaped: Request = .{ .writes = &.{.{ .key = "doc", .value = "{\"\\u005fchunks\":{}}" }} };
     // Decoding an escaped key needs scratch space. Both decisions together
     // must fit in the allocation budget of a single scan.
@@ -213,6 +227,10 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     var vote = seeded;
     vote.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
     try std.testing.expectEqual(.vote, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
+    var conditional = plain;
+    conditional.transaction = vote.transaction;
+    conditional.predicates = &.{.{ .key = "doc", .expected_version = 1 }};
+    try std.testing.expect((try Server.sharedBatchRequirements(a, conditional)).needsStatementPacket(conditional));
     var repair: Request = .{
         .transaction = vote.transaction,
         .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .set, .path = "_artifacts.pages", .value_json = "{}" }} }},

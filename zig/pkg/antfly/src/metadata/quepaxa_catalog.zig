@@ -102,6 +102,7 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresStatementTransaction(bytes)) break :blk topology_protocol.statement_version;
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
             if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
             const publication = wire.sqlPreparedPublicationDecoder(bytes) orelse break :blk null;
@@ -430,10 +431,9 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
 }
 
-// A fresh split checks every voter when encoding the reservation. An
-// existing activation and enrollment for this roster need no earlier
-// quorum probe. Merge nominations use a separate proposal path.
-fn prepareSplitActivation(group: anytype, request: RequestContext) !void {
+// An enrolled roster can reuse its proof. The conditional proposal still
+// checks live decoder support for the exact voters at the chosen cut.
+pub fn prepareStatementActivation(group: anytype, request: RequestContext) !void {
     try request.ensureActive();
     if (try group.mountedSuccessorReady()) return;
     try group.ensureMountedSuccessorActivation(request);
@@ -457,13 +457,43 @@ test "QuePaxa split planning reuses only a matching mounted activation and enrol
     };
     var group = Fixture{};
     var canceled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Canceled, prepareSplitActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }));
+    try std.testing.expectError(error.Canceled, prepareStatementActivation(&group, .{ .cancellation = .fromAtomic(&canceled) }));
     try std.testing.expectEqual(0, group.checks);
-    try prepareSplitActivation(&group, .{});
+    try prepareStatementActivation(&group, .{});
     try std.testing.expectEqual(0, group.attempts);
     group.ready = false;
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareSplitActivation(&group, .{}));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, prepareStatementActivation(&group, .{}));
     try std.testing.expectEqual(1, group.attempts);
+}
+
+test "QuePaxa split planning and a fresh transaction require the same statement decoder" {
+    const a = std.testing.allocator;
+    const wire = @import("schema_reader_wire.zig");
+    const service = @import("service.zig");
+    const version = topology_protocol.statement_version;
+    // Exercise all three catalog operations that can introduce a marked
+    // roster or commit its assigned time before the table's first split.
+    for ([_][]const u8{
+        \\{"operation":{"admit":{"participants":[{"route":{"statement_timeline":null}},{"route":{"statement_timeline":{"lineage":[1]}}}]}}}
+        ,
+        \\{"operation":{"cancel_admission":{"original":{"participants":[{"route":{"statement_timeline":{}}}]}}}}
+        ,
+        \\{"operation":{"advance":{"action":{"prepare_statement":{"mask":3}}}}}
+        ,
+    }) |bytes| {
+        const command: storage.TransitionCommand = .{ .apply_sql_prepared_transaction = bytes };
+        try std.testing.expect(wire.requiresStatementTransaction(bytes));
+        try std.testing.expectEqual(@as(?u16, version), try preparedCatalogDecoder(a, command));
+        try std.testing.expectEqual(version, try service.transitionRequiredCoordinatedDecoderVersion(a, command));
+    }
+    for ([_][]const u8{
+        \\{"operation":{"admit":{"participants":[{"route":{"statement_timeline":null}}]}}}
+        ,
+        \\{"operation":{"replication_admit":{"participants":[{"route":{"statement_timeline":{}}}]}}}
+        ,
+        \\{"operation":{"advance":{"action":{"prepare":{}}}},"value":"prepare_statement"}
+        ,
+    }) |bytes| try std.testing.expect(!wire.requiresStatementTransaction(bytes));
 }
 
 test "QuePaxa split planning rejects fresh unmarked documents without blocking recovery or relational owners" {
@@ -1615,7 +1645,7 @@ pub fn Group(comptime Peer: type) type {
                 }
 
                 pub fn ensureMountedSuccessorActivation(planner: *@This(), ctx: RequestContext) !void {
-                    try prepareSplitActivation(planner.group, ctx);
+                    try prepareStatementActivation(planner.group, ctx);
                 }
             };
             if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;
@@ -1743,16 +1773,17 @@ pub fn Group(comptime Peer: type) type {
 
         fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
-            const is_successor = switch (command) {
+            const needs_statement_activation = switch (command) {
                 .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
+                .apply_sql_prepared_transaction => |bytes| @import("schema_reader_wire.zig").requiresStatementTransaction(bytes),
                 else => false,
             };
-            if (is_successor or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+            if (needs_statement_activation or command == .prepare_statement_timeline or command == .activate_statement_timeline or
                 try command.reservesStatementTimeline(self.peer.alloc))
             {
                 const version = topology_protocol.statement_version;
                 if (prefix == null) return error.ApplicationDecoderUnavailable;
-                const ready = if (is_successor) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
+                const ready = if (needs_statement_activation) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
                 if (!ready) return error.ApplicationDecoderUnavailable;
                 // A new split binds every parent. One successful full-roster
                 // probe also proves quorum. Recovery uses its durable activation.

@@ -27315,7 +27315,13 @@ pub const DataServer = struct {
         std.debug.assert(acquired);
     }
 
+    const RaftMountUse = enum { leader, sealed_receipt };
+
     fn statementPlacement(self: *DataServer, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, budget: StatementBudget) !?antfly.raft.ReadSafetyBarrier.Placement {
+        return self.raftMountPlacement(group_id, proof, budget, .leader);
+    }
+
+    fn raftMountPlacement(self: *DataServer, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, budget: StatementBudget, use: RaftMountUse) !?antfly.raft.ReadSafetyBarrier.Placement {
         if (proof.local_mount == null or proof.applied_index == 0 or proof.term == 0) return null;
         const captured_catalog = proof.local_catalog orelse return null;
         const registration = self.store_registration orelse return null;
@@ -27331,7 +27337,7 @@ pub const DataServer = struct {
         const host = raft.host.http_host.host;
         try proof.requireMount(host.runtime_host.group_incarnations.get(group_id));
         const status = host.raftStatus(group_id) orelse return error.UnknownGroup;
-        if (!host.isLocalLeader(group_id) or status.hard.current_term != proof.term or
+        if ((use == .leader and !host.isLocalLeader(group_id)) or status.hard.current_term != proof.term or
             apply.read_barriers.incarnation != proof.incarnation or apply.read_barriers.appliedIndex(group_id) < proof.applied_index)
             return error.NotLeader;
         if (host.cfg.local_node_id != registration.node_id or status.id != registration.node_id) return null;
@@ -28606,7 +28612,17 @@ pub const DataServer = struct {
 
         // Prefix first. A stale metadata check cannot consume a slot
         // following a later release, even if the request was delayed.
-        const before = try self.captureStatementProof(group, budget);
+        // A previous leader can still own the exact committed seal after an
+        // election. Its signature is a receipt for that immutable command,
+        // never authority to append, release, or attest an unsealed prefix.
+        var readback: ?*RaftTableApplyStateMachine = null;
+        const before = self.captureStatementProof(group, budget) catch |err| blk: {
+            if (err != error.NotLeader or retire) return err;
+            if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            readback = self.data_raft_apply orelse return error.NotLeader;
+            break :blk try self.captureRaftMountLocked(group, .sealed_receipt);
+        };
         const grant = try input.load(self, a, group, request);
         const authorization = grant.descriptor;
         const prior = authorization.cover();
@@ -28615,11 +28631,12 @@ pub const DataServer = struct {
         } else return error.InvalidTimelineOwner;
         const route = prior.ranges[ordinal];
         if (before.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
-        const apply = try self.readTransactionBarrierControlled(group, budget, null);
+        const apply = readback orelse try self.readTransactionBarrierControlled(group, budget, null);
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
-        const placement = try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner;
+        const use: RaftMountUse = if (readback != null) .sealed_receipt else .leader;
+        const placement = try self.raftMountPlacement(group, before, budget, use) orelse return error.InvalidTimelineOwner;
 
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
@@ -28636,7 +28653,8 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &signer.seed);
         const Retirement = ActivationControl.Split.Retirement;
         var mounted = route;
         mounted.placement = placement;
@@ -28647,6 +28665,7 @@ pub const DataServer = struct {
         const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
         if (plan) |*prepared| try record.value.verifySplitSide(a, prepared, .prior);
         if (!retire and !std.meta.eql(mounted, route)) {
+            if (readback != null) return error.TopologyChanged;
             // Never reinterpret a seal against a replacement plan. A
             // signed leadership change can only initiate ordered abort.
             if (std.meta.eql(placement, route.placement) or
@@ -28662,6 +28681,22 @@ pub const DataServer = struct {
         if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or
             !std.meta.eql(head.seal, point.seal)) return error.ReadUnavailable;
         if (!std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
+        const transfer = @import("statement_merge.zig");
+        if (readback != null and point.seal == null) return error.TopologyChanged;
+        if (!retire and point.seal != null) {
+            if (head.position.index > before.applied_index) return error.InvalidTimelinePosition;
+            const sequence = try transfer.sealedSequence(a, verifier, authorization.frozen, &plan.?, route, point);
+            const still = (try input.load(self, a, group, request)).descriptor;
+            if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
+            const native = try verifier.drainedParent(lineage, route.bounds);
+            const after = try store.observeMergeMembership(a, group);
+            if (!std.meta.eql(point, native) or !std.meta.eql(after.statement_head, observed.statement_head) or
+                !std.meta.eql(after.statement_target, observed.statement_target) or after.applied_index < before.applied_index or
+                !std.meta.eql(placement, try self.raftMountPlacement(group, before, budget, use) orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelinePosition;
+            try request.ensureActive();
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, head, sequence, signer) };
+        }
         const sealing = !retire;
         // An early abort has no authority to release any seal.
         if (early and point.seal != null) return error.InvalidTableTransitionFence;
@@ -28683,7 +28718,6 @@ pub const DataServer = struct {
                 return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, signer) };
             }
         }
-        const transfer = @import("statement_merge.zig");
         const step = if (plan) |*change| transfer.prepare(a, store, .{ .term = before.term, .index = before.applied_index + 1, .publication = .progressive }, self, input, grant, verifier, target, point, change, route, request) catch |err| {
             if (input.retire or change.kind != .merge or !transfer.incompatible(err)) return err;
             if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
@@ -28704,8 +28738,7 @@ pub const DataServer = struct {
             }, try statementRequestBudget(request), null);
             return error.StatementMergeAdvanced;
         }
-        const already_sealed = sealing and point.seal != null;
-        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
+        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = blk: {
             const inner = if (retire and point.seal == null)
                 try entries.encode(a, target, .{ .close = point.closed }, null)
             else
@@ -28725,14 +28758,14 @@ pub const DataServer = struct {
             break :blk encoded;
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
         const challenge = if (sealing) plan.?.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
-        if (!already_sealed) try self.applyStatementBarrier(a, group, before, apply, challenge, permit, try statementRequestBudget(request), null);
+        try self.applyStatementBarrier(a, group, before, apply, challenge, permit, try statementRequestBudget(request), null);
         if (retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination)
             return error.StatementMergeAdvanced;
         if (sealing) {
             const after = try store.observeMergeMembership(a, group);
             const raw = after.statement_head orelse return error.InvalidTimelineOwner;
             if (!std.meta.eql(after.statement_target, observed.statement_target) or raw.position.index > after.applied_index or
-                (if (already_sealed) !std.meta.eql(raw.position, head.position) else raw.position.index != permit.index or raw.position.term != permit.term))
+                raw.position.index != permit.index or raw.position.term != permit.term)
                 return error.InvalidTimelinePosition;
             const native = try verifier.drainedParent(lineage, route.bounds);
             if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
@@ -28993,9 +29026,13 @@ pub const DataServer = struct {
     /// Caller holds data_raft_mutex. Both frozen reads and private index
     /// receipts use the shared completed boundary, never a raw/native marker.
     fn captureFrozenReadProofLocked(self: *DataServer, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
+        return self.captureRaftMountLocked(group_id, .leader);
+    }
+
+    fn captureRaftMountLocked(self: *DataServer, group_id: u64, use: RaftMountUse) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         const raft = self.data_raft orelse return error.NotLeader;
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
-        if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.NotLeader;
+        if (use == .leader and !raft.host.http_host.host.isLocalLeader(group_id)) return error.NotLeader;
         const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
         try self.seedCompletedDataReadIndexLocked(group_id);
         const applied = apply_sm.read_barriers.appliedIndex(group_id);
@@ -34972,7 +35009,7 @@ pub const DataServer = struct {
     ) !void {
         // An inbox must first acquire destination work. All other context
         // commands stay on the mount that planned them.
-        if (incoming.context_dependency != null) return error.ShardWorkChanged;
+        if (incoming.context_dependency != null or incoming.group_source != null) return error.ShardWorkChanged;
         var fence = admitted_fence;
         const decision_receipt = fence.admission_decision;
         fence.admission_decision = null;
@@ -36009,42 +36046,8 @@ pub const DataServer = struct {
                     return {};
                 }
                 const Mounted = @import("quepaxa_table.zig").TableHost;
-                if (authority == .catalog and authority.catalog.statement_timeline != null and req.context_dependency == null and req.group_source == null) {
-                    const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
-                    if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    const id = if (request.batch_identity) |identity| identity.id else null;
-                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, id, .forwarded_catalog));
-                }
-                if (authority == .transaction and req.transaction != null and request.batch_identity == null and req.restore_staging_scope == null) {
-                    // The authenticated private 2PC lane may arrive without a
-                    // catalog header. Never replace a supplied route here.
-                    const context = try request.platformDeadline();
-                    const until = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms);
-                    if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
-                    const source = self.write_source.catalog;
-                    var budget = source.budget(null);
-                    budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = until });
-                    budget.cancellation = context.cancellation;
-                    var statement_fence = try captureShardWriteFence(alloc, source, group_id, table_name, budget);
-                    if (statement_fence.statement_timeline == null) return error.InvalidBatchRequest;
-                    statement_fence.admission_deadline_ns = until;
-                    statement_fence.admission_deadline_io = null;
-                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, context.cancellation, null, .ordinary));
-                }
-                if (authority == .transaction and req.sql_lock != null) {
-                    try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, bounded);
-                    return {};
-                }
-                if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req)) {
-                    if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
-                    const fence = switch (authority) {
-                        .catalog => |value| value,
-                        else => return error.InvalidCatalogRouteFence,
-                    };
-                    if (fence.route.group_id != group_id) return error.InvalidHistoryAdmission;
-                    try self.submitQuePaxaCompletion(table_host, alloc, fence, table_name, req, bounded, null);
-                    return {};
-                }
+                // Owner-only work must be authorized and fenced before
+                // its stamped submission. It is never an ordinary row batch.
                 if (req.context_dependency != null or req.group_source != null) {
                     const fence = switch (authority) {
                         .catalog => |value| value,
@@ -36089,6 +36092,42 @@ pub const DataServer = struct {
                     };
                     return {};
                 };
+                if (authority == .catalog and authority.catalog.statement_timeline != null) {
+                    const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
+                    if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+                    const id = if (request.batch_identity) |identity| identity.id else null;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, id, .forwarded_catalog));
+                }
+                if (authority == .transaction and req.transaction != null and request.batch_identity == null and req.restore_staging_scope == null) {
+                    // The authenticated private 2PC lane may arrive without a
+                    // catalog header. Never replace a supplied route here.
+                    const context = try request.platformDeadline();
+                    const until = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms);
+                    if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
+                    const source = self.write_source.catalog;
+                    var budget = source.budget(null);
+                    budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = until });
+                    budget.cancellation = context.cancellation;
+                    var statement_fence = try captureShardWriteFence(alloc, source, group_id, table_name, budget);
+                    if (statement_fence.statement_timeline == null) return error.InvalidBatchRequest;
+                    statement_fence.admission_deadline_ns = until;
+                    statement_fence.admission_deadline_io = null;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, context.cancellation, null, .ordinary));
+                }
+                if (authority == .transaction and req.sql_lock != null) {
+                    try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, bounded);
+                    return {};
+                }
+                if (@import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req)) {
+                    if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
+                    const fence = switch (authority) {
+                        .catalog => |value| value,
+                        else => return error.InvalidCatalogRouteFence,
+                    };
+                    if (fence.route.group_id != group_id) return error.InvalidHistoryAdmission;
+                    try self.submitQuePaxaCompletion(table_host, alloc, fence, table_name, req, bounded, null);
+                    return {};
+                }
                 if (!forwarded_topology_control)
                     return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, bounded);
             },
@@ -38708,7 +38747,7 @@ pub const DataServer = struct {
     const SeedPreparationAttempt = struct {
         /// An ordinary write can accept its seeds at apply on the last attempt.
         allowed: bool = true,
-        required_vote: bool = false,
+        packet_required: bool = false,
         /// This server started preparing the write as its leader.
         started: bool = false,
         /// The preparation itself is running: nothing has been proposed.
@@ -38890,7 +38929,7 @@ pub const DataServer = struct {
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
                 // A rejected prepare cannot fall back to an unvalidated
                 // intent. Reprepare only a packet invalidated after capture.
-                if (seeds.required_vote and (seeds.preparing or attempts + 1 >= max_seed_preparations)) return err;
+                if (seeds.packet_required and (seeds.preparing or attempts + 1 >= max_seed_preparations)) return err;
                 const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
                 if (unavailable) can_prepare = false;
                 if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
@@ -39139,7 +39178,7 @@ pub const DataServer = struct {
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
         const requirements = try raftBatchRequirements(alloc, req);
-        seeds.required_vote = requirements.seed_preparation == .vote;
+        seeds.packet_required = requirements.seed_preparation == .vote;
         var minimum_protocol_version = requirements.envelopeVersion();
         var required_protocol_version = minimum_protocol_version;
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
@@ -39407,14 +39446,18 @@ pub const DataServer = struct {
                         required_protocol_version = protocol.batch_context_inherited_rows_protocol_version;
                     }
                 }
-                // Explicit seed votes require leader preparation. Ordinary
-                // writes retain their apply-time fallback on contention.
+                // A raw-first statement cannot defer transform resolution
+                // to apply. It would leave split projection without a row.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
-                        .none => false,
-                        .explicit, .vote => true,
-                        .check_mappings => seedMappingsSignal(self, group_id, table_name),
-                    };
+                    if (seed_preparation == null) {
+                        if (proposal_fence != null and proposal_fence.?.statement_timeline != null and
+                            requirements.needsStatementPacket(req)) seeds.packet_required = true;
+                        seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
+                            .none => false,
+                            .explicit, .vote => true,
+                            .check_mappings => seeds.packet_required or seedMappingsSignal(self, group_id, table_name),
+                        };
+                    }
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
@@ -39570,7 +39613,7 @@ pub const DataServer = struct {
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                     }
                 };
-                if (seeds.required_vote and req.prepared_enrichments_json == null)
+                if (seeds.packet_required and req.prepared_enrichments_json == null)
                     return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                 // A mapping can first become visible in the pinned plan.
                 // Raise the mandatory floor before append. If the first probe

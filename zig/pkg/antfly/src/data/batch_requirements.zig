@@ -53,6 +53,14 @@ pub const BatchRequirements = struct {
         };
     }
 
+    /// A statement replays the chosen postimage, even on a table without
+    /// seed mappings. PREPARE must also preserve the checked predicate set.
+    /// Keep signed, already frozen and propose-only envelopes unchanged.
+    pub fn needsStatementPacket(self: BatchRequirements, req: types.BatchRequest) bool {
+        return self.seed_preparation != .none and
+            (req.transforms.len != 0 or (req.transaction != null and req.predicates.len != 0));
+    }
+
     /// Apply the outer envelope floor after any engine-specific adjustment
     /// to the underlying mutation version.
     pub fn envelopeVersion(self: BatchRequirements) u16 {

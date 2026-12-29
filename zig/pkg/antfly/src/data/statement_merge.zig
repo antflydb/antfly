@@ -191,6 +191,20 @@ const Transfer = struct {
     copy: [32]u8,
     floor: u64,
 
+    fn fromCheckpoint(plan: *const Split.Prepared, cut: Split, route: activation.Range, prior: Copy) !Transfer {
+        const donor = plan.prior.ranges[plan.parent_start + 1 - plan.receiver_slot];
+        const transfer = Transfer{ .cut = cut, .table = plan.prior.table, .donor = donor, .receiver = route, .term = prior.state.copy_attempt.donor_term, .sequence = prior.state.bootstrap_applied_index, .copy = prior.donor_copy, .floor = prior.version_floor };
+        const begin = transfer.checkpoint(.begin_copy);
+        try prior.requireSame(try Copy.fromCheckpoint(begin.merge_checkpoint.?, begin.merge_replication.?, interval(cut, false)));
+        return transfer;
+    }
+
+    fn requireComplete(self: *const Transfer, plan: *const Split.Prepared, prior: Copy) !visibility.SourceSeal {
+        const expected = try Split.Frozen.mergeSeal(plan, self.receiver, self.sequence, self.copy);
+        if (!std.meta.eql(expected.copy, try prior.sealCopy(interval(self.cut, false)))) return error.InvalidTimelineOwner;
+        return expected;
+    }
+
     fn batch(self: *const Transfer) types.BatchRequest {
         return .{
             .sync_level = .write,
@@ -272,6 +286,20 @@ pub fn prepare(a: std.mem.Allocator, store: anytype, admission: CopyAdmission, s
     return step;
 }
 
+/// Lost receipts are reconstructed from the ordered seal. Never run page
+/// preparation or nominate another donor when replaying a frozen receipt.
+/// Frozen.sign checks the plan, bounds, placement and owner domain. The
+/// receiver must additionally prove its complete original copy cursor.
+pub fn sealedSequence(a: std.mem.Allocator, verifier: anytype, freeze: Split.Freeze, plan: *const Split.Prepared, route: activation.Range, point: visibility.Progress) !u64 {
+    const seal = point.seal orelse return error.InvalidTimelineOwner;
+    if (plan.kind != .merge) return freeze.sequence;
+    if (route.group != plan.destination) return 0;
+    const prior = try verifier.mergeProgress(a) orelse return error.InvalidTimelineOwner;
+    const transfer = try Transfer.fromCheckpoint(plan, freeze.split, route, prior);
+    if (!std.meta.eql(seal, try transfer.requireComplete(plan, prior))) return error.InvalidTimelineOwner;
+    return transfer.sequence;
+}
+
 // A concurrent attempt can commit this exact page during a donor RPC.
 // Only a failure observed at the original ordered prefix can authorize
 // retirement. A new cursor or seal requires a fresh metadata grant.
@@ -312,12 +340,9 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
         transfer.floor = first.version_floor;
         return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.begin_copy)) };
     }
-    const active = interval(cut, false);
     const source = interval(cut, true);
     const prior = held.?;
-    const transfer = Transfer{ .cut = cut, .table = plan.prior.table, .donor = donor, .receiver = route, .term = prior.state.copy_attempt.donor_term, .sequence = prior.state.bootstrap_applied_index, .copy = prior.donor_copy, .floor = prior.version_floor };
-    const begin = transfer.checkpoint(.begin_copy);
-    try prior.requireSame(try Copy.fromCheckpoint(begin.merge_checkpoint.?, begin.merge_replication.?, active));
+    const transfer = try Transfer.fromCheckpoint(plan, cut, route, prior);
 
     if (input.retire) {
         // The release must be ordered before rollback, and the metadata
@@ -326,8 +351,7 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
         return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.rollback)) };
     }
     if (prior.state.bootstrap_complete) {
-        const expected = try Split.Frozen.mergeSeal(plan, route, transfer.sequence, transfer.copy);
-        if (!std.meta.eql(expected.copy, try prior.sealCopy(active))) return error.InvalidTimelineOwner;
+        _ = try transfer.requireComplete(plan, prior);
         return .{ .sequence = transfer.sequence, .copy = transfer.copy };
     }
     if (point.seal != null) return error.InvalidTimelineOwner;

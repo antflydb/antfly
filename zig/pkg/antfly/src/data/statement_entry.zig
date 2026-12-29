@@ -2120,6 +2120,54 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
     return out;
 }
 
+const request_identity = @import("../replication/request_identity.zig");
+
+// The request key competes with ordinary row writes. A graph claim binds
+// the original fingerprint to a position-preserving close in the same slot.
+const GraphClaim = struct {
+    statement_graph_reservation: request_identity.Digest,
+    close: Wire,
+
+    const prefix = "\"statement_graph_reservation\":";
+
+    fn tagged(self: GraphClaim, a: std.mem.Allocator) ![]u8 {
+        const body = try std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = true });
+        defer a.free(body);
+        const tag = request_identity.graphReservation(self.statement_graph_reservation);
+        const result = try request_identity.addToBatch(a, tag, body);
+        errdefer a.free(result);
+        if (result.len > max_bytes) return error.InvalidReplicatedBatch;
+        return result;
+    }
+
+    fn open(a: std.mem.Allocator, target: Target, bytes: []const u8, plain: []const u8) !Owned {
+        try target.validate();
+        // Parse only the native wire. A second identity, work claim, or
+        // source wrapper cannot dispatch another command from this field.
+        const parsed = std.json.parseFromSlice(GraphClaim, a, plain, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidReplicatedBatch,
+        };
+        defer parsed.deinit();
+        if (parsed.value.close.statement_rows != null) return error.InvalidReplicatedBatch;
+        // Recompute the domain-separated tag and verify the complete wire,
+        // including the recorded catalog, even on a later replay.
+        const expected = try parsed.value.tagged(a);
+        defer a.free(expected);
+        if (!std.mem.eql(u8, bytes, expected)) return error.InvalidReplicatedBatch;
+        return decodeWire(a, target, parsed.value.close, null, .graph_reservation);
+    }
+};
+
+pub fn graphReservation(a: std.mem.Allocator, target: Target, through: @FieldType(visibility.Progress, "closed"), fingerprint: request_identity.Digest) ![]u8 {
+    try target.validate();
+    const stamp = try Stamp.encode(target.fence, .{ .close = through });
+    const descriptor = try Wire.routeDescriptor(a, target);
+    defer a.free(descriptor);
+    const claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = Wire.init(target, stamp, descriptor, null) };
+    return claim.tagged(a);
+}
+
 /// Fast dispatch for the canonical internal wire shape. The strict
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
@@ -2128,7 +2176,8 @@ const WorkClaim = @import("quepaxa_work.zig").Claim;
 pub fn looksLikeEntry(bytes: []const u8) bool {
     if (WorkClaim.isStatement(bytes)) return true;
     if (sourceControl(bytes) or sealAction(bytes) != null or isMergeCopy(bytes)) return true;
-    const tagged = @import("../replication/request_identity.zig").admittedFields(bytes) catch return false;
+    const tagged = request_identity.admittedFields(bytes) catch return false;
+    if (tagged) |fields| if (std.mem.startsWith(u8, fields, GraphClaim.prefix)) return true;
     const data = tagged orelse if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
     const prefix = "\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
@@ -2155,16 +2204,18 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         if (!owned.closes_frontier) return error.InvalidShardWorkClaim;
         return owned;
     }
-    if (try @import("../replication/request_identity.zig").admittedFields(bytes)) |fields| {
+    if (try request_identity.admittedFields(bytes)) |fields| {
         if (bytes.len > max_bytes or !looksLikeEntry(bytes)) return error.InvalidReplicatedBatch;
         const plain = try std.mem.concat(a, u8, &.{ "{", fields });
         defer a.free(plain);
+        if (std.mem.startsWith(u8, fields, GraphClaim.prefix)) return GraphClaim.open(a, target, bytes, plain);
         var rows = try decodeCommand(a, target, plain);
         errdefer rows.deinit(a);
         if (rows.rows == null or rows.participant_body != null or rows.source != null or
             visibility.ArtifactEffect.isControl(rows.rows.?.req)) return error.InvalidReplicatedBatch;
         return rows;
     }
+    if (std.mem.startsWith(u8, bytes, "{" ++ GraphClaim.prefix)) return error.InvalidReplicatedBatch;
     if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
     if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -2195,9 +2246,14 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
         .freeze => (try std.json.parseFromSliceLeaky(FreezeWire, arena.allocator(), bytes, options)).statement_freeze,
         .release => (try std.json.parseFromSliceLeaky(ReleaseWire, arena.allocator(), bytes, options)).statement_release,
     } else try std.json.parseFromSliceLeaky(Wire, arena.allocator(), bytes, options);
+    return decodeWire(a, target, wire, action, if (merge) .merge_copy else .ordinary);
+}
+
+fn decodeWire(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visibility.SealAction, kind: enum { ordinary, merge_copy, graph_reservation }) !Owned {
     if (wire.batch != null or !std.mem.eql(u8, wire.table, target.table)) return error.InvalidReplicatedBatch;
     const payload = try Stamp.decode(&wire.statement_v1, target.fence);
-    if (merge != (payload == .merge_copy)) return error.InvalidTimelineRecord;
+    if (kind == .graph_reservation and payload != .close) return error.InvalidReplicatedBatch;
+    if ((kind == .merge_copy) != (payload == .merge_copy)) return error.InvalidTimelineRecord;
     // Every command carries the leader's catalog at admission. The mounted
     // descriptor supplies the route only, never a substitute index projection.
     const descriptor = try Wire.routeDescriptor(a, target);
@@ -2992,6 +3048,58 @@ fn checkMergeReplay(a: std.mem.Allocator, target: Target, binding: visibility.Bi
     try std.testing.expectEqual(Time.tick(11), late.mounted.progress.closed);
 }
 
+fn checkGraphReservation(a: std.mem.Allocator, target: Target, ordinary: []const u8, plain_close: []const u8) !void {
+    const fingerprint = request_identity.digest(ordinary);
+    const tag = request_identity.graphReservation(fingerprint);
+    const through = local.storage_statement_read_fence.timeline.Time.tick(15);
+    const bytes = try graphReservation(a, target, through, fingerprint);
+    defer a.free(bytes);
+    try std.testing.expect(looksLikeEntry(bytes));
+    try std.testing.expectEqual(tag, (try request_identity.fromAdmitted(bytes)).?);
+    var claim = try decode(a, target, bytes);
+    defer claim.deinit(a);
+    try std.testing.expect(claim.closes_frontier and claim.rows == null and claim.independentStorageApply());
+    try std.testing.expectEqual(through, (try Stamp.decode(&claim.stamp, target.fence)).close);
+    var wrong_root = target;
+    wrong_root.descriptor.lsm_root_generation += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_root, bytes));
+
+    const fields = (try request_identity.admittedFields(bytes)).?;
+    const untagged = try std.mem.concat(a, u8, &.{ "{", fields });
+    defer a.free(untagged);
+    try std.testing.expect(!looksLikeEntry(untagged));
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, untagged));
+    const substituted = try request_identity.addToBatch(a, fingerprint, untagged);
+    defer a.free(substituted);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, substituted));
+    const bare = try request_identity.addToBatch(a, tag, plain_close);
+    defer a.free(bare);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, bare));
+    const nested = try request_identity.addToBatch(a, tag, bytes);
+    defer a.free(nested);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
+    const noncanonical = try std.mem.concat(a, u8, &.{ bytes, " " });
+    defer a.free(noncanonical);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, noncanonical));
+
+    // Even a valid tag cannot authorize a document payload or a second claim.
+    const inner = try std.json.parseFromSlice(Wire, a, ordinary, .{});
+    defer inner.deinit();
+    var substituted_claim = GraphClaim{ .statement_graph_reservation = fingerprint, .close = inner.value };
+    const rows = try substituted_claim.tagged(a);
+    defer a.free(rows);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, rows));
+    substituted_claim.close.statement_rows = null;
+    const masquerading = try substituted_claim.tagged(a);
+    defer a.free(masquerading);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, masquerading));
+    const label = "\"close\":";
+    const offset = std.mem.indexOf(u8, bytes, label).? + label.len;
+    const wrapped = try std.mem.concat(a, u8, &.{ bytes[0..offset], bytes, "}" });
+    defer a.free(wrapped);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, wrapped));
+}
+
 fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     var target = initial;
     const fence = initial.fence.*;
@@ -3230,6 +3338,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
     const plain_close = try encode(a, target, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(15) }, null);
     defer a.free(plain_close);
+    try checkGraphReservation(a, target, encoded, plain_close);
     {
         const claim = WorkClaim{ .previous = 8, .node = 2 };
         const work = try claim.atStatement(a, plain_close);

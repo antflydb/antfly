@@ -2975,7 +2975,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             .none => false,
                             .vote => if (!prepare) return error.InvalidTimelineVote else true,
                             .explicit => if (prepare) return error.InvalidTimelineVote else true,
-                            .check_mappings => try read.owner.hasSeedMappings(group, read.table),
+                            .check_mappings => requirements.needsStatementPacket(request) or try read.owner.hasSeedMappings(group, read.table),
                         };
                         if (freeze) {
                             try read.cancellation.check();
@@ -3016,7 +3016,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
-                var gate = self.admitStatement(alloc, read, mutation, target, .proposal) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                var gate = self.admitStatement(alloc, read, mutation, target, if (proposal == .graph_reservation) .graph_reservation else .proposal) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
@@ -3028,6 +3028,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 break :chosen result catch |err| switch (err) {
                     error.PrefixChanged => return err,
                     else => {
+                        // An ordinary request or a different reservation won
+                        // this identity. Resolve it at a fresh applied prefix.
+                        if (err == error.RequestConflict and (proposal == .graph_reservation or proposal == .identified)) return error.PrefixChanged;
                         if (!dispatched) return err;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
@@ -3058,7 +3061,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const outcome = (switch (proposal) {
                 .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
-                .fresh, .identified => |id| self.peer.commandResult(index, id, bytes, self.sink),
+                .fresh, .identified, .graph_reservation => |id| self.peer.commandResult(index, id, bytes, self.sink),
             }) catch return error.RaftBatchWriteOutcomeUnknown;
             _ = outcome.requireSuccess() catch |err| {
                 if (err == error.VersionConflict) {
@@ -3069,7 +3072,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return index;
         }
 
-        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, committed_receipt }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, committed_receipt, graph_reservation }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
             const source = &self.apply.write_source;
@@ -3102,7 +3105,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try checkGroupSourceKey(alloc, &routing, read.fence, command);
                 }
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control);
+                // Replays and reservations check the original keys without
+                // authorizing a new row mutation against today's DAG.
+                if (purpose == .graph_reservation and !routing.has_dag) return error.GraphConstraintNotReady;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
                 if (predecessor) |private| {
                     if (private.* != .rewrite or purpose != .proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
@@ -3125,7 +3131,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
                 const frozen_rows = rows.transaction == null and rows.prepared_enrichments_json != null;
-                if (ordered_control or frozen_rows) {
+                if (ordered_control or frozen_rows or purpose == .graph_reservation) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
                     defer state.deinit(alloc);
@@ -3142,7 +3148,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         .cancellation = read.cancellation,
                     });
                 }
-                if (read.control != null or frozen_rows or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
+                if (purpose == .graph_reservation or read.control != null or frozen_rows or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
                     try requireCurrentProjection(target.fence.catalog_revision, target.descriptor.indexes_json, routing.snapshot.value.catalog_revision, checked.descriptor.indexes_json);
                 } else if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
                     return error.StorageReadTemporarilyUnavailable;
@@ -4344,6 +4350,60 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .group = config.group, .incarnation = incarnation, .request = @TypeOf(self.peer.log.*).windowedRequest(proof.applied_index, nonce) };
         }
 
+        fn replayGraphRequest(self: *Self, original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
+            const reservation = request_identity.graphReservation(fingerprint);
+            const reserved = std.meta.eql(original.fingerprint, @as(?request_identity.Digest, reservation));
+            if (!reserved) try original.requireFingerprint(fingerprint);
+            const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
+            _ = try outcome.requireSuccess();
+            return if (reserved) .graph_reserved else .ordinary_applied;
+        }
+
+        // A graph reservation competes for the same id as an ordinary
+        // write. Bind it to an applied native prefix without advancing the
+        // safe time, executing the rows, or appending a raw protocol marker.
+        fn claimStatementGraphRequest(self: *Self, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const catalog_clock = owner.catalog.budget(owner.catalog.routeFenceDeadline(fence));
+            const remaining = if (catalog_clock.deadline_ns) |until| until -| catalog_clock.nowNs() else 5 * std.time.ns_per_s;
+            if (remaining == 0) return error.DeadlineExceeded;
+            const deadline = @import("antfly_platform").time.monotonicNs() +| remaining;
+            var read = TableHost.StatementRead{
+                .owner = owner,
+                .table = table,
+                .descriptor = try owner.loadDescriptorWithContext(a, fence.route.group_id, table, .{ .deadline_ns = deadline, .cancellation = cancellation }),
+                .fence = fence,
+                .participant = null,
+                .deadline_ns = deadline,
+                .cancellation = cancellation,
+            };
+            defer read.descriptor.deinit(a);
+            const quorum = try self.statementWait(&read);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            while (true) {
+                _ = try quorum.nextWait();
+                var prefix: Peer.AppliedPrefix = undefined;
+                const cut = try captureMountedStatement(self, &read, &prefix);
+                const target = try self.mountedTarget(a, &read, prefix);
+                if (try self.peer.committedRequest(a, id)) |original| {
+                    if (original.index > prefix.cut.index) continue;
+                    var gate = try self.admitStatement(a, &read, &req, target, .committed_receipt);
+                    defer gate.deinit();
+                    return self.replayGraphRequest(original, fingerprint);
+                }
+                const progress = cut.observed.progress.progress;
+                if (progress.seal != null) return error.TopologyChanged;
+                const bytes = try @import("statement_entry.zig").graphReservation(a, target, progress.closed, fingerprint);
+                defer a.free(bytes);
+                _ = self.chooseStatement(a, &read, &req, target, quorum, prefix, .{ .graph_reservation = id }, bytes, entropy.interface()) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                return .graph_reserved;
+            }
+        }
+
         fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {
             const self: *Self = @ptrCast(@alignCast(ptr));
             var req = incoming;
@@ -4356,6 +4416,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.route.group_id != group or fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
+            if (fence.statement_timeline != null) return self.claimStatementGraphRequest(a, fence, table, req, cancellation, id, fingerprint);
             const source = &self.apply.write_source;
             const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
             var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
@@ -4389,14 +4450,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try checkRowKeys(&routing, fence, req);
                     if (try self.peer.committedRequest(a, id)) |original| {
                         if (original.index > prefix) continue;
-                        const claim: TableHost.GraphRequestClaim = if (std.meta.eql(original.fingerprint, @as(?request_identity.Digest, reservation)))
-                            .graph_reserved
-                        else ordinary: {
-                            try original.requireFingerprint(fingerprint);
-                            break :ordinary .ordinary_applied;
-                        };
-                        _ = try (self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown).requireSuccess();
-                        return claim;
+                        return self.replayGraphRequest(original, fingerprint);
                     }
                     if (!routing.has_dag or prefix == 0) return error.GraphConstraintNotReady;
                     const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
@@ -7113,9 +7167,10 @@ const StatementProposal = union(enum) {
     slot: u64,
     fresh: u128,
     identified: u128,
+    graph_reservation: u128,
 
     fn phase(comptime kind: std.meta.Tag(StatementProposal)) ConsensusWait.Phase {
-        return if (kind == .identified) .row else .single_attempt_row;
+        return if (kind == .identified or kind == .graph_reservation) .row else .single_attempt_row;
     }
 };
 
