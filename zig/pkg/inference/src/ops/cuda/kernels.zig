@@ -1786,6 +1786,13 @@ pub const Q16FlashPrefill = enum {
     both,
 
     fn select(self: Q16FlashPrefill, request: GqaFlashPrefillRequest) ?cuda_kernel_renderer.FlashPrefillKernelKind {
+        // What the kernels need: mma.sync m16n8k16 F16 x F16 -> F32, ldmatrix
+        // (incl. .trans) and cp.async (all SM80+), 16 query heads per block and
+        // the opt-in dynamic shared memory of
+        // quant_cuda_renderer.generatedFlashPrefillQ16DynamicSharedBytes per
+        // block. Only CC 12.1 (GB10) has been measured and requalified against
+        // llama.cpp, so the gate names that capability; widen it by those
+        // requirements only once another arch with them is measured.
         if (self == .off or request.compute_major != 12 or request.compute_minor != 1) return null;
         const base = request.base;
         // The public short-text and two-frame video fixtures changed greedy
