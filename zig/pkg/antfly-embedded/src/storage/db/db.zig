@@ -63667,12 +63667,15 @@ pub const DB = struct {
         const metric_name = self.textQueryMetricIndexName(execution_req);
         const start_ns = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .search, platform_time.monotonicNs() -| start_ns);
+        var result_context = SearchResultContext.init(self, execution_req);
+        defer result_context.deinit();
         const result = try db_query_search.searchTextQuery(alloc, execution_req, text_query, .{
             .owned_range = self.core.byteRange(),
             .storage_manager = self.async_context.resource_manager,
             .storage_io = self.backend_runtime.io(),
             .worker_stop = worker_stop,
-            .native_artifact_ids = chunk_backed_for_filter,
+            .postprocess_ctx = &result_context,
+            .hydrate_native_members = if (chunk_backed_for_filter) hydrateNativeMemberPage else null,
             .count_present_members = if (execution_req.count_only and chunk_backed_for_filter and member_mode_for_filter) countPresentTextMembers else null,
             .filter_candidate_presence = true,
             .ctx = self,
@@ -64015,14 +64018,17 @@ pub const DB = struct {
         stop: ?*const std.atomic.Value(bool),
         identity_visibility_proven: bool,
     ) anyerror!types.SearchResult {
-        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        const self = page.db;
+        const direct = chunk_backed and page.direct;
         return try db_query_result_shape.postprocessTextSearchResult(alloc, req, raw, chunk_backed, .{
             .worker_stop = stop,
             .ctx = self,
             .is_visible = isVisibleSearchHitCallback,
             .visibility_proven = identity_visibility_proven and ttlDurationNs(self) == 0,
-            .filter_visible_many = filterStoredSearchCandidatesManyCallback,
-            .filter_visible_many_controlled = filterStoredSearchCandidatesManyControlled,
+            .filter_visible_many_ctx = if (direct) page else null,
+            .filter_visible_many = if (direct) SearchResultContext.filter else filterStoredSearchCandidatesManyCallback,
+            .filter_visible_many_controlled = if (direct) SearchResultContext.filterControlled else filterStoredSearchCandidatesManyControlled,
             .resolve_parent_id = resolveChunkParentIdCallback,
             .load_parent_stored = loadParentStoredForSearchCallback,
             .load_stored = loadStoredSearchDocumentCallback,
@@ -64922,6 +64928,8 @@ pub const DB = struct {
         try self.proveVectorSearchAccessPath(algebraic_filter.req.index_name, .dense_vector, hasNativeDocIdConstraints(algebraic_filter.req));
         if (bench_profile) prove_ns = platform_time.monotonicNs() - prove_start_ns;
         const inner_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        var result_context = SearchResultContext.init(self, algebraic_filter.req);
+        defer result_context.deinit();
         const result = try db_query_search.searchDense(alloc, algebraic_filter.req, dense, .{
             .filter_candidate_presence = true,
             .ctx = self,
@@ -64949,7 +64957,8 @@ pub const DB = struct {
             .hbc_search = if (speculative) speculativeHbcSearch else hbcSearchCallback,
             .hbc_search_profiled = if (speculative) speculativeHbcSearchProfiled else hbcSearchProfiledCallback,
             .exact_dense_search = if (builtin.is_test and speculative) speculativeExactDenseSearch else exactDenseSearchCallback,
-            .native_member_loader = self.vectorMemberLoader(),
+            .postprocess_ctx = &result_context,
+            .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
         if (bench_profile) {
@@ -65074,6 +65083,8 @@ pub const DB = struct {
         }
         try self.proveVectorSearchAccessPath(algebraic_filter.req.index_name, .dense_vector, hasNativeDocIdConstraints(algebraic_filter.req));
         const prepare_ns = platform_time.monotonicNs() - prepare_start;
+        var result_context = SearchResultContext.init(self, algebraic_filter.req);
+        defer result_context.deinit();
         const profiled = db_query_search.searchDenseProfiled(alloc, algebraic_filter.req, dense, .{
             .filter_candidate_presence = true,
             .ctx = self,
@@ -65101,7 +65112,8 @@ pub const DB = struct {
             .hbc_search = hbcSearchCallback,
             .hbc_search_profiled = hbcSearchProfiledCallback,
             .exact_dense_search = exactDenseSearchCallback,
-            .native_member_loader = self.vectorMemberLoader(),
+            .postprocess_ctx = &result_context,
+            .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
         var measured = profiled catch |err| {
@@ -65150,6 +65162,8 @@ pub const DB = struct {
         try self.proveVectorSearchAccessPath(algebraic_filter.req.index_name, .sparse_vector, hasNativeDocIdConstraints(algebraic_filter.req));
         if (bench_profile) prove_ns = platform_time.monotonicNs() - prove_start_ns;
         const inner_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+        var result_context = SearchResultContext.init(self, algebraic_filter.req);
+        defer result_context.deinit();
         const result = try db_query_search.searchSparse(alloc, algebraic_filter.req, sparse, .{
             .owned_range = self.core.byteRange(),
             .score_spill = self.core.index_manager.sparseScratchOptions(self.backend_runtime.filesystemIo(), "/tmp"),
@@ -65170,7 +65184,8 @@ pub const DB = struct {
             .lookup_doc_ordinals = lookupLiveDocOrdinalsNoLockCallback,
             .load_projected_document = loadRequiredProjectedSearchDocumentCallback,
             .load_projected_documents = loadProjectedSearchDocumentManyCallback,
-            .native_member_loader = self.vectorMemberLoader(),
+            .postprocess_ctx = &result_context,
+            .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
         if (bench_profile) {
@@ -66702,14 +66717,29 @@ pub const DB = struct {
         );
     }
 
-    fn vectorMemberLoader(self: *DB) db_query_result_shape.DirectMemberLoader {
-        return .{
-            .ctx = self,
-            .load_stored = loadStoredSearchDocumentCallback,
-            .load_many_stored = loadStoredSearchDocumentManyCallback,
-            .project = projectStoredBytesForSearchCallback,
-            .load_primary_embeddings = true,
+    fn hydrateNativeMemberPage(ctx: ?*anyopaque, req: types.SearchRequest, result: *types.SearchResult, worker_stop: ?*const std.atomic.Value(bool)) !void {
+        if (!req.include_stored and !req.hierarchy_include_unit and !req.hierarchy_include_source) return;
+        // Mixed text indexes may return a page of plain primary IDs.
+        // Its projected loader already owns those reads.
+        for (result.hits) |hit| {
+            if (hit.artifact_ref != null) break;
+        } else return;
+        const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        var resolver = SourceResolver{
+            .db = page.db,
+            .read = try page.read(),
+            .special_projection = req.include_stored and !req.defer_stored_projection and db_query_projection.buildSearchFieldSelectionPlan(req).special.any(),
         };
+        defer resolver.deinit();
+        try db_query_result_shape.hydrateDirectMemberPage(req, result, .{
+            .ctx = &resolver,
+            .worker_stop = worker_stop,
+            .load_stored = SourceResolver.one,
+            .load_many_stored = SourceResolver.many,
+            .load_state_digests = SourceResolver.stateDigests,
+            .project = SourceResolver.project,
+            .load_primary_embeddings = true,
+        });
     }
 
     fn postprocessVectorSearchResultCallback(
@@ -66719,8 +66749,9 @@ pub const DB = struct {
         raw: types.SearchResult,
         chunk_backed: bool,
     ) anyerror!types.SearchResult {
-        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        var presence = VectorSearchPresenceContext{ .db = self, .ordinary = !chunk_backed };
+        const page: *SearchResultContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        const self = page.db;
+        var presence = VectorSearchPresenceContext{ .db = self, .ordinary = !chunk_backed, .page = if (chunk_backed and page.direct) page else null };
         var preparing = true;
         errdefer if (preparing) {
             var owned = raw;
@@ -69829,6 +69860,47 @@ fn ordinalProjectionFields(fields: []const []const u8, include_all_fields: bool)
 
 // Both handles are borrowed from the query's generation bundle. A null
 // schema in a pinned read is the captured schemaless state.
+/// Direct members must survive candidate selection and hydration at the
+/// same commit. Pin on the first physical member. Count-only, grouped and
+/// primary-only text pages retain their existing probe paths.
+const SearchResultContext = struct {
+    db: *DB,
+    direct: bool = false,
+    txn: ?docstore_mod.DocStore.Txn = null,
+    schema: ?schema_registry_mod.SchemaView = null,
+
+    fn init(db: *DB, req: types.SearchRequest) @This() {
+        return .{
+            .db = db,
+            .direct = !req.count_only and (req.return_mode == .member or req.return_mode == .chunk) and
+                (req.include_stored or req.hierarchy_include_source or req.hierarchy_include_unit),
+        };
+    }
+
+    fn deinit(self: *@This()) void {
+        if (self.txn) |*txn| txn.abort();
+        if (self.schema) |*schema| schema.release();
+    }
+
+    fn read(self: *@This()) !PinnedSearchRead {
+        if (self.txn == null) {
+            self.schema = self.db.core.acquireSchemaView();
+            self.txn = try self.db.core.store.beginReadTxn();
+        }
+        return .{ .txn = &self.txn.?, .schema = self.schema, .primary_filter = true };
+    }
+
+    fn filter(ctx: ?*anyopaque, a: Allocator, hits: []const types.SearchHit) ![]bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        return filterSearchHitVisibility(.both, self.db, a, hits, null, null, self);
+    }
+
+    fn filterControlled(ctx: ?*anyopaque, a: Allocator, hits: []const types.SearchHit, stop: *const std.atomic.Value(bool)) ![]bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        return filterSearchHitVisibility(.both, self.db, a, hits, null, stop, self);
+    }
+};
+
 const PinnedSearchRead = struct {
     txn: *docstore_mod.DocStore.Txn,
     schema: ?schema_registry_mod.SchemaView,
@@ -69847,6 +69919,7 @@ fn loadStoredSearchDocumentsMany(
 }
 
 threadlocal var test_stored_search_rows: ?*usize = null;
+threadlocal var test_stored_search_batch: ?*const fn (*DB, []const []const u8) anyerror!void = null;
 
 fn loadStoredSearchDocumentsManyAt(
     self: *DB,
@@ -70171,6 +70244,7 @@ fn loadStoredSearchDocumentsManyAt(
             .{ (platform_time.monotonicNs() - total_start_ns) / 1000, key_ns / 1000, sort_ns / 1000, txn_ns / 1000, get_many_ns / 1000, dupe_ns / 1000, keys.len },
         );
     }
+    if (builtin.is_test) if (test_stored_search_batch) |hook| try hook(self, keys);
     return loaded;
 }
 
@@ -73819,7 +73893,7 @@ fn filterPresentSearchHitsMany(
     embedding_presence_name: ?[]const u8,
     stop: ?*const std.atomic.Value(bool),
 ) ![]bool {
-    return filterSearchHitVisibility(.presence, self, alloc, hits, embedding_presence_name, stop);
+    return filterSearchHitVisibility(.presence, self, alloc, hits, embedding_presence_name, stop, null);
 }
 
 fn filterSearchHitVisibility(
@@ -73829,6 +73903,7 @@ fn filterSearchHitVisibility(
     hits: []const types.SearchHit,
     embedding_presence_name: ?[]const u8,
     stop: ?*const std.atomic.Value(bool),
+    page: ?*SearchResultContext,
 ) ![]bool {
     const control: PresenceControl = .{ .worker_stop = stop };
     try control.check();
@@ -73837,14 +73912,28 @@ fn filterSearchHitVisibility(
     if (hits.len == 0) return keep;
 
     const transient = @import("antfly_platform").allocator.reclaimingScratch(alloc);
-    var schema = self.core.acquireSchemaView();
-    defer if (schema) |*view| view.release();
+    const shared: ?PinnedSearchRead = if (page) |context| cut: {
+        // Sparse and dense hits can still be physical keys without an
+        // artifact ref here. Text hits have already been decoded.
+        if (check == .legacy_vector or context.txn != null) break :cut try context.read();
+        for (hits) |hit| if (hit.artifact_ref != null) break :cut try context.read();
+        break :cut null;
+    } else null;
+    var schema = if (shared) |view| view.schema else self.core.acquireSchemaView();
+    defer if (shared == null) {
+        if (schema) |*view| view.release();
+    };
     var expiry: ?SearchExpiry = if (check == .presence) null else SearchExpiry.init(schema);
     defer if (expiry) |*active| active.deinit(transient);
     // A cleanup can retire a member and its timestamp together. Separate
     // reads could see the old member with no timestamp and resurrect it.
-    const pin = expiry != null or (check != .expiration and hits.len > presence_batch_limit);
-    var pinned: ?PresenceRead = if (pin) .{ .txn = try self.core.store.beginReadTxn() } else null;
+    const pin = shared != null or expiry != null or (check != .expiration and hits.len > presence_batch_limit);
+    var pinned: ?PresenceRead = if (shared) |view|
+        .{ .txn = try view.txn.forkRead() }
+    else if (pin)
+        .{ .txn = try self.core.store.beginReadTxn() }
+    else
+        null;
     defer if (pinned) |*active| active.deinit(transient);
     if (check == .expiration) {
         @memset(keep, true);
@@ -73932,6 +74021,7 @@ fn probeSourceRows(db: *DB, scratch: Allocator, txn: *docstore_mod.DocStore.Txn,
 const SourceResolver = struct {
     db: *DB,
     read: PinnedSearchRead,
+    special_projection: bool = false,
     child: ?docstore_mod.DocStore.Txn = null,
 
     fn deinit(self: *SourceResolver) void {
@@ -73947,6 +74037,71 @@ const SourceResolver = struct {
         const rows = try many(ctx, a, &.{id});
         defer a.free(rows);
         return rows[0];
+    }
+
+    fn project(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, id: []const u8, raw: []const u8) ![]u8 {
+        const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
+        // Plain fields use only raw. A special projection may open
+        // cursors and borrow more values. Release those with this row.
+        var row = if (self.special_projection)
+            try self.read.txn.forkRead()
+        else
+            null;
+        defer if (row) |*read| read.abort();
+        var projection: TransactionProjectionContext = .{
+            .source = .{ .core = self.db.core },
+            .read_txn = if (row) |*read| read else self.read.txn,
+        };
+        return db_query_projection.projectStoredBytesForSearch(a, req, id, raw, projection.loader());
+    }
+
+    // A producer state is a physical sidecar. Hash the borrowed values
+    // in place, then release this batch's read buffers. Keep the same
+    // privacy check as a single stored artifact probe.
+    fn stateDigests(ctx: ?*anyopaque, a: Allocator, producers: []const db_query_result_shape.MemberProducer, out: []?[32]u8) !void {
+        const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
+        const Probe = struct {
+            key: []const u8,
+            index: usize,
+
+            fn less(_: void, lhs: @This(), rhs: @This()) bool {
+                return std.mem.lessThan(u8, lhs.key, rhs.key);
+            }
+        };
+        var buffer: [512]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+        var stack: std.heap.BufferFirstAllocator = .init(&buffer, a);
+        var arena = std.heap.ArenaAllocator.init(stack.allocator());
+        defer arena.deinit();
+        const temp = arena.allocator();
+        const pending = try temp.alloc(Probe, producers.len);
+        for (pending, producers, 0..) |*probe, producer, i| probe.* = .{ .key = try producer.stateKey(temp), .index = i };
+        std.mem.sort(Probe, pending, {}, Probe.less);
+        const keys = try temp.alloc([]const u8, pending.len);
+        for (pending, keys) |probe, *key| key.* = probe.key;
+        const values = try temp.alloc(?[]const u8, pending.len);
+        @memset(values, null);
+        var txn = try self.read.txn.forkRead();
+        defer txn.abort();
+        {
+            var permit = try resource_manager_mod.StorageIo.acquireFor(self.db.async_context.resource_manager, resource_manager_mod.StorageIo.current, self.db.backend_runtime.io());
+            defer permit.release();
+            try txn.getManySorted(keys, values);
+        }
+        const privacy = @import("privacy_read.zig");
+        const policy = try privacy.capture(self.db, temp);
+        const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
+        for (pending, values) |probe, value| {
+            const raw = value orelse {
+                out[probe.index] = null;
+                continue;
+            };
+            if (protected) {
+                var row = std.heap.ArenaAllocator.init(a);
+                defer row.deinit();
+                out[probe.index] = db_query_result_shape.memberStateDigest(try privacy.projectArtifact(row.allocator(), policy.?, probe.key, &txn));
+            } else out[probe.index] = db_query_result_shape.memberStateDigest(raw);
+        }
+        if (builtin.is_test) if (test_stored_search_batch) |hook| try hook(self.db, keys);
     }
 
     fn fork(ctx: ?*anyopaque) !*docstore_mod.DocStore.Txn {
@@ -74177,7 +74332,7 @@ fn countPresentTextMembers(
 }
 
 fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.SearchHit, stop: ?*const std.atomic.Value(bool)) ![]bool {
-    return filterSearchHitVisibility(.expiration, self, alloc, hits, null, stop);
+    return filterSearchHitVisibility(.expiration, self, alloc, hits, null, stop, null);
 }
 
 fn applySearchHitExpiry(db: *DB, alloc: Allocator, hits: []const types.SearchHit, keep: []bool, legacy_vector: bool, control: PresenceControl, expiry: *SearchExpiry, read: PinnedSearchRead) !void {
@@ -74282,11 +74437,12 @@ fn filterStoredSearchCandidatesMany(
     stop: ?*const std.atomic.Value(bool),
 ) anyerror![]bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    return filterSearchHitVisibility(.both, self, alloc, hits, null, stop);
+    return filterSearchHitVisibility(.both, self, alloc, hits, null, stop, null);
 }
 
 const VectorSearchPresenceContext = struct {
     db: *DB,
+    page: ?*SearchResultContext = null,
     ordinary: bool = false,
     embedding_presence_name: ?[]const u8 = null,
 };
@@ -74311,7 +74467,7 @@ fn filterVectorSearchCandidatesManyCallback(
     // Only legacy chunk-backed vector hits may encode their source in a
     // payload. Primary, graph and fused hits cannot delegate their TTL to
     // a user field, even when no native text document ID is present.
-    return filterSearchHitVisibility(if (presence.ordinary) .both else .legacy_vector, presence.db, alloc, hits, presence.embedding_presence_name, null);
+    return filterSearchHitVisibility(if (presence.ordinary) .both else .legacy_vector, presence.db, alloc, hits, presence.embedding_presence_name, null, presence.page);
 }
 
 fn filterVisibleSearchHitsManyCallback(
@@ -88677,7 +88833,10 @@ test "db dense filter hydration only looks up required hit ordinals" {
     const generation = try db.currentIdentityReadGenerationForRequest(null);
     // Exercise the real native collector and post-processor, counting the batch
     // identity read separately from the identity work that admits candidates.
+    var result_context = SearchResultContext{ .db = db };
+    defer result_context.deinit();
     const executor = db_query_search.DenseSearchExecutor{
+        .postprocess_ctx = &result_context,
         .ctx = db,
         .text_index_entry = DB.textIndexEntryCallback,
         .dense_index = DB.denseIndexCallback,
@@ -127939,6 +128098,12 @@ test "db default full text index searches opted-in chunks with no other consumer
             try std.testing.expectEqualStrings("before", ids[0]);
             return loadParentStoredForSearchManyCallback(ctx, alloc, request, ids);
         }
+        fn hydrate(ctx: ?*anyopaque, request: types.SearchRequest, result: *types.SearchResult, worker_stop: ?*const std.atomic.Value(bool)) !void {
+            try std.testing.expectEqual(1, result.hits.len);
+            var context = SearchResultContext.init(@ptrCast(@alignCast(ctx.?)), request);
+            defer context.deinit();
+            try DB.hydrateNativeMemberPage(&context, request, result, worker_stop);
+        }
         fn loadMembers(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8) ![]?[]u8 {
             // Every page holds one hit. Its payload and its optional source
             // require at most one key per batch, even for a deep offset.
@@ -128000,7 +128165,7 @@ test "db default full text index searches opted-in chunks with no other consumer
             .text_index_is_chunk_backed = DB.textIndexIsChunkBackedCallback,
             .search_match_all = DB.searchMatchAllCallback,
             .project_stored_search = DB.projectStoredBytesForSearchCallback,
-            .native_artifact_ids = true,
+            .hydrate_native_members = Page.hydrate,
             .filter_candidate_presence = true,
             .load_stored = loadStoredSearchDocumentCallback,
             .load_many_stored_values = Page.loadMembers,
@@ -131378,6 +131543,129 @@ test "artifact text replay deletes only keys owned by its source projection" {
 
     try std.testing.expectEqual(@as(usize, 1), keys.len);
     try std.testing.expectEqualStrings(body_key, keys[0]);
+}
+
+test "db source visibility pins member bodies, producer revisions and ancestors across batches" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("member-page-cut");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    const count = 257;
+    const before = try temp.alloc(docstore_mod.KVPair, 3 * count);
+    const after = try temp.alloc(docstore_mod.KVPair, before.len);
+    for (0..count) |i| {
+        const id = try std.fmt.allocPrint(temp, "doc:{d}", .{i});
+        const member = try internal_keys.chunkArtifactKeyAlloc(temp, id, "parts", 0);
+        try segment.addStoredDoc(member, "{}");
+        before[3 * i] = .{ .key = member, .value = "{\"text\":\"old\"}" };
+        before[3 * i + 1] = .{ .key = try internal_keys.documentKeyAlloc(temp, id), .value = "{\"body\":\"old\"}" };
+        before[3 * i + 2] = .{ .key = try internal_keys.assetStateKeyAlloc(temp, id, "parts"), .value = id };
+    }
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    try db.core.textIndex("text").?.indexSegment(bytes);
+    try db.core.store.putBatch(before, &.{});
+    for (before, after, 0..) |old, *new, i| new.* = .{ .key = old.key, .value = switch (i % 3) {
+        0 => "{\"text\":\"new\"}",
+        1 => "{\"body\":\"new\"}",
+        else => "new state",
+    } };
+
+    // Publish a complete replacement after the first batch of member
+    // bodies. No revision or ancestor on this page may see that write.
+    const Publisher = struct {
+        threadlocal var next: []const docstore_mod.KVPair = &.{};
+        threadlocal var state_reads: usize = 0;
+        threadlocal var batches: usize = 0;
+        fn afterRead(owner: *DB, keys: []const []const u8) !void {
+            if (keys.len == 0 or !internal_keys.isInternalUserKey(keys[0])) return;
+            if (!internal_keys.isChunkArtifactRecordKey(keys[0])) {
+                try std.testing.expect(keys.len <= 256);
+                for (keys[1..], 1..) |key, i| try std.testing.expect(std.mem.lessThan(u8, keys[i - 1], key));
+                state_reads += keys.len;
+                batches += 1;
+                return;
+            }
+            if (next.len == 0) return;
+            try owner.core.store.putBatch(next, &.{});
+            next = &.{};
+        }
+    };
+    const req: types.SearchRequest = .{ .index_name = "text", .return_mode = .member, .include_stored = true, .hierarchy_include_source = true, .limit = count };
+    var baseline = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer baseline.deinit();
+    try std.testing.expectEqual(count, baseline.hits.len);
+    Publisher.state_reads = 0;
+    Publisher.batches = 0;
+    Publisher.next = after;
+    defer Publisher.next = &.{};
+    test_stored_search_batch = Publisher.afterRead;
+    defer test_stored_search_batch = null;
+    var page = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer page.deinit();
+    try std.testing.expectEqual(0, Publisher.next.len);
+    test_stored_search_batch = null;
+    try std.testing.expectEqual(count, Publisher.state_reads);
+    try std.testing.expectEqual(2, Publisher.batches);
+    try std.testing.expectEqual(count, page.hits.len);
+    for (baseline.hits, page.hits) |expected, hit| {
+        try std.testing.expectEqualStrings(expected.id, hit.id);
+        try std.testing.expectEqualStrings("{\"text\":\"old\"}", hit.stored_data.?);
+        const expected_digest = db_query_result_shape.memberStateDigest(hit.artifact_ref.?.document_id);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(&expected_digest, .lower), hit.artifact_ref.?.derivation_revision.?["sha256:".len..]);
+        try std.testing.expectEqualStrings(expected.artifact_ref.?.derivation_revision.?, hit.artifact_ref.?.derivation_revision.?);
+        try std.testing.expectEqualStrings(expected.artifact_ref.?.revision.?, hit.artifact_ref.?.revision.?);
+        try std.testing.expectEqualStrings("{\"body\":\"old\"}", hit.ancestor_source_data.?);
+    }
+    var latest = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer latest.deinit();
+    try std.testing.expectEqual(count, latest.hits.len);
+    for (page.hits, latest.hits) |previous, hit| {
+        try std.testing.expectEqualStrings("{\"text\":\"new\"}", hit.stored_data.?);
+        try std.testing.expectEqualStrings("{\"body\":\"new\"}", hit.ancestor_source_data.?);
+        try std.testing.expect(!std.mem.eql(u8, previous.artifact_ref.?.derivation_revision.?, hit.artifact_ref.?.derivation_revision.?));
+    }
+
+    // A retirement can also land between the physical presence check and
+    // hydration. The selected hit must still have its body and revision.
+    const Retirement = struct {
+        threadlocal var owner: *DB = undefined;
+        threadlocal var member_id: []const u8 = "";
+        threadlocal var failure: ?anyerror = null;
+
+        fn observe(phase: PresenceProbeTestPhase) void {
+            if (phase != .finished or member_id.len == 0) return;
+            owner.core.store.putBatch(&.{}, &.{member_id}) catch |err| {
+                failure = err;
+            };
+            member_id = "";
+        }
+    };
+    Retirement.owner = &db;
+    Retirement.member_id = try artifact_ids.internalKeyForArtifactRefAlloc(temp, latest.hits[0].artifact_ref.?);
+    Retirement.failure = null;
+    test_presence_probe_hook = Retirement.observe;
+    defer test_presence_probe_hook = null;
+    var selected = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer selected.deinit();
+    test_presence_probe_hook = null;
+    if (Retirement.failure) |err| return err;
+    try std.testing.expectEqual(0, Retirement.member_id.len);
+    try std.testing.expectEqual(count, selected.hits.len);
+    try std.testing.expectEqualStrings(latest.hits[0].id, selected.hits[0].id);
+    try std.testing.expectEqualStrings("{\"text\":\"new\"}", selected.hits[0].stored_data orelse return error.MissingMemberBody);
+    try std.testing.expectEqualStrings(latest.hits[0].artifact_ref.?.revision.?, selected.hits[0].artifact_ref.?.revision.?);
+    var retired = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer retired.deinit();
+    try std.testing.expectEqual(count - 1, retired.hits.len);
 }
 
 test "db source visibility reads only the vector page and fingerprints full members before projection" {
@@ -172392,8 +172680,10 @@ test "db dense lsm cache profile benchmark" {
         }
 
         const postprocess_start = monotonicTimeNs();
+        var result_context = SearchResultContext{ .db = &db };
+        defer result_context.deinit();
         var profiled_result = try DB.postprocessVectorSearchResultCallback(
-            @ptrCast(&db),
+            &result_context,
             alloc,
             req,
             .{
