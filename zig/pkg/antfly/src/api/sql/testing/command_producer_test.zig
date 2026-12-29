@@ -1943,6 +1943,13 @@ const IngressRuntime = struct {
 
 test "SQL command producer native lost BEGIN and FINISH replies recover without replay or a second TAKE" {
     const records = @import("../../../metadata/transaction_session_record.zig");
+    const Trace = struct {
+        begin: ?u64 = null,
+        ready: ?u64 = null,
+        take: ?u64 = null,
+        finish: ?u64 = null,
+        cancel_on_take: ?*IngressRuntime = null,
+    };
     const Host = struct {
         physical: *local.storage_backend_erased.Store,
         fault: enum { none, before_apply, after_apply, lost_probe, read_unavailable } = .none,
@@ -1951,6 +1958,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         lose_probe: bool = false,
         lose_cleanup_authority: bool = false,
         cleanup_deadline: ?u64 = null,
+        trace: ?*Trace = null,
         monitor: ?*transactions.DurableSessionStore = null,
         drop_controls: []const producer.Phase = &.{},
         lose_take: ?*transactions.DurableSessionStore = null,
@@ -1974,7 +1982,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             }
             return 1;
         }
-        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, context: local.api_operation.RequestContext) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.proposals += 1;
             const fault = self.fault;
@@ -1990,6 +1998,19 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
             };
             self.reads_blocked = fault == .read_unavailable;
             self.lose_probe = fault == .lost_probe;
+            if (applied) if (self.trace) |trace| {
+                if (context.sql_completion_submission) |witness| witness.* = true;
+                switch (try phase(self.monitor.?)) {
+                    .beginning => trace.begin = context.deadline_ns,
+                    .ready => trace.ready = context.deadline_ns,
+                    .executing => {
+                        trace.take = context.deadline_ns;
+                        if (trace.cancel_on_take) |runtime| runtime.cancelled = true;
+                    },
+                    .finishing => trace.finish = context.deadline_ns,
+                    else => return error.UnexpectedControl,
+                }
+            };
             if (applied and self.drop_controls.len != 0) {
                 const current = phase(self.monitor.?) catch |err| switch (err) {
                     // The logical connection is created before its command source.
@@ -2118,8 +2139,8 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         defer ready.deinit();
         const winner = id(48);
         const loser = id(49);
-        _ = try producer.takeForDelivery(&source, "alice", ready.value, instance, shared, winner, 2);
-        try std.testing.expectError(error.SqlConnectionBusy, producer.takeForDelivery(&source, "alice", ready.value, instance, shared, loser, 2));
+        _ = try producer.takeForDelivery(&source, "alice", ready.value, instance, shared, winner, 2, .{});
+        try std.testing.expectError(error.SqlConnectionBusy, producer.takeForDelivery(&source, "alice", ready.value, instance, shared, loser, 2, .{}));
         var started = (try producer.load(&source, a, connection)).?;
         defer started.deinit();
         try std.testing.expectError(error.SqlConnectionBusy, producer.finish(&source, "alice", started.value, instance, shared.forExecution(loser), 0, loser));
@@ -2160,6 +2181,41 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     var recovered = try owner.take(a, @splat(54));
     try recovered.finish(a);
     try native.until(&source, .idle, 2);
+
+    // All admission writes borrow the client deadline, never the SQL
+    // submission witness. Cleanup must also work after cancellation.
+    var submitted_sql = false;
+    var context: local.api_operation.RequestContext = .{
+        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 60 * std.time.ns_per_s,
+        .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled },
+        .sql_completion_submission = &submitted_sql,
+    };
+    var timed = owner;
+    timed.request_context = &context;
+    timed.port.journal_context = &context;
+    for ([_]bool{ false, true }) |cancel_during_take| {
+        var trace: Trace = .{ .cancel_on_take = if (cancel_during_take) &hooks else null };
+        host.trace = &trace;
+        if (cancel_during_take) {
+            // The compare succeeded but the loan has not escaped. The
+            // dispatcher must surrender the permit without issuing it.
+            try std.testing.expectError(error.Canceled, timed.take(a, @splat(55)));
+        } else {
+            var active = try timed.take(a, @splat(55));
+            hooks.cancelled = true;
+            try active.finish(a);
+        }
+        host.trace = null;
+        try std.testing.expectError(error.Canceled, context.ensureActive());
+        try std.testing.expectEqual(context.deadline_ns, trace.begin);
+        try std.testing.expectEqual(context.deadline_ns, trace.ready);
+        try std.testing.expectEqual(context.deadline_ns, trace.take);
+        try std.testing.expect(trace.finish != null and trace.finish.? < context.deadline_ns.?);
+        try std.testing.expect(!submitted_sql);
+        try std.testing.expectEqual(.finishing, try phase(&source));
+        hooks.cancelled = false;
+        try native.until(&source, .idle, 2);
+    }
 
     // Observing EXECUTING can never prove that this caller holds a permit.
     const ticket = try begin(&native, &source, 50);

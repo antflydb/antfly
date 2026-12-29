@@ -255,7 +255,10 @@ pub const Controller = struct {
             if (owned.value.recovery or !std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return error.SqlConnectionBusy;
             if (owned.value.phase == .ready) {
                 progress.stage = .permit;
-                const fence = try source.takeForDelivery(self.store, self.principal, owned.value, self.instance, ticket, finish_nonce, self.now());
+                const fence = try source.takeForDelivery(self.store, self.principal, owned.value, self.instance, ticket, finish_nonce, self.now(), self.port.journalContext());
+                // Cancellation may race the durable compare. The errdefer
+                // still owns this permit until the loan reaches the caller.
+                try self.check();
                 return .{ .controller = self, .ticket = ticket.forExecution(finish_nonce), .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
             if (owned.value.phase != .beginning) return error.SqlConnectionBusy;
@@ -459,8 +462,12 @@ pub const Loan = struct {
     }
     pub fn finish(self: *Loan, a: A) !void {
         if (self.finished.load(.acquire)) return;
+        // A dispatched statement may outlive its request. Bound the entire
+        // handoff independently of the client's cancellation and SQL result.
+        const cleanup = @import("session.zig").cleanupContext(.{});
         for (0..8) |_| {
-            var owned = try self.controller.loadWithContext(a, .{});
+            try cleanup.ensureActive();
+            var owned = try self.controller.loadWithContext(a, cleanup);
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -477,7 +484,7 @@ pub const Loan = struct {
                 return;
             }
             const head = if (prior.pending) |pending| pending.admission.head else 0;
-            source.finish(self.controller.store, self.controller.principal, prior, self.controller.instance, self.ticket, head, self.finish_nonce) catch |err| switch (err) {
+            source.finishControlled(self.controller.store, self.controller.principal, prior, self.controller.instance, self.ticket, head, self.finish_nonce, cleanup) catch |err| switch (err) {
                 // Heartbeats and savepoint cleanup share this source CAS.
                 // Retry local publication using the same reserved nonce.
                 error.SqlConnectionChanged => continue,

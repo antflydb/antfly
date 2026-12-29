@@ -985,31 +985,32 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     next.phase = .beginning;
     next.pending = next.controlRequest(observed.value.head, nonce, .{ .begin = command });
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
+    const context = port.journalContext();
+    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
         .revision = prior.revision,
         .prior_digest = try digest(a, prior),
         .next = next,
         .now_ms = now_ms,
         .native_transaction = if (scope.transaction) |transaction| transaction.id else null,
-    } }) catch |err| {
+    } }, context) catch |err| {
         // A recovered reservation still has to reach READY and win its
         // one-shot TAKE. Never infer permission from an executing record.
-        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, port.journalContext())) return err;
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, context)) return err;
     };
     return ticket;
 }
 /// Persist execution-start before returning authority. Neither retrying this
 /// call nor reopening the source store can issue a second permit.
 pub fn take(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, now_ms: u64) !authority.scopes.CommandFence {
-    return takeForDelivery(store, principal, prior, instance, ticket, null, now_ms);
+    return takeForDelivery(store, principal, prior, instance, ticket, null, now_ms, .{});
 }
 
-pub fn takeForDelivery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, finish_nonce: ?Id, now_ms: u64) !authority.scopes.CommandFence {
+pub fn takeForDelivery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, finish_nonce: ?Id, now_ms: u64, context: RequestContext) !authority.scopes.CommandFence {
     try prior.validate(store.alloc);
     try ticket.validate();
     if (finish_nonce) |nonce| if (zero(nonce)) return error.InvalidSqlConnection;
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionBusy;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket, .finish_nonce = finish_nonce } });
+    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket, .finish_nonce = finish_nonce } }, context);
     return prior.fence();
 }
 /// Cancellation before take cannot justify dropping an existing session's
