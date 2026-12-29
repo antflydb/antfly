@@ -17169,6 +17169,73 @@ test "CUDA stable temporary reuse takes an idle buffer up to twice the size when
     releaseDeviceBuffer(&compute, &fits);
 }
 
+test "CUDA Q6_K gathers from a device index round as the gathers from host ids" {
+    // A greedy step fed its token on the device (a pipelined step) gathers
+    // the token and per-layer embeddings from a device index; one fed a host
+    // id gathers, scales and adds them as separate kernels. Both must make
+    // the same bits, or the two steps choose different tokens at depth.
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const dim = 512;
+    const rows = 5;
+    const blocks = dim / 256;
+    const data = try a.alloc(u8, rows * blocks * 210);
+    defer a.free(data);
+    var prng = std.Random.DefaultPrng.init(0x7136);
+    const random = prng.random();
+    random.bytes(data);
+    for (0..rows * blocks) |i| {
+        // A finite superblock scale near 0.01.
+        const scale: f16 = @floatCast(0.005 + random.float(f32) * 0.01);
+        std.mem.writeInt(u16, data[i * 210 + 208 ..][0..2], @bitCast(scale), .little);
+    }
+    var weights = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, data.len);
+    defer weights.free(&compute.ctx);
+    try weights.copyFromHost(&compute.ctx, data);
+    var weight_shape = [_]i64{ rows, dim };
+    var weight = CudaTensor{ .dtype = .u8, .shape = &weight_shape, .elem_count = rows * dim, .buffer = weights, .quant_type = .{ .known = .Q6_K } };
+    const weight_ct: CT = @ptrCast(&weight);
+    const cb = compute.computeBackend();
+    var rhs_values: [dim]f32 = undefined;
+    for (&rhs_values) |*value| value.* = random.floatNorm(f32) * 3;
+    const rhs = try cb.fromFloat32Shape(&rhs_values, &.{ 1, dim });
+    defer cb.free(rhs);
+    // Gemma 4's per-layer input: sqrt(256) / sqrt(2) and 1 / sqrt(2).
+    const lhs_scale: f32 = 16.0 * (1.0 / @sqrt(2.0));
+    const rhs_scale: f32 = 1.0 / @sqrt(2.0);
+    const token_scale: f32 = @sqrt(@as(f32, 2560));
+    for (0..rows) |row| {
+        const ids = [_]i64{@intCast(row)};
+        const id: i32 = @intCast(row);
+        const id_tensor = (try cb.fromConstantBytes(std.mem.asBytes(&id), .i32, &.{1})).?;
+        defer cb.free(id_tensor);
+
+        const gathered = try cb.embeddingLookup(weight_ct, &ids, 1, dim);
+        defer cb.free(gathered);
+        const host_sum = (try cb.addWeightedScalars(gathered, rhs, lhs_scale, rhs_scale)).?;
+        defer cb.free(host_sum);
+        const device_sum = (try cb.addWeightedEmbeddingTensor(weight_ct, id_tensor, rhs, 1, dim, lhs_scale, rhs_scale)).?;
+        defer cb.free(device_sum);
+        const host_scaled = (try cb.multiplyScalar(gathered, token_scale)).?;
+        defer cb.free(host_scaled);
+        const device_scaled = (try cb.embeddingLookupTensorScaled(weight_ct, id_tensor, 1, dim, token_scale)).?;
+        defer cb.free(device_scaled);
+
+        const expected_sum = try cb.toFloat32(host_sum, a);
+        defer a.free(expected_sum);
+        const actual_sum = try cb.toFloat32(device_sum, a);
+        defer a.free(actual_sum);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_sum), std.mem.sliceAsBytes(actual_sum));
+        const expected_scaled = try cb.toFloat32(host_scaled, a);
+        defer a.free(expected_scaled);
+        const actual_scaled = try cb.toFloat32(device_scaled, a);
+        defer a.free(actual_scaled);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_scaled), std.mem.sliceAsBytes(actual_scaled));
+    }
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;

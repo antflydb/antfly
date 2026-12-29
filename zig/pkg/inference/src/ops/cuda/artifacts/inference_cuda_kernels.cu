@@ -553,7 +553,9 @@ extern "C" __global__ void antfly_add_weighted_scalars_f32(
     unsigned int n
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = a[i] * scale_a + b[i] * scale_b;
+    // The gathers that fold this sum into one kernel round as this does:
+    // `a`'s product fused, `b`'s rounded.
+    if (i < n) dst[i] = fmaf(a[i], scale_a, b[i] * scale_b);
 }
 // tile-codegen:end elementwise.direct.5 family
 
@@ -15585,7 +15587,9 @@ extern "C" __global__ void antfly_embedding_add_weighted_i32_q6_k_f32(
     unsigned int block = col / 256u;
     unsigned int value_index = col - block * 256u;
     const unsigned char* bp = weight + (src_row * row_blocks + block) * 210ull;
-    dst[idx] = antfly_q6k_value(bp, value_index) * lhs_scale + rhs[idx] * rhs_scale;
+    // The rounding of the gather then `antfly_add_weighted_scalars_f32`:
+    // the embedding's product fused, the other rounded.
+    dst[idx] = fmaf(antfly_q6k_value(bp, value_index), lhs_scale, rhs[idx] * rhs_scale);
 }
 // tile-codegen:end quant_cuda.embedding.0 family
 
@@ -15611,7 +15615,8 @@ extern "C" __global__ void antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32(A
         unsigned int idx = base + i;
         float token_value = antfly_q6k_value(bp, value_index);
         float normed_value = input[idx] * norm_scale * norm_weight[i];
-        dst[idx] = token_value * lhs_scale + normed_value * rhs_scale;
+        // The rounding of the gather then `antfly_add_weighted_scalars_f32`.
+        dst[idx] = fmaf(token_value, lhs_scale, normed_value * rhs_scale);
     }
 }
 // tile-codegen:end normalization.direct.0 family
