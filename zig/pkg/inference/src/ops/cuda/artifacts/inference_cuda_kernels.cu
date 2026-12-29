@@ -12263,7 +12263,26 @@ static __device__ __forceinline__ float antfly_route_bf16_value(float x) {
 template<bool BiasedSigmoid, bool Bf16Logits> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
     const float *l = logits + (unsigned long long)row * experts;
     unsigned int chosen[8]; float chosen_score[8];
-    for (unsigned int slot = 0u; slot < top_k; ++slot) {
+    if (experts <= 256u) {
+        // Each lane scores its experts (lane, lane + 32, ...) once and drops
+        // each chosen one; the same scores and comparisons as the loop below.
+        float s[8]; bool live[8];
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            const unsigned int e = lane + 32u * j;
+            live[j] = e < experts;
+            s[j] = live[j] ? (BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale) : 0.0f;
+        }
+        for (unsigned int slot = 0u; slot < top_k; ++slot) {
+            float best = -3.402823466e+38f; unsigned int best_id = 0xffffffffu;
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                const unsigned int e = lane + 32u * j;
+                if (live[j] && (s[j] > best || (s[j] == best && e < best_id))) { best = s[j]; best_id = e; }
+            }
+            antfly_route_best(best, best_id);
+            chosen[slot] = best_id; chosen_score[slot] = best;
+            for (unsigned int j = 0u; j < 8u; ++j) if (lane + 32u * j == best_id) live[j] = false;
+        }
+    } else for (unsigned int slot = 0u; slot < top_k; ++slot) {
         float best = -3.402823466e+38f; unsigned int best_id = 0xffffffffu;
         for (unsigned int e = lane; e < experts; e += 32u) {
             bool taken = false;

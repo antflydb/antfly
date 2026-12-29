@@ -86,7 +86,26 @@ fn body(comptime lang: Lang) []const u8 {
         \\template<bool BiasedSigmoid, bool Bf16Logits> {{inl}} void antfly_route_select_row({{dev}}const float *logits, {{dev}}const float *bias, {{dev}}const float *expert_scale, {{dev}}{{uint}} *ids, {{dev}}float *weights, {{uint}} row, {{uint}} experts, {{uint}} top_k, float logit_scale, float route_scale, {{uint}} lane) {
         \\    {{dev}}const float *l = logits + ({{ulong}})row * experts;
         \\    {{uint}} chosen[8]; float chosen_score[8];
-        \\    for ({{uint}} slot = 0u; slot < top_k; ++slot) {
+        \\    if (experts <= 256u) {
+        \\        // Each lane scores its experts (lane, lane + 32, ...) once and drops
+        \\        // each chosen one; the same scores and comparisons as the loop below.
+        \\        float s[8]; bool live[8];
+        \\        for ({{uint}} j = 0u; j < 8u; ++j) {
+        \\            const {{uint}} e = lane + 32u * j;
+        \\            live[j] = e < experts;
+        \\            s[j] = live[j] ? (BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale) : 0.0f;
+        \\        }
+        \\        for ({{uint}} slot = 0u; slot < top_k; ++slot) {
+        \\            float best = -3.402823466e+38f; {{uint}} best_id = 0xffffffffu;
+        \\            for ({{uint}} j = 0u; j < 8u; ++j) {
+        \\                const {{uint}} e = lane + 32u * j;
+        \\                if (live[j] && (s[j] > best || (s[j] == best && e < best_id))) { best = s[j]; best_id = e; }
+        \\            }
+        \\            antfly_route_best(best, best_id);
+        \\            chosen[slot] = best_id; chosen_score[slot] = best;
+        \\            for ({{uint}} j = 0u; j < 8u; ++j) if (lane + 32u * j == best_id) live[j] = false;
+        \\        }
+        \\    } else for ({{uint}} slot = 0u; slot < top_k; ++slot) {
         \\        float best = -3.402823466e+38f; {{uint}} best_id = 0xffffffffu;
         \\        for ({{uint}} e = lane; e < experts; e += 32u) {
         \\            bool taken = false;

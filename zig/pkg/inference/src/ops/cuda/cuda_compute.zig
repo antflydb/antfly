@@ -67199,6 +67199,71 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
     }
 }
 
+test "CUDA route selection matches the lib/tile reference with register-resident and reread scores" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    const route_select = @import("antfly_tile").route_select;
+    const rows: usize = 19;
+    const top_k: usize = 8;
+    // 128 experts take the register-resident scores; 384 the rereading loop.
+    // Repeated logits make ties, which go to the lower expert id.
+    for ([_]usize{ 128, 384 }) |experts| for ([_]route_select.Scoring{ .softmax, .biased_sigmoid }) |scoring| {
+        var prng = std.Random.DefaultPrng.init(experts + @backingInt(scoring));
+        const random = prng.random();
+        const logits = try a.alloc(f32, rows * experts);
+        defer a.free(logits);
+        for (logits, 0..) |*l, i| l.* = if (i % 5 == 3) logits[i - 1] else random.floatNorm(f32);
+        const bias = try a.alloc(f32, experts);
+        defer a.free(bias);
+        for (bias) |*b| b.* = if (scoring == .biased_sigmoid) random.float(f32) * 0.1 else 0;
+        const logits_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(logits, &.{ @intCast(rows), @intCast(experts) }));
+        defer cb.free(logits_ct);
+        const bias_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{@intCast(experts)}));
+        defer cb.free(bias_ct);
+        const routes = (try cb.moeSelectRoutesTensor(&.{
+            .layer_index = 0,
+            .router_logits = logits_ct,
+            .total = rows,
+            .num_experts = experts,
+            .top_k = top_k,
+            .scoring = if (scoring == .biased_sigmoid) .biased_sigmoid else .softmax,
+            .route_bias = if (scoring == .biased_sigmoid) bias_ct else null,
+            .route_scale = 2.5,
+        })) orelse return error.SkipZigTest;
+        defer cb.free(routes.ids);
+        defer cb.free(routes.weights);
+        const got_weights = try cb.toFloat32(routes.weights, a);
+        defer a.free(got_weights);
+        const got_ids = try routeSelectTestIds(&compute, routes.ids, rows * top_k, a);
+        defer a.free(got_ids);
+        for (0..rows) |row| {
+            var ids: [8]u32 = undefined;
+            var weights: [8]f32 = undefined;
+            route_select.reference(scoring, logits[row * experts ..][0..experts], bias, 1.0, 2.5, top_k, &ids, &weights);
+            for (0..top_k) |slot| {
+                try std.testing.expectEqual(ids[slot], got_ids[row * top_k + slot]);
+                try std.testing.expectApproxEqRel(weights[slot], got_weights[row * top_k + slot], 1e-5);
+            }
+        }
+    };
+}
+
+fn routeSelectTestIds(compute: *CudaCompute, ids: CT, count: usize, a: std.mem.Allocator) ![]u32 {
+    const bytes = try a.alloc(u8, count * 4);
+    defer a.free(bytes);
+    try compute.computeBackend().synchronize();
+    try tensorFromCt(ids).buffer.copyToHost(&compute.ctx, bytes);
+    const out = try a.alloc(u32, count);
+    @memcpy(std.mem.sliceAsBytes(out), bytes);
+    return out;
+}
+
 test "CUDA route selection scores BF16-valued logits like the lib/tile reference" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
