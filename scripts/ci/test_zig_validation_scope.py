@@ -132,6 +132,42 @@ class ZigValidationScopeTests(unittest.TestCase):
             sorted(arg for arg in replay if arg.startswith("-D")),
         )
 
+    def test_lake_fixture_selects_only_the_requested_inference_mode(self):
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        # Exercise the real argument handling and final flags without starting
+        # MinIO or building any compiler targets.
+        command = fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
+        script = (
+            fixture.split("repo_root=", 1)[0]
+            + "printf '%s\\n' "
+            + command.split("2>&1", 1)[0]
+        )
+        for options, expected in (
+            ([], []),
+            (["--no-local-inference"], ["-Dlocal-inference=false"]),
+            (["-Dstrip=false"], None),
+            (["--no-local-inference", "-j8"], None),
+        ):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    ["bash", "-c", script, "fixture", *options],
+                    capture_output=True,
+                    text=True,
+                )
+                if expected is None:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(result.stdout)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(
+                    [a for a in args if a.startswith("-Dlocal-inference=")], expected
+                )
+                self.assertEqual(
+                    [a for a in args if a.startswith("-Dstrip=")], ["-Dstrip=true"]
+                )
+                self.assertEqual([a for a in args if a.startswith("-j")], ["-j1"])
+
     def test_owner_cache_policy_overrides_setup_zig_defaults(self):
         workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
         jobs = dict(

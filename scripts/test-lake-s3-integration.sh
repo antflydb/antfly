@@ -15,6 +15,13 @@
 # limitations under the License.
 
 set -euo pipefail
+# CI reuses the preceding owner's full build. Storage-only runs can omit
+# the model runtime without changing the other integration-test settings.
+case "$#:${1-}" in
+  0:) ;;
+  1:--no-local-inference) set -- -Dlocal-inference=false ;;
+  *) echo "usage: $0 [--no-local-inference]" >&2; exit 2 ;;
+esac
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="v0.0.0-20250422221226-0d7408fc9969"
 access_key="antfly-lake-fixture"
@@ -89,11 +96,11 @@ export ZIG_LOCAL_CACHE_DIR="${repo_root}/zig/.zig-cache" ZIG_GLOBAL_CACHE_DIR="$
 cd "${repo_root}/zig"
 python3 tools/run_bounded_zig_build.py -- build lake-execution-abi-integration-test \
   -Doptimize=debug -Dstrip=true -Dcpu=baseline -Dshared-image-operations=true -Dshared-lake-execution=true \
-  -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee "${report_dir}/test.log"
+  -Dmetal=false -Dcuda=false -Dsystem-blas=false "$@" --summary all -j1 2>&1 | tee "${report_dir}/test.log"
 # An environment-gated skip must never be reported as cloud/transport success.
-python3 - "${report_dir}" <<'PYREPORT'
+python3 - "${report_dir}" "$@" <<'PYREPORT'
 import json, pathlib, platform, sys
 root = pathlib.Path(sys.argv[1])
 assert "LAKE_S3_QUALIFIED source=s3 artifacts=s3 catalog=managed pinned=7 head=8 missing_head=fenced incarnation=fenced retired=fenced" in (root / "test.log").read_text(), "missing successful real S3 completion marker"
-(root / "result.json").write_text(json.dumps({"passed": True, "scope": "local MinIO S3-compatible object/catalog/pin reopen; not AWS/GCS or cloud retention qualification", "host": platform.platform(), "source_module": json.loads((root / "source-module.json").read_text()), "binary_sha256": (root / "binary-sha256.txt").read_text().strip(), "pinned_snapshot": 7, "later_head": 8, "missing_head_fenced": True, "wrong_incarnation_fenced": True, "retirement_fenced": True}, indent=2) + "\n")
+(root / "result.json").write_text(json.dumps({"passed": True, "scope": "local MinIO S3-compatible object/catalog/pin reopen; not AWS/GCS or cloud retention qualification", "host": platform.platform(), "local_inference": "-Dlocal-inference=false" not in sys.argv[2:], "source_module": json.loads((root / "source-module.json").read_text()), "binary_sha256": (root / "binary-sha256.txt").read_text().strip(), "pinned_snapshot": 7, "later_head": 8, "missing_head_fenced": True, "wrong_incarnation_fenced": True, "retirement_fenced": True}, indent=2) + "\n")
 PYREPORT
