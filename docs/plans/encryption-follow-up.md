@@ -102,6 +102,64 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### December 29 UTC backup identity and voter checks
+
+Before merging [#2298](https://github.com/antflydb/antfly/pull/2298),
+the macOS arm64 CLI `1cf4d9c5b143` passed 120 stripped Debug build steps.
+The 12 selected tests included prepared-owner recovery deadlines.
+The two [native backup drills](../../zig/e2e/antfly/test_hosted_backup_signers.py)
+completed in 293 seconds with separate data and metadata signer fixtures.
+Both exercised capture, publication, and recovery. The
+[cohort driver](../../zig/pkg/antfly/src/api/backup_cohort_driver.zig)
+also checks each owner seal, captured table, artifact and revision before
+releasing retention pins. Five [partition recovery cases](../../zig/e2e/antfly/test_relational_integrity_recovery.py)
+passed in 209 seconds, including lost child replies on Raft and QuePaxa
+with native and replicated tables.
+
+The next stripped Debug CLI, `989defcac39a`, passed 225 build steps,
+including 479 test executions across overlapping suites. These included
+the cohort checks, routed read refusals, retained cursors, and authorization
+of protected inputs in guarded joins. The [managed range case](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed on this package in 358 seconds on another macOS arm64 host,
+including revocation with a prepared mixed join. The test retained its
+ten-second connection timeout and omitted the optional PostgreSQL server.
+On the earlier `efdef9185a8a` package a fresh admin connection timed
+out before submitting a grant change. The rerun does not establish the
+cause of that timeout. Neither build includes #2298. Merge `92592cff53`
+brought in that change at `b2e5149b34`. Merge `27920d6002` then brought in
+[#2305](https://github.com/antflydb/antfly/pull/2305) at `b0f31d975d`.
+
+On the same `989defcac39a` CLI the six [backup discovery](../../zig/e2e/antfly/test_metadata_mutation_discovery.py)
+and [partial backup](../../zig/e2e/antfly/test_backup_restore.py) cases passed
+in 112 seconds. They checked observation after losing the cohort reply and
+a read, and reuse of an admitted ID after a cold catalog restart. Six mixed
+relational restores passed in 388 seconds with coordinator and owner crashes.
+Raft and QuePaxa each recovered portable, native and native tree backups.
+
+All 13 selected [boot enrollment cases](../../zig/e2e/antfly/test_sql_boot_enrollment.py)
+passed across focused runs after the fixture changes. Native child scopes
+now use the signed creation plan identity. The cases cover a self-reference
+added with `ALTER TABLE`, an inline reference to a separate parent and
+retirement with `DROP TABLE ... CASCADE`. The native owner rejects adding
+the cross-image reference with `ALTER TABLE` and dropping it with a plain
+`DROP TABLE`. These tests do not establish support for those operations.
+
+After #2298 the [portable backup suite](../../zig/pkg/antfly-embedded/src/storage/portable_backup.zig)
+passed 76 tests. The 192-object check measures peak reader allocations
+during inspection and import. The 65,536-row check exercises a cursor over
+small rows. Neither measures process RSS. The 86 [metadata retirement tests](../../zig/pkg/antfly/src/metadata/storage/apply_store.zig)
+passed, including rejection of a missing or substituted ML-DSA-87
+countersignature on archived boot evidence during replay and verification.
+
+The [kind rotation drill](../../scripts/recovery/kind_rotation.py)
+confirms the resumed pod, immutable checkpoint, original PVC and receipt
+digest for every restarted voter after catch-up. The drill writes the
+next fleet checkpoint only after these checks pass. The offline kind
+suites passed 535 checks and the packaged interruption test passed with
+stripped ReleaseFast CLI `ce6f01ba6d78` and library `ce79f2b52934`.
+These results cover local fixtures. They do not establish the state of
+a Kubernetes deployment or any cloud provider.
+
 ### Interrupted restore jobs across released upgrades
 
 The [Raft upgrade fixture](../../zig/e2e/antfly/test_backup_restore.py)
