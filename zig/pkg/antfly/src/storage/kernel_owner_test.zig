@@ -3320,6 +3320,8 @@ test "opaque storage owner performs coarse batch and query on one live DB" {
     const doc_d = std.mem.indexOf(u8, dense_response.bytes(), "doc:d") orelse return error.MissingDenseHit;
     try std.testing.expect(doc_c < doc_d);
 
+    // The Raft owner has no dispatcher in this fixture. Extraction replay
+    // must request admission again instead of publishing a local mutation.
     var reprocessed = try owner.artifactOperationJson(
         "docs",
         .reprocess_document,
@@ -3329,72 +3331,7 @@ test "opaque storage owner performs coarse batch and query on one live DB" {
         false,
     );
     defer reprocessed.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, reprocessed.bytes(), "\"handled\":true") != null);
-
-    var reprocessed_range = try owner.artifactOperationJson(
-        "docs",
-        .reprocess_document_range,
-        "{\"artifact_name\":\"document_units_v1\",\"request\":{\"from_key\":\"doc:artifact\",\"to_key\":\"doc:b\",\"limit\":1}}",
-        null,
-        null,
-        false,
-    );
-    defer reprocessed_range.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, reprocessed_range.bytes(), "\"reprocessed\":1") != null);
-
-    var placement = try owner.artifactOperationJson(
-        "docs",
-        .update_child_range_placement,
-        "{\"doc_key\":\"doc:artifact\",\"artifact_name\":\"document_units_v1\",\"update\":{\"range_id\":\"range:000000\",\"placement\":\"remote\",\"owner_group_id\":7002,\"placement_generation\":3,\"route_status\":\"remote_committed\",\"split_eligible\":true}}",
-        null,
-        null,
-        false,
-    );
-    defer placement.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, placement.bytes(), "\"handled\":true") != null);
-
-    const ChildRangeCapture = struct {
-        calls: usize = 0,
-        owner_group_id: u64 = 0,
-        saw_document: bool = false,
-        saw_artifact: bool = false,
-
-        fn dispatch(
-            ptr: ?*anyopaque,
-            owner_group_id: u64,
-            request_json: abi.BorrowedBytes,
-        ) callconv(.c) abi.Status {
-            const self: *@This() = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
-            self.calls += 1;
-            self.owner_group_id = owner_group_id;
-            self.saw_document = std.mem.indexOf(u8, request_json.slice(), "\"doc_key\":\"doc:artifact\"") != null;
-            self.saw_artifact = std.mem.indexOf(u8, request_json.slice(), "\"artifact_name\":\"document_units_v1\"") != null;
-            return .ok;
-        }
-    };
-    var child_range_capture = ChildRangeCapture{};
-    var routed_batch = try owner.batchJsonWithDocumentChildRangeDispatcher(
-        "docs",
-        "{\"inserts\":{\"doc:artifact\":{\"title\":\"artifact updated\",\"url\":\"data:text/plain;base64,YmV0YQ==\"}},\"sync_level\":\"full_index\"}",
-        &child_range_capture,
-        ChildRangeCapture.dispatch,
-    );
-    defer routed_batch.deinit();
-    try std.testing.expectEqual(@as(usize, 1), child_range_capture.calls);
-    try std.testing.expectEqual(@as(u64, 7002), child_range_capture.owner_group_id);
-    try std.testing.expect(child_range_capture.saw_document);
-    try std.testing.expect(child_range_capture.saw_artifact);
-
-    var empty_child_batch = try owner.artifactOperationJson(
-        "docs",
-        .apply_child_range_batch,
-        "{\"doc_key\":\"doc:artifact\",\"artifact_name\":\"document_units_v1\",\"batch\":{}}",
-        null,
-        null,
-        false,
-    );
-    defer empty_child_batch.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, empty_child_batch.bytes(), "\"sequence\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reprocessed.bytes(), "\"retry_admission\":true") != null);
 
     var corrupted = try owner.artifactOperationJson(
         "docs",
@@ -3496,6 +3433,109 @@ test "opaque storage owner performs coarse batch and query on one live DB" {
         error.InvalidArgument,
         owner.backupJson("articles", backup_root, "wrong-table", .native),
     );
+}
+
+test "opaque storage owner performs local extraction replay and child range routing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/extraction", .{root});
+    defer std.testing.allocator.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+        .online_source_authority = 2,
+    });
+    defer owner.deinit();
+    try owner.configure("docs", "",
+        \\{"full_text_index_v0":{"type":"full_text","enrichments":[{"name":"document_units_v1","kind":"asset","field":"url","content_type":"application/json","producer_json":"{\"type\":\"document_extraction\",\"config\":{}}"}]}}
+    );
+    var batch = try owner.batchJson("docs",
+        \\{"inserts":{"doc:artifact":{"title":"artifact","url":"data:text/plain;base64,YWxwaGEgYmV0YQ=="}},"sync_level":"full_index"}
+    );
+    defer batch.deinit();
+
+    var reprocessed = try owner.artifactOperationJson(
+        "docs",
+        .reprocess_document,
+        "{\"doc_key\":\"doc:artifact\",\"artifact_name\":\"document_units_v1\"}",
+        null,
+        null,
+        false,
+    );
+    defer reprocessed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, reprocessed.bytes(), "\"handled\":true") != null);
+
+    var reprocessed_range = try owner.artifactOperationJson(
+        "docs",
+        .reprocess_document_range,
+        "{\"artifact_name\":\"document_units_v1\",\"request\":{\"from_key\":\"doc:a\",\"to_key\":\"doc:b\",\"limit\":1}}",
+        null,
+        null,
+        false,
+    );
+    defer reprocessed_range.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, reprocessed_range.bytes(), "\"reprocessed\":1") != null);
+
+    var placement = try owner.artifactOperationJson(
+        "docs",
+        .update_child_range_placement,
+        "{\"doc_key\":\"doc:artifact\",\"artifact_name\":\"document_units_v1\",\"update\":{\"range_id\":\"range:000000\",\"placement\":\"remote\",\"owner_group_id\":7002,\"placement_generation\":3,\"route_status\":\"remote_committed\",\"split_eligible\":true}}",
+        null,
+        null,
+        false,
+    );
+    defer placement.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, placement.bytes(), "\"handled\":true") != null);
+
+    const ChildRangeCapture = struct {
+        calls: usize = 0,
+        owner_group_id: u64 = 0,
+        saw_document: bool = false,
+        saw_artifact: bool = false,
+
+        fn dispatch(
+            ptr: ?*anyopaque,
+            owner_group_id: u64,
+            request_json: abi.BorrowedBytes,
+        ) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+            self.calls += 1;
+            self.owner_group_id = owner_group_id;
+            self.saw_document = std.mem.indexOf(u8, request_json.slice(), "\"doc_key\":\"doc:artifact\"") != null;
+            self.saw_artifact = std.mem.indexOf(u8, request_json.slice(), "\"artifact_name\":\"document_units_v1\"") != null;
+            return .ok;
+        }
+    };
+    var child_range_capture = ChildRangeCapture{};
+    var routed_batch = try owner.batchJsonWithDocumentChildRangeDispatcher(
+        "docs",
+        "{\"inserts\":{\"doc:artifact\":{\"title\":\"artifact updated\",\"url\":\"data:text/plain;base64,YmV0YQ==\"}},\"sync_level\":\"full_index\"}",
+        &child_range_capture,
+        ChildRangeCapture.dispatch,
+    );
+    defer routed_batch.deinit();
+    try std.testing.expectEqual(@as(usize, 1), child_range_capture.calls);
+    try std.testing.expectEqual(@as(u64, 7002), child_range_capture.owner_group_id);
+    try std.testing.expect(child_range_capture.saw_document);
+    try std.testing.expect(child_range_capture.saw_artifact);
+
+    var empty_child_batch = try owner.artifactOperationJson(
+        "docs",
+        .apply_child_range_batch,
+        "{\"doc_key\":\"doc:artifact\",\"artifact_name\":\"document_units_v1\",\"batch\":{}}",
+        null,
+        null,
+        false,
+    );
+    defer empty_child_batch.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, empty_child_batch.bytes(), "\"sequence\":0") != null);
 }
 
 test "linked storage checkpoint relay pins context until fenced detach" {

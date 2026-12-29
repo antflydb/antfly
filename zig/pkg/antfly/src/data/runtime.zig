@@ -31920,7 +31920,7 @@ pub const DataServer = struct {
         }
     }
 
-    fn recoverRestoreDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
+    fn recoverRestoreDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext) anyerror!antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         return recoverRestoreDescriptorWithProgress(ptr, alloc, group_id, table_name, scope, plan_id, use, context, null);
     }
 

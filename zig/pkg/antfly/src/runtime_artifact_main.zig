@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const bridge = @import("runtime_bridge.zig");
+const local_inference = @import("antfly_build_capabilities").local_inference_runtime;
 const role_options = @import("runtime_artifact_options");
 const structlog = @import("structlog");
 const inference_process_supervisor = @import("antfly_platform").inference_process_supervisor;
@@ -74,6 +75,7 @@ fn mainImpl(init: std.process.Init) anyerror!void {
             std.mem.eql(u8, argument_views.items[1].slice(), "_worker")
     else
         false;
+    if (!local_inference and worker_invocation) return error.UnsupportedOperation;
     if (worker_invocation) command = "inference";
     const runtime_arguments = if (worker_invocation) argument_views.items[1..] else argument_views.items;
 
@@ -110,7 +112,7 @@ fn mainImpl(init: std.process.Init) anyerror!void {
         .data => antfly_runtime_data(&context),
         .inference => antfly_runtime_inference(&context),
         .metadata => antfly_runtime_metadata(&context),
-        .standalone => if (worker_invocation) antfly_runtime_inference(&context) else antfly_runtime_standalone(&context),
+        .standalone => if (local_inference and worker_invocation) antfly_runtime_inference(&context) else antfly_runtime_standalone(&context),
     };
     if (code != 0) std.process.exit(@intCast(code));
 }

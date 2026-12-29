@@ -37,7 +37,7 @@ pub fn add(
     optimize: std.lang.Optimize,
     imports: AntflyRootImports,
     vopr: *std.Build.Module,
-    artifacts: [@typeInfo(runtime.RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
+    artifacts: runtime.RuntimeArtifacts,
 ) Result {
     const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
     const source_filter = b.option([]const []const u8, "storage-owner-source-test-filter", "Compile and run matching provisioned storage owner tests");
@@ -65,7 +65,7 @@ pub fn add(
             // This suite drives the public API-key document route against a
             // paused storage owner. Reuse the combined API/storage contracts.
             owner_imports.configureStorageBenchmark(b, module);
-            module.addImport("antfly_lite_options", owner_imports.lite_options);
+            module.addImport("antfly_build_capabilities", owner_imports.build_capabilities);
         } else owner_imports.configureStorage(b, module, true);
         owner_imports.storage_boundary.configureProfile(module, true, true, owner_imports.boundary_profile);
         if (comptime index < 3) {
@@ -100,9 +100,9 @@ pub fn add(
                 .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
             });
             tests.executable.root_module.addObject(test_metadata.object);
-            // The provisioned source suite opens the Debug storage engine
-            // on the test process's main thread, like the Debug CLI.
-            if (index == 1 and optimize == .debug) tests.executable.stack_size = 32 * 1024 * 1024;
+            // Both owner suites open the Debug engine on the main thread.
+            // Match the CLI stack for metadata snapshot and FK recovery.
+            if (index < 2 and optimize == .debug) tests.executable.stack_size = 32 * 1024 * 1024;
             if (index == 1) @import("../../../build_support/antfly/test_support.zig").addTestCheckStep(b, tests.object, "antfly-storage-owner-source-check", "Type-check the owning provisioned source tests without emitting their binary");
             if (index == 1) {
                 // Callback fixtures drive the real C ABI hooks without opening
@@ -122,8 +122,7 @@ pub fn add(
                 b.step("enrichment-compute-owner-test", "Run the compiled media owner contract regressions").dependOn(&runs[index].step);
                 tests.executable.root_module.linkLibrary(artifacts[@backingInt(runtime.RuntimeLibraryUnit.enrichment_compute)].?);
             } else {
-                inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-                    tests.executable.root_module.linkLibrary(artifacts[@backingInt(@as(runtime.RuntimeLibraryUnit, unit))].?);
+                runtime.linkStorageRuntime(tests.executable.root_module, artifacts, imports.local_inference);
             }
         } else {
             test_metadata.link(module);
@@ -136,8 +135,7 @@ pub fn add(
             });
         }
         if (index == 3) {
-            inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-                module.linkLibrary(artifacts[@backingInt(@as(runtime.RuntimeLibraryUnit, unit))].?);
+            runtime.linkStorageRuntime(module, artifacts, imports.local_inference);
         }
     }
     const pdf_client = b.createModule(.{
@@ -233,8 +231,7 @@ pub fn add(
         .max_rss = 2 * 1024 * 1024 * 1024,
     });
     opaque_tests.executable.root_module.addObject(test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        opaque_tests.executable.root_module.linkLibrary(artifacts[@backingInt(@as(runtime.RuntimeLibraryUnit, unit))].?);
+    runtime.linkStorageRuntime(opaque_tests.executable.root_module, artifacts, imports.local_inference);
     runs[3] = opaque_tests.run(b);
     b.step("opaque-query-owner-test", "Test complete queries, retained generations and controls from an opaque consumer").dependOn(&runs[3].step);
     b.step("local-query-owner-test", "Check retained-generation continuation through the production query owner").dependOn(&runs[3].step);
@@ -257,8 +254,7 @@ pub fn add(
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     handoff_tests.executable.root_module.addObject(test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        handoff_tests.executable.root_module.linkLibrary(artifacts[@backingInt(@as(runtime.RuntimeLibraryUnit, unit))].?);
+    runtime.linkStorageRuntime(handoff_tests.executable.root_module, artifacts, imports.local_inference);
     const run_physical_owners = handoff_tests.run(b);
     runs[0].step.dependOn(&run_physical_owners.step);
     b.step("antfly-storage-owner-handoff-reopen-test", "Run physical shared-context owner receipt and schema-control reopen regressions")

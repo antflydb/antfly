@@ -1169,13 +1169,11 @@ pub fn create(b: *std.Build) ?Artifacts {
         const entry = linked_consumer_modules.getOrPut(b.allocator, tests.root_module) catch @panic("OOM");
         if (entry.found_existing) continue;
         tests.root_module.addObject(consumer_test_metadata.object);
-        inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-            tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+        antfly_runtime_build.linkStorageRuntime(tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     }
     const standalone_initial_fk_tests = owner_tests.standalone_initial_fk_tests;
     standalone_initial_fk_tests.root_module.addObject(consumer_test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        standalone_initial_fk_tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+    antfly_runtime_build.linkStorageRuntime(standalone_initial_fk_tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     const run_standalone_initial_fk_tests = antfly_tests_build.addFilteredTestRunArtifact(b, standalone_initial_fk_tests);
     b.step("antfly-standalone-initial-fk-test", "Run linked native standalone initial-FK owner publication tests").dependOn(&run_standalone_initial_fk_tests.step);
     const sql_connection_admission_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
@@ -1262,8 +1260,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     // Keep this focused target without compiling a duplicate aggregate image.
     const standalone_policy_ha_tests = owner_tests.standalone_policy_ha_tests;
     standalone_policy_ha_tests.root_module.addObject(consumer_test_metadata.object);
-    inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-        standalone_policy_ha_tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+    antfly_runtime_build.linkStorageRuntime(standalone_policy_ha_tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     const run_standalone_policy_ha_tests = antfly_tests_build.addFilteredTestRunArtifact(b, standalone_policy_ha_tests);
     b.step("antfly-standalone-policy-ha-test", "Run native standalone and HA row-policy publication regressions").dependOn(&run_standalone_policy_ha_tests.step);
     // Native activation must remain covered by the existing physical-owner
@@ -1289,8 +1286,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         const entry = linked_consumer_modules.getOrPut(b.allocator, tests.root_module) catch @panic("OOM");
         if (entry.found_existing) continue;
         tests.root_module.addObject(consumer_test_metadata.object);
-        inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
-            tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
+        antfly_runtime_build.linkStorageRuntime(tests.root_module, runtime_library_artifacts, production_antfly_imports.local_inference);
     }
 
     const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, runtime_library_artifacts);
@@ -1399,6 +1395,7 @@ pub fn create(b: *std.Build) ?Artifacts {
             .optimize = optimize,
         }),
     });
+    lite_cli_smoke.root_module.addImport("antfly_build_capabilities", production_antfly_imports.build_capabilities);
     const run_antfly_lite_cli_smoke = b.addRunArtifact(lite_cli_smoke);
     run_antfly_lite_cli_smoke.addArtifactArg2(antfly_main, .{ .make_absolute = true });
     b.step("cli-smoke-test", "Exercise public Lite and inference commands without model downloads").dependOn(&run_antfly_lite_cli_smoke.step);

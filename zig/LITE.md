@@ -858,13 +858,13 @@ unexpectedly start sending data to a network provider.
 
 #### Local Embedded Inference
 
-Local inference is built in, not optional packaging: every `libantfly` and `antfly` build links the inference runtime (see COMPILATION.md's
-"C API composition" section). There is no separate base/full build distinction -- `zig build
-capi` always links the inference archive (2026-09-17 product decision: Lite
-hosts get local inference without a separate runtime, at the cost of a much
-larger shared library).
+The default `libantfly` and `antfly` builds include the local model runtime.
+Use `-Dlocal-inference=false` to omit it from both products. Lite then reports
+`local_inference_runtime: false`. A local-runtime request cannot start a
+provider in this build. Applications can supply vectors or configure a remote
+provider explicitly.
 
-Opening a Lite handle with the local-runtime-configured flag constructs an
+In the default build, opening a Lite handle with the local-runtime-configured flag constructs an
 embedded inference provider owned by the handle and reports
 `local_inference_runtime: true` and `inference_mode: "local_embedded"`.
 Adding an `embeddings` index whose `embedder` (or chunker/extractor producer)
@@ -1027,9 +1027,8 @@ Build and test targets:
 - `lite`: build and install the Lite-only CLI, `libantfly`, and its C header.
 - `lite-test`: run Lite backend, CLI, bindings, examples, and C ABI packaging
   checks, including smoke tests for both the Lite-only and full Antfly CLIs.
-- `antfly capi`: build the full Antfly CLI and `libantfly`. Use
-  `-Dlite-local-inference-runtime=true` when the embedding supplies a local
-  inference runtime and should advertise that capability.
+- `antfly capi`: build the full Antfly CLI and `libantfly`. Add
+  `-Dlocal-inference=false` to exclude the local model runtime.
 - `wasm`: build and install the embedded database and inference WASM bundle.
   `wasm-test` builds the bundle and runs its Node smoke test.
 
