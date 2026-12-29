@@ -204,6 +204,15 @@ with the same bits retain their receipts. Once the installed checkpoint
 covers both the decision and the expiry boundary, compaction can discard
 the nonce and command bytes. The authenticated record retains the issuing
 index and decision digest for prefix verification and voter catch-up.
+
+Each voter keeps one copy of the full decision digest in a paged payload
+index. Dense and out-of-order decisions refer to that copy by a local
+32-bit position. Lookup compares the full digest. Rehydrating a payload
+preserves its position, including references from out-of-order decisions.
+The voter reserves index capacity before appending to the WAL. Replay and
+compaction rebuild the positions independently, so snapshots and peer
+messages never depend on another voter's allocation order.
+
 Application result compaction replaces expired windowed outcomes before the
 checkpoint boundary with an expiry marker. Snapshots preserve that marker
 and validate its eligibility against the committed history and snapshot cut.

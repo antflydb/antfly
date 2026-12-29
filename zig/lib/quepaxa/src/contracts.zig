@@ -1336,6 +1336,52 @@ fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: us
     try std.testing.expect(latest_decision_step >= minimum_decision_step);
 }
 
+test "sparse decisions keep their payload positions across gaps, growth and cold recovery" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const cfg: Log.Config = .{ .node = 1, .group = 9, .epoch = 2, .members = .{1} };
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+
+    // Store payloads in reverse decision order. The first decision and the
+    // last one refer to the same payload at position zero.
+    const slots = 517;
+    const first = Log.digest(1, "data");
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        var i: u64 = slots;
+        while (i > 1) : (i -= 1) {
+            const request = if (i == slots) 1 else i;
+            const value = Log.digest(request, "data");
+            try log.retain(value, request, "data");
+            try log.learnFrom(1, try log.slot(i), value);
+        }
+        try std.testing.expectEqual(0, log.committed);
+    }
+    {
+        var log = try Log.recover(a, &wal, cfg);
+        defer log.deinit();
+        try std.testing.expectEqual(@as(?u64, null), try log.receipt(1, first));
+        try log.learnFrom(1, try log.slot(1), first);
+        try std.testing.expectEqual(slots, log.committed);
+    }
+    var log = try Log.recover(a, &wal, cfg);
+    defer log.deinit();
+    var hash: [32]u8 = @splat(0);
+    for (1..slots + 1) |i| {
+        const request = if (i == slots) 1 else i;
+        const value = Log.digest(request, "data");
+        try std.testing.expectEqual(@as(?u64, request), try log.receipt(request, value));
+        hash = qp.membership.extend(hash, cfg.epoch, value);
+    }
+    try std.testing.expectEqual(hash, try log.prefixHash(slots));
+    const last = (try log.next(a, slots - 1)).?;
+    defer last.content.deinit(a);
+    try std.testing.expectEqual(.duplicate, last.disposition);
+    try std.testing.expectEqual(1, last.first_index);
+}
+
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(1, TestWal);
@@ -1961,6 +2007,64 @@ test "a pipelined windowed vote shares durability and fences predecessor retries
     frame[0..4].* = "QPB1".*;
     try std.testing.expectError(error.InvalidConsensusRecord, reopened.fetch(a, first_value));
     try std.testing.expectError(error.InvalidConsensusRecord, Log.recover(a, &wal, config));
+}
+
+test "a staged payload at a page boundary survives lost sync without inventing a decision" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 7, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true, .incarnation = @splat(18) };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    const command = "same command";
+    const next = 129;
+    const request = Log.windowedRequest(0, next);
+    const value = Log.windowedDigest(request, command);
+    {
+        var fault = std.testing.FailingAllocator.init(a, .{});
+        var log = try Log.create(fault.allocator(), &wal, config);
+        defer log.deinit();
+        for (1..next) |i| {
+            const previous = Log.windowedRequest(0, i);
+            try log.catchUp(2, try log.slot(i), Log.windowedDigest(previous, command), previous, command);
+        }
+        const slot = try log.slot(next);
+        const before = wal.lastLsn();
+        fault.fail_index = fault.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, log.catchUp(2, slot, value, request, command));
+        try std.testing.expectEqual(before, wal.lastLsn());
+        try std.testing.expectEqual(null, try log.committedWindowedRequest(request));
+        fault.fail_index = std.math.maxInt(usize);
+
+        // MemoryWal appends and syncs one frame at a time. Only the payload
+        // reached disk, and no other operation can proceed until replay.
+        wal.fail_sync = true;
+        try std.testing.expectError(error.SyncFailure, log.catchUp(2, slot, value, request, command));
+        try std.testing.expectEqual(before + 1, wal.lastLsn());
+        try std.testing.expectError(error.RecoveryRequired, log.catchUp(2, slot, value, request, command));
+        wal.fail_sync = false;
+    }
+    const staged = wal.lastLsn();
+    {
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        try std.testing.expectEqual(null, try log.committedWindowedRequest(request));
+        try log.catchUp(2, try log.slot(next), value, request, command);
+        try std.testing.expectEqual(staged + 1, wal.lastLsn());
+    }
+    var recovered = try Log.recover(a, &wal, config);
+    defer recovered.deinit();
+    try recovered.catchUp(2, try recovered.slot(next), value, request, command);
+    try std.testing.expectEqual(staged + 1, wal.lastLsn());
+    for (1..next + 1) |i| {
+        const key = Log.windowedRequest(0, i);
+        const receipt = (try recovered.committedWindowedRequest(key)).?;
+        try std.testing.expectEqual(i, receipt.index);
+        try std.testing.expectEqual(Log.windowedDigest(key, command), receipt.value);
+        const content = try recovered.fetch(a, receipt.value);
+        defer content.deinit(a);
+        try std.testing.expectEqual(key, content.request);
+        try std.testing.expectEqualSlices(u8, command, content.bytes());
+    }
 }
 
 test "windowed receipt index preserves keys across growth and cold replay" {

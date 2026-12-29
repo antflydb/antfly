@@ -3684,7 +3684,7 @@ The repeated replacement run also recovered all acknowledged writes across
 four successive replacements.
 [Hosted results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-packed-inherited-receipts-2026-12-15-macos-arm64.jsonl)
 
-Run `zig build quepaxa-receipt-memory-bench -Doptimize=ReleaseFast -Dstrip=true`
+Run `zig build quepaxa-receipt-memory-bench -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false`
 from `zig/` to measure the heap retained by a cold voter with 65,535 archived
 fingerprints. The benchmark counts consensus allocations separately from
 the in-memory WAL and checks every archived request and fingerprint with
@@ -3723,6 +3723,23 @@ the start of the last window expired exactly at the cut. Lookup made zero
 WAL reads. The voter retained 426,134,184 heap bytes excluding the in-memory
 WAL. The retry window bounds indexed IDs. Committed prefix evidence and
 opaque receipts still grow with history.
+
+On December 29 the [paged payload index](../../lib/quepaxa/src/payload_index.zig)
+reduced retained voter heap by 49.1% in the two-window run on macOS arm64.
+The table shows bytes after cold recovery. Both layouts used stripped
+ReleaseFast builds with local inference disabled and excluded the in-memory WAL.
+
+| Workload | Previous index | Paged payloads and 32-bit positions |
+| --- | ---: | ---: |
+| 65,535 compacted receipts with fingerprints | 16,429,160 | 9,886,624 |
+| 65,535 exact-only compacted receipts | 13,904,872 | 7,362,336 |
+| 65,536 live windowed IDs | 13,904,872 | 7,362,336 |
+| 2,097,152 decisions across two windows | 426,134,184 | 216,709,984 |
+
+Every retry lookup completed without reading the WAL. The two-window run
+again rejected 1,048,577 expired IDs and recovered all 1,048,575 live
+positions and digests. The measurement covers the consensus allocations
+tracked by the benchmark. It does not bound the size of a voter’s history.
 
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
