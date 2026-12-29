@@ -32896,7 +32896,7 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const pair = try scratch.borrowRange(plane, plane);
     const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
     const rank_rows = try scratch.borrowRange(4 * plane, rank_bytes);
-    if (residual_mix.Module.controllerAdmits(request.width, request.rank)) row8: {
+    if (self.residual_mix.row8 and residual_mix.Module.controllerAdmits(request.width, request.rank)) row8: {
         var output = try bf16Output(self, rows, width, false);
         defer output.deinit();
         self.residual_mix.controller(&self.ctx, .{
@@ -32960,7 +32960,7 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
     const group: mix.RowGroup = .{ .width = request.width, .broadcast_destination = true };
     var messages = try allocDeviceBuffer(self, 3 * width * 4);
     defer releaseDeviceBuffer(self, &messages);
-    if (mix.Module.controllerAdmits(request.width, request.rank)) row8: {
+    if (self.residual_mix.row8 and mix.Module.controllerAdmits(request.width, request.rank)) row8: {
         var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
         defer releaseDeviceBuffer(self, &rank_rows);
         var blended = try allocDeviceBuffer(self, 3 * width * 4);

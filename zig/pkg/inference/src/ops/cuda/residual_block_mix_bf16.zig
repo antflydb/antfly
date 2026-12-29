@@ -394,6 +394,7 @@ pub const Module = struct {
     }
 
     pub fn controller(self: *Module, ctx: *Context, c: Controller) !void {
+        if (!self.row8) return error.InvalidShape;
         const count: usize = try c.shape.values();
         if (!controllerAdmits(c.shape.width, c.rank) or !std.math.isFinite(c.epsilon) or c.epsilon <= 0) return error.InvalidShape;
         const rank_values = @as(usize, c.shape.rows) * c.rank;
@@ -445,6 +446,7 @@ pub const Module = struct {
     };
 
     pub fn controllerThree(self: *Module, ctx: *Context, c: ControllerThree) !void {
+        if (!self.row8) return error.InvalidShape;
         if (!controllerAdmits(c.width, c.rank) or !std.math.isFinite(c.epsilon) or c.epsilon <= 0) return error.InvalidShape;
         const width: usize = c.width;
         const matrix_bytes = @as(usize, c.rank) * width * 4;

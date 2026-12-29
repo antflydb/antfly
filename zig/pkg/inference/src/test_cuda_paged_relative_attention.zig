@@ -893,7 +893,7 @@ const ResidualCase = struct {
 test "CUDA row-of-eight residual mix and controller give each row the same bits at one to eight rows" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
-    var module: residual.Module = .{};
+    var module: residual.Module = .{ .row8 = true };
     defer module.deinit(&ctx);
     var reference = try ResidualCase.init(&ctx, 8);
     defer reference.deinit(&ctx);
@@ -932,7 +932,7 @@ test "CUDA row-of-eight residual mix and controller give each row the same bits 
 test "CUDA row-of-eight residual controller follows an F64 reference" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
-    var module: residual.Module = .{};
+    var module: residual.Module = .{ .row8 = true };
     defer module.deinit(&ctx);
     var case = try ResidualCase.init(&ctx, 2);
     defer case.deinit(&ctx);
@@ -1023,7 +1023,7 @@ test "CUDA row-of-eight residual controller follows an F64 reference" {
 test "CUDA row-of-eight residual adjoints follow the 128-thread adjoints" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
-    var fast: residual.Module = .{};
+    var fast: residual.Module = .{ .row8 = true };
     defer fast.deinit(&ctx);
     var block128: residual.Module = .{ .row8 = false };
     defer block128.deinit(&ctx);
@@ -1112,7 +1112,7 @@ test "CUDA row-of-eight residual adjoints follow the 128-thread adjoints" {
 test "CUDA row-of-eight residual three controllers equal three one-row controllers" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
-    var module: residual.Module = .{};
+    var module: residual.Module = .{ .row8 = true };
     defer module.deinit(&ctx);
     var case = try ResidualCase.init(&ctx, 3);
     defer case.deinit(&ctx);
