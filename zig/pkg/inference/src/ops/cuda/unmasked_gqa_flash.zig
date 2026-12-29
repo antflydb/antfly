@@ -138,6 +138,12 @@ pub const Module = struct {
         /// position pairs; a row inside a span also sees the span's later
         /// rows (an image's soft tokens attending to each other).
         spans: ?Buffer = null,
+        /// The first `prefix` logical keys come from these dense rows of
+        /// `kv_heads * dim` F16 values (a constant prefix converted once);
+        /// `k`, `v` and `table` then hold the keys after it.
+        k_prefix: ?Buffer = null,
+        v_prefix: ?Buffer = null,
+        prefix: usize = 0,
     };
 
     /// Returns false when the device or the geometry is not supported,
@@ -153,10 +159,22 @@ pub const Module = struct {
         const row_bytes = r.kv_heads * r.dim * @sizeOf(u16);
         const query_bytes = try std.math.mul(usize, try std.math.mul(usize, r.rows, r.heads * r.dim), @sizeOf(f32));
         const capacity = @min(r.k.len, r.v.len) / row_bytes;
+        if (r.prefix > r.keys) return error.InvalidShape;
+        const later = r.keys - r.prefix;
+        var prefix_k: driver.CUdeviceptr = 0;
+        var prefix_v: driver.CUdeviceptr = 0;
+        if (r.prefix != 0) {
+            const pk = r.k_prefix orelse return error.InvalidShape;
+            const pv = r.v_prefix orelse return error.InvalidShape;
+            const prefix_bytes = try std.math.mul(usize, r.prefix, row_bytes);
+            if (pk.len < prefix_bytes or pv.len < prefix_bytes or (pk.ptr | pv.ptr) % 16 != 0) return error.InvalidShape;
+            prefix_k = pk.ptr;
+            prefix_v = pv.ptr;
+        }
         if (r.table) |table| {
-            if (table.len < (std.math.divCeil(usize, r.keys, 16) catch unreachable) * @sizeOf(u32) or table.ptr % 4 != 0) return error.InvalidShape;
-        } else if (capacity < r.keys) return error.InvalidShape;
-        if (r.out.len < query_bytes or r.q.len < query_bytes or capacity == 0 or
+            if (table.len < (std.math.divCeil(usize, later, 16) catch unreachable) * @sizeOf(u32) or table.ptr % 4 != 0) return error.InvalidShape;
+        } else if (capacity < later) return error.InvalidShape;
+        if (r.out.len < query_bytes or r.q.len < query_bytes or (capacity == 0 and later != 0) or
             (r.q.ptr | r.k.ptr | r.v.ptr | r.out.ptr) % 16 != 0) return error.InvalidShape;
         try ctx.makeCurrent();
         const entry = try self.function(ctx, index);
@@ -176,7 +194,8 @@ pub const Module = struct {
         var causal: u32 = @intFromBool(r.causal);
         if (r.spans) |spans| if (!r.causal or spans.len < @sizeOf(u32) or spans.ptr % 4 != 0) return error.InvalidShape;
         var spans: driver.CUdeviceptr = if (r.spans) |b| b.ptr else 0;
-        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans };
+        var prefix_rows: u32 = @intCast(r.prefix);
+        var args = [_]?*anyopaque{ &output, &query, &key, &value, &table, &rows_capacity, &n, &m, &h, &kvh, &s, &offset, &window, &causal, &spans, &prefix_k, &prefix_v, &prefix_rows };
         const grid_x: c_uint = @intCast(std.math.divCeil(usize, if (width.packs_heads) pairs else r.rows, width.tile) catch unreachable);
         const grid_y: c_uint = @intCast(if (width.packs_heads) r.kv_heads else r.heads);
         try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(entry, grid_x, grid_y, 1, width.threads, 1, 1, @intCast(width.shared_bytes), ctx.stream, &args, null));

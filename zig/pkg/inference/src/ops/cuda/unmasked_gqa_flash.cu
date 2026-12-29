@@ -27,7 +27,10 @@
 // Queries are token-major F32 rows of `heads * width` and the output the
 // same; keys and values are F16 rows of `kv_heads * width`, read either in
 // logical order or through a table of 16-row pages (`table`, with
-// `capacity` storage rows).
+// `capacity` storage rows). The first `prefix` logical keys can come from a
+// second pair of dense F16 rows (`k_prefix`, `v_prefix`), so a constant
+// prefix converted once is never copied next to the current rows; the
+// table then names the pages of the keys after it.
 
 // Width 256. A CTA takes 128 query rows of one query head on eight
 // warps (16 rows each): one CTA fills an SM's shared memory, so its warps
@@ -98,7 +101,7 @@ __device__ __forceinline__ float shift(float maximum) {
 template <bool Causal>
 __device__ __forceinline__ void flash_hd256(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, const unsigned* spans) {
+    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
@@ -143,11 +146,14 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kKeyTile * kDim / 8; piece += kThreads) {
                 const unsigned r = piece / (kDim / 8), column = piece % (kDim / 8), key = tile * kKeyTile + r;
-                const unsigned row = physical_row(key, keys, table, capacity);
+                const bool in_prefix = key < prefix;
+                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kDim + column * 8;
-                copy_16_zero_fill(key_tiles + (stage * kKeyTile + r) * kPitch + column * 8, k + offset, valid);
-                copy_16_zero_fill(value_tiles + (stage * kKeyTile + r) * kPitch + column * 8, v + offset, valid);
+                const half* key_base = in_prefix ? k_prefix : k;
+                const half* value_base = in_prefix ? v_prefix : v;
+                copy_16_zero_fill(key_tiles + (stage * kKeyTile + r) * kPitch + column * 8, key_base + offset, valid);
+                copy_16_zero_fill(value_tiles + (stage * kKeyTile + r) * kPitch + column * 8, value_base + offset, valid);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -257,9 +263,10 @@ __device__ __forceinline__ void flash_hd256(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd256_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
-    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
-    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
+    const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    if (causal) flash_hd256<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    else flash_hd256<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
 }
 
 // tile-codegen:end attention.grouped_flash.0 family
@@ -282,7 +289,7 @@ constexpr unsigned kWideQuarter = kWideDim / 4;
 template <bool Causal>
 __device__ __forceinline__ void flash_hd512(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, const unsigned* spans) {
+    unsigned query_offset, unsigned window, const unsigned* spans, const half* k_prefix, const half* v_prefix, unsigned prefix) {
     constexpr unsigned causal = Causal;
     extern __shared__ __align__(16) half tiles[];
     half* key_tiles = tiles;
@@ -328,11 +335,14 @@ __device__ __forceinline__ void flash_hd512(
 #pragma unroll
             for (unsigned piece = threadIdx.x; piece < kWideKeys * kWideDim / 8; piece += kWideThreads) {
                 const unsigned r = piece / (kWideDim / 8), column = piece % (kWideDim / 8), key = tile * kWideKeys + r;
-                const unsigned row = physical_row(key, keys, table, capacity);
+                const bool in_prefix = key < prefix;
+                const unsigned row = in_prefix ? key : physical_row(key - prefix, keys - prefix, table, capacity);
                 const bool valid = row != kNoRow;
                 const size_t offset = ((size_t)(valid ? row : 0) * kv_heads + kv_head) * kWideDim + column * 8;
-                copy_16_zero_fill(key_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, k + offset, valid);
-                copy_16_zero_fill(value_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, v + offset, valid);
+                const half* key_base = in_prefix ? k_prefix : k;
+                const half* value_base = in_prefix ? v_prefix : v;
+                copy_16_zero_fill(key_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, key_base + offset, valid);
+                copy_16_zero_fill(value_tiles + (stage * kWideKeys + r) * kWidePitch + column * 8, value_base + offset, valid);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -458,9 +468,10 @@ __device__ __forceinline__ void flash_hd512(
 
 extern "C" __global__ void __launch_bounds__(256, 1) antfly_unmasked_gqa_flash_hd512_f16kv_f32(
     float* out, const float* q, const half* k, const half* v, const unsigned* table, unsigned capacity, unsigned rows, unsigned keys, unsigned heads, unsigned kv_heads, float scale,
-    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans) {
-    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
-    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans);
+    unsigned query_offset, unsigned window, unsigned causal, const unsigned* spans,
+    const half* k_prefix, const half* v_prefix, unsigned prefix) {
+    if (causal) flash_hd512<true>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
+    else flash_hd512<false>(out, q, k, v, table, capacity, rows, keys, heads, kv_heads, scale, query_offset, window, spans, k_prefix, v_prefix, prefix);
 }
 
 // tile-codegen:end attention.grouped_flash.1 family

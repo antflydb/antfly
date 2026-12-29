@@ -1359,6 +1359,8 @@ pub const GroupedAttentionRequest = struct {
     /// and the result `[rows, heads, dim]`. A backend may take causal
     /// head-major attention over a single segment only.
     head_major_operands: bool = false,
+    // Token-major: the first key and value segments may be the backend's
+    // `groupedAttentionKeysF16` rows.
 };
 
 pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
@@ -4467,6 +4469,8 @@ pub const ComputeBackend = struct {
         moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
         /// Segmented grouped-query attention (`GroupedAttentionRequest`).
         groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
+        /// The F16 key/value rows `groupedAttention` reads (`GroupedAttentionKeysF16`).
+        groupedAttentionKeysF16: ?*const fn (ctx: *anyopaque, rows: CT) anyerror!?CT = null,
         logitSoftcap: ?*const fn (ctx: *anyopaque, request: *const LogitSoftcapRequest) anyerror!?CT = null,
         /// Residual stack depth mix (`ResidualDepthMixRequest`).
         residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
@@ -8994,6 +8998,17 @@ pub const ComputeBackend = struct {
         const op = self.vtable.groupedAttention orelse return null;
         if (request.keys.len == 0 or request.keys.len != request.values.len) return error.InvalidShape;
         return op(self.ptr, request);
+    }
+
+    /// Token-major F32 key or value rows (`[keys, kv_heads * dim]`) as the
+    /// F16 rows `groupedAttention` converts every segment to, once. The
+    /// result may be passed as the first token-major key or value segment of
+    /// later `groupedAttention` calls (a constant prefix), which then read it
+    /// in place of converting it again; output values are unchanged. Null
+    /// where the backend has no such form: keep passing the F32 rows.
+    pub fn groupedAttentionKeysF16(self: *const ComputeBackend, rows: CT) !?CT {
+        const op = self.vtable.groupedAttentionKeysF16 orelse return null;
+        return op(self.ptr, rows);
     }
 
     pub fn residualDepthMix(self: *const ComputeBackend, request: *const ResidualDepthMixRequest) !?CT {

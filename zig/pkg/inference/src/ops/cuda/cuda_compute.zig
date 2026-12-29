@@ -24668,14 +24668,22 @@ fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionReque
     const query = tensorFromCt(r.query);
     try ensureF32(query);
     try ensureCount(query, try checkedMul(r.rows, r.heads * r.dim));
+    // A first segment of `groupedAttentionKeysF16` rows is read in place.
+    const f16_prefix = tensorFromCt(r.keys[0]).dtype == .f16;
     var keys: usize = 0;
-    for (r.keys, r.values) |key_ct, value_ct| {
+    var prefix: usize = 0;
+    for (r.keys, r.values, 0..) |key_ct, value_ct, i| {
         const key = tensorFromCt(key_ct);
         const value = tensorFromCt(value_ct);
-        try ensureF32(key);
-        try ensureF32(value);
+        if (i == 0 and f16_prefix) {
+            if (value.dtype != .f16 or key.quant_type != null or value.quant_type != null) return error.InvalidShape;
+        } else {
+            try ensureF32(key);
+            try ensureF32(value);
+        }
         if (key.elem_count != value.elem_count or key.elem_count % width != 0 or key.elem_count == 0) return error.InvalidShape;
         keys += key.elem_count / width;
+        if (i == 0 and f16_prefix) prefix = key.elem_count / width;
     }
     if (r.causal and keys < r.rows) return error.InvalidShape;
     if (r.spans.len != 0) {
@@ -24691,19 +24699,20 @@ fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionReque
         for (r.spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
         span_buffer = try uploadTempU32(self, words);
     }
-    const kv_bytes = try checkedMul(try checkedMul(keys, width), @sizeOf(u16));
+    const kv_bytes = try checkedMul(try checkedMul(keys - prefix, width), @sizeOf(u16));
     var operands: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
-    defer for (&operands) |*buffer| releaseDeviceBuffer(self, buffer);
-    for (&operands, 0..) |*buffer, which| {
+    defer for (&operands) |*buffer| if (buffer.ptr != 0) releaseDeviceBuffer(self, buffer);
+    const converted: usize = if (f16_prefix) 1 else 0;
+    if (kv_bytes != 0) for (&operands, 0..) |*buffer, which| {
         buffer.* = try allocOperationScratch(self, kv_bytes);
         var first: usize = 0;
-        for (if (which == 0) r.keys else r.values) |segment| {
+        for ((if (which == 0) r.keys else r.values)[converted..]) |segment| {
             const tensor = tensorFromCt(segment);
             const count = tensor.elem_count;
             try self.kernels.launchF32ToF16(&self.ctx, try buffer.borrowRange(first * @sizeOf(u16), count * @sizeOf(u16)), tensor.buffer, count);
             first += count;
         }
-    }
+    };
     var output = try OwnedF32Output.alloc2(self, r.rows, r.heads * r.dim, r.rows * r.heads * r.dim);
     defer output.deinit();
     if (!try self.kernels.grouped_flash.run(&self.ctx, .{
@@ -24721,8 +24730,28 @@ fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionReque
         .query_offset = if (r.causal) keys - r.rows else 0,
         .window = if (r.causal) r.window else 0,
         .spans = if (r.spans.len != 0) span_buffer else null,
+        .k_prefix = if (f16_prefix) tensorFromCt(r.keys[0]).buffer else null,
+        .v_prefix = if (f16_prefix) tensorFromCt(r.values[0]).buffer else null,
+        .prefix = prefix,
     })) return null;
     return output.intoTensor();
+}
+
+/// `ComputeBackend.groupedAttentionKeysF16`: token-major F32 rows to the F16
+/// rows the grouped flash kernels read (`launchF32ToF16`, the conversion
+/// `groupedAttentionOp` applies to every F32 segment).
+fn groupedAttentionKeysF16Op(ctx: *anyopaque, rows: CT) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!@import("unmasked_gqa_flash.zig").supported(self.ctx.info.compute_major, self.ctx.info.driver_version, 1, 1, 256)) return null;
+    const input = tensorFromCt(rows);
+    try ensureF32(input);
+    if (input.elem_count == 0) return error.InvalidShape;
+    var output = try OwnedF32Output.fromOwnedShapeBytes(self, try dupeShape(self.allocator, input.shape), input.elem_count, try checkedMul(input.elem_count, @sizeOf(u16)));
+    defer output.deinit();
+    try self.kernels.launchF32ToF16(&self.ctx, output.buffer, input.buffer, input.elem_count);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .f16;
+    return result;
 }
 
 /// Sliding-window prefill rows inside a visible span see its later keys
@@ -40352,6 +40381,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .groupedAttention = &groupedAttentionOp,
+    .groupedAttentionKeysF16 = &groupedAttentionKeysF16Op,
     .logitSoftcap = &logitSoftcapOp,
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
@@ -45848,6 +45878,75 @@ test "CUDA causal flash attention with visible spans agrees with an F64 oracle a
     const kv = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([8 * 8 * 256]f32, @splat(0)), &.{ 8, 8, 256 }));
     defer cb.free(kv);
     try std.testing.expect((try headMajorCausalFlashAttentionSpans(cb, query, kv, kv, 4, 1.0, &.{.{ 1, 7 }})) == null);
+}
+
+test "CUDA grouped attention reads an F16 prefix segment in place with output bits unchanged" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    // Refinement (unmasked, a block of rows over a prefix) and prompt chunks
+    // (causal over prefix plus chunk, with a window and a visible span), at
+    // both widths; a prefix that ends inside a key tile.
+    const Case = struct { kv_heads: usize, dim: usize, rows: usize, prefix: usize, causal: bool, window: usize };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .rows = 256, .prefix = 1023, .causal = false, .window = 0 },
+        .{ .kv_heads = 2, .dim = 512, .rows = 256, .prefix = 3001, .causal = false, .window = 0 },
+        .{ .kv_heads = 8, .dim = 256, .rows = 600, .prefix = 517, .causal = true, .window = 512 },
+        .{ .kv_heads = 2, .dim = 512, .rows = 300, .prefix = 77, .causal = true, .window = 0 },
+    }) |case| {
+        const heads: usize = 16;
+        const width = case.kv_heads * case.dim;
+        var prng = std.Random.DefaultPrng.init(case.prefix * 7 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.rows * heads * case.dim);
+        defer a.free(q);
+        const kv = try a.alloc(f32, 2 * (case.prefix + case.rows) * width);
+        defer a.free(kv);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (kv) |*x| x.* = random.floatNorm(f32);
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(case.rows), @intCast(heads * case.dim) }));
+        defer cb.free(query);
+        var tensors: [4]CT = undefined;
+        const lens = [_]usize{ case.prefix, case.rows, case.prefix, case.rows };
+        var at: usize = 0;
+        for (&tensors, lens) |*t, n| {
+            t.* = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(kv[at * width ..][0 .. n * width], &.{ @intCast(n), @intCast(width) }));
+            at += n;
+        }
+        defer for (tensors) |t| cb.free(t);
+        const key_f16 = (try cb.groupedAttentionKeysF16(tensors[0])) orelse return error.SkipZigTest;
+        defer cb.free(key_f16);
+        const value_f16 = (try cb.groupedAttentionKeysF16(tensors[2])) orelse return error.SkipZigTest;
+        defer cb.free(value_f16);
+        const spans = [_][2]u32{.{ @intCast(case.prefix + 10), @intCast(case.prefix + 90) }};
+        var results: [2][]f32 = undefined;
+        for (0..2) |arm| {
+            const keys = if (arm == 0) [_]CT{ tensors[0], tensors[1] } else [_]CT{ key_f16, tensors[1] };
+            const values = if (arm == 0) [_]CT{ tensors[2], tensors[3] } else [_]CT{ value_f16, tensors[3] };
+            const out = (try cb.groupedAttention(&.{
+                .query = query,
+                .keys = &keys,
+                .values = &values,
+                .rows = case.rows,
+                .heads = heads,
+                .kv_heads = case.kv_heads,
+                .dim = case.dim,
+                .score_scale = 1.0,
+                .causal = case.causal,
+                .window = case.window,
+                .spans = if (case.causal) &spans else &.{},
+            })) orelse return error.SkipZigTest;
+            defer cb.free(out);
+            results[arm] = try cb.toFloat32(out, a);
+        }
+        defer for (results) |r| a.free(r);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[0])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(results[1])));
+    }
 }
 
 test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {
