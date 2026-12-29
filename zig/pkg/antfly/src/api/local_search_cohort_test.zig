@@ -1318,7 +1318,7 @@ test "retained read client search cohort intersects native primary pins after co
             const here = if (n == 1) recipient else authority;
             const destination = if (n == 1) idle_target else target;
             const sweep = ordered.DecisionPlan{ .purge = try ordered.Purge.collect(retiring, ids[n], here, 1000, live) };
-            try std.testing.expectError(error.InvalidTimelineDecision, sweep.encode(a, destination));
+            try std.testing.expectError(error.InvalidTimelineDecision, sweep.encode(a, destination, &here));
             try std.testing.expectError(error.IncompleteDelivery, sweep.encodeCompletion(a, destination, here));
             const retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = retiring, .participants = &roster } } };
             var confirmation = Confirmation{ .latest = .{ .expected = retiring, .sample = here } };
