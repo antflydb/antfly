@@ -20,10 +20,12 @@
 //!
 //! Opt-in while it is qualified against the resident sessions
 //! (`inkling2_session.zig`, `inkling2_session_metal.zig`):
-//! `ANTFLY_INKLING2_OPS_SESSION=1` loads it in their place. One request
-//! runs at a time. Greedy requests may draft from the prompt
-//! (`prompt_lookup`): a several-row step verifies each proposal. No DSpark
-//! speculation or KV matching yet.
+//! `ANTFLY_INKLING2_OPS_SESSION=1` loads it in their place. Up to
+//! `max_active_requests` requests run at once: each prefills alone, and
+//! plain greedy requests then decode together, one batched step of every
+//! waiting request a token (`inkling2_ops.stepBatch`). Greedy requests may
+//! instead draft from the prompt (`prompt_lookup`): a several-row step
+//! verifies each proposal. No DSpark speculation or KV matching yet.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -45,7 +47,16 @@ const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
 const sync = platform.sync;
 const clock = platform.time;
 
-pub const max_active_requests = 1;
+pub const max_active_requests = inkling2.max_batch_lanes;
+
+/// One greedy request's next token, waiting for a batched step.
+const Slot = struct {
+    seq: *inkling2.Sequence,
+    token: u32,
+    result: u32 = 0,
+    failure: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+};
 
 /// Rows of one prompt append: the widest the paged attention's prefill
 /// tiles take.
@@ -69,7 +80,13 @@ pub const Runtime = struct {
     config_path: []u8,
     shard_path: []u8,
     eos: u32,
+    /// Held for every device call: prefill, a step, a sequence's setup and
+    /// release.
     gate: std.atomic.Mutex = .unlocked,
+    /// Greedy requests waiting for the next batched step.
+    pending_lock: std.atomic.Mutex = .unlocked,
+    pending: [max_active_requests]*Slot = undefined,
+    pending_count: usize = 0,
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest, kind: opener.Backend) !backends.Session {
         if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2AdapterBackend;
@@ -132,6 +149,74 @@ pub const Runtime = struct {
         .backend = backend,
         .close = close,
     };
+
+    /// `token` of `seq` through the next batched step and the greedy token
+    /// after it. Whichever waiting request takes the gate first runs one
+    /// step of every request waiting then.
+    fn stepGreedy(self: *Runtime, allocator: std.mem.Allocator, seq: *inkling2.Sequence, token: u32) !u32 {
+        var slot: Slot = .{ .seq = seq, .token = token };
+        {
+            sync.lockYielding(&self.pending_lock);
+            defer self.pending_lock.unlock();
+            self.pending[self.pending_count] = &slot;
+            self.pending_count += 1;
+        }
+        while (!slot.done.load(.acquire)) {
+            if (!self.gate.tryLock()) {
+                std.Thread.yield() catch {};
+                continue;
+            }
+            defer self.gate.unlock();
+            self.runCohort(allocator);
+        }
+        if (slot.failure) |err| return err;
+        return slot.result;
+    }
+
+    /// One step of the waiting requests; the caller holds the gate.
+    fn runCohort(self: *Runtime, allocator: std.mem.Allocator) void {
+        var slots: [max_active_requests]*Slot = undefined;
+        const count = blk: {
+            sync.lockYielding(&self.pending_lock);
+            defer self.pending_lock.unlock();
+            const n = self.pending_count;
+            @memcpy(slots[0..n], self.pending[0..n]);
+            self.pending_count = 0;
+            break :blk n;
+        };
+        if (count == 0) return;
+        const failure: ?anyerror = if (self.cohortStep(allocator, slots[0..count])) null else |err| err;
+        for (slots[0..count]) |slot| {
+            slot.failure = failure;
+            slot.done.store(true, .release);
+        }
+    }
+
+    fn cohortStep(self: *Runtime, allocator: std.mem.Allocator, slots: []const *Slot) !void {
+        const device = self.cb();
+        if (slots.len == 1) {
+            const slot = slots[0];
+            const logits = if (self.plan) |plan|
+                try inkling2.stepPlanned(device, plan, allocator, &self.model, slot.seq, slot.token)
+            else
+                try inkling2.step(device, allocator, &self.model, slot.seq, slot.token);
+            defer device.free(logits);
+            slot.result = try inkling2.greedy(device, allocator, &self.model, logits);
+            return;
+        }
+        var lanes: [max_active_requests]*inkling2.Sequence = undefined;
+        var tokens: [max_active_requests]u32 = undefined;
+        for (slots, lanes[0..slots.len], tokens[0..slots.len]) |slot, *lane, *token| {
+            lane.* = slot.seq;
+            token.* = slot.token;
+        }
+        var batch = try inkling2.stepBatch(device, allocator, &self.model, lanes[0..slots.len], tokens[0..slots.len]);
+        defer batch.deinit();
+        const chosen = (try device.argmaxRows(batch.logits.?, 0, slots.len, self.model.text.unpadded_vocab_size, allocator)) orelse return error.UnsupportedOperation;
+        defer allocator.free(chosen);
+        try batch.commit();
+        for (slots, chosen) |slot, id| slot.result = id;
+    }
 
     fn executionCapabilities(_: *anyopaque) @import("../backends/session.zig").ExecutionCapabilities {
         return .{ .max_active_requests = max_active_requests };
@@ -279,15 +364,22 @@ pub const Pipeline = struct {
         try self.check();
         const started = clock.monotonicNs();
         const model = self.model;
-        sync.lockYielding(&model.gate);
-        defer model.gate.unlock();
         const cb = model.cb();
-        var lookup = try Lookup.init(config, inkling2.max_step_rows - 1, if (!chat.usesUnpenalizedGreedy(config)) "non_greedy" else null);
+        const greedy = chat.usesUnpenalizedGreedy(config);
+        var lookup = try Lookup.init(config, inkling2.max_step_rows - 1, if (!greedy) "non_greedy" else null);
         defer lookup.deinit(self.allocator);
+        // A greedy sequence may lead a batched step of every active request.
+        const step_rows: u32 = if (lookup.enabled()) inkling2.max_step_rows else if (greedy) max_active_requests else 1;
+        sync.lockYielding(&model.gate);
+        var gated = true;
+        defer if (gated) model.gate.unlock();
         const tower: ?*const vision_ops.Vision = if (self.prompt.media.len != 0) try model.loadTower() else null;
-        const step_rows: u32 = if (lookup.enabled()) @min(inkling2.max_step_rows, self.context_tokens) else 1;
         var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, self.context_tokens, step_rows, @max(step_rows, @min(prefill_rows, self.context_tokens)));
-        defer seq.deinit(cb);
+        defer {
+            if (!gated) sync.lockYielding(&model.gate);
+            seq.deinit(cb);
+            if (!gated) model.gate.unlock();
+        }
         var history: std.ArrayList(i64) = .empty;
         defer history.deinit(self.allocator);
         if (!chat.usesUnpenalizedGreedy(config)) {
@@ -298,6 +390,8 @@ pub const Pipeline = struct {
         var timing: prompt_ops.Timing = .{};
         const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &seq, self.prompt, prefill_rows, &timing);
         var last = try self.choose(config, &history, prefill_logits);
+        model.gate.unlock();
+        gated = false;
         const decoded_at = clock.monotonicNs();
         const turn_end = try chat.turnEndToken(self.allocator, self.tokenizer);
         const channels: ?chat.ChannelTokens = if (self.prompt.initial_channel != null) try .init(self.allocator, self.tokenizer, turn_end) else null;
@@ -327,12 +421,22 @@ pub const Pipeline = struct {
             }
             if (lookup.propose(limit - output.tokens.items.len)) |proposed| {
                 var choices: [inkling2.max_step_rows]u32 = undefined;
-                try lookup.verified(proposed, try self.verify(&seq, last, proposed, &choices));
+                {
+                    sync.lockYielding(&model.gate);
+                    defer model.gate.unlock();
+                    try lookup.verified(proposed, try self.verify(&seq, last, proposed, &choices));
+                }
                 last = lookup.pending().?;
                 continue;
             }
             const before = lookup.ordinaryStart(output.tokens.items.len);
-            last = try self.choose(config, &history, try self.step(&seq, last));
+            if (greedy and !lookup.enabled()) {
+                last = try model.stepGreedy(self.allocator, &seq, last);
+            } else {
+                sync.lockYielding(&model.gate);
+                defer model.gate.unlock();
+                last = try self.choose(config, &history, try self.step(&seq, last));
+            }
             lookup.ordinaryEnd(before);
         }
         var result = try output.finalize(self.options, self.prompt.count(), limit);

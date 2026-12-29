@@ -273,6 +273,63 @@ test "Inkling 2 ops prompt lookup verification after a wide append agrees with o
     }
 }
 
+test "Inkling 2 ops batched steps of sequences at different positions agree with their one-row steps" {
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    var ids: [60]u32 = undefined;
+    promptIds(&ids);
+    // Three prompts of different lengths (one past a KV page boundary),
+    // then four forced tokens each.
+    const lengths = [_]usize{ 20, 33, 47 };
+    const forced = [_][4]u32{ .{ 72, 1883, 13, 42 }, .{ 600, 9, 311, 2048 }, .{ 13, 13, 72, 9 } };
+    const capacity: u32 = 64;
+
+    var reference: [lengths.len][forced[0].len][]f32 = undefined;
+    var made: usize = 0;
+    defer for (0..made) |i| allocator.free(reference[i / forced[0].len][i % forced[0].len]);
+    for (lengths, forced, 0..) |len, tokens, lane| {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, 48);
+        defer seq.deinit(cb);
+        cb.free(try inkling2.append(cb, allocator, &h.model, &seq, .{ .tokens = ids[lane .. lane + len] }));
+        for (tokens, 0..) |id, i| {
+            reference[lane][i] = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            made += 1;
+        }
+    }
+
+    var seqs: [lengths.len]inkling2.Sequence = undefined;
+    var opened: usize = 0;
+    defer for (seqs[0..opened]) |*seq| seq.deinit(cb);
+    for (lengths, 0..) |len, lane| {
+        seqs[lane] = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, inkling2.max_batch_lanes, 48);
+        opened += 1;
+        cb.free(try inkling2.append(cb, allocator, &h.model, &seqs[lane], .{ .tokens = ids[lane .. lane + len] }));
+    }
+    const lanes = [_]*inkling2.Sequence{ &seqs[0], &seqs[1], &seqs[2] };
+    for (0..forced[0].len) |i| {
+        var tokens: [lengths.len]u32 = undefined;
+        for (&tokens, forced) |*t, lane_tokens| t.* = lane_tokens[i];
+        // The first step batches two lanes, the rest all three.
+        const count: usize = if (i == 0) 2 else lengths.len;
+        if (i == 0) allocator.free(try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seqs[2], tokens[2]), vocab));
+        var batch = try inkling2.stepBatch(cb, allocator, &h.model, lanes[0..count], tokens[0..count]);
+        defer batch.deinit();
+        const values = try cb.toFloat32(batch.logits.?, allocator);
+        defer allocator.free(values);
+        for (0..count) |lane| {
+            var label_buffer: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buffer, "batched step {d} lane {d}", .{ i, lane });
+            try expectAgreement(label, reference[lane][i], values[lane * vocab ..][0..vocab], vocab, 4);
+        }
+        try batch.commit();
+    }
+    for (seqs[0..lengths.len], lengths) |*seq, len| try std.testing.expectEqual(len + forced[0].len, seq.position());
+}
+
 test "Inkling 2 ops wide appends past the local window agree with narrower ones" {
     try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
@@ -586,12 +643,17 @@ test "Inkling 2 ops image prompt in one wide append agrees with one-row appends"
     defer cb.free(joined);
     const total: u32 = prefix.len + image_rows + 3;
     const capacity: u32 = total + forced.len;
-    var variants: [2]std.ArrayList([]f32) = .{ .empty, .empty };
+    // The third arm is the wide append with its attention row by row:
+    // where it agrees with the one-row appends and the plain wide append
+    // does not, the wide attention is the difference.
+    var variants: [3]std.ArrayList([]f32) = .{ .empty, .empty, .empty };
     defer for (&variants) |*list| {
         for (list.items) |values| allocator.free(values);
         list.deinit(allocator);
     };
-    for ([_]u32{ 1, total }, &variants) |chunk, *results| {
+    defer inkling2.test_wide_attention_by_rows = false;
+    for ([_]u32{ 1, total, total }, &variants, 0..) |chunk, *results, arm| {
+        inkling2.test_wide_attention_by_rows = arm == 2;
         var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, chunk);
         defer seq.deinit(cb);
         var offset: u32 = 0;
@@ -606,6 +668,10 @@ test "Inkling 2 ops image prompt in one wide append agrees with one-row appends"
         }
         try results.append(allocator, last.?);
         for (forced[3..]) |id| try results.append(allocator, try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab));
+    }
+    for (variants[0].items, variants[2].items) |serial, by_rows| {
+        const result = Comparison.of(serial, by_rows, vocab);
+        std.debug.print("Inkling ops image prompt, 30-row append attending row by row against one-row appends: max logit difference {d:.4}, winners {d}/{d}, reference margin {d:.4}\n", .{ result.max_difference, result.reference_best, result.candidate_best, result.margin });
     }
     for (variants[0].items, variants[1].items) |serial, wide| try expectAgreement("image prompt, 30-row append against one-row appends", serial, wide, vocab, 4);
 }

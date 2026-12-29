@@ -66,6 +66,11 @@ const page_tokens = 16;
 /// and seven proposals).
 pub const max_step_rows = 8;
 
+/// Tests only: a wide append attends row by row, the call each one-row
+/// append makes, so a test can tell the wide attention's share of a wide
+/// against one-row disagreement from the other several-row ops'.
+pub var test_wide_attention_by_rows = false;
+
 /// BF16 bytes as an `[rows, cols]` device tensor (`i16` elements).
 fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: usize) !CT {
     if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
@@ -422,6 +427,10 @@ pub const Sequence = struct {
     /// heads here (`[max_rows, q_heads * head_dim]`) before the output
     /// projection.
     attention_rows: ?CT = null,
+    /// Batched steps (`stepBatch`) whose first lane this sequence is: each
+    /// lane's attention and expert stencil outputs gathered into
+    /// `[max_rows, hidden]` rows.
+    lane_rows: [2]?CT = .{ null, null },
     /// Each group's device page table and the ids it holds: a table is
     /// uploaded again only when a page opens, not every step (an upload
     /// synchronizes the stream on CUDA).
@@ -513,9 +522,14 @@ pub const Sequence = struct {
         self.windows = @splat(@splat(@splat(null)));
         self.window_side = 0;
         self.attention_rows = null;
+        self.lane_rows = .{ null, null };
         if (max_rows > 1) {
             self.attention_rows = try zerosBf16(cb, allocator, max_rows, @as(usize, text.num_attention_heads) * text.head_dim);
             try made.append(allocator, self.attention_rows.?);
+            for (&self.lane_rows) |*rows| {
+                rows.* = try zerosBf16(cb, allocator, max_rows, hidden);
+                try made.append(allocator, rows.*.?);
+            }
         }
         if (max_rows > 1) for (&self.windows) |*side| for (side) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*window, cols| {
             window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
@@ -538,6 +552,7 @@ pub const Sequence = struct {
         if (self.attention_rows) |t| cb.free(t);
         cb.free(self.token_rows);
         if (self.token_upload) |t| cb.free(t);
+        for (self.lane_rows) |maybe| if (maybe) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -609,6 +624,23 @@ fn declinedAt(comptime src: std.builtin.SourceLocation) error{UnsupportedOperati
 }
 
 /// Temporaries of one step, freed together.
+/// One sequence of a batched step and what the step keeps for it until it
+/// commits.
+const Lane = struct {
+    seq: *Sequence,
+    append: kv.Append,
+    position: u32,
+    page_ids: [2]?CT = .{ null, null },
+    next: [visit_count][4]?CT = @splat(@splat(null)),
+
+    fn freeNext(self: *Lane, cb: *const ComputeBackend) void {
+        for (&self.next) |*kinds| for (kinds) |*maybe| if (maybe.*) |t| {
+            cb.free(t);
+            maybe.* = null;
+        };
+    }
+};
+
 const Step = struct {
     cb: *const ComputeBackend,
     /// The wrapped, unplanned backend: `cb` itself when the step is eager,
@@ -653,6 +685,11 @@ const Step = struct {
     /// a restore, so one mix per table serves every visit until the next.
     bank_pairs: [2]?CT = .{ null, null },
     bank_pairs_declined: bool = false,
+    /// A batched step (`stepBatch`): one row per lane, lane `i` row `i`.
+    /// Row-wise ops run once over all rows in the first lane's stack;
+    /// attention, its head norms and the stencils run per lane on that
+    /// lane's sequence. Empty for a step of one sequence.
+    lanes: []Lane = &.{},
 
     fn keep(self: *Step, tensor: CT) !CT {
         errdefer self.cb.free(tensor);
@@ -962,6 +999,7 @@ const Step = struct {
     }
 
     fn tapConv(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        if (self.lanes.len != 0) return self.tapConvLanes(ordinal, kind, input, weight);
         try self.keepWindow(ordinal, kind, input, self.hidden());
         const result = (try self.cb.causalTapConv(&.{
             .input = input,
@@ -975,6 +1013,68 @@ const Step = struct {
         })) orelse return declinedAt(@src());
         self.adopt(ordinal, kind, result.next_history);
         return self.keep(result.output);
+    }
+
+    /// `tapConv` of a batched step: each lane's row through its own
+    /// history, gathered into the first lane's lane rows.
+    fn tapConvLanes(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        const width = self.hidden();
+        const gathered = try self.rowsView(self.seq.lane_rows[kind - 2] orelse return error.InvalidInkling2Context, 0, self.rows, width);
+        for (self.lanes, 0..) |*lane, index| {
+            const result = (try self.cb.causalTapConv(&.{
+                .input = try self.rowsView(input, index, 1, width),
+                .weight = weight,
+                .history = try self.adoptedLaneHistory(index, ordinal, kind),
+                .rows = 1,
+                .channels = width,
+                .head_size = width,
+                .valid_history = @min(3, lane.position),
+                .output_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+            })) orelse return error.UnsupportedOperation;
+            defer self.cb.free(result.output);
+            if (lane.next[ordinal][kind]) |old| self.cb.free(old);
+            lane.next[ordinal][kind] = result.next_history;
+            try self.copyRowsOf(gathered, index, result.output, 0, 1, width);
+        }
+        return gathered;
+    }
+
+    fn laneHistoryRole(lane: usize, ordinal: usize, kind: usize) u64 {
+        return plan_mod.key("inkling2-lane-history", &.{ lane, ordinal, kind });
+    }
+
+    fn adoptedLaneHistory(self: *Step, lane: usize, ordinal: usize, kind: usize) !CT {
+        const tensor = self.lanes[lane].seq.histories[ordinal][kind];
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, laneHistoryRole(lane, ordinal, kind)));
+    }
+
+    fn adoptedLanePageIds(self: *Step, lane: usize, group_index: usize) !CT {
+        const tensor = self.lanes[lane].page_ids[group_index].?;
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, plan_mod.key("inkling2-lane-page-ids", &.{ lane, group_index })));
+    }
+
+    /// Each lane's page tables, uploaded on the raw backend as
+    /// `uploadPageIds` does for one sequence.
+    fn uploadLanePageIds(self: *Step) !void {
+        for (self.lanes) |*lane| {
+            for ([_]Group{ .full, .sliding }, &lane.page_ids, &lane.seq.page_tables, &lane.seq.page_ids) |group, *slot, *table, *held| {
+                const range = try lane.append.stagedRange(group);
+                const ids = try self.allocator.alloc(i32, range.page_count);
+                defer self.allocator.free(ids);
+                for (ids, range.first_page..) |*id, logical|
+                    id.* = @intCast(lane.append.pageId(group, logical) orelse return error.InvalidKvRange);
+                if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
+                    const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
+                    if (table.*) |old| self.raw_cb.free(old);
+                    table.* = fresh;
+                    held.clearRetainingCapacity();
+                    try held.appendSlice(lane.seq.allocator, ids);
+                }
+                slot.* = table.*.?;
+            }
+        }
     }
 
     fn uploadPageIds(self: *Step) !void {
@@ -1120,6 +1220,7 @@ const Step = struct {
         const v = parts[6].?;
         const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
+        if (self.lanes.len != 0) return self.attentionLanes(visit, ordinal, layer, log_floor, parts);
         const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_heads = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
@@ -1160,7 +1261,8 @@ const Step = struct {
             .key_clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         };
-        if (self.rows == 1 or self.wide or !attentionRowByRow()) {
+        const wide_by_rows = self.wide and test_wide_attention_by_rows;
+        if (self.rows == 1 or (self.wide and !wide_by_rows) or !attentionRowByRow()) {
             Profile.mark(self.cb, .projections);
             _ = memory_site.enterSite(.attention);
             const result = (try self.cb.pagedRelativeAttention(&request)) orelse return declinedAt(@src());
@@ -1176,7 +1278,12 @@ const Step = struct {
         // One attention call per row, each the call a one-row decode step at
         // that position would make: the K/V stencil carries its history from
         // row to row and each row sees keys through its own position.
-        const heads_out = try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
+        // A test's wide append attended row by row has no several-row
+        // scratch of its own (the sequence takes one-row steps).
+        const heads_out = if (wide_by_rows)
+            try self.keep(try zerosBf16(self.cb, self.allocator, self.rows, q_width))
+        else
+            try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
         for (0..self.rows) |row_index| {
             var one = request;
             one.query = try self.rowsView(q_norm, row_index, 1, q_width);
@@ -1202,6 +1309,74 @@ const Step = struct {
             try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
         }
         return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+    }
+
+    /// Attention of a batched step: each lane's row with its own position,
+    /// pages and K/V histories, the call a one-row step of that lane makes;
+    /// the output projection runs once over all rows.
+    fn attentionLanes(self: *Step, visit: checkpoint.Visit, ordinal: usize, layer: anytype, log_floor: u32, parts: anytype) !CT {
+        const text = self.model.text;
+        const heads: u32 = text.num_attention_heads;
+        const q_width = heads * @as(u32, text.head_dim);
+        const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
+        const r_width = heads * @as(u32, text.d_rel);
+        const dynamic_width: u32 = if (layer.local) 0 else kv_width / text.head_dim * text.sconv_kernel_size;
+        const group_index: usize = @intFromBool(visit.group == .sliding);
+        const heads_out = try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
+        Profile.mark(self.cb, .projections);
+        _ = memory_site.enterSite(.attention);
+        for (self.lanes, 0..) |*lane, index| {
+            const q = try self.rowsView(parts[0].?, index, 1, q_width);
+            const r = try self.rowsView(parts[1].?, index, 1, r_width);
+            const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+            const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+            const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
+            const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
+            const pair = lane.seq.planes[group_index][visit.slot];
+            const first = lane.position == 0;
+            const request: ops.PagedRelativeAttentionRequest = .{
+                .query = q_norm,
+                .relative = relative,
+                .sinks = try self.rowsView(parts[3].?, index, 1, heads),
+                .gates = try self.rowsView(parts[2].?, index, 1, q_width),
+                .key = try self.rowsView(parts[4].?, index, 1, kv_width),
+                .value = try self.rowsView(parts[6].?, index, 1, kv_width),
+                .key_taps = layer.k_taps,
+                .value_taps = layer.v_taps,
+                .key_dynamic_taps = if (parts[5]) |t| try self.rowsView(t, index, 1, dynamic_width) else null,
+                .value_dynamic_taps = if (parts[7]) |t| try self.rowsView(t, index, 1, dynamic_width) else null,
+                .key_history = if (first) null else try self.adoptedLaneHistory(index, ordinal, 0),
+                .value_history = if (first) null else try self.adoptedLaneHistory(index, ordinal, 1),
+                .key_pages = pair[0],
+                .value_pages = pair[1],
+                .page_ids = try self.adoptedLanePageIds(index, group_index),
+                .range = try lane.append.stagedRange(visit.group),
+                .attention = .{
+                    .rows = 1,
+                    .start = lane.position,
+                    .q_heads = heads,
+                    .kv_heads = text.num_key_value_heads,
+                    .window = if (layer.local) text.sliding_window_size else 0,
+                    .relative_extent = text.rel_extent,
+                    .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
+                },
+                .conv_output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
+                .key_clip = text.qk_l2_clip_threshold,
+                .epsilon = text.rms_norm_eps,
+            };
+            const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
+            defer self.cb.free(result.output);
+            for ([_]CT{ result.next_key_history, result.next_value_history }, 0..) |next, kind| {
+                if (lane.next[ordinal][kind]) |old| self.cb.free(old);
+                lane.next[ordinal][kind] = next;
+            }
+            try self.copyRowsOf(heads_out, index, result.output, 0, 1, q_width);
+        }
+        Profile.mark(self.cb, .attention);
+        _ = memory_site.enterSite(.projections);
+        const out = try self.linear(heads_out, layer.out, q_width, self.hidden(), false);
+        Profile.mark(self.cb, .output);
+        return out;
     }
 
     fn experts(self: *Step, index: usize, input: CT) !CT {
@@ -1435,6 +1610,97 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     state.next = @splat(@splat(null));
     result.windows = state.windows;
     state.windows = @splat(@splat(null));
+    return result;
+}
+
+/// The most sequences one batched step (`stepBatch`) takes.
+pub const max_batch_lanes = 4;
+
+/// A batched step whose KV appends and histories are still pending:
+/// `commit` keeps every lane's row, `deinit` drops what is uncommitted.
+pub const BatchRows = struct {
+    cb: *const ComputeBackend,
+    lanes: [max_batch_lanes]Lane = undefined,
+    count: usize = 0,
+    /// F32 soft-capped logits `[lanes, unpadded_vocab_size]`, lane `i` in
+    /// row `i`, owned here until `takeLogits`.
+    logits: ?CT = null,
+    committed: bool = false,
+
+    pub fn takeLogits(self: *BatchRows) CT {
+        const logits = self.logits.?;
+        self.logits = null;
+        return logits;
+    }
+
+    pub fn commit(self: *BatchRows) !void {
+        if (self.committed) return error.InvalidInkling2Context;
+        for (self.lanes[0..self.count]) |*lane| {
+            lane.append.commit();
+            adoptHistories(self.cb, lane.seq, &lane.next);
+        }
+        self.committed = true;
+    }
+
+    pub fn deinit(self: *BatchRows) void {
+        for (self.lanes[0..self.count]) |*lane| {
+            lane.append.abort();
+            lane.freeNext(self.cb);
+        }
+        if (self.logits) |t| self.cb.free(t);
+    }
+};
+
+/// One token for each of up to `max_batch_lanes` sequences in one step,
+/// lane `i` taking `tokens[i]` at its own next position. Each lane's
+/// logits equal a one-row step of that sequence where the row-wise ops
+/// compute each row as their one-row form does. The first lane's sequence
+/// holds the step's stack, so it takes several-row steps (`initRows` or
+/// `initAppend` with `max_rows` at least the lane count). Nothing is
+/// committed until `BatchRows.commit`.
+pub fn stepBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, lanes: []const *Sequence, tokens: []const u32) !BatchRows {
+    const text = model.text;
+    if (lanes.len == 0 or lanes.len > max_batch_lanes or tokens.len != lanes.len or lanes[0].max_rows < lanes.len) return error.InvalidInkling2Context;
+    for (lanes, 0..) |seq, index| {
+        if (std.mem.indexOfScalar(*Sequence, lanes[0..index], seq) != null) return error.InvalidInkling2Context;
+    }
+    for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    const rows: u32 = @intCast(lanes.len);
+    var result: BatchRows = .{ .cb = cb };
+    errdefer result.deinit();
+    for (lanes) |seq| {
+        result.lanes[result.count] = .{ .seq = seq, .append = try seq.pages.prepareAppend(1), .position = @intCast(seq.position()) };
+        result.count += 1;
+    }
+    const lead = lanes[0];
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = lead, .append = &result.lanes[0].append, .position = result.lanes[0].position, .rows = rows, .lanes = result.lanes[0..result.count] };
+    defer state.deinit();
+    try state.uploadLanePageIds();
+    const framed = try cb.decoderRuntimeBeginFrame();
+    errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+    const embedded = try state.tokenEmbeddings(tokens);
+    try state.copyRows(lead.stack, 0, embedded, 0, rows);
+    for (model.schedule, 0..) |visit, ordinal| {
+        const scoped = framed and try cb.decoderRuntimeBeginPlannedComputeScope();
+        {
+            defer if (scoped) cb.decoderRuntimeEndPlannedComputeScope();
+            try state.advance(visit);
+            try state.visitLayer(visit, ordinal);
+        }
+        if (framed) cb.decoderRuntimeStreamFrame();
+    }
+    if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
+    const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    result.logits = (try cb.bf16Linear(&.{
+        .input = normalized,
+        .weight = model.unembed,
+        .rows = rows,
+        .in_width = text.hidden_size,
+        .out_width = text.unpadded_vocab_size,
+        .f32_output = true,
+        .softcap = text.final_logit_softcapping,
+    })) orelse return error.UnsupportedOperation;
+    if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
     return result;
 }
 

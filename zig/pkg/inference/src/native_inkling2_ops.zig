@@ -111,6 +111,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var rowwise = false;
     var append_rows: u32 = 1;
     var repeat: usize = 1;
+    var batch: u32 = 0;
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(allocator);
     var adaptive = false;
@@ -161,6 +162,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                 const value = try std.fmt.parseInt(u32, args[i + 1], 10);
                 if (std.mem.eql(u8, args[i], "--speculative-k")) speculative_k = value else prefill_rows = value;
             }
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--batch")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            batch = try std.fmt.parseInt(u32, args[i + 1], 10);
+            if (batch == 0 or batch > inkling2.max_batch_lanes) return error.InvalidArguments;
             i += 2;
             continue;
         }
@@ -261,6 +269,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (plan) |p| p.destroy();
 
     if (check_ops != 0) return inkling2.checkRowOps(cb, allocator, &model, check_ops);
+    if (batch != 0) {
+        if (prompt.media.len != 0) return error.InvalidArguments;
+        return batchedDecode(cb, allocator, &model, prompt.suffix, max_tokens, batch, @max(append_rows, 1), repeat);
+    }
     if (check_rows != 0) return checkRows(cb, allocator, &model, prompt.suffix, max_tokens, check_rows);
     if (use_dspark) {
         if (speculative_k == 0 or speculative_k > dspark.proposal_rows or prefill_rows == 0 or prefill_rows > inkling2.max_step_rows) return error.InvalidArguments;
@@ -584,6 +596,82 @@ const Adaptive = struct {
         self.acceptance = 0.7 * self.acceptance + 0.3 * rate;
     }
 };
+
+/// `--batch N`: N sequences of the same prompt, then `max_tokens` greedy
+/// tokens each, first one sequence at a time and then as one batched step
+/// of all N, `repeat` rounds. Prints each arm's decode time and the summed
+/// tokens per second, and whether every lane produced the one-sequence
+/// tokens.
+fn batchedDecode(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, prompt: []const i32, max_tokens: usize, lanes: u32, append_rows: u32, rounds: usize) !void {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const capacity: u32 = @intCast(prompt.len + max_tokens + 1);
+    const ids = try allocator.alloc(u32, prompt.len);
+    defer allocator.free(ids);
+    for (ids, prompt) |*id, token| id.* = @intCast(token);
+    const reference = try allocator.alloc(u32, max_tokens);
+    defer allocator.free(reference);
+    for (0..rounds) |round| {
+        // One sequence alone.
+        var single_s: f64 = 0;
+        {
+            var seq = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, 1, @min(append_rows, capacity));
+            defer seq.deinit(cb);
+            var last = try prefillIds(cb, allocator, model, &seq, ids, append_rows);
+            const started = now();
+            for (reference) |*token| {
+                token.* = last;
+                const logits = try inkling2.step(cb, allocator, model, &seq, last);
+                defer cb.free(logits);
+                last = try inkling2.greedy(cb, allocator, model, logits);
+            }
+            single_s = @as(f64, @floatFromInt(now() - started)) / 1e9;
+        }
+        // N sequences, one batched step a token.
+        var seqs: [inkling2.max_batch_lanes]inkling2.Sequence = undefined;
+        var opened: usize = 0;
+        defer for (seqs[0..opened]) |*seq| seq.deinit(cb);
+        var pointers: [inkling2.max_batch_lanes]*inkling2.Sequence = undefined;
+        var tokens: [inkling2.max_batch_lanes]u32 = undefined;
+        for (0..lanes) |lane| {
+            seqs[lane] = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, lanes, @max(lanes, @min(append_rows, capacity)));
+            opened += 1;
+            pointers[lane] = &seqs[lane];
+            tokens[lane] = try prefillIds(cb, allocator, model, &seqs[lane], ids, append_rows);
+        }
+        var same = true;
+        const started = now();
+        for (reference) |expected| {
+            for (tokens[0..lanes]) |t| same = same and t == expected;
+            var step = try inkling2.stepBatch(cb, allocator, model, pointers[0..lanes], tokens[0..lanes]);
+            defer step.deinit();
+            const chosen = (try cb.argmaxRows(step.logits.?, 0, lanes, model.text.unpadded_vocab_size, allocator)) orelse return error.UnsupportedOperation;
+            defer allocator.free(chosen);
+            try step.commit();
+            @memcpy(tokens[0..lanes], chosen);
+        }
+        const batch_s = @as(f64, @floatFromInt(now() - started)) / 1e9;
+        std.debug.print("inkling2-ops batch round={d} lanes={d} tokens={d} single_s={d:.3} single_tok_s={d:.1} batch_s={d:.3} batch_tok_s={d:.1} same_tokens={}\n", .{
+            round,                                                      lanes,   max_tokens,                                                        single_s,
+            @as(f64, @floatFromInt(max_tokens)) / @max(single_s, 1e-9), batch_s, @as(f64, @floatFromInt(max_tokens * lanes)) / @max(batch_s, 1e-9), same,
+        });
+    }
+}
+
+/// The prompt through appends of at most `rows` rows; returns the greedy
+/// token after it.
+fn prefillIds(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, seq: *inkling2.Sequence, ids: []const u32, rows: u32) !u32 {
+    var offset: usize = 0;
+    var logits: ?ops.CT = null;
+    while (offset < ids.len) {
+        const take = @min(seq.max_append_rows, rows, ids.len - offset);
+        if (logits) |t| cb.free(t);
+        logits = try inkling2.append(cb, allocator, model, seq, .{ .tokens = ids[offset..][0..take] });
+        offset += take;
+    }
+    const last = logits orelse return error.InvalidArguments;
+    defer cb.free(last);
+    return inkling2.greedy(cb, allocator, model, last);
+}
 
 fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool, adaptive_policy: bool) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
