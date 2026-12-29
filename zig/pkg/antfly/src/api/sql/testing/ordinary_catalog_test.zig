@@ -795,8 +795,10 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
             self.hints += 1;
             return error.MetadataSnapshotUnavailable;
         }
-        fn prepare(raw: *anyopaque, _: A, _: u64, _: []const u8, _: preparation.Request, _: Context) ![]u8 {
+        fn prepare(raw: *anyopaque, _: A, _: u64, _: []const u8, _: preparation.Request, context: Context) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.deadline_io == null);
+            try std.testing.expectEqual(self.route_deadline, context.deadline_ns);
             self.preparations += 1;
             return error.Forbidden;
         }
@@ -847,16 +849,27 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
     server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve, .projection_work_route = State.hint } };
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
-    try transport.prepareCohort(&state.range_records, .{});
+    // The caller's awake clock runs in a separate epoch. Every route
+    // refresh and preparation shares the original cohort deadline.
+    var caller = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = std.time.ns_per_s });
+    defer caller.deinit();
+    const clock = local.api_routing_budget.RoutingBudget.initIo(5 * std.time.ns_per_s, caller.io());
+    const context: Context = .{ .deadline_ns = clock.deadline_ns, .deadline_io = clock.io };
+    const time = @import("antfly_platform").time;
+    const started = time.monotonicNs();
+    try transport.prepareCohort(&state.range_records, context);
+    try std.testing.expect(transport.deadline_ns.? >= started + 4 * std.time.ns_per_s);
+    try std.testing.expect(transport.deadline_ns.? <= time.monotonicNs() + 4 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(usize, 0), state.calls);
-    try transport.refreshRoutes("items", .{});
+    try transport.refreshRoutes("items", context);
+    try std.testing.expectEqual(transport.deadline_ns, state.route_deadline);
     try std.testing.expectEqual(@as(usize, 3), state.calls);
     try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
     // Losing an optional work-owner hint must still reach the normal
     // preparation path. Neither route nor owner authorization is retryable.
     server.cfg.schema_validation_preparation = .{ .ptr = &state, .prepare_fn = State.prepare };
     const request: preparation.Request = .{ .group_id = 11, .metadata_incarnation = @splat('1'), .id = @splat(2), .provisional_plan = @splat(3), .transition_id = 4, .namespace = .{ .table_id = 1, .shard_id = 11, .range_id = 11 }, .before_schema = "{}", .after_schema = "{}", .selection = .{ .not_null = &.{"n"} } };
-    try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "items", request, .{}));
+    try std.testing.expectError(error.Forbidden, transport.prepare(a, 11, "items", request, context));
     try std.testing.expectEqual(@as(usize, 1), state.hints);
     try std.testing.expectEqual(@as(usize, 1), state.preparations);
     try std.testing.expectError(error.Forbidden, transport.refreshRoutes("items", .{}));

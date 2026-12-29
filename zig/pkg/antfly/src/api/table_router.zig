@@ -28,6 +28,15 @@ const table_catalog = @import("table_catalog.zig");
 /// admission, refresh and endpoint selection within this same budget.
 pub const RouteBudget = @import("antfly_local_sources").api_routing_budget.RouteBudget;
 
+// The route can be timed by an executor with a different clock from the
+// catalog. Preserve its remaining time and the caller's cancellation token
+// through both table and owner discovery, including deadline-only callbacks.
+fn catalogBudget(catalog: table_catalog.CatalogSource, route: RouteBudget) table_catalog.RoutingBudget {
+    var budget = catalog.budget(catalog.deadlineFrom(route.clock));
+    budget.cancellation = route.cancellation orelse route.clock.cancellation;
+    return budget;
+}
+
 pub const HostedGroupRouter = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -131,7 +140,7 @@ pub const HostedGroupRouter = struct {
         try self.budget.check();
         // Node addresses can identify a metadata issuer or another store.
         // Resolve against the same catalog that supplied the native fence.
-        var snapshot = try catalog.adminSnapshotWithBudget(self.budget.clock);
+        var snapshot = try catalog.adminSnapshotWithBudget(catalogBudget(catalog, self.budget));
         defer catalog.freeAdminSnapshot(&snapshot);
         try self.budget.check();
         const store = storeForStoreId(snapshot.stores, store_id) orelse return null;
@@ -281,7 +290,8 @@ pub fn resolveCapturedGroupRoute(alloc: std.mem.Allocator, catalog: table_catalo
 /// This is a hint only: the receiving job handler verifies its own immutable
 /// namespace and publication authority before opening or mutating storage.
 pub fn resolveTableGroupRoutes(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: HostedGroupRouter, table: []const u8, groups: []const u64, policy: RoutePolicy) !?[]GroupRoute {
-    var captured = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, router.budget.clock.deadline_ns)) orelse return null;
+    try router.budget.check();
+    var captured = (try table_catalog.captureTableRouting(alloc, catalog, table, catalogBudget(catalog, router.budget), true)) orelse return null;
     defer captured.deinit(alloc);
     if (captured.execution == .replicated) return resolveGroupRoutes(alloc, catalog, router, groups, policy);
     const routes = try alloc.alloc(GroupRoute, groups.len);
@@ -592,9 +602,7 @@ fn catalogBackedRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Alloca
 /// publication authority.
 fn catalogBackedOrderedEndpoint(ptr: *anyopaque, a: std.mem.Allocator, group: u64, budget: RouteBudget) !?[]u8 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
-    var clock = budget.clock;
-    if (budget.cancellation) |token| clock.cancellation = token;
-    var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
+    var snapshot = try router.catalog.adminSnapshotWithBudget(catalogBudget(router.catalog, budget));
     defer router.catalog.freeAdminSnapshot(&snapshot);
     const leader = groupLeaderStoreId(snapshot.merged_group_statuses, group);
     var selected: ?metadata_table_manager.StoreRecord = null;
@@ -669,6 +677,24 @@ fn consumerTests() type {
         test "SQL relation lifetime native local routing bypasses active raft replicas and bulk leader fallback" {
             const Stub = struct {
                 missing: bool = false,
+                cancelled: std.atomic.Value(bool) = .init(false),
+                fn checkBudget(ptr: *anyopaque, budget: table_catalog.RoutingBudget) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(@as(?u64, 65 * std.time.ns_per_s), budget.deadline_ns);
+                    self.cancelled.store(true, .release);
+                    defer self.cancelled.store(false, .release);
+                    try std.testing.expect(budget.cancellation.isCancelled());
+                }
+                fn tableSnapshot(ptr: *anyopaque, _: []const u8, budget: table_catalog.RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+                    try std.testing.expect(authoritative);
+                    try checkBudget(ptr, budget);
+                    return error.CatalogGenerationChanged;
+                }
+                fn freeTable(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+                fn ownerSnapshot(ptr: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
+                    try checkBudget(ptr, budget);
+                    return snapshot(ptr);
+                }
                 fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     return .{
@@ -720,6 +746,21 @@ fn consumerTests() type {
             }
             stub.missing = true;
             try std.testing.expectError(error.SqlRelationOwnerUnavailable, resolveGroupRoute(std.testing.allocator, catalog, router, 11, .any_active));
+
+            // Both cuts cross the same clock and cancellation boundary.
+            const Clock = @import("vopr").vopr_io.VoprIo;
+            var caller = try Clock.init(.{ .monotonic_ns = 2 * std.time.ns_per_s });
+            defer caller.deinit();
+            var source = try Clock.init(.{ .monotonic_ns = 62 * std.time.ns_per_s });
+            defer source.deinit();
+            var callbacks = catalog.vtable.*;
+            callbacks.table_routing_snapshot_with_budget = Stub.tableSnapshot;
+            callbacks.free_routing_snapshot = Stub.freeTable;
+            callbacks.admin_snapshot_with_budget = Stub.ownerSnapshot;
+            const live: table_catalog.CatalogSource = .{ .ptr = &stub, .vtable = &callbacks, .io = table_catalog.RoutingBudget.initIo(null, source.io()).io };
+            const bounded = router.withBudget(.{ .clock = .initIo(5 * std.time.ns_per_s, caller.io()), .cancellation = .fromAtomic(&stub.cancelled) });
+            try std.testing.expectError(error.CatalogGenerationChanged, resolveTableGroupRoutes(std.testing.allocator, live, bounded, "rows", &.{11}, .prefer_leader));
+            try std.testing.expectError(error.SqlRelationOwnerUnavailable, resolveGroupRoute(std.testing.allocator, live, bounded, 11, .any_active));
         }
 
         test "resolve group route allows stale reads on local active replica" {
