@@ -2748,21 +2748,29 @@ test "gcs unexpected status mapping covers auth and availability failures" {
     try std.testing.expectEqual(error.RemoteUnavailable, mapUnexpectedStatus(503));
 }
 
-test "json api client round-trips against env-configured endpoint" {
+// Keep content metadata and revision preconditions independently runnable.
+// Emulators can implement one contract without supporting the other.
+test "json api client round-trips against env-configured endpoint with simple media content type" {
+    try exerciseJsonEndpoint(.content_type);
+}
+
+test "json api client round-trips against env-configured endpoint with generation preconditions" {
+    try exerciseJsonEndpoint(.generation);
+}
+
+fn exerciseJsonEndpoint(comptime contract: enum { content_type, generation }) !void {
     const alloc = std.testing.allocator;
     try test_support.requireIntegrationEnabled("OBJECTSTORE_GCS_INTEGRATION");
 
     const bucket = try test_support.requiredOwned(alloc, "OBJECTSTORE_GCS_TEST_BUCKET");
     defer alloc.free(bucket);
 
-    const cfg = jsonApiClientConfigFromEnvAlloc(alloc) catch return error.SkipZigTest;
+    const cfg = try jsonApiClientConfigFromEnvAlloc(alloc);
     var json_client = try JsonApiClient.init(alloc, cfg);
     var client = json_client.client();
     defer client.deinit();
 
-    if (!(try client.bucketExists(bucket))) {
-        client.makeBucket(bucket) catch return error.SkipZigTest;
-    }
+    if (!(try client.bucketExists(bucket))) try client.makeBucket(bucket);
 
     const key = try std.fmt.allocPrint(alloc, "zig-objectstore-gcs/{d}.txt", .{test_support.integrationNonce()});
     defer alloc.free(key);
@@ -2777,15 +2785,20 @@ test "json api client round-trips against env-configured endpoint" {
     var meta = try client.statObject(bucket, key);
     defer meta.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 9), meta.content_length);
-    try std.testing.expectEqualStrings("text/plain", meta.content_type.?);
+    if (contract == .content_type) {
+        try client.compareAndDelete(bucket, key, meta.writeRevision() orelse return error.MissingObjectRevision, .{});
+        try std.testing.expectEqualStrings("text/plain", meta.content_type orelse return error.MissingObjectContentType);
+        return;
+    }
 
     var get = try client.getObject(bucket, key, .{});
     defer get.deinit(alloc);
     try std.testing.expectEqualStrings("hello-gcs", get.body);
 
+    const generation = meta.version_id orelse return error.MissingObjectGeneration;
     var pinned = try client.getObject(bucket, key, .{
-        .version_id = meta.version_id.?,
-        .if_match_etag = meta.etag.?,
+        .version_id = generation,
+        .if_match_etag = meta.etag orelse return error.MissingObjectEtag,
         .range = .{ .offset = 0, .length = 5 },
         .skip_metadata_probe = true,
         .max_response_bytes = 5,
@@ -2793,7 +2806,7 @@ test "json api client round-trips against env-configured endpoint" {
     defer pinned.deinit(alloc);
     try std.testing.expectEqualStrings("hello", pinned.body);
     try std.testing.expect(pinned.conditional_etag_verified);
-    try std.testing.expectEqualStrings(meta.version_id.?, pinned.metadata.version_id.?);
+    try std.testing.expectEqualStrings(generation, pinned.metadata.version_id orelse return error.MissingObjectGeneration);
     try std.testing.expectError(error.PreconditionFailed, client.getObject(bucket, key, .{
         .if_match_etag = "definitely-not-the-current-etag",
         .range = .{ .offset = 0, .length = 5 },
