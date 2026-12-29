@@ -259,6 +259,8 @@ _active_reason_for() {
 		;;
 	esac
 	for pid in $pids; do
+		# A graph barrier runs inside Maker before any compile steps.
+		[ "$pid" = "${3:-}" ] && continue
 		if cwd="$(_proc_cwd "$pid")"; then
 			if _paths_overlap "$path" "$cwd"; then
 				printf 'pid %s (%s) cwd %s\n' "$pid" "$(_proc_comm "$pid")" "$cwd"
@@ -289,7 +291,7 @@ _active_reason_for() {
 # Used to gate the per-worktree/per-dir caches cache_gc.sh cleans
 # (.zig-cache, zig-out*, zig-local, rs/target, stray Zig cache dirs).
 build_active_in() {
-	_active_reason_for "$1" "$ZIG_BUILD_PROC_NAMES $RUST_BUILD_PROC_NAMES"
+	_active_reason_for "$1" "$ZIG_BUILD_PROC_NAMES $RUST_BUILD_PROC_NAMES" "${2:-}"
 }
 
 # Is the given shared/global cache category in use anywhere on the
