@@ -89,6 +89,7 @@ pub fn runPage(alloc: std.mem.Allocator, peer: anytype, sink: anytype, source: *
                     .status = resolve.status,
                     .commit_version = resolve.commit_version,
                     .external_decision_owner = resolve.external_decision_owner,
+                    .statement_time = resolve.statement_time,
                     .restore_staging_scope = req.restore_staging_scope,
                     .restore_staging_plan_id = req.restore_staging_plan_id,
                     .sync_level = .write,

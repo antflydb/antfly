@@ -814,6 +814,15 @@ pub const Operations = struct {
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
             if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .replicated) return error.InvalidArgument;
+            if (input.transaction) |txn| if (txn.externalOwner()) |owner| {
+                const route = parsed_fence.?.value;
+                if (route.statement_timeline != null and
+                    (route.route.execution != .replicated or !std.meta.eql(owner.metadata_incarnation, route.metadata_incarnation orelse return error.InvalidArgument)))
+                    return error.InvalidArgument;
+                if (txn == .resolve and txn.resolve.replication_source_permit == null and
+                    (txn.resolve.statement_time != null) != (route.statement_timeline != null and txn.resolve.status == .committed))
+                    return error.InvalidArgument;
+            };
             if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .replicated or
                 parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
@@ -841,6 +850,7 @@ pub const Operations = struct {
             // topology lifecycle commands; it never grants public row writes.
             break :source .relational_topology;
         } else if (input.transaction) |transaction| transaction: {
+            if (transaction == .resolve and transaction.resolve.statement_time != null) return error.InvalidArgument;
             // A transaction may be forwarded after the originating replica
             // validated its catalog epoch. Require every pre-decision command
             // to carry that epoch, and require the coordinator's participant

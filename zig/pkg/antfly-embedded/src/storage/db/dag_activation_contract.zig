@@ -110,6 +110,23 @@ pub const PreparedSourceRequest = struct {
     pub const Terminal = struct {
         owner: @import("../transactions.zig").ExternalDecisionOwner,
         commit_version: u64,
+        /// Exact big-endian assignment sealed by the coordinator, when marked.
+        statement_time: ?[16]u8 = null,
+
+        pub fn validate(self: @This()) !void {
+            if (self.commit_version == 0) return error.InvalidBatchRequest;
+            try self.owner.validate();
+            if (self.statement_time) |instant| {
+                if (std.mem.allEqual(u8, &instant, 0) or std.mem.allEqual(u8, &instant, 255)) return error.InvalidBatchRequest;
+            }
+        }
+
+        pub fn jsonStringify(self: @This(), writer: anytype) !void {
+            if (self.statement_time) |instant| {
+                return writer.write(.{ .owner = self.owner, .commit_version = self.commit_version, .statement_time = instant });
+            }
+            return writer.write(.{ .owner = self.owner, .commit_version = self.commit_version });
+        }
     };
 };
 

@@ -287,6 +287,13 @@ pub const MergeReplicationCheckpoint = struct {
 pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
 
 pub const TransactionMutation = union(enum) {
+    pub fn externalOwner(self: *const TransactionMutation) ?@import("../transactions.zig").ExternalDecisionOwner {
+        return switch (self.*) {
+            inline .begin, .prepare, .resolve, .acknowledge, .acknowledge_many => |op| op.external_decision_owner,
+            .cleanup, .publish_completion => null,
+        };
+    }
+
     begin: struct {
         document_revision_scope: ?@import("../document_revision_reservation.zig").Scope = null,
         sql_locks: ?@import("../pessimistic_lock/transaction.zig").Ref = null,
@@ -333,6 +340,8 @@ pub const TransactionMutation = union(enum) {
     },
     resolve: struct {
         statement_abort_group: u64 = 0,
+        /// Exact registry decision on a marked participant. Independent of the external version.
+        statement_time: ?[16]u8 = null,
         dag_source_acceptances: []const DagSourceAcceptance = &.{},
         dag_authority_terminal_journal: bool = false,
         dag_abort_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
@@ -6342,6 +6351,7 @@ pub const CompletionCollectionAuthority = union(enum) {
 };
 
 pub const ExternalTransactionBegin = struct {
+    statement_lineage: ?[16]u8 = null,
     completion_admission: ?[]const u8 = null,
     completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
     document_revision_scope: ?@import("../document_revision_reservation.zig").Scope = null,
@@ -6360,6 +6370,7 @@ pub const ExternalTransactionBegin = struct {
 pub const DagSourceAcceptance = @import("dag_graph_effects.zig").PreparedSource.Acceptance;
 
 pub const ExternalTransactionResolution = struct {
+    statement_decision: ?@import("../transactions.zig").TimelineDecision = null,
     dag_source_acceptances: []const DagSourceAcceptance = &.{},
     dag_authority_terminal_journal: bool = false,
     dag_abort_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,

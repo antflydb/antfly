@@ -638,9 +638,9 @@ pub const index_command_fence_version: u16 = 393;
 /// A superseding native boot can record lost native work before its old
 /// owner is retired. Every metadata voter must understand the loss record.
 pub const lost_native_settlement_version: u16 = 394;
-/// 395..397 were partial pre-release statement decoders. The single
-/// native contract includes complete parent reservations and both cuts.
-pub const statement_version: u16 = 398;
+/// Earlier pre-release decoders lack the complete two-parent cut or
+/// the prepared registry's indivisible visibility decision.
+pub const statement_version: u16 = 399;
 pub const current_version: u16 = statement_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {

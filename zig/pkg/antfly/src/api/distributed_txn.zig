@@ -435,6 +435,9 @@ const StatementMember = statement_ids.StatementMember;
 /// The callback must revalidate the supplied catalog fence at the read boundary.
 pub const StatementParticipantReader = struct {
     handoff: ?DecisionHandoff = null,
+    // Lookup of this exact owner's durable PREPARE reservation at the captured
+    // route. A progress clock or an ordinary participant receipt cannot vote.
+    external_vote: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, [16]u8, transactions_mod.ExternalDecisionOwner, u64, db_mod.types.CancellationToken) anyerror![16]u8 = null,
     // Advisory clock sample only. Never authorizes a participant decision.
     assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64, db_mod.types.CancellationToken) anyerror!u128 = null,
     ptr: *anyopaque,
@@ -442,6 +445,7 @@ pub const StatementParticipantReader = struct {
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
 
     const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+        external_vote: @FieldType(StatementParticipantReader, "external_vote"),
         assignment: @FieldType(StatementParticipantReader, "assignment"),
         read: @FieldType(StatementParticipantReader, "read"),
     });
@@ -516,9 +520,14 @@ const StatementParticipantRequest = struct {
     table: []const u8,
     participant_id_hex: [32]u8,
     fence: StatementFence,
+    external_owner: ?transactions_mod.ExternalDecisionOwner = null,
 
     fn validate(self: @This(), group_id: u64, table_name: []const u8) ![16]u8 {
         try (StatementClockRequest{ .table = self.table, .fence = self.fence }).validate(group_id, table_name);
+        if (self.external_owner) |owner| {
+            owner.validate() catch return error.InvalidParticipantRequest;
+            if (!std.meta.eql(owner.metadata_incarnation, self.fence.metadata_incarnation orelse return error.InvalidParticipantRequest)) return error.InvalidParticipantRequest;
+        }
         var id: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&id, &self.participant_id_hex) catch return error.InvalidParticipantRequest;
         if (!std.mem.eql(u8, &self.participant_id_hex, &std.fmt.bytesToHex(id, .lower))) return error.InvalidParticipantRequest;
@@ -546,6 +555,7 @@ const HandoffRequest = struct {
         for (self.groups, 0..) |id, index| {
             if (id == 0 or std.mem.indexOfScalar(u64, self.groups[0..index], id) != null) return error.InvalidParticipantRequest;
         }
+        if (self.coordinator.external_owner != null) return error.InvalidParticipantRequest;
         return self.coordinator.validate(group, table);
     }
 };
@@ -582,6 +592,66 @@ pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, gr
     return receipt;
 }
 
+fn validateStatementTime(time: [16]u8) !void {
+    const instant = std.mem.readInt(u128, &time, .big);
+    if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidParticipantResponse;
+}
+
+// A metadata-owned reservation has no native coordinator or group roster.
+// Its private reply is disjoint from ordinary participant status on the wire.
+const ExternalVoteReceipt = struct {
+    request_digest: [64]u8,
+    external_vote_hex: [32]u8,
+
+    fn decode(self: @This(), body: []const u8) ![16]u8 {
+        if (!std.meta.eql(self.request_digest, participantRequestDigest(body))) return error.InvalidParticipantResponse;
+        var vote: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&vote, &self.external_vote_hex) catch return error.InvalidParticipantResponse;
+        try validateStatementTime(vote);
+        return vote;
+    }
+};
+
+const statement_observation = @import("../data/statement_recovery.zig");
+
+// Retry the read-only probe, never the proposal. Each attempt has returned
+// every owner lease and joined its callbacks before the common backoff.
+fn externalReservation(worker: ParticipantWorker, a: std.mem.Allocator, reader: ?StatementParticipantReader, request: StatementParticipantRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) ![16]u8 {
+    const remote = worker.vtable.external_vote_group;
+    if (remote == null and (reader == null or reader.?.external_vote == null)) return error.ReadUnavailable;
+    var budget: statement_observation.ObservationBudget = .{ .deadline = deadline };
+    while (true) {
+        try cancellation.check();
+        _ = try remainingDeadlineTimeoutMs(deadline);
+        const result = if (remote) |probe|
+            probe(worker.ptr, a, reader, request, deadline, cancellation)
+        else
+            localExternalVote(reader, a, request, deadline, cancellation);
+        return result catch |err| {
+            if (!statement_observation.retryStatementObservation(err)) return err;
+            try cancellation.check();
+            sleepNs(try budget.delay(err, platform_time.monotonicNs()));
+            continue;
+        };
+    }
+}
+
+fn localExternalVote(reader: ?StatementParticipantReader, a: std.mem.Allocator, request: StatementParticipantRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) ![16]u8 {
+    try cancellation.check();
+    const id = try request.validate(request.fence.route.group_id, request.table);
+    const owner = request.external_owner orelse return error.InvalidParticipantRequest;
+    const source = reader orelse return error.ReadUnavailable;
+    const read = source.external_vote orelse return error.ReadUnavailable;
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    const vote = try StatementParticipantReader.Boundary.call("external_vote", source.boundary_dispatch, read, .{
+        source.ptr, a, request.table, request.fence, id, owner, deadline, cancellation,
+    });
+    try cancellation.check();
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    try validateStatementTime(vote);
+    return vote;
+}
+
 pub const StatementParticipantResponse = struct {
     request_digest: [64]u8,
     phase: u32,
@@ -594,10 +664,16 @@ pub const StatementParticipantResponse = struct {
     created_at: u64,
     logical_hex: [32]u8,
     lineages: ?[64][16]u8 = null,
+    external_vote: ?[16]u8 = null,
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.external_vote) |vote| return writer.write(ExternalVoteReceipt{
+            .request_digest = self.request_digest,
+            .external_vote_hex = std.fmt.bytesToHex(vote, .lower),
+        });
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "external_vote")) continue;
             const omit = (comptime std.mem.eql(u8, field, "lineages")) and self.lineages == null;
             if (!omit) {
                 try writer.objectField(field);
@@ -608,7 +684,7 @@ pub const StatementParticipantResponse = struct {
     }
 
     fn decode(self: *const @This(), group_id: u64, lineage: [16]u8, body: []const u8) !StatementResult {
-        if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body)) or self.certified > 1 or
+        if (self.external_vote != null or !std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body)) or self.certified > 1 or
             self.count > self.groups.len) return error.InvalidParticipantResponse;
         var result: StatementResult = .{
             .phase = @fromBackingInt(@intCast(self.phase)),
@@ -635,6 +711,17 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
     const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
+    if (parsed.value.external_owner != null) {
+        var reply = std.mem.zeroes(StatementParticipantResponse);
+        reply.request_digest = participantRequestDigest(body);
+        // Only a genuine serving/leader miss can authorize another candidate.
+        // Do not collapse an owner or vote mismatch into the generic HTTP 503.
+        reply.external_vote = localExternalVote(reader, alloc, parsed.value, deadline_ns, .none) catch |err| switch (err) {
+            error.InvalidTimelineOwner, error.InvalidTimelineVote, error.InvalidExternalDecisionOwner, error.ExternalTransactionDecisionChanged, error.InvalidParticipantResponse => return error.InvalidParticipantRequest,
+            else => return err,
+        };
+        return reply;
+    }
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     const result = try StatementParticipantReader.Boundary.call("read", reader.boundary_dispatch, reader.read, .{ reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns });
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
@@ -843,6 +930,42 @@ test "retained read client search cohort samples committed row clocks only on th
     clock.cancel_inside = true;
     try std.testing.expectError(error.Canceled, readStatementClock(clock.reader(), a, 6, "docs", body, until, token));
     try std.testing.expectEqual(4, clock.calls);
+}
+
+test "distributed txn external statement reservation cannot substitute for a participant read or handoff" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) !StatementResult {
+            return error.TestUnexpectedStatusProbe;
+        }
+        fn vote(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: StatementFence, id: [16]u8, owner: transactions_mod.ExternalDecisionOwner, _: u64, _: db_mod.types.CancellationToken) ![16]u8 {
+            try std.testing.expectEqual(@as([16]u8, @splat(255)), id);
+            try std.testing.expectEqual(@as([16]u8, @splat(2)), owner.operation_id);
+            return @splat(17);
+        }
+    };
+    var probe: Probe = .{};
+    const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read, .external_vote = Probe.vote };
+    var req = try statementReadbackFixture(1);
+    req.external_owner = .{ .metadata_incarnation = req.fence.metadata_incarnation.?, .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    const request = try std.json.Stringify.valueAlloc(a, req, .{});
+    defer a.free(request);
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    const receipt = try readStatementParticipant(reader, a, 6, "docs", request, deadline);
+    try std.testing.expectError(error.InvalidParticipantResponse, receipt.decode(6, req.fence.statement_timeline.?.lineage, request));
+    const bytes = try std.json.Stringify.valueAlloc(a, receipt, .{});
+    defer a.free(bytes);
+    const remote = try std.json.parseFromSlice(ExternalVoteReceipt, a, bytes, .{});
+    defer remote.deinit();
+    try std.testing.expectEqual(@as([16]u8, @splat(17)), try remote.value.decode(request));
+    const handoff: HandoffRequest = .{ .coordinator = req, .version = 42, .groups = &.{ 6, 9 } };
+    try std.testing.expectError(error.InvalidParticipantRequest, handoff.validate(6, "docs"));
+    req.external_owner.?.operation_id = @splat(4);
+    const changed = try std.json.Stringify.valueAlloc(a, req, .{});
+    defer a.free(changed);
+    try std.testing.expectError(error.InvalidParticipantResponse, remote.value.decode(changed));
+    req.external_owner.?.metadata_incarnation = @splat('b');
+    try std.testing.expectError(error.InvalidParticipantRequest, req.validate(6, "docs"));
 }
 
 test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {
@@ -1300,6 +1423,7 @@ pub fn resolveGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc
     const admission = DecisionRecoveryCancellation.init(req, signal);
     const cancellation = admission.token();
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
+    try validateExternalResolutionTime(req);
     if (req.statement_abort_group != 0) {
         if (req.statement_abort_group == group_id or req.status != .aborted or req.commit_version == 0 or
             req.topology_epoch != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
@@ -1349,6 +1473,7 @@ pub const ParticipantWorker = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        external_vote_group: ?*const fn (*anyopaque, std.mem.Allocator, ?StatementParticipantReader, StatementParticipantRequest, u64, db_mod.types.CancellationToken) anyerror![16]u8 = null,
         status_group_scoped: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnStatusRequest, deadline_ns: ?u64) anyerror!db_mod.types.TxnStatus = null,
         begin_group: *const fn (
             ptr: *anyopaque,
@@ -1681,6 +1806,7 @@ pub const HostedParticipantWorker = struct {
                 .acknowledge_group = acknowledgeGroup,
                 .acknowledge_many_group = acknowledgeManyGroup,
                 .acknowledge_committed = CommittedAcknowledgement(HostedParticipantWorker).deliver,
+                .external_vote_group = externalVoteGroup,
             },
         };
     }
@@ -2006,6 +2132,82 @@ pub const HostedParticipantWorker = struct {
             return err;
         };
         return outcome == .applied;
+    }
+
+    fn externalVoteGroup(raw: *anyopaque, a: std.mem.Allocator, reader: ?StatementParticipantReader, request: StatementParticipantRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) ![16]u8 {
+        const source: *HostedParticipantWorker = @ptrCast(@alignCast(raw));
+        const group = request.fence.route.group_id;
+        _ = try request.validate(group, request.table);
+        if (request.external_owner == null) return error.InvalidParticipantRequest;
+        var control: DecisionRecoveryCancellation = .{ .parent = cancellation, .deadline_ns = deadline };
+        var scoped = try source.terminalWorker(&control);
+        const limit = control.deadline_ns.?;
+        const signal = control.token();
+        var route = (try table_router.resolveCapturedGroupRoute(a, scoped.catalog, scoped.router, request.fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        defer route.deinit(a);
+        const attempted = switch (route) {
+            .local => scoped.router.localNodeId(),
+            .remote => |remote| remote.node_id,
+        };
+        var busy = false;
+        if (try scoped.tryExternalVote(a, reader, request, route, limit, signal, &busy)) |vote| return vote;
+        // A stale leader hint does not change the captured fence or owner.
+        // Contact each remaining serving candidate at most once.
+        const nodes = (try scoped.router.groupNodeIds(a, group)) orelse return if (busy) error.ReadUnavailable else error.GroupLeaderUnavailable;
+        defer a.free(nodes);
+        for (nodes) |node| {
+            if (node == attempted) continue;
+            try signal.check();
+            if (node != scoped.router.localNodeId()) {
+                if (try scoped.router.nodeStatusChecked(node, group)) |status| if (status != .active) continue;
+            }
+            var alternate: table_router.GroupRoute = if (node == scoped.router.localNodeId()) .local else .{ .remote = .{
+                .node_id = node,
+                .base_uri = (try scoped.router.nodeBaseUriForGroup(a, group, node)) orelse continue,
+            } };
+            defer alternate.deinit(a);
+            if (try scoped.tryExternalVote(a, reader, request, alternate, limit, signal, &busy)) |vote| return vote;
+        }
+        return if (busy) error.ReadUnavailable else error.GroupLeaderUnavailable;
+    }
+
+    fn tryExternalVote(self: *HostedParticipantWorker, a: std.mem.Allocator, reader: ?StatementParticipantReader, request: StatementParticipantRequest, route: table_router.GroupRoute, deadline: u64, cancellation: db_mod.types.CancellationToken, busy: *bool) !?[16]u8 {
+        try cancellation.check();
+        const group = request.fence.route.group_id;
+        if (route == .local) {
+            if (self.router.localStatus(group) != .active) return null;
+            return localExternalVote(reader, a, request, deadline, cancellation) catch |err| {
+                try cancellation.check();
+                if (statement_observation.retryStatementObservation(err)) {
+                    busy.* = true;
+                    return null;
+                }
+                if (isPreDecisionCandidateMiss(err) or err == error.NotLeader) return null;
+                return err;
+            };
+        }
+        const body = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(body);
+        var client = self.httpClient(a);
+        var response = client.fetchGroupStatementParticipant(route.remote.base_uri, group, request.table, body, try remainingDeadlineTimeoutMs(deadline), cancellation) catch |err| {
+            try cancellation.check();
+            if (statement_observation.retryStatementObservation(err)) {
+                busy.* = true;
+                return null;
+            }
+            if (err == error.TlsHandshakeFailed or err == error.TlsCertificateError or err == error.TlsError) return err;
+            if (isPreDecisionCandidateMiss(err) or err == error.NotLeader or isPreDecisionTransportUnavailable(err)) return null;
+            return err;
+        };
+        defer response.deinit(a);
+        try cancellation.check();
+        const parsed = std.json.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidParticipantResponse,
+        };
+        defer parsed.deinit();
+        _ = try remainingDeadlineTimeoutMs(deadline);
+        return try parsed.value.decode(body);
     }
 
     fn preDecisionRouter(self: *const HostedParticipantWorker, deadline_ns: u64) table_router.HostedGroupRouter {
@@ -2862,9 +3064,9 @@ pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
     may_schedule: ?*const fn (*anyopaque, u64, *bool) DagPortStatus = null,
-    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner, ?[16]u8) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
-    resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
+    resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64, ?[16]u8) DagPortStatus = null,
     release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
 
     pub fn maySchedule(self: DagSourceResolver, group: u64) !bool {
@@ -3023,6 +3225,8 @@ const history_completion = completion_admission.Prepared;
 
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
+    statement_reader: ?StatementParticipantReader = null,
+    statement_cancellation: db_mod.types.CancellationToken = .none,
     dag_preparation: ?ExternalDagPreparation = null,
     generated_source_seal: ?GeneratedDagSourceSeal = null,
     dag_source_resolver: ?DagSourceResolver = null,
@@ -3272,6 +3476,7 @@ pub const ExternalPreparation = struct {
                 if (!pin.eql(next)) return error.SqlRelationOwnerChanged;
             }
             if (entry.route.metadata_group_id != spec.route.metadata_group_id or !std.meta.eql(entry.route.metadata_incarnation, spec.route.metadata_incarnation)) return error.CatalogGenerationChanged;
+            try entry.route.validateStatementRoute(spec.route);
             var merged_route = spec.route;
             // A lock enrollment stamp identifies its resource, not the row
             // preparation's authorization cut. Never upgrade OR regress that
@@ -3476,7 +3681,7 @@ pub const ExternalPreparation = struct {
             if (record.votes != record.mask()) return error.LogicalCaptureReceiptPending;
         }
         phase = .prepared;
-        record = try authority.advance(authority.ptr, a, record, .prepare);
+        record = try sealExternalPreparation(a, worker, authority, record, &slots, options);
         if (record.phase == .locking) record = try recoverExternalTransaction(a, worker, authority, identity.operation_id, 0, options);
         try record.validate(a);
         if (!(try record.identity.owner(a)).eql(owner) or record.phase != .prepared) return error.ExternalTransactionDecisionChanged;
@@ -3484,9 +3689,37 @@ pub const ExternalPreparation = struct {
     }
 };
 
+// Collect durable reservations only after all row, DAG and capture votes.
+// The metadata PREPARE CAS seals one time for this exact manifest. Neither
+// lock handoff nor phase-two retries sample clocks or gather new votes.
+fn sealExternalPreparation(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !ExternalRecord {
+    const mask = record.statementMask();
+    if (mask == 0) return authority.advance(authority.ptr, a, record, .prepare);
+    var lanes = options;
+    var probe = authority;
+    try authority.statement_cancellation.check();
+    if (TerminalPass.requiresCaller(authority.statement_cancellation)) {
+        lanes.fanout_io = null;
+    } else {
+        probe.statement_cancellation.check_fn = null;
+    }
+    lanes.external_deadline_ns = options.external_deadline_ns orelse (platform_time.monotonicNs() +| external_recovery_pass_timeout_ns);
+    try runExternalFanout(a, worker, probe, record, null, .statement_vote, slots, lanes);
+    try authority.statement_cancellation.check();
+    try ensureDecisionRecoveryDeadline(lanes.external_deadline_ns.?);
+    var votes: [external_registry.max_participants][16]u8 = undefined;
+    var count: usize = 0;
+    for (slots[0..record.participants.len], 0..) |slot, index| {
+        if (mask & (@as(u64, 1) << @intCast(index)) == 0) continue;
+        votes[count] = slot.statement_vote orelse return error.InvalidParticipantResponse;
+        count += 1;
+    }
+    return authority.advance(authority.ptr, a, record, .{ .prepare_statement = .{ .mask = mask, .votes = votes[0..count] } });
+}
+
 const ExternalFanoutTask = struct {
-    const Operation = enum { begin, vote, vote_ordinary, vote_capture, vote_dag_source, vote_dag_authority, activate, resolve, visibility };
-    const Slot = struct { err: ?anyerror = null, completed: bool = false, repair: bool = false };
+    const Operation = enum { begin, vote, vote_ordinary, vote_capture, vote_dag_source, vote_dag_authority, statement_vote, activate, resolve, visibility };
+    const Slot = struct { err: ?anyerror = null, completed: bool = false, repair: bool = false, statement_vote: ?[16]u8 = null };
 
     fn diagnoseDecisionFailure(operation: Operation) void {
         if (comptime @import("builtin").mode == .debug) {
@@ -3501,7 +3734,7 @@ const ExternalFanoutTask = struct {
     fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver, slot: *Slot) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, resolver) catch |err| {
+        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, resolver, slot) catch |err| {
             if (err == error.ExternalTransactionDecisionChanged) diagnoseDecisionFailure(operation);
             if (operation == .visibility and isTerminalVisibilityRepair(err)) {
                 slot.repair = true;
@@ -3512,7 +3745,7 @@ const ExternalFanoutTask = struct {
         slot.completed = true;
     }
 
-    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver) !void {
+    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver, slot: *Slot) !void {
         if (deadline) |limit| try ensureDecisionRecoveryDeadline(limit);
         // Explicit metadata retirement substitutes no native execution. Its
         // canonical lost-image proof was durably joined to this exact manifest.
@@ -3523,10 +3756,26 @@ const ExternalFanoutTask = struct {
             const captured = prepared.manifest[index];
             if (captured.route.table_id != p.route.table_id or captured.route.topology_epoch != p.route.topology_epoch or
                 !std.meta.eql(captured.route.route, p.route.route)) return error.CatalogGenerationChanged;
+            try p.route.validateStatementRoute(captured.route);
             p.route.admission_relation_minter = captured.route.admission_relation_minter;
             p.route.admission_trigger_minter = captured.route.admission_trigger_minter;
             p.route.admission_sql_relation_owner = captured.route.admission_sql_relation_owner;
         }
+        if (operation == .statement_vote) {
+            const request: StatementParticipantRequest = .{
+                .table = p.table_name,
+                .participant_id_hex = std.fmt.bytesToHex(record.identity.txn_id, .lower),
+                .fence = p.route,
+                .external_owner = owner,
+            };
+            slot.statement_vote = try externalReservation(worker, a, authority.statement_reader, request, deadline.?, authority.statement_cancellation);
+            return;
+        }
+        const statement_time: ?[16]u8 = if ((operation == .resolve or operation == .visibility) and
+            record.decision.?.status == .committed and record.identity.kind != .replication and p.route.statement_timeline != null)
+            record.statement_time orelse return error.ExternalTransactionDecisionChanged
+        else
+            null;
         if (record.identity.history_completion) |admission| {
             if (operation != .activate) {
                 const dispatch = authority.dispatch_history orelse return error.UnsupportedOperation;
@@ -3537,7 +3786,7 @@ const ExternalFanoutTask = struct {
                 if (operation == .resolve and record.decision.?.status == .committed) {
                     if (p.dag) |dag| if (dag.capturesSource()) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
-                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, member.routed_owner));
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, member.routed_owner, statement_time));
                     };
                 }
                 var prepared_input: ?@import("antfly_local_sources").api_internal_batch.OwnedBatchRequest = null;
@@ -3593,6 +3842,7 @@ const ExternalFanoutTask = struct {
                         .txn_id = record.identity.txn_id,
                         .status = if (record.decision.?.status == .committed) .committed else .aborted,
                         .commit_version = record.decision.?.version,
+                        .statement_time = statement_time,
                         .completion_owner = member.routed_owner,
                         .external_decision_owner = owner,
                     } } },
@@ -3612,6 +3862,7 @@ const ExternalFanoutTask = struct {
             }
         }
         switch (operation) {
+            .statement_vote => unreachable,
             .begin => try worker.beginGroup(a, p.route.route.group_id, p.table_name, .{
                 .txn_id = record.identity.txn_id,
                 .begin_timestamp = record.identity.begin_timestamp,
@@ -3642,7 +3893,7 @@ const ExternalFanoutTask = struct {
                     if (p.dag) |dag| if (dag.votesAsAuthority() and !dag.capturesSource()) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
                         const resolve_authority = port.resolve_journaled_authority orelse return error.GraphConstraintNotReady;
-                        return checkDagPort(resolve_authority(port.ptr, a, p, record.identity.txn_id, owner, if (record.decision.?.status == .committed) .committed else .aborted, record.decision.?.version));
+                        return checkDagPort(resolve_authority(port.ptr, a, p, record.identity.txn_id, owner, if (record.decision.?.status == .committed) .committed else .aborted, record.decision.?.version, statement_time));
                     };
                 }
                 if (operation == .resolve and record.decision.?.status == .aborted) {
@@ -3656,7 +3907,7 @@ const ExternalFanoutTask = struct {
                     const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
-                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, null));
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, null, statement_time));
                     }
                 }
                 const request: TxnResolveRequest = .{
@@ -3664,6 +3915,7 @@ const ExternalFanoutTask = struct {
                     .txn_id = record.identity.txn_id,
                     .status = if (record.decision.?.status == .committed) .committed else .aborted,
                     .commit_version = record.decision.?.version,
+                    .statement_time = statement_time,
                     // Private commits separate durable row resolution from
                     // asynchronous index visibility. Only the second barrier
                     // can classify an index failure as terminal repair debt.
@@ -3717,6 +3969,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
     const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
     for (slots) |*slot| slot.* = .{};
     const skip = switch (operation) {
+        .statement_vote => record.mask() & ~record.statementMask(),
         .vote => record.votes,
         .vote_dag_source, .vote_dag_authority => mask: {
             var mask = record.votes;
@@ -3897,9 +4150,10 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
     if (record.phase != .retired) {
         if (authority.retire_native) |retire| record = try retire(authority.ptr, a, record);
     }
+    var slots: [external_registry.max_participants]ExternalFanoutTask.Slot = undefined;
     if (record.phase == .preparing and record.publicationCaptureMask() != 0) {
         record = try collectPublicationVotes(a, authority, record, options.external_deadline_ns);
-        if (record.votes == record.mask()) record = try authority.advance(authority.ptr, a, record, .prepare);
+        if (record.votes == record.mask()) record = try sealExternalPreparation(a, worker, authority, record, &slots, options);
     }
     if (external_registry.recoveryDecision(record, now_ns)) |decision| {
         const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
@@ -3908,7 +4162,6 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
             .commit => .{ .commit = .{ .version = version, .sync_level = record.identity.commit_sync_level } },
         });
     } else if (record.phase == .preparing) return record;
-    var slots: [external_registry.max_participants]ExternalFanoutTask.Slot = undefined;
     for (0..8) |_| {
         try record.validate(a);
         if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
@@ -7198,8 +7451,21 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     return try out.toOwnedSlice(alloc);
 }
 
+fn validateExternalResolutionTime(req: TxnResolveRequest) !void {
+    const time = req.statement_time orelse return;
+    if (req.status != .committed or req.external_decision_owner == null or req.commit_version == 0 or
+        req.statement_abort_group != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
+        return error.InvalidTxnRequest;
+    if (req.route_fence) |route| {
+        if (route.statement_timeline == null or !std.meta.eql(route.metadata_incarnation, req.external_decision_owner.?.metadata_incarnation))
+            return error.InvalidTxnRequest;
+    }
+    validateStatementTime(time) catch return error.InvalidTxnRequest;
+}
+
 pub fn encodeTxnResolveRequest(alloc: std.mem.Allocator, req: TxnResolveRequest) ![]u8 {
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
+    try validateExternalResolutionTime(req);
     const txn_hex = encodeTxnIdHex(req.txn_id);
     const status_text = switch (req.status) {
         .pending => "pending",
@@ -7214,8 +7480,9 @@ pub fn encodeTxnResolveRequest(alloc: std.mem.Allocator, req: TxnResolveRequest)
     defer alloc.free(base);
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
-    if (req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-resolve-v1\",");
+    if (req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-resolve-v2\",");
     try out.appendSlice(alloc, base);
+    if (req.statement_time) |time| try out.print(alloc, ",\"statement_time\":\"{s}\"", .{&std.fmt.bytesToHex(time, .lower)});
     if (req.statement_abort_group != 0) {
         if (req.status != .aborted or req.restore_staging_scope != null or req.restore_staging_plan_id != null) return error.InvalidTxnRequest;
         if (comptime @hasField(TxnResolveRequest, "external_decision_owner")) if (req.external_decision_owner != null) return error.InvalidTxnRequest;
@@ -8061,7 +8328,7 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     const external = parsed.value == .array;
     const root = if (external) block: {
         const entries = parsed.value.array.items;
-        if (entries.len != 2 or entries[0] != .string or !std.mem.eql(u8, entries[0].string, "external-resolve-v1")) return error.InvalidTxnRequest;
+        if (entries.len != 2 or entries[0] != .string or !std.mem.eql(u8, entries[0].string, "external-resolve-v2")) return error.InvalidTxnRequest;
         break :block entries[1];
     } else parsed.value;
     const obj = switch (root) {
@@ -8091,7 +8358,14 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     const abort_group = try optionalU64(obj, "statement_abort_group");
     if (abort_group != 0 and (restore_scope != null or obj.contains("_external_decision_owner") or
         !std.mem.eql(u8, requireString(obj, "status"), "aborted"))) return error.InvalidTxnRequest;
-    return .{
+    const request: TxnResolveRequest = .{
+        .statement_time = if (obj.contains("statement_time")) time: {
+            const text = requireString(obj, "statement_time");
+            if (text.len != 32) return error.InvalidTxnRequest;
+            var bytes: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&bytes, text) catch return error.InvalidTxnRequest;
+            break :time bytes;
+        } else null,
         .statement_abort_group = abort_group,
         .route_fence = route,
         .external_decision_owner = owner,
@@ -8106,6 +8380,8 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
             else => return error.InvalidTxnRequest,
         }) orelse return error.InvalidTxnRequest else .propose,
     };
+    try validateExternalResolutionTime(request);
+    return request;
 }
 
 pub fn parseTxnStatusRequest(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.TxnId {
@@ -14939,8 +15215,21 @@ test "distributed txn external authority envelopes retain provenance and reject 
             const bytes = try encodeTxnResolveRequest(a, resolve);
             defer a.free(bytes);
             try std.testing.expectEqualDeep(resolve, try parseTxnResolveRequest(a, bytes));
-            const prefix = "[\"external-resolve-v1\",";
+            const prefix = "[\"external-resolve-v2\",";
             try std.testing.expectError(error.InvalidTxnRequest, parseTxnResolveRequest(std.testing.allocator, bytes[prefix.len .. bytes.len - 1]));
+            var timed = resolve;
+            timed.statement_time = @splat(7);
+            const wire = try encodeTxnResolveRequest(a, timed);
+            defer a.free(wire);
+            try std.testing.expectEqualDeep(timed, try parseTxnResolveRequest(a, wire));
+            timed.status = .aborted;
+            try std.testing.expectError(error.InvalidTxnRequest, encodeTxnResolveRequest(a, timed));
+            timed.status = .committed;
+            timed.statement_time = @splat(0);
+            try std.testing.expectError(error.InvalidTxnRequest, encodeTxnResolveRequest(a, timed));
+            timed.statement_time = @splat(7);
+            timed.external_decision_owner = null;
+            try std.testing.expectError(error.InvalidTxnRequest, encodeTxnResolveRequest(a, timed));
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
@@ -15043,6 +15332,29 @@ test "distributed txn external coordinator freezes authority and resumes every l
         row_resolution_calls: usize = 0,
         visibility_retry: u64 = 0,
         visibility_repair: u64 = 0,
+        reservation_reads: usize = 0,
+        reservation_failure: ?anyerror = null,
+
+        fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+            return error.TestUnexpectedStatusProbe;
+        }
+
+        fn reservation(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, fence: StatementFence, txn: [16]u8, owner: transactions_mod.ExternalDecisionOwner, deadline: u64, _: db_mod.types.CancellationToken) anyerror![16]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const participant = self.record.participants[fence.route.group_id - 1];
+            try std.testing.expectEqual(@as(usize, 2), self.votes);
+            try std.testing.expectEqualStrings(participant.table_name, name);
+            try std.testing.expectEqualDeep(participant.route, fence);
+            try std.testing.expectEqual(self.record.identity.txn_id, txn);
+            try std.testing.expect((try self.record.identity.owner(a)).eql(owner));
+            try std.testing.expect(deadline > platform_time.monotonicNs());
+            self.reservation_reads += 1;
+            if (self.reservation_failure) |err| {
+                self.reservation_failure = null;
+                return err;
+            }
+            return if (fence.route.group_id == 1) @splat(17) else @splat(12);
+        }
 
         fn driveCatalog(raw: *anyopaque, _: std.mem.Allocator, _: ExternalRecord, _: external_registry.CatalogOutcome) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -15122,6 +15434,8 @@ test "distributed txn external coordinator freezes authority and resumes every l
             } else try std.testing.expect(self.record.decision.?.status == .aborted);
             try std.testing.expect((try self.record.identity.owner(a)).eql(request.external_decision_owner.?));
             try std.testing.expectEqual(self.record.decision.?.version, request.commit_version);
+            const timed = request.status == .committed and self.record.participants[group - 1].route.statement_timeline != null;
+            try std.testing.expectEqualDeep(if (timed) self.record.statement_time else null, request.statement_time);
             const index_barrier = self.record.identity.kind == .session_commit and self.record.phase == .resolved;
             if (!index_barrier) self.row_resolution_calls += 1;
             try std.testing.expectEqual(if (self.record.identity.kind == .session_commit and !index_barrier) db_mod.types.SyncLevel.write else self.record.decision.?.sync_level, request.sync_level);
@@ -15289,6 +15603,45 @@ test "distributed txn external coordinator freezes authority and resumes every l
     session_identity.commit_sync_level = .full_index;
     session_identity.gid = "";
     session_identity.session = .{ .owner_node_id = 9, .connection_id = @splat('2') };
+    // Lose the durable metadata vote reply, replace the coordinator (no
+    // reader), and redeliver one index barrier at the original maximum.
+    {
+        var marked = manifest;
+        const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
+        for (&marked) |*p| {
+            p.route.requires_statement_timeline = true;
+            p.route.statement_timeline = try Timeline.derive(p.route.metadata_incarnation.?, p.route.table_id, 1);
+        }
+        var ordered = session_identity;
+        ordered.manifest_digest = try external_registry.manifestDigest(a, &marked, ordered.metadata_incarnation);
+        var cohort = preparation;
+        cohort.manifest = &marked;
+        var missing: Harness = .{ .record = .{ .identity = ordered, .participants = &marked } };
+        try std.testing.expectError(error.ReadUnavailable, cohort.prepare(a, missing.worker(), missing.authority(), ordered, .{}));
+        try std.testing.expect(missing.record.phase == .preparing and missing.record.statement_time == null);
+        var changed: Harness = .{ .record = missing.record, .reservation_failure = error.ExternalTransactionDecisionChanged };
+        var rejected = changed.authority();
+        rejected.statement_reader = .{ .ptr = &changed, .read = Harness.wrongReader, .external_vote = Harness.reservation };
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, cohort.prepare(a, changed.worker(), rejected, ordered, .{}));
+        try std.testing.expect(changed.record.phase == .preparing and changed.record.statement_time == null);
+        var timed: Harness = .{
+            .record = .{ .identity = ordered, .participants = &marked },
+            .reservation_failure = error.ReadUnavailable,
+            .visibility_retry = 2,
+            .fail_advance = .{ .prepare_statement = .{ .mask = 3, .votes = &.{} } },
+        };
+        var authority = timed.authority();
+        authority.statement_reader = .{ .ptr = &timed, .read = Harness.wrongReader, .external_vote = Harness.reservation, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
+        try std.testing.expectError(error.ConnectionResetByPeer, cohort.prepare(a, timed.worker(), authority, ordered, .{}));
+        try std.testing.expectEqual(@as([16]u8, @splat(17)), timed.record.statement_time.?);
+        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{}));
+        timed.visibility_retry = 0;
+        _ = try recoverExternalTransaction(a, timed.worker(), timed.authority(), ordered.operation_id, 1000, .{});
+        try std.testing.expectEqual(.retired, timed.record.phase);
+        try std.testing.expectEqual(@as(usize, 3), timed.reservation_reads);
+        try std.testing.expectEqual(@as(usize, 2), timed.votes);
+        try std.testing.expectEqual(@as(usize, 3), timed.visibility_calls);
+    }
     // A lost vote reply alone cannot decide the transaction. A definite no
     // from a different participant can, even if the abort reply itself is lost.
     {

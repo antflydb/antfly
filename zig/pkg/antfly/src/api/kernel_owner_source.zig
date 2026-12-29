@@ -5117,7 +5117,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
-            if (decoded.rows) |batch_rows| if (batch_rows.req.dag_source_fence != null) {
+            if (decoded.registry or (decoded.rows != null and decoded.rows.?.req.dag_source_fence != null)) {
                 // Only the storage owner can attest that this exact slot
                 // and its rejected outcome have been persisted together.
                 decoded.control_rejection = switch (err) {
@@ -5135,7 +5135,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     lease.entry.apply_handoff_until_ns.store(0, .release);
                     return;
                 }
-            };
+            }
             if (decoded.rows) |batch_rows| if (batch_rows.req.artifact_catalog != null) switch (err) {
                 // Only a rejection durably paired with this ordered receipt
                 // consumes the slot. Preflight errors have no such proof.
@@ -12749,11 +12749,13 @@ pub const ProvisionedKernelOwnerSource = struct {
     // A decision lookup depends only on primary participant state. Read
     // and check the journal head in that same transaction only when the
     // result will also supply a local projection barrier.
-    pub const StatementEvidence = enum {
+    pub const StatementEvidence = union(enum) {
         decision,
         projection,
+        external: [88]u8,
 
         fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
+            if (self == .external) return error.InvalidTimelineOwner;
             sequence.* = 0;
             return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
         }
@@ -12762,6 +12764,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub const StatementObservation = struct {
         progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         participant: ?abi.StatementParticipantResult = null,
+        external_vote: ?[16]u8 = null,
         replay_sequence: u64 = 0,
     };
 
@@ -12870,6 +12873,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         const timeline = try lease.owner().timelineOwner(table, group);
         const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         var sequence: u64 = 0;
+        if (evidence == .external) {
+            const vote = try timeline.externalVote(lineage, id orelse return error.InvalidTimelineVote, &evidence.external);
+            try controls.check();
+            return .{ .progress = progress, .external_vote = vote };
+        }
         const participant = if (id) |key| try evidence.read(timeline, lineage, key, &sequence) else null;
         try controls.check();
         return .{ .progress = progress, .participant = participant, .replay_sequence = sequence };
@@ -17658,7 +17666,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .restore_staging_scope = request.restore_staging_scope,
             .restore_staging_plan_id = request.restore_staging_plan_id,
             .sync_level = request.sync_level,
-            .transaction = .{ .resolve = .{ .txn_id = request.txn_id, .status = request.status, .commit_version = request.commit_version, .external_decision_owner = request.external_decision_owner } },
+            .transaction = .{ .resolve = .{ .txn_id = request.txn_id, .status = request.status, .commit_version = request.commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
         }, .{ .cancellation = cancellation, .deadline_ns = request.admission_deadline_ns }, request.route_fence, decision_epoch);
         return {};
     }
@@ -21092,13 +21100,13 @@ test "owner descriptor admission reads journal proof only for a projection barri
     const Evidence = ProvisionedKernelOwnerSource.StatementEvidence;
     var timeline = Timeline{};
     var sequence: u64 = 97;
-    const participant = try Evidence.decision.read(&timeline, @splat(1), @splat(2), &sequence);
+    const participant = try @as(Evidence, .decision).read(&timeline, @splat(1), @splat(2), &sequence);
     try std.testing.expect(participant.phase == .committed);
     try std.testing.expectEqual(0, sequence);
     try std.testing.expectEqual(0, timeline.journal_reads);
-    try std.testing.expectError(error.CorruptReplayMetadata, Evidence.projection.read(&timeline, @splat(1), @splat(2), &sequence));
+    try std.testing.expectError(error.CorruptReplayMetadata, @as(Evidence, .projection).read(&timeline, @splat(1), @splat(2), &sequence));
     timeline.broken = false;
-    const receipt = try Evidence.projection.read(&timeline, @splat(1), @splat(2), &sequence);
+    const receipt = try @as(Evidence, .projection).read(&timeline, @splat(1), @splat(2), &sequence);
     try std.testing.expectEqualDeep(participant, receipt);
     try std.testing.expectEqual(11, sequence);
     try std.testing.expectEqual(2, timeline.journal_reads);

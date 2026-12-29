@@ -1412,7 +1412,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (opts.timeline_clock != null and (opts.timeline_assignment != null or opts.ordered_apply_receipt == null or opts.transaction_resolution != null))
                 return error.InvalidTimelinePosition;
             if (opts.timeline_assignment != null and (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)) return error.InvalidTimelinePosition;
-            if (opts.ordered_apply_receipt) |identity| {
+            var dag_seal_writes: []const docstore_mod.KVPair = &.{};
+            if (opts.dag_source_preview) |preview| {
+                // This pass only materializes a source packet. Its ordered
+                // control does not publish the preview rows or resolve debt.
+                const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
+                if (resolution.status != .committed or resolution.timeline_decision != null or preview.result.* != null or
+                    opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null or
+                    opts.restore_staging != null or opts.seed_preparation != null or opts.seed_plan != null)
+                    return error.InvalidBatchRequest;
+                dag_seal_writes = (try dagSourceMarkers(self, &timeline_receipt, resolution.txn_id, resolution.commit_version, preview)) orelse {
+                    preview.already_applied.* = true;
+                    unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
+                    return;
+                };
+            } else if (opts.ordered_apply_receipt) |identity| {
                 // Use the original replicated input, never preparation_timestamp_ns
                 // which can include a local fallback on legacy commands.
                 const effect: Receipt.Effect = if (opts.timeline_assignment) |at|
@@ -4246,17 +4260,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try S.ownerField(self, "core").*.shard_manager.validateSplitMetadata(write_buffers.store_writes.items, write_buffers.delete_keys.items);
 
             if (opts.dag_source_preview) |preview| {
-                const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
-                if (resolution.status != .committed or preview.result.* != null) return error.InvalidBatchRequest;
-                if (preview.ordered_receipt) |identity| {
-                    switch (try orderedApplyDisposition(try readOrderedApplyReceipt(preview.scratch, S.ownerField(self, "core").*.store), identity)) {
-                        .already_applied => {
-                            preview.already_applied.* = true;
-                            return;
-                        },
-                        .apply => {},
-                    }
-                }
+                const resolution = opts.transaction_resolution.?;
                 var preview_guard = try write_buffers.stageCoverage(S.ownerField(self, "core").*, precomputed_generated.coverage_outcomes);
                 defer preview_guard.release();
                 const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
@@ -4268,9 +4272,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 );
                 var manager = try S.ownerField(self, "core").*.initTxnManager();
                 defer manager.deinit();
-                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-                const marker = if (preview.ordered_receipt) |identity| orderedApplyReceiptWrite(identity, &marker_bytes) else null;
-                try manager.sealDagSource(source, resolution.expected_intent_revision, marker, preview.owner);
+                try manager.commitDagSourceSeal(source, resolution.expected_intent_revision, preview.owner, null, &.{}, .{ .markers = dag_seal_writes });
                 preview.result.* = source;
                 return;
             }
@@ -6930,6 +6932,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn resolveExternalTransactionIntents(
             self: anytype,
+            decision: ?transactions_mod.TimelineDecision,
             txn_id: transactions_mod.TxnId,
             status: transactions_mod.TxnStatus,
             commit_version: u64,
@@ -6945,7 +6948,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, null, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances, null) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, decision, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances, null) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveTransactionIntentsPrepared(
@@ -6990,25 +6993,69 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         pub fn sealPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget, ordered_receipt: ?OrderedApplyReceipt, owner: ?transactions_mod.ExternalDecisionOwner) !?@import("dag_graph_effects.zig").PreparedSource {
-            if (ordered_receipt) |identity| {
-                switch (try orderedApplyDisposition(try readOrderedApplyReceipt(scratch, S.ownerField(self, "core").*.store), identity)) {
-                    .already_applied => return null,
-                    .apply => {},
-                }
-            }
-            var preparation: RequestPreparationContext = undefined;
-            preparation.init(self);
-            defer preparation.deinit();
+            return sealPreparedTransactionDagSourceAt(self, txn_id, commit_version, scratch, budget, ordered_receipt, owner, null);
+        }
+
+        fn dagSourceMarkers(
+            self: anytype,
+            metadata: *@import("../statement_range.zig").MetadataReceipt,
+            id: transactions_mod.TxnId,
+            version: u64,
+            preview: execution_resources.DagSourcePreview,
+        ) !?[]const docstore_mod.KVPair {
+            const store = S.ownerField(self, "core").*.store;
+            const identity = preview.ordered_receipt orelse {
+                if (preview.lineage != null) return error.InvalidTimelinePosition;
+                var read = try store.beginProbeTxn();
+                defer read.abort();
+                try @import("../statement_range.zig").requireLegacyMutation(&read);
+                return &.{};
+            };
+            const binding = resolutionBinding(self);
+            if (try metadata.prepareAt(store, identity, .{ .control = preview.lineage }, binding)) |writes| return writes;
+            if (preview.lineage) |lineage| try transactions_mod.TxnManager.verifyRegistryDagSourcePacket(
+                preview.scratch,
+                store,
+                id,
+                preview.owner orelse return error.ExternalTransactionDecisionRequired,
+                version,
+                identity,
+                binding,
+                lineage,
+                null,
+            );
+            return null;
+        }
+
+        pub fn sealPreparedTransactionDagSourceAt(
+            self: anytype,
+            txn_id: transactions_mod.TxnId,
+            commit_version: u64,
+            scratch: Allocator,
+            budget: *@import("../../graph/dag_validation.zig").Budget,
+            ordered_receipt: ?OrderedApplyReceipt,
+            owner: ?transactions_mod.ExternalDecisionOwner,
+            lineage: ?[16]u8,
+        ) !?@import("dag_graph_effects.zig").PreparedSource {
             var already_applied = false;
             var packet: ?@import("dag_graph_effects.zig").PreparedSource = null;
-            try resolveTransactionIntentsPreparedScopedWithLegacy(self, null, txn_id, .committed, commit_version, .write, .none, null, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, .{
+            const preview: execution_resources.DagSourcePreview = .{
                 .owner = owner,
+                .lineage = lineage,
                 .ordered_receipt = ordered_receipt,
                 .already_applied = &already_applied,
                 .scratch = scratch,
                 .budget = budget,
                 .result = &packet,
-            });
+            };
+            // Validate the owner even when replay can skip materializing
+            // intents. The final marker is prepared again under apply.
+            var probe: @import("../statement_range.zig").MetadataReceipt = .{};
+            if (try dagSourceMarkers(self, &probe, txn_id, commit_version, preview) == null) return null;
+            var preparation: RequestPreparationContext = undefined;
+            preparation.init(self);
+            defer preparation.deinit();
+            try resolveTransactionIntentsPreparedScopedWithLegacy(self, null, txn_id, .committed, commit_version, .write, .none, null, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, preview);
             if (already_applied) return null;
             return packet orelse error.GraphConstraintNotReady;
         }

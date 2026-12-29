@@ -219,6 +219,122 @@ pub fn sealAction(data: []const u8) ?visibility.SealAction {
 
 // Participant commands never contain a projected row batch. BEGIN and
 // PREPARE are private to the replicated owner until a durable decision.
+// The metadata registry owns the roster. The primary range still owns
+// its reservation, native visibility and atomic participant receipt.
+const RegistryCommand = struct {
+    batch_json: []const u8,
+    vote: ?struct {
+        physical: u64,
+        dependency: [16]u8,
+        proposed: [16]u8,
+    } = null,
+
+    // A registry ACK can also release DAG receipts. Only a plain control
+    // with an isolated envelope may drain before graph admission.
+    fn metadataOnly(rows: Request) bool {
+        const tx = rows.transaction orelse return false;
+        switch (tx) {
+            .begin, .acknowledge => {},
+            .acknowledge_many => |ack| if (ack.dag_receipt_release != null or ack.replication_source_ack != null) return false,
+            else => return false,
+        }
+        batch.validateCompletionControlRequest(rows) catch return false;
+        return true;
+    }
+
+    fn validate(rows: Request, fence: *const Fence) !bool {
+        try checkOwner(fence, rows);
+        const operation = rows.transaction orelse return error.InvalidTimelineRecord;
+        const owner = operation.externalOwner() orelse return error.InvalidTimelineOwner;
+        try owner.validate();
+        if (!std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, owner.metadata_incarnation) or
+            fence.statement_timeline == null or fence.route.execution != .replicated or
+            rows.restore_staging_scope != null or rows.restore_staging_plan_id != null)
+            return error.InvalidTimelineOwner;
+        switch (operation) {
+            .begin => |begin| {
+                if (begin.topology_epoch != fence.topology_epoch or !begin.retain_terminal) return error.InvalidTimelineDecision;
+                try owner.requireFreshVoteAt(rows.timestamp_ns);
+            },
+            .prepare => |p| {
+                if (p.topology_epoch != fence.topology_epoch or p.replication_source_permit != null) return error.InvalidTimelineVote;
+                if (p.external_activation or p.dag_source_seal_version != null) return false;
+                try owner.requireFreshVoteAt(if (p.external_vote_admitted_at_ns != 0) p.external_vote_admitted_at_ns else rows.timestamp_ns);
+                return true;
+            },
+            .resolve => |r| {
+                if (r.replication_source_permit != null or r.status == .pending or r.commit_version == 0 or r.statement_abort_group != 0 or
+                    (r.status == .committed) != (r.statement_time != null)) return error.InvalidTimelineDecision;
+            },
+            .acknowledge_many => |ack| if (ack.replication_source_ack != null) return error.InvalidTimelineDecision,
+            .acknowledge => {},
+            else => return error.UnsupportedTimelineEffect,
+        }
+        return false;
+    }
+
+    fn encode(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request) ![]u8 {
+        const needs_vote = try validate(rows, target.fence);
+        const inner = try batch.encodeBatchRequest(a, rows);
+        defer a.free(inner);
+        var command = RegistryCommand{ .batch_json = inner };
+        if (needs_vote) {
+            const vote = try probe.progress.propose(admission.PrepareWindow.physical(clock.physical), clock.dependency);
+            command.vote = .{ .physical = vote.physical, .dependency = encodeTime(vote.dependency), .proposed = encodeTime(vote.proposed) };
+        }
+        const body = try std.json.Stringify.valueAlloc(a, command, .{ .emit_null_optional_fields = false });
+        defer a.free(body);
+        return encodeBody(a, target, try Stamp.encode(target.fence, .{ .registry = Participant.digest(body) }), body, null);
+    }
+
+    const Parsed = struct { rows: Request, vote: ?visibility.Assignment };
+
+    fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !Parsed {
+        if (body.len > max_bytes or !std.meta.eql(digest, Participant.digest(body))) return error.InvalidTimelineRecord;
+        const wire = try std.json.parseFromSliceLeaky(RegistryCommand, arena, body, .{ .duplicate_field_behavior = .@"error" });
+        // The arena owns the batch until dispatch has returned.
+        const owned = try batch.parseInternalBatchRequest(arena, wire.batch_json);
+        if ((try validate(owned.req, fence)) != (wire.vote != null)) return error.InvalidTimelineVote;
+        const vote: ?visibility.Assignment = if (wire.vote) |v| .{
+            .physical = v.physical,
+            .dependency = @fromBackingInt(std.mem.readInt(u128, &v.dependency, .big)),
+            .proposed = @fromBackingInt(std.mem.readInt(u128, &v.proposed, .big)),
+        } else null;
+        return .{ .rows = owned.req, .vote = vote };
+    }
+};
+
+pub fn applyRegistry(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, position: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, worker: bool) !void {
+    const payload = try Stamp.decode(stamp, fence);
+    if (payload != .registry) return error.InvalidTimelineRecord;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const command = try RegistryCommand.parse(arena.allocator(), fence, payload.registry, body);
+    const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
+    const current = try visibility.TimelineProbe.require(db, lineage);
+    const ns = fence.route.identity_namespace;
+    if (!current.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+        return error.InvalidTimelineOwner;
+    if (try db.timelineRejection(position, lineage)) |reason| {
+        if (reason == .intent_conflict) return error.IntentConflict;
+        return reason.dagFailure();
+    }
+    const admission_info = visibility.RegistryApply{
+        .entry = .{ .owner = current.progress.owner, .term = position.term, .index = position.index, .predecessor = current.progress.position.index },
+        .vote = command.vote,
+        .independent_worker = worker,
+    };
+    @import("../storage/server_transaction_dispatch.zig").applyRegistryTransaction(a, db, table, fence.route.group_id, command.rows, position, admission_info) catch |err| {
+        // Decisions and cleanup cannot be turned into failed votes.
+        const phase = command.rows.transaction.?;
+        if (phase != .prepare or phase.prepare.external_activation) return err;
+        const reason: visibility.Rejection = if (err == error.IntentConflict) .intent_conflict else visibility.Rejection.dagDecision(err) orelse return err;
+        try db.recordTimelineRejectionWithAdmission(position, lineage, reason, worker);
+        if (reason == .intent_conflict) return error.IntentConflict;
+        return reason.dagFailure();
+    };
+}
+
 pub const Participant = struct {
     const Write = struct { key: []const u8, value: []const u8 };
     id: [16]u8,
@@ -1228,8 +1344,9 @@ pub const Owned = struct {
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
-    // Native effects that require additional catalog or projection work.
-    participant_effect: enum { none, frozen_prepare, decision } = .none,
+    // Only explicitly classified metadata may skip graph admission.
+    participant_effect: enum { none, metadata_only, frozen_prepare, decision } = .none,
+    registry: bool = false,
     operation_tag: []const u8 = "statement",
     // The validated decision is also the lower bound to request from
     // other ranges. Never reconstruct it from the local receipt or clock.
@@ -1248,6 +1365,20 @@ pub const Owned = struct {
 
     pub fn applyDescriptor(self: *const Owned, route: Descriptor) Descriptor {
         return self.catalog.project(route);
+    }
+
+    /// The isolated fence and catalog commands install the certificate
+    /// needed to open a newly declared DAG. Waiting for that index would
+    /// also park earlier metadata in front of the activation. Keep graph
+    /// admission for votes, decisions, merge copies and all postimages.
+    pub fn needsGraphReplayIndexes(self: *const Owned) bool {
+        if (self.merge_copy_body != null) return true;
+        if (self.participant_body != null and self.participant_effect != .metadata_only) return true;
+        const rows = self.rows orelse return false;
+        // decodeRows required an isolated envelope for each of these.
+        const req = &rows.req;
+        return req.dag_source_fence == null and req.artifact_catalog == null and
+            req.context_dependency == null and req.leann_record == null;
     }
 
     // Validated rows are literal storage effects. Apply them under the
@@ -1325,7 +1456,7 @@ fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
-        .participant, .seal, .topology, .owner_control, .merge_copy => return error.UnsupportedTimelineEffect,
+        .participant, .seal, .topology, .owner_control, .merge_copy, .registry => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -1815,6 +1946,8 @@ pub const StagedPrepare = struct {
 };
 
 pub fn transactionId(req: Request) !?[16]u8 {
+    // The metadata admission has no native coordinator roster to probe or expire.
+    if (req.transaction) |txn| if (txn.externalOwner() != null) return null;
     return if (req.transaction) |txn| switch (txn) {
         .begin => |b| b.txn_id,
         .prepare => |p| p.txn_id,
@@ -1849,8 +1982,12 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             try admitMutation(target, before, probe, now, last_index, clock);
         return proposeRows(a, target, before, probe, now, clock, rows);
     };
-    const observed = readback orelse return error.ReadUnavailable;
     try admitMutation(target, before, probe, now, last_index, clock);
+    if (transaction.externalOwner() != null) {
+        if (readback != null or plan != null) return error.InvalidTimelineDecision;
+        return RegistryCommand.encode(a, target, probe, clock, rows);
+    }
+    const observed = readback orelse return error.ReadUnavailable;
     const ordinary = try literalEnvelope(rows);
     switch (transaction) {
         .cleanup => |cleanup| {
@@ -2079,6 +2216,22 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         if (seal.action != action.?) return error.InvalidTimelineRecord;
         return .{ .stamp = wire.statement_v1, .rows = null, .seal = seal, .seal_body = try a.dupe(u8, body) };
     }
+    if (payload == .registry) {
+        const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const command = try RegistryCommand.parse(arena.allocator(), target.fence, payload.registry, body);
+        const tx = command.rows.transaction.?;
+        return .{
+            .stamp = wire.statement_v1,
+            .rows = null,
+            .participant_body = try a.dupe(u8, body),
+            .participant_effect = if (tx == .resolve) .decision else if (RegistryCommand.metadataOnly(command.rows)) .metadata_only else .none,
+            .participant_commit = if (tx == .resolve) tx.resolve.statement_time else null,
+            .registry = true,
+            .operation_tag = @tagName(tx),
+        };
+    }
     if (payload == .participant) {
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
         const phase = try Participant.parse(a, target.fence, payload.participant, body);
@@ -2092,7 +2245,7 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
             .participant_effect = switch (phase.value.operation) {
                 .prepare => |vote| if (vote.prepared_v1 != null) .frozen_prepare else .none,
                 .decision => .decision,
-                else => .none,
+                .begin, .complete, .purge => .metadata_only,
             },
             .operation_tag = @tagName(phase.value.operation),
             .participant_commit = if (phase.value.operation == .decision) phase.value.operation.decision.commit else null,
@@ -2114,6 +2267,11 @@ pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.s
     if (owned.owner_control_body) |body| return applyOwnerControl(a, db, target.table, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.topology_body) |body| return applyTopology(a, db, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.seal_body) |body| return applySeal(a, db, target.fence, receipt, &owned.stamp, body);
+    if (owned.registry) {
+        if (comptime @hasDecl(@TypeOf(db.*), "beginExternalTransaction"))
+            return applyRegistry(a, db, target.table, target.fence, receipt, &owned.stamp, owned.participant_body.?, false);
+        return error.UnsupportedTimelineEffect;
+    }
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
     try applyMutation(db, target.fence, receipt, &owned.stamp, rows, bypass);
@@ -2197,6 +2355,79 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
     }
 }
 
+fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock) !void {
+    const id: [16]u8 = @splat(7);
+    const commit = encodeTime(Time.tick(4));
+    const Case = struct { op: @FieldType(Participant, "operation"), needs_indexes: bool };
+    for ([_]Case{
+        .{ .op = .{ .begin = .{ .timestamp = 1, .created = 1 } }, .needs_indexes = false },
+        .{ .op = .{ .complete = .{ .timestamp = 1, .seal = true, .commit = commit } }, .needs_indexes = false },
+        .{ .op = .{ .purge = .{ .timestamp = 1, .retry_cut = 2, .commit = commit } }, .needs_indexes = false },
+        .{ .op = .{ .prepare = .{
+            .physical = 3,
+            .dependency = encodeTime(Time.tick(2)),
+            .proposed = commit,
+            .writes = &.{.{ .key = "doc", .value = "{}" }},
+            .deletes = &.{},
+        } }, .needs_indexes = true },
+        .{ .op = .{ .decision = .{ .timestamp = 1, .commit = commit, .votes = &.{commit} } }, .needs_indexes = true },
+    }) |case| {
+        const bytes = try encodeCommand(a, target, .{ .id = id, .groups = &.{target.fence.route.group_id}, .operation = case.op });
+        defer a.free(bytes);
+        var entry = try decode(a, target, bytes);
+        defer entry.deinit(a);
+        try std.testing.expect(!entry.registry and entry.participant_body != null);
+        try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
+    }
+
+    const owner: local.storage_transactions.ExternalDecisionOwner = .{
+        .metadata_incarnation = target.fence.metadata_incarnation.?,
+        .operation_id = @splat(2),
+        .admission_digest = @splat(3),
+        .expires_at_unix_ns = 1000,
+    };
+    const epoch = target.fence.topology_epoch;
+    const member = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
+    defer a.free(member);
+    const RegistryCase = struct { tx: @typeInfo(@FieldType(Request, "transaction")).optional.child, needs_indexes: bool };
+    for ([_]RegistryCase{
+        .{ .tx = .{ .begin = .{
+            .txn_id = id,
+            .begin_timestamp = 1,
+            .created_at_ns = 1,
+            .topology_epoch = epoch,
+            .retain_terminal = true,
+            .participants = &.{member},
+            .external_decision_owner = owner,
+        } }, .needs_indexes = false },
+        .{ .tx = .{ .acknowledge = .{ .txn_id = id, .participant = member, .external_decision_owner = owner } }, .needs_indexes = false },
+        .{ .tx = .{ .acknowledge_many = .{ .txn_id = id, .participants = &.{member}, .external_decision_owner = owner } }, .needs_indexes = false },
+        .{ .tx = .{ .acknowledge_many = .{
+            .txn_id = id,
+            .participants = &.{member},
+            .external_decision_owner = owner,
+            .dag_receipt_release = .{ .commit_version = 4, .upload = null },
+        } }, .needs_indexes = true },
+        .{ .tx = .{ .prepare = .{ .txn_id = id, .topology_epoch = epoch, .external_decision_owner = owner, .external_activation = true } }, .needs_indexes = true },
+        .{ .tx = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 4, .statement_time = commit, .external_decision_owner = owner } }, .needs_indexes = true },
+    }) |case| {
+        var req: Request = .{ .timestamp_ns = 1, .transaction = case.tx };
+        const bytes = try RegistryCommand.encode(a, target, probe, clock, req);
+        defer a.free(bytes);
+        var entry = try decode(a, target, bytes);
+        defer entry.deinit(a);
+        try std.testing.expect(entry.registry and entry.participant_body != null);
+        try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
+        if (!case.needs_indexes) {
+            req.writes = &.{.{ .key = "doc", .value = "{}" }};
+            try std.testing.expect(!RegistryCommand.metadataOnly(req));
+            req.writes = &.{};
+            req.prepared_enrichments_json = "{}";
+            try std.testing.expect(!RegistryCommand.metadataOnly(req));
+        }
+    }
+}
+
 fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const timeline = target.fence.statement_timeline.?;
     const binding = visibility.Binding{ .root = 1, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
@@ -2209,6 +2440,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const proof = Proof{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
     const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
+    try checkGraphReplayAdmission(a, target, probe, clock);
     {
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(target.descriptor.schema_json, &digest, .{});
@@ -2376,6 +2608,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     defer decoded.deinit(a);
     try std.testing.expect(decoded.rows == null and decoded.independentStorageApply());
     try std.testing.expect(decoded.participant_effect == .frozen_prepare);
+    try std.testing.expect(decoded.needsGraphReplayIndexes());
     const body = decoded.participant_body.?;
     try checkPrepareRejection(a, target, probe, &decoded.stamp, body);
     const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(&decoded.stamp, target.fence)).participant, body);
@@ -2595,6 +2828,7 @@ fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibil
         const captured = try MergeCopy.parse(temp, target.fence, payload.merge_copy, checked.merge_copy_body.?);
         try std.testing.expectEqualDeep(request.merge_checkpoint, captured.request.merge_checkpoint);
         try std.testing.expect(checked.rows == null and !checked.closes_frontier and checked.independentStorageApply());
+        try std.testing.expect(checked.needsGraphReplayIndexes());
     }
     try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, @splat(7), request));
 }
@@ -2862,6 +3096,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var decoded = try decode(a, target, command);
         defer decoded.deinit(a);
         try std.testing.expectEqualDeep(plan.context_dependency, decoded.rows.?.req.context_dependency);
+        try std.testing.expect(!decoded.needsGraphReplayIndexes());
         const identified_plan = try identities.addToBatch(a, @splat(9), command);
         defer a.free(identified_plan);
         try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, identified_plan));
@@ -2898,6 +3133,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var recovered = try decode(a, target, body);
         defer recovered.deinit(a);
         try std.testing.expectEqualDeep(activation.dag_source_fence, recovered.rows.?.req.dag_source_fence);
+        try std.testing.expect(!recovered.needsGraphReplayIndexes());
         var wrong = activation;
         wrong.dag_source_fence.?.namespace[0] ^= 1;
         try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, wrong));
@@ -2922,6 +3158,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var decoded_graph = try decode(a, target, ordered_graph);
         defer decoded_graph.deinit(a);
         try std.testing.expectEqualStrings("immutable", decoded_graph.rows.?.req.leann_record.?.record);
+        try std.testing.expect(!decoded_graph.needsGraphReplayIndexes());
         const tagged_graph = try identities.addToBatch(a, @splat(8), ordered_graph);
         defer a.free(tagged_graph);
         try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_graph));
@@ -2989,6 +3226,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     defer decoded.deinit(a);
     try std.testing.expectEqualDeep(payload, try Stamp.decode(&decoded.stamp, &fence));
     try std.testing.expectEqual(17, decoded.rows.?.req.timestamp_ns);
+    try std.testing.expect(decoded.needsGraphReplayIndexes());
     try std.testing.expect(decoded.independentStorageApply());
     const closed = try encode(a, target, close, null);
     defer a.free(closed);

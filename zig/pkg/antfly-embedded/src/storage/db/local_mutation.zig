@@ -292,6 +292,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const replicationMutationBarrier = commit.replicationMutationBarrier;
         pub const resolveClosedLegacyTerminalInternal = commit.resolveClosedLegacyTerminalInternal;
         pub const sealPreparedTransactionDagSource = commit.sealPreparedTransactionDagSource;
+        pub const sealPreparedTransactionDagSourceAt = commit.sealPreparedTransactionDagSourceAt;
         pub const resolveExternalTransactionIntents = commit.resolveExternalTransactionIntents;
         pub const resolveTimelineDecision = commit.resolveTimelineDecision;
         pub const resolveTransactionIntentsInternal = commit.resolveTransactionIntentsInternal;
