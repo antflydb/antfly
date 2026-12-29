@@ -948,6 +948,10 @@ jobs:
             -Dtest-filter='wal replica state starts Raft from bounded snapshot metadata' \
             -Dtest-filter='wal replica state authenticates directory artifacts' \
             -Dtest-filter='raft snapshot clear journal carries a sealed directory witness'
+          # Keep the embedded planner and byte codecs covered independently
+          # of the HTTP managed-relation suite.
+          zig build sql-test antfly-sql-pgcrypto-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='SQL relation access' -Dtest-filter='pgcrypto SQL bytea'
           zig build quepaxa-hidden-fk-placement-test "${flags[@]}" -Dlocal-inference=false
           # Released metadata voters can advertise a higher version number
           # than the wire revision of an SQL command they do not understand.

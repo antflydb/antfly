@@ -9028,6 +9028,14 @@ the right one. A right join reverses that direction. Full joins, private
 or computed operands, row-filtered scans and security barriers do not
 use this optimization. The SQL engine still evaluates the full predicate.
 
+An inner join can propagate a point or interval through public text
+columns on several inputs. For example, `l._id = m.public_ref` and
+`m.public_ref = r._id` let `WHERE l._id = $1` restrict both endpoint
+lookups. The value says nothing about `m._id`. The planner tracks at
+most 256 pairs of scans and public text columns in statement memory.
+When a bound cannot be proven or the budget runs out, the scan stays
+broader. The full join, residual predicates and grants still apply.
+
 Direct reads and joins support ordering by output position, output alias
 or a direct column. Sorting on a protected
 column requires its decrypt grant even if the result omits it. An output

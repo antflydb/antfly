@@ -57,6 +57,7 @@ MANAGED_SQL_CHECKS = {
     MANAGED_RANGE_CASE: [
         f"wide-sparse-{MANAGED_SQL_ROWS}",
         "leader-failover",
+        "mixed-mapping-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",

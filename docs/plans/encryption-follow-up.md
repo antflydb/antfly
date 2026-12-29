@@ -183,6 +183,38 @@ The results here cover SQL only.
   enrolled ML-DSA-87 verifier. The standalone native reporter can use
   historical verification only under the earlier activation policy.
 
+### Public join bounds and encrypted byte conversion
+
+The stripped Debug CLI `6d42b0160db7` and library `aec99584e2ad`
+passed 102 build steps on macOS arm64. The build used one compiler
+job and disabled local inference. Its library exported 177 public functions
+and no internal ones.
+
+- The [PostgreSQL 18.7 comparison](../../zig/e2e/antfly/test_pgcrypto.py)
+  passed in 49 seconds. It checked all 255 nonzero LATIN2 bytes and
+  all 250 defined nonzero WIN1250 bytes in both directions. The five
+  undefined WIN1250 bytes are rejected.
+- The [six-process managed SQL test](../../zig/e2e/antfly/test_managed_enrollment.py)
+  passed in 317 seconds on encrypted APFS. Two managed primary keys
+  share a public value through a native table and an encrypted mapping
+  table. The mapping table's own keys have the opposite order. Prepared
+  reads checked matches, misses, intervals, a nullable join and separate
+  read and decrypt grants before and after a leadership change. Two
+  column-replacement cases with shared and separate grant roles passed
+  in another 127 seconds.
+- The wide variant passed in 1,126 seconds with 256 additional 60 KiB
+  values per side. Its receipt covered election, mapping grants, decrypt
+  revocation, continued public reads and cleanup after spill. After the
+  writers stopped, the fixture found none of the selected plaintext or
+  base64 markers in the cluster tree. These are Debug correctness runs.
+- Three [volume remount tests](../../scripts/bench/test_embedded_volume_recovery.py)
+  passed with the same library. A 4,096-row mixed-index archive moved
+  between separate encrypted APFS images. Verification included 128
+  searches. Two 1,025-row directory cases checked secondary indexes
+  after rotation and independent recovery of the retained copy and live
+  successor. The combined run with the native Raft return fixtures passed
+  50 tests and 35 subtests in 334 seconds.
+
 ### Recovery of each retained tenant generation
 
 The same CLI `5e456f6b1946` and Go tenant probe `510a4a14031c` passed

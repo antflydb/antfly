@@ -74,6 +74,7 @@ MANAGED_SQL_GRANTS = {
     "test_managed_enrollment.py::test_clustered_managed_relational_range_reads": [
         "wide-sparse-256",
         "leader-failover",
+        "mixed-mapping-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",

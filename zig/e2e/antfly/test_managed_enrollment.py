@@ -8636,12 +8636,15 @@ def test_clustered_managed_relational_range_reads(
     reader = ("range_reader", secrets.token_hex(16))
     target = {"database": "default", "namespace": "public", "table": "range_records"}
     other = {**target, "table": "range_labels"}
+    links = {**target, "table": "range_links"}
     role_names = [
         "range_read",
         "range_write",
         "range_decrypt",
         "label_read",
         "label_decrypt",
+        "link_read",
+        "link_decrypt",
     ]
 
     def connect(auth, *, connect_timeout=10):
@@ -8698,11 +8701,17 @@ def test_clustered_managed_relational_range_reads(
     )
     assert authority is not None, cluster.debug_logs()
     assert [role["name"] for role in authority["roles"]] == role_names
-    read_role, write_role, decrypt_role, label_role, label_decrypt = (
-        _binary_hex(role["instance"]) for role in authority["roles"]
-    )
+    (
+        read_role,
+        write_role,
+        decrypt_role,
+        label_role,
+        label_decrypt,
+        link_role,
+        link_decrypt,
+    ) = (_binary_hex(role["instance"]) for role in authority["roles"])
 
-    def enroll(table, read_role, decrypt_role):
+    def enroll(table, read_role, decrypt_role, public_column="visits BIGINT"):
         policy_id = secrets.token_hex(16)
         keyring_id = secrets.token_hex(16)
         grants = json.dumps(
@@ -8714,7 +8723,7 @@ def test_clustered_managed_relational_range_reads(
             }
         )
         statement = (
-            f"CREATE TABLE {table['table']} (visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"CREATE TABLE {table['table']} ({public_column} NOT NULL, notes BYTEA NOT NULL) "
             f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
             f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
         )
@@ -8738,10 +8747,11 @@ def test_clustered_managed_relational_range_reads(
 
     enroll(target, read_role, decrypt_role)
     enroll(other, label_role, label_decrypt)
+    enroll(links, link_role, link_decrypt, "public_ref TEXT")
 
     native = {**target, "table": "range_native"}
     counts = {**target, "table": "range_counts"}
-    # Enrollment just published both protected tables. Use the same bounded
+    # Enrollment just published the protected tables. Use the same bounded
     # startup as a fresh reader. Never replay the DDL after ReadyForQuery.
     with _connect_after_publication(connect, admin) as conn:
         conn.execute("CREATE TABLE range_counts (id TEXT PRIMARY KEY, visits BIGINT)")
@@ -8779,6 +8789,13 @@ def test_clustered_managed_relational_range_reads(
         for key, _, _ in (rows[0], rows[-1])
     ]
 
+    # Each link lives on the opposite side of the split from its public
+    # reference. An inferred point lookup on the link's own ID loses it.
+    link_rows = [
+        ("z-link", rows[0][0], b"link-lower-" + secrets.token_bytes(16)),
+        ("0-link", rows[-1][0], b"link-upper-" + secrets.token_bytes(16)),
+    ]
+
     def point_route(lookup):
         route = wait_until(
             lambda: cluster.catalog_read(
@@ -8798,6 +8815,20 @@ def test_clustered_managed_relational_range_reads(
     routes = [point_route(lookup) for lookup in lookups]
     assert len({int(route["range"]["group_id"]) for route in routes}) == 2, routes
 
+    link_groups = {
+        int(
+            point_route(
+                {
+                    "target": links,
+                    "key_hex": key.encode().hex(),
+                    "require_serving": True,
+                }
+            )["range"]["group_id"]
+        )
+        for key, _, _ in link_rows
+    }
+    assert len(link_groups) == 2
+
     for credentials, access in ((writer, "write"), (reader, "read")):
         requests.post(
             cluster.metadata_admin_urls[origin - 1]
@@ -8807,7 +8838,7 @@ def test_clustered_managed_relational_range_reads(
                 "password": credentials[1],
                 "initial_policies": [
                     {"resource_type": "table", "table_target": table, "type": access}
-                    for table in (target, other, native, counts)
+                    for table in (target, other, links, native, counts)
                 ],
             },
             timeout=10,
@@ -8816,6 +8847,7 @@ def test_clustered_managed_relational_range_reads(
         conn.execute(f"GRANT {role_names[0]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[1]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[3]} TO {writer[0]}")
+        conn.execute(f"GRANT {role_names[5]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
 
     def reader_stamp():
@@ -8885,6 +8917,14 @@ def test_clustered_managed_relational_range_reads(
                 "INSERT INTO range_labels (_id, visits, notes) VALUES (%s, %s, %s)",
                 (key, visits + 10, rows[0][2] if key == "z-upper" else label_marker),
             )
+
+        for row in link_rows:
+            result = writes.execute(
+                "INSERT INTO range_links (_id, public_ref, notes) VALUES (%s, %s, %s)",
+                row,
+                prepare=True,
+            )
+            assert result.statusmessage == "INSERT 0 1"
 
         # One deliberately public reference value also occurs in the
         # protected column. All other private markers stay managed.
@@ -9195,6 +9235,72 @@ def test_clustered_managed_relational_range_reads(
                 binary=True,
                 prepare=True,
             ).fetchall()
+
+        # These are four distinct inputs. The protected primary keys are
+        # equal only through a native key and a managed public TEXT column.
+        bridge = (
+            "FROM range_records r JOIN range_native n ON n.id = r._id "
+            "JOIN range_links m ON m.public_ref = n.id "
+        )
+        linked = bridge + "JOIN range_labels l ON l._id = m.public_ref "
+        expected_links = [(9, "z-link", 13), (11, "0-link", 15)]
+
+        def public_links(low=rows[0][0], high=rows[-1][0]):
+            return reads.execute(
+                f"SELECT n.score, m._id, l.visits {linked}"
+                "WHERE l._id >= %s AND r._id <= %s ORDER BY n.score",
+                (low, high),
+                prepare=True,
+            ).fetchall()
+
+        def private_links(key, marker):
+            # Only the record is projected. Link and label predicates
+            # still require their own decrypt grants, even for a miss.
+            return reads.execute(
+                f"SELECT n.score, m._id, r.notes {linked}"
+                "WHERE r._id = %s AND m.notes = %s AND l.notes IS NOT NULL",
+                (key, marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def optional_links(key):
+            # A bound on the nullable side cannot propagate backwards
+            # through m.public_ref and n.id to discard a preserved row.
+            return reads.execute(
+                f"SELECT n.score, m._id, l.visits {bridge}"
+                "LEFT JOIN range_labels l ON l._id = m.public_ref "
+                "AND l._id = %s AND l.notes IS NOT NULL ORDER BY n.score",
+                (key,),
+                prepare=True,
+            ).fetchall()
+
+        def check_link_denied():
+            for key in (rows[0][0], split_key):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    private_links(key, link_rows[0][2])
+
+        def check_links(read_mixed):
+            assert read_mixed(public_links) == expected_links
+            assert (
+                read_mixed(lambda: public_links(split_key, rows[-1][0]))
+                == expected_links[1:]
+            )
+            assert read_mixed(lambda: public_links(split_key, split_key)) == []
+            for i, (link, key, marker) in enumerate(link_rows):
+                assert read_mixed(
+                    lambda key=key, marker=marker: private_links(key, marker)
+                ) == [(expected_links[i][0], link, expected_private[i][1])]
+            assert read_mixed(lambda: private_links(split_key, link_rows[0][2])) == []
+            assert read_mixed(lambda: private_links(rows[0][0], link_rows[1][2])) == []
+            assert read_mixed(lambda: optional_links(rows[-1][0])) == [
+                (9, "z-link", None),
+                expected_links[1],
+            ]
+            assert read_mixed(lambda: optional_links(split_key)) == [
+                (9, "z-link", None),
+                (11, "0-link", None),
+            ]
 
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_chain(split_key)
@@ -10671,6 +10777,20 @@ def test_clustered_managed_relational_range_reads(
         assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
         assert shared_native_key(split_key) == []
         assert shared_native_key(rows[-1][0]) == [(11, rows[-1][2])]
+
+        # A decrypt grant does not authorize a read on the mapping table.
+        change_grant(6, grant=True)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            public_links()
+        check_link_denied()
+        change_grant(5, grant=True)
+        check_links(read_once)
+        change_grant(6, grant=False)
+        check_link_denied()
+        assert public_links() == expected_links
+        assert optional_links(rows[0][0]) == [expected_links[0], (11, "0-link", None)]
+        change_grant(6, grant=True)
+        check_links(read_once)
         assert hidden_order() == (
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
@@ -10686,6 +10806,9 @@ def test_clustered_managed_relational_range_reads(
                 mixed_chain(rows[-1][0])
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 shared_native_key(rows[-1][0])
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                public_links()
+            check_link_denied()
         finally:
             change_grant(3, grant=True)
         check_computed_keys()
@@ -10731,6 +10854,10 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             explain_mixed(analyze)
         change_grant(4, grant=False)
+        assert public_links() == expected_links
+        check_link_denied()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            optional_links(split_key)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(rows[0][0])
         for key in (rows[0][0], split_key):
@@ -11606,6 +11733,7 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
         change_grant(4, grant=True)
+        check_links(read_after_election)
         assert matched_ids() == expected_matches
         check_computed_keys(read_mixed=read_after_election)
         assert label_pairs() == expected_pairs
@@ -11621,6 +11749,9 @@ def test_clustered_managed_relational_range_reads(
             assert wide_conditional() == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         change_grant(2, grant=False)
+        check_link_denied()
+        assert read_after_election(public_links) == expected_links
+        _managed_sql_check(record_property, "mixed-mapping-grants")
         check_bare_denied()
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -11730,6 +11861,7 @@ def test_clustered_managed_relational_range_reads(
         pgp_bytes,
         binary_password.encode(),
         *(notes for _, _, notes in rows),
+        *(notes for _, _, notes in link_rows),
     )
     if load_rows:
         markers += (load_marker,)
