@@ -52,7 +52,8 @@ fn measure(comptime T: type, input: []const u8, expected: T, n: usize) !void {
         }
     }
     const elapsed = nowNs() - start;
-    std.debug.print("{s} {d} {d}\n", .{ @typeName(T), elapsed / n, checksum });
+    const label = if (T == std.json.Value and input.len > 1024) "Batch" else @typeName(T);
+    std.debug.print("{s} {d} {d}\n", .{ label, elapsed / n, checksum });
 }
 
 pub fn main() !void {
@@ -67,6 +68,11 @@ pub fn main() !void {
         try std.testing.expectEqualStrings("a\nb", obj.get("future").?.object.get("note").?.string);
         try std.testing.expectEqual(42, obj.get("shard_id").?.integer);
         try measure(std.json.Value, request, .null, n);
+        const batch = "[" ++ request ++ "," ++ request ++ "," ++ request ++ "," ++ request ++ "]";
+        const parsed = try json.parseFromSlice(std.json.Value, alloc, batch, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(4, parsed.value.array.items.len);
+        try measure(std.json.Value, batch, .null, n / 4);
     }
     try measure(api.CommitAppendRequest, request, .{ .payload = &@as([160]u8, @splat('a')), .kind = "batch", .shard_id = 42, .table_id = 5, .sync_policy = .{ .mode = "sync", .selection = "any", .required = 1, .standby_names = &.{ "a", "b" } } }, n);
     try measure(api.OwnerJobCheckRequest,

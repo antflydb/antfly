@@ -169,7 +169,8 @@ pub const BackendSelectionReason = enum {
 
 pub const BackendConfig = struct {
     preferred_backend: PreferredBackend = .auto,
-    simd_min_input_len: usize = 256,
+    // The x86_64 structural pass costs more than scanning a small RPC.
+    simd_min_input_len: usize = if (builtin.target.cpu.arch == .x86_64) 512 else 256,
 };
 
 pub const BackendSelection = struct {
@@ -807,4 +808,13 @@ test "slice-aware custom fields consume one subtree between escaped strings" {
     defer arena.deinit();
     const actual = try parseFromSliceLeakyWithConfig(T, arena.allocator(), input, opts, cfg);
     try std.testing.expectEqualDeep(expected.value, actual);
+}
+
+test "small RPC dispatch respects the architecture default and explicit minimum" {
+    const input = &@as([320]u8, @splat(' '));
+    if (!simdTargetSupported()) return;
+    const expected: Backend = if (builtin.target.cpu.arch == .x86_64) .stdlib else .simd;
+    try std.testing.expectEqual(expected, backendSelectionForSlice(input, .{}).selected);
+    try std.testing.expectEqual(.simd, backendSelectionForSlice(input, .{ .simd_min_input_len = 256 }).selected);
+    try std.testing.expectEqual(.simd, backendSelectionForSlice(&@as([512]u8, @splat(' ')), .{}).selected);
 }

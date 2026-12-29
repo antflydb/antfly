@@ -185,6 +185,11 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 That is enough signal to justify the current architecture; further parser work
 should be driven by benchmark deltas rather than only by API coverage.
 
+Automatic selection starts at 512 bytes on x86_64 and 256 bytes on
+AArch64. The small request and four-request batch in the wire probe
+exercise opposite sides of the x86_64 threshold. Callers can explicitly
+set `simd_min_input_len` to override the default.
+
 ## Measuring JSON changes without the server
 
 From `zig/`, use a Git commit containing the reference admin OpenAPI types.

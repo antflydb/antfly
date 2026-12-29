@@ -81,7 +81,7 @@ def measure(mode, write, baseline, rounds, cache):
             if hashes.setdefault(key, checksum) != checksum:
                 raise RuntimeError(f"unstable output for {key}")
             samples.setdefault(key, []).append(int(ns))
-    if len(samples) != (4 if write else 5):
+    if len(samples) != (4 if write else 6):
         raise RuntimeError("incomplete JSON wire benchmark")
     return {
         "bytes": exe.stat().st_size,
@@ -107,6 +107,16 @@ def main():
     (cache / "json-wire-reference").mkdir(exist_ok=True, parents=True)
     (cache / "json-wire-reference/types.zig").write_text(
         run("git", "show", f"{ref}:{TYPES}")
+    )
+    # Bootstrap the build runner before measuring either side on a fresh CI host.
+    run(
+        sys.executable,
+        "tools/run_bounded_zig_build.py",
+        "--",
+        "build",
+        "--build-file",
+        "json_wire.build.zig",
+        "--help",
     )
     for mode in [args.mode] if args.mode else ["debug", "fast"]:
         for op in [args.operation] if args.operation else ["read", "write"]:
