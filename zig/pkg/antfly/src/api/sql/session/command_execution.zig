@@ -160,6 +160,21 @@ pub const Controller = struct {
     /// Assist only control that cannot evaluate a body. An old ready or
     /// executing command is never adopted, even for byte-identical SQL.
     pub fn take(self: Controller, a: A, body: [32]u8) !Loan {
+        // Keep the failure boundary observable without another authority
+        // read or exposing the connection, command identity or SQL body.
+        var progress: AdmissionProgress = .{};
+        return self.takeCommand(a, body, &progress) catch |err| {
+            if (err == error.SqlConnectionBusy and admission_conflict_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                std.log.warn("SQL command busy stage={s} phase={s} pending={s}", .{ @tagName(progress.stage), progress.phase, progress.pending });
+            return err;
+        };
+    }
+    const AdmissionProgress = struct {
+        stage: enum { connection, predecessor, begin, assist, ticket, permit } = .connection,
+        phase: []const u8 = "none",
+        pending: []const u8 = "none",
+    };
+    fn takeCommand(self: Controller, a: A, body: [32]u8, progress: *AdmissionProgress) !Loan {
         try self.check();
         var relation_owner = try self.validateConnection(a, null);
         // Completion remains publishable after request/task cancellation.
@@ -169,8 +184,12 @@ pub const Controller = struct {
             var owned = try self.load(a);
             defer owned.deinit();
             const prior = owned.value;
+            progress.stage = .predecessor;
+            progress.phase = @tagName(prior.phase);
+            progress.pending = if (prior.pending) |request| @tagName(request.operation) else "none";
             if (prior.recovery or prior.phase == .retired) return error.SqlConnectionNotFound;
             if (prior.phase == .idle and prior.pending == null) {
+                progress.stage = .begin;
                 const command: authority.scopes.Command = .{ .sequence = prior.next_command, .nonce = try self.nonce(), .executor = self.instance };
                 break :admission_loop source.beginObserved(self.store, a, self.principal, prior, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| {
                     // No ticket was installed by a failed CAS. Assist only a
@@ -196,6 +215,7 @@ pub const Controller = struct {
                 };
             }
             if (prior.phase != .finishing and !(prior.phase == .beginning and prior.body_skipped) and !(prior.phase == .idle and prior.pending != null and prior.pending.?.operation == .renew)) return error.SqlConnectionBusy;
+            progress.stage = .assist;
             try self.check();
             try self.advance(a, prior);
             // Assisting an earlier DISCARD can advance the connection's
@@ -207,8 +227,12 @@ pub const Controller = struct {
             try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
+            progress.stage = .ticket;
+            progress.phase = @tagName(owned.value.phase);
+            progress.pending = if (owned.value.pending) |request| @tagName(request.operation) else "none";
             if (owned.value.recovery or !std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return error.SqlConnectionBusy;
             if (owned.value.phase == .ready) {
+                progress.stage = .permit;
                 const fence = try source.take(self.store, self.principal, owned.value, self.instance, ticket, self.now());
                 return .{ .controller = self, .ticket = ticket, .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
@@ -219,12 +243,15 @@ pub const Controller = struct {
     }
     fn abandon(self: Controller, a: A, ticket: source.Ticket, nonce_value: [16]u8) !void {
         for (0..8) |_| {
-            var owned = try self.load(a);
+            // The request may already have timed out during BEGIN. As with
+            // Loan.finish, cleanup must still be able to read the journal.
+            // Only the exact, untaken ticket can be marked body-free.
+            var owned = try self.loadWithContext(a, .{});
             defer owned.deinit();
             if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket)) or owned.value.recovery or owned.value.body_skipped) return;
             if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
             source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value) catch |err| switch (err) {
-                error.SqlConnectionChanged => continue,
+                error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
                 else => return err,
             };
             return;

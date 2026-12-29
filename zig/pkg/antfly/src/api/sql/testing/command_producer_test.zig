@@ -1866,6 +1866,10 @@ const IngressRuntime = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.cancelled) return error.Canceled;
     }
+    fn isCancelled(raw: *const anyopaque) bool {
+        const self: *const @This() = @ptrCast(@alignCast(raw));
+        return self.cancelled;
+    }
     fn pause(raw: *anyopaque, _: u32) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.pauses += 1;
@@ -2219,7 +2223,11 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         try setup(&metadata, &source, standalone, &native);
         try native.until(&source, .idle, 2);
         var hooks: IngressRuntime = .{ .native = &native };
-        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call }, .runtime = hooks.runtime() };
+        // Ingress cancels both the executor and its durable session reads.
+        var context: local.api_operation.RequestContext = .{
+            .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled },
+        };
+        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call }, .runtime = hooks.runtime(), .request_context = &context };
         var first = try owner.take(a, @splat(8));
         var held = try advisory.Machine.init(advisoryFrame(&source, first.fence), .pg_advisory_lock, &.{local.sql_scalar.Datum.json(.{ .integer = 42 })}, null, native.nonce());
         _ = try finishMachine(&native, &held);
@@ -2229,6 +2237,7 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         native.before = !after;
         native.after = after;
         try std.testing.expectError(error.Canceled, owner.take(a, @splat(9)));
+        try std.testing.expectError(error.Canceled, context.ensureActive());
         {
             var skipped = (try producer.load(&source, a, connection)).?;
             defer skipped.deinit();

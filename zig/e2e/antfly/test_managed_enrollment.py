@@ -1275,6 +1275,21 @@ def _managed_log_offsets(cluster):
     return {path: path.stat().st_size for path in paths}
 
 
+def _managed_checkpoint_diagnostics(cluster, offsets):
+    # Preserve exit codes even if all receipt endpoints disappeared together.
+    # The detached volumes may contain signed tickets, so omit raw log lines.
+    exits = {
+        f"{role}-{node}": status
+        for role, first, processes in (
+            ("metadata", 1, cluster.metadata_procs),
+            ("data", 4, cluster.data_procs),
+        )
+        for node, process in enumerate(processes, first)
+        if (status := process.poll()) is not None
+    }
+    return f"managed checkpoint exits={exits} errors={_managed_error_classes(offsets)}"
+
+
 def _managed_error_classes(offsets):
     # The disposable volume is detached at teardown. Preserve
     # only server error classes, never queries or row values.
@@ -1286,6 +1301,8 @@ def _managed_error_classes(offsets):
                 match = re.search(
                     rb"(?:pgwire statement failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
+                    rb"managed SQL (?:failed|deferred) action=(?:prepare|execute|observe) stage=[a-z_]+ err=|"
+                    rb"SQL command busy stage=[a-z_]+ phase=[a-z_]+ pending=|"
                     rb"managed_read_failure "
                     rb"stage=(?:capture|confirm|native|owner|page|admission|endpoint) class=)[A-Za-z0-9_]+",
                     line,
@@ -1293,6 +1310,26 @@ def _managed_error_classes(offsets):
                 if match:
                     failures.add(match.group().decode("ascii"))
     return sorted(failures)
+
+
+def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_path):
+    from types import SimpleNamespace
+
+    log = tmp_path / "data.log"
+    before = b"managed SQL failed action=observe stage=execution err=PreviousError\n"
+    log.write_bytes(
+        before
+        + b"SQL command busy stage=begin phase=idle pending=none principal=private\n"
+        + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
+        + b"managed SQL deferred action=other stage=unexpected err=private\n"
+    )
+    live = SimpleNamespace(poll=lambda: None)
+    exited = SimpleNamespace(poll=lambda: -9)
+    cluster = SimpleNamespace(metadata_procs=[live, exited], data_procs=[exited, live])
+    result = _managed_checkpoint_diagnostics(cluster, {log: len(before)})
+    assert "metadata-2" in result and "data-4" in result and "-9" in result
+    assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
+    assert "private" not in result and "PreviousError" not in result
 
 
 class _CheckpointTraffic:
@@ -6021,7 +6058,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                                     )
                                 except psycopg.Error as exc:
                                     exc.add_note(
-                                        f"managed checkpoint diagnostics={_managed_error_classes(offsets)}"
+                                        _managed_checkpoint_diagnostics(
+                                            cluster, offsets
+                                        )
                                     )
                                     raise
                                 return
@@ -6063,9 +6102,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
                         yield write_row
 
-                artifact, donor, keys = cluster.compact_checkpoint(
-                    group, open_writer, exercise_transfer=True, writer_lanes=4
-                )
+                initial_offsets = _managed_log_offsets(cluster)
+                try:
+                    artifact, donor, keys = cluster.compact_checkpoint(
+                        group, open_writer, exercise_transfer=True, writer_lanes=4
+                    )
+                except AssertionError as exc:
+                    exc.add_note(
+                        _managed_checkpoint_diagnostics(cluster, initial_offsets)
+                    )
+                    raise
                 cluster.cold_restart_data_voters(
                     before_start=lambda: _audit_ordinary_checkpoint(
                         cluster, route, artifact, donor, retain_copy=True
