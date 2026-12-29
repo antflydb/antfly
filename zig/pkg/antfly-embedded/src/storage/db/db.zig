@@ -187635,6 +187635,102 @@ test "db ordered timeline merge admission retains unresolved vote debt" {
     try std.testing.expect(try TimelineCopy.load(a, &read) == null);
 }
 
+test "db ordered timeline merge retains authenticated external siblings across source edits and cold reopen" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    const Case = struct {
+        fn write(owner: *DB, index: u64, value: []const u8) !void {
+            try owner.applyOrderedTimelineMutation(.{
+                .source_producer = .ordinary,
+                .writes = &.{.{ .key = "doc", .value = value }},
+                .timestamp_ns = index * 10,
+                .document_version_scheme = .revision_v1,
+                .sync_level = .write,
+            }, .{ .term = 1, .index = index }, .{ .lineage = F.clock.lineage, .physical = index * 10 }, false);
+        }
+
+        fn verify(owner: *DB, fixture: F, index: u64, expected: []const TimelineVector) ![32]u8 {
+            const publication = @import("artifact_publication.zig");
+            const acceptance = @import("artifact_authored_acceptance.zig");
+            const namespace = @import("online_source_contract.zig").namespaceBytes(F.namespace);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            {
+                var txn = try owner.core.store.beginReadTxn();
+                defer txn.abort();
+                const current = try publication.capturePrimarySource(alloc, &txn, namespace, "doc");
+                try std.testing.expectEqual(index, current.input_position.?.raft.index);
+                for (expected) |sidecar| {
+                    const found = try acceptance.lookup(&txn, owner.root_incarnation, "doc", sidecar.key);
+                    try std.testing.expectEqual(acceptance.Lookup.Status.accepted, found.status);
+                    try std.testing.expect(found.accepted.?.matchesSource(current));
+                    try std.testing.expectEqualDeep(TimelineVectorRead.digest(sidecar.value), found.accepted.?.output_digest);
+                }
+            }
+            const group = fixture.context.receiver_group_id;
+            const page = try owner.timelineMergeDocumentsPage(alloc, group, fixture.base, null);
+            try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+            try std.testing.expectEqualStrings("doc", page.rows[0].key);
+            try std.testing.expectEqual(expected.len, page.rows[0].vectors.len);
+            for (expected) |item| {
+                for (page.rows[0].vectors) |actual| {
+                    if (!std.mem.eql(u8, actual.key, item.key)) continue;
+                    try std.testing.expectEqualSlices(u8, item.value, actual.value);
+                    break;
+                } else return error.TestExpectedEqual;
+            }
+            var hash = @import("merge_contract.zig").CopyHasher.init();
+            hash.update(page.rows[0]);
+            const sealed = try owner.timelineMergeDigest(a, group, fixture.base, null, .atomic_only, std.math.maxInt(u64));
+            try std.testing.expectEqualDeep(hash.final(page.version_floor), sealed);
+            return sealed;
+        }
+    };
+
+    var dir = try TestDirectory.init("timeline-merge-retained-external");
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const f = F.init(true);
+    var vectors = [_]TimelineVector{
+        .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "doc", "dense"), .value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 1, 2 }) },
+        .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "doc", "terms"), .value = try enrichment_artifact_codec.encodeAuthoredSparseEmbeddingAlloc(scratch, &.{7}, &.{3}) },
+    };
+    const sealed = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"terms\",\"external\":true}" });
+        _ = try f.start(&db);
+        var catalog = try db.artifactInventoryCommand(a);
+        defer catalog.catalogs.deinit(a);
+        catalog.binding.effect_protocol = @import("artifact_inventory.zig").model_rotation_protocol;
+        try db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, .{ .lineage = F.clock.lineage, .physical = 20 }, false);
+        try Case.write(&db, 3, "{\"title\":\"first\",\"_embeddings\":{\"dense\":[1,2],\"terms\":{\"indices\":[7],\"values\":[3]}}}");
+        _ = try Case.verify(&db, f, 3, &vectors);
+        // The source changes, but both externally supplied outputs survive.
+        try Case.write(&db, 4, "{\"title\":\"second\"}");
+        _ = try Case.verify(&db, f, 4, &vectors);
+        // The stripped source is identical. Only the dense output changes.
+        try Case.write(&db, 5, "{\"title\":\"second\",\"_embeddings\":{\"dense\":[4,5]}}");
+        vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 4, 5 });
+        break :blk try Case.verify(&db, f, 5, &vectors);
+    };
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 5, &vectors));
+    // Explicit null retires one sibling. An omitted value must never revive it.
+    try Case.write(&db, 6, "{\"title\":\"third\",\"_embeddings\":{\"terms\":null}}");
+    try Case.write(&db, 7, "{\"title\":\"last\"}");
+    _ = try Case.verify(&db, f, 7, vectors[0..1]);
+    // Even an unchanged primary may acquire a new timestamp and input revision.
+    try Case.write(&db, 8, "{\"title\":\"last\"}");
+    _ = try Case.verify(&db, f, 8, vectors[0..1]);
+}
+
 test "db ordered timeline merge preserves authenticated caller overrides on generated slots cold" {
     const F = TimelineMergeTest;
     const contract = @import("merge_contract.zig");
