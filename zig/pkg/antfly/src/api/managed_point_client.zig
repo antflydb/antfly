@@ -18,6 +18,7 @@ const std = @import("std");
 const ops = @import("managed_point_operations.zig");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
+const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
 const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const outcome = @import("../metadata/http_routes.zig").Routes;
@@ -99,7 +100,7 @@ pub const Client = struct {
 
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !?OwnedRow {
         if (request.operation != null) return error.InvalidCatalogMutation;
-        var response = try self.exchange(a, route, request, context, false);
+        var response = try self.exchange(a, route, request, context, false, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
         errdefer std.crypto.secureZero(u8, response.body);
         if (response.status == 404 and std.mem.eql(u8, response.body, "row not found")) return null;
@@ -113,7 +114,7 @@ pub const Client = struct {
 
     pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
         const operation = request.operation orelse return error.InvalidCatalogMutation;
-        var response = try self.exchange(a, route, request, context, false);
+        var response = try self.exchange(a, route, request, context, false, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
         if (response.status != 200) return responseFailure(response.status);
         const result = try @import("antfly_local_sources").storage_managed_operation.QualifiedObservation.decode(response.body);
@@ -123,16 +124,7 @@ pub const Client = struct {
     }
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {
-        // exchange converts every unconfirmed delivery to an unknown
-        // result. An internal deadline can escape only before delivery or
-        // after a voter explicitly proved that it did not propose.
-        var response = self.exchange(a, route, request, context, true) catch |err| switch (err) {
-            error.Timeout, error.DeadlineExceeded => {
-                try context.ensureActive();
-                return error.ReadUnavailable;
-            },
-            else => return err,
-        };
+        var response = try self.exchange(a, route, request, context, true, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
         const status = (response.singleHeader(outcome.raft_mutation_outcome_header) catch return error.ManagedWriteOutcomeUnknown) orelse return error.ManagedWriteOutcomeUnknown;
         if (response.status != 200) {
@@ -163,13 +155,17 @@ pub const Client = struct {
         return decoded.value;
     }
 
-    fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool) !http.HttpResponse {
+    fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool, admission: LookupBudget) !http.HttpResponse {
         if (!std.meta.eql(route.range, request.expected) or route.data_urls.len != route.replicas.len) return error.CatalogGenerationChanged;
         const caller = try input.platformDeadline();
-        var context = caller;
-        const now = @import("antfly_platform").time.monotonicNs();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| ops.exchange_timeout_ms * std.time.ns_per_ms);
-        context.deadline_io = null;
+        const context = try admission.bind(caller);
+        // The last probe can consume the exchange budget before the next
+        // voter or backoff. This is not a cancellation of the SQL statement.
+        // probeVoters always reports uncertain write delivery as unknown.
+        return self.probeVoters(a, route, request, caller, context, is_write) catch |err| return admission.failure(caller, err);
+    }
+
+    fn probeVoters(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, caller: Context, context: Context, comptime is_write: bool) !http.HttpResponse {
         try context.ensureActive();
         var outgoing = request;
         outgoing.lookup.include_data_urls = false;
@@ -528,6 +524,12 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     tracked.decrypt = false;
     tracked.operation = .{ .observed_index = 77, .principal = @splat(1), .id = @splat(2), .intent_digest = @splat(3) };
     fixture = .{ .mode = .read_receipt };
+    // A spent internal budget permits another observation only. The
+    // caller's own deadline still cancels the operation.
+    const spent: LookupBudget = .{ .cutoff = 0 };
+    try std.testing.expectError(error.ReadUnavailable, client.exchange(a, route, tracked, .{}, false, spent));
+    try std.testing.expectError(error.DeadlineExceeded, client.exchange(a, route, tracked, .{ .deadline_ns = 0 }, false, spent));
+    try std.testing.expectEqual(0, fixture.calls);
     const observed = try client.readOperation(a, route, tracked, .{});
     try std.testing.expectEqual(77, observed.applied_index);
     try std.testing.expect(observed.observation == .unknown);

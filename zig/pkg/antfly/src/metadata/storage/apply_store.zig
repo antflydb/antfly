@@ -110585,6 +110585,12 @@ fn runManagedHiddenTableRecovery() !void {
     read_request.expected = left.range;
     try std.testing.expectError(error.CatalogGenerationChanged, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
     read_request.expected = point_route.range;
+    // An obsolete routing hint must not waste the next voter's budget on
+    // another catalog read. Fail that read if the follower tries to issue it.
+    point_catalog.fence_after = 0;
+    try std.testing.expectError(error.NotLeader, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[1], source, a, read_request, .{}));
+    try std.testing.expectEqual(@as(?u8, 0), point_catalog.fence_after);
+    point_catalog.fence_after = null;
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
         defer progress.cancel(io);
@@ -110606,6 +110612,10 @@ fn runManagedHiddenTableRecovery() !void {
     const write_key = std.fmt.bytesToHex("transport-row", .lower);
     var write_input: point_ops.WriteRequest = .{ .lookup = .{ .target = point.target, .key_hex = &write_key }, .expected = point_route.range, .grant = author, .row = null };
     const write_row: row_log.Row = .{ .key = "transport-row", .json = "{\"visits\":9}", .private = private_value };
+    point_catalog.fence_after = 0;
+    try std.testing.expectError(error.NotLeader, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[1], source, a, write_input, write_row, .{}));
+    try std.testing.expectEqual(@as(?u8, 0), point_catalog.fence_after);
+    point_catalog.fence_after = null;
     var rejected_index: ?u64 = null;
     try std.testing.expectError(error.ManagedRowOutsideRange, mounted_ranges[0].proposePointRows(point_route, author, &.{
         write_row, .{ .key = "7", .json = null },

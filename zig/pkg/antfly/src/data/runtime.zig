@@ -7695,6 +7695,23 @@ pub const ManagedRaftRanges = struct {
 
     const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
 
+    /// During a handoff the catalog's preferred voter can be a follower.
+    /// Decline that probe before spending the exchange budget on another
+    /// quorum catalog lookup. This check can only refuse work. The serving
+    /// path still validates the full route, grant and leadership under lock.
+    fn checkPointCandidate(self: *ManagedRaftRanges, expected: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotBinding, key: []const u8, context: antfly.public_api.operation.RequestContext) !void {
+        try context.ensureActive();
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(expected.group_id) orelse return;
+        if (!std.meta.eql(mount.plan.group, expected)) return;
+        // A stale route can name a different range on the same server.
+        // Leave that diagnosis to the authoritative catalog lookup.
+        mount.host.replica.requireRowKey(key) catch return;
+        try requireServingOwner(mount);
+        if (!mount.host.raft.host.isLocalLeader(expected.group_id)) return error.NotLeader;
+    }
+
     /// Re-resolve after an asynchronous grant check, conditional activation
     /// or data ReadIndex. No metadata I/O is allowed under the Raft mutex.
     const PointFence = struct {
@@ -15786,13 +15803,14 @@ pub const DataServer = struct {
     }
 
     fn readManagedPointWithIssuer(server: ?*DataServer, ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
+        var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
+        const key = try request.lookup.key(&key_buf);
+        try ranges.checkPointCandidate(request.expected, key, context);
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         const route = selected.value.?;
         try confirmManagedDocument(server, a, route, request, context);
         const fence: ManagedRaftRanges.PointFence = .{ .source = source, .alloc = a, .lookup = request.lookup };
-        var key_buf: [@import("../metadata/managed_table_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
-        const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
         const remaining = try context.remainingTimeoutMs();
         const ops = @import("../api/managed_point_operations.zig");
@@ -16060,6 +16078,7 @@ pub const DataServer = struct {
         if (rows.len == 0 or !std.mem.eql(u8, rows[0].key, try request.lookup.key(&key_buf)) or
             (if (document_batch) !request.lookup.require_serving else rows.len != 1))
             return error.InvalidCatalogMutation;
+        try ranges.checkPointCandidate(request.expected, rows[0].key, context);
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
         try confirmManagedDocument(server, a, selected.value.?, request, context);
