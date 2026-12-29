@@ -46823,7 +46823,7 @@ pub const ApplyStore = struct {
     // The parent reservation predates the first SSF2 entry. Require the
     // affirmative decoder observation even then. A numeric floor alone
     // cannot make an older decoder interpret a mounted parent correctly.
-    fn mountedSplitReadyTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !bool {
+    fn mountedSuccessorReadyTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !bool {
         const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.statement_version) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
@@ -46929,7 +46929,7 @@ pub const ApplyStore = struct {
         }
         fn mountedCover(self: LiveCover, txn: *docstore.DocStore.Txn, group: u64, prior: statement_activation.Intent, split: statement_activation.Split, proposed: ?metadata.SplitTransitionRecord, _: StatementBudget) !bool {
             if (split.kind == .merge and !prior.usesQuePaxa()) return true;
-            if (!try mountedSplitReadyTxn(self.store.alloc, txn, group)) return false;
+            if (!try mountedSuccessorReadyTxn(self.store.alloc, txn, group)) return false;
             if (split.kind == .merge) return true;
             // The freeze checks every new owner below. At decision, check
             // the private destination again before making the cut final.
@@ -47256,7 +47256,7 @@ pub const ApplyStore = struct {
         if (!try self.tableMatchesTransitionContractTxn(txn, group, record.table_contract) or
             try self.fkGenerationTableLockedTxn(txn, group, plan.prior.table) or
             try self.pendingSourceSuccessorPinsRangeTxn(txn, group, plan.source)) return false;
-        if (plan.prior.usesQuePaxa() and !try mountedSplitReadyTxn(a, txn, group)) return false;
+        if (plan.prior.usesQuePaxa() and !try mountedSuccessorReadyTxn(a, txn, group)) return false;
         const source = for (plan.prior.ranges) |route| {
             if (route.group == plan.source) break route;
         } else return false;
@@ -47574,7 +47574,7 @@ pub const ApplyStore = struct {
         budget: StatementBudget,
     ) !bool {
         const mounted = try self.splitParentKindTxn(txn, group, table, membership, budget) orelse return false;
-        return !mounted or try mountedSplitReadyTxn(self.alloc, txn, group);
+        return !mounted or try mountedSuccessorReadyTxn(self.alloc, txn, group);
     }
 
     /// Plan decoder admission before binding any owner. The observation
@@ -47601,7 +47601,7 @@ pub const ApplyStore = struct {
 
     fn splitParentsSupportedTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, ids: []const u64, budget: StatementBudget) !bool {
         const mounted = try splitPlacementKindTxn(txn, group, ids, budget) orelse return false;
-        return !mounted or try mountedSplitReadyTxn(self.alloc, txn, group);
+        return !mounted or try mountedSuccessorReadyTxn(self.alloc, txn, group);
     }
 
     pub fn statementSplitParents(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, input: @FieldType(apply_contract.CatalogProjectionRequest, "statement_split_parents"), budget: StatementBudget) !?[]const statement_activation.SplitParent {
@@ -69104,7 +69104,7 @@ pub const ApplyStore = struct {
         var row: [32]u8 = undefined;
         // rolling_back borrows the transaction read buffer.
         std.crypto.hash.Blake3.hash(rolling_back, &row, .{});
-        if (prior.usesQuePaxa() and !try mountedSplitReadyTxn(a, txn, group)) return false;
+        if (prior.usesQuePaxa() and !try mountedSuccessorReadyTxn(a, txn, group)) return false;
         const physical = prior.digest(a) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -69202,7 +69202,7 @@ pub const ApplyStore = struct {
         if (try stagingGet(txn, try statementSplitDecisionKey(&buf, group, table)) != null) return;
         const source_mounted = try usesQuePaxaPlacementTxn(txn, group, record.source_group_id);
         if (advance.previous == null and source_mounted != advance.mounted_reservation) return;
-        if (source_mounted and !try mountedSplitReadyTxn(self.alloc, txn, group)) return;
+        if (source_mounted and !try mountedSuccessorReadyTxn(self.alloc, txn, group)) return;
         const fence = try self.loadTableTransitionFenceTxn(txn, group, table);
         if (fence.generation != advance.generation or fence.active_count != @as(u32, @intFromBool(advance.previous != null))) return;
         const aborting = record.phase == .rolling_back or record.phase == .rolled_back;
@@ -69225,7 +69225,7 @@ pub const ApplyStore = struct {
                 const voter_mounted = try usesQuePaxaPlacementTxn(txn, group, parent.group);
                 if (voter_mounted != source_mounted) return;
                 const binding: ?VoterBinding = if (voter_mounted) blk: {
-                    if (!mounted and !try mountedSplitReadyTxn(self.alloc, txn, group)) return;
+                    if (!mounted and !try mountedSuccessorReadyTxn(self.alloc, txn, group)) return;
                     mounted = true;
                     const mount = try statementMountTxn(scratch.allocator(), txn, group, active.incarnation, table, parent.group, null) orelse return;
                     if (parent.group == record.source_group_id and !try self.statementQuorumEnrolledTxn(txn, group, active.incarnation, mount)) return;
@@ -80802,6 +80802,7 @@ fn checkPublishedStatementDonor(
         .progress = .{ .owner = cut.entry.owner, .position = position, .last = floor, .closed = floor },
     }, elected);
     const publication = try (Split.Publication{ .table = request.prior.table, .decision = digest, .owners = &.{installed} }).encode(a);
+    const decided_image = try source.snapshotBuilder().buildSnapshot(a, group);
     try source.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
     try source.requireStatementActivation(group, plan.next, .{});
     const image = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -80848,6 +80849,59 @@ fn checkPublishedStatementDonor(
     corrupt[rows.len] = .{ .key = @constCast(try placementKeyForGroup(&buf, group, plan.source, 4)), .value = try encodePlacementIntent(a, proposal.replacement) };
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(alloc, group, corrupt));
     // The same boundary is legitimate with a newly allocated group.
+    // A replica stopped immediately after deciding the merge can miss the
+    // final installation and DROP. It still needs evidence for both.
+    const table = plan.prior.table;
+    const fence = try source.getTableTransitionFence(group, table);
+    const definition = try source.getTable(a, group, table) orelse return error.TableNotFound;
+    try source.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .drop = .{
+        .table_id = table,
+        .expected_name = definition.name,
+        .expected_transition_generation = fence.generation,
+        .range_contract = .{ .membership = fence.membership(table) },
+    } } });
+    try std.testing.expect(try source.getTable(a, group, table) == null);
+    const dropped_image = try source.snapshotBuilder().buildSnapshot(a, group);
+    const decided_rows = try decodeMetadataSnapshotAlloc(a, decided_image);
+    const dropped_rows = try decodeMetadataSnapshotAlloc(a, dropped_image);
+    const absent: SnapshotTimelines = .empty;
+    var saved: [192]u8 = undefined;
+    const tombstone = try retiredDonorKey(&saved, group, plan.source);
+    for (dropped_rows) |*entry| {
+        if (!std.mem.eql(u8, entry.key, tombstone)) continue;
+        entry.value[0] ^= 1;
+        try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, decided_rows, dropped_rows, &absent));
+        entry.value[0] ^= 1;
+        const original = entry.key;
+        entry.key = @constCast("missing");
+        try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, decided_rows, dropped_rows, &absent));
+        entry.key = original;
+        break;
+    } else return error.MissingRetiredDonor;
+    const dropped_fence = try tableTransitionFenceKeyForGroup(&saved, group, table);
+    for (dropped_rows) |*entry| {
+        if (!std.mem.eql(u8, entry.key, dropped_fence)) continue;
+        const original = entry.value;
+        var invalid: [table_transition_fence_encoded_len]u8 = undefined;
+        var stale = try decodeTableTransitionFence(original);
+        stale.generation = request.split.fence_generation + 2;
+        encodeTableTransitionFence(&invalid, stale);
+        entry.value = &invalid;
+        try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, decided_rows, dropped_rows, &absent));
+        stale = try decodeTableTransitionFence(original);
+        try stale.range_membership.add(plan.destination);
+        encodeTableTransitionFence(&invalid, stale);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, decided_rows, dropped_rows, &absent));
+        entry.value = original;
+        break;
+    } else return error.MissingDropFence;
+    var lagging = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/lagging", .{tmp.sub_path}) });
+    defer lagging.deinit();
+    try std.testing.expect(try lagging.snapshotBuilder().installSnapshot(alloc, group, 11, decided_image));
+    try std.testing.expect(try lagging.snapshotBuilder().installSnapshot(alloc, group, 13, dropped_image));
+    try std.testing.expect(try lagging.getTable(a, group, table) == null);
+    try std.testing.expect(try lagging.quepaxaPlacementReserved(group, plan.source));
+
     var attempt = split_template;
     attempt.phase = .prepare;
     attempt.split_key = request.split.boundary;
@@ -80941,6 +80995,24 @@ test "metadata raft apply store statement frontier replays a frozen merge and fe
     try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, &retiring, &published, &tables));
 }
 
+// A lagging voter may skip both publication and DROP. In that case the
+// empty table fence and unchanged metadata incarnation outlive activation.
+fn requireDroppedStatementTable(
+    group: u64,
+    pending: *const std.StringHashMapUnmanaged([]const u8),
+    table: u64,
+    incarnation: [32]u8,
+    generation: u64,
+) !void {
+    var key: [192]u8 = undefined;
+    const identity = try decodeMetadataIncarnationRecord(pending.get(try metadataIncarnationKeyForGroup(&key, group)) orelse return error.InvalidMetadataSnapshot);
+    const fence = try decodeTableTransitionFence(pending.get(try tableTransitionFenceKeyForGroup(&key, group, table)) orelse return error.InvalidMetadataSnapshot);
+    if (identity.statement_format == .none or !std.meta.eql(identity.incarnation, incarnation) or
+        fence.generation -| generation < 3 or fence.active() or
+        !std.meta.eql(fence.range_membership, topology_protocol.RangeMembershipAccumulator{}))
+        return error.InvalidMetadataSnapshot;
+}
+
 /// Recheck against the same rows the installation will replace. Dropped
 /// tables may disappear. Surviving IDs must retain their lineage.
 fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, rows: anytype, incoming: *const SnapshotTimelines) !void {
@@ -80966,6 +81038,8 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
     const decisions = try statementSplitDecisionPrefix(&decision_buf, group);
     var enrollment_buf: [256]u8 = undefined;
     const enrollment = try store_root_enrollment.prefix(&enrollment_buf, group);
+    var authority_buf: [192]u8 = undefined;
+    const authority = try metadataIncarnationKeyForGroup(&authority_buf, group);
     var has_decision = false;
     var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer pending.deinit(alloc);
@@ -80973,7 +81047,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
         if (std.mem.startsWith(u8, row.key, decisions) or std.mem.startsWith(u8, row.key, freezes)) {
             has_decision = true;
         } else if (!std.mem.startsWith(u8, row.key, retired) and !std.mem.startsWith(u8, row.key, prefix) and !std.mem.startsWith(u8, row.key, fences) and
-            !std.mem.startsWith(u8, row.key, splits) and !std.mem.startsWith(u8, row.key, merges)) continue;
+            !std.mem.startsWith(u8, row.key, splits) and !std.mem.startsWith(u8, row.key, merges) and !std.mem.eql(u8, row.key, authority)) continue;
         try pending.put(alloc, row.key, row.value);
     }
     if (has_decision) for (rows) |row| {
@@ -81054,6 +81128,16 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const local = try statement_activation.Split.Decision.read(arena.allocator(), row.value);
+            if (local.split.kind == .merge and !incoming.contains(local.prior.table) and !pending.contains(row.key)) {
+                // The retirement record survives DROP and attests this exact
+                // decision. Never discard an irreversible seal on absence alone.
+                var key: [192]u8 = undefined;
+                const proof = pending.get(try retiredDonorKey(&key, group, local.split.source)) orelse return error.InvalidMetadataSnapshot;
+                if (!std.mem.eql(u8, proof, &statement_activation.Split.Publication.identity(row.value)) or
+                    pending.contains(try statementActivationKey(&key, group, local.prior.table))) return error.InvalidMetadataSnapshot;
+                try requireDroppedStatementTable(group, &pending, local.prior.table, local.prior.incarnation, local.split.fence_generation);
+                continue;
+            }
             if (consumed.get(local.prior.table)) |advance| {
                 const birth = advance.birth;
                 const split = local.split;
@@ -81104,23 +81188,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
         defer arena.deinit();
         const prepared = try StatementActivationReceipt.read(row.value) orelse StatementActivationReceipt.from(try statement_activation.decode(arena.allocator(), statement_activation.Intent, row.value));
         if (!incoming.contains(prepared.table)) {
-            var key: [192]u8 = undefined;
-            var identity_key: [192]u8 = undefined;
-            const wanted = try tableTransitionFenceKeyForGroup(&key, group, prepared.table);
-            const authority = try metadataIncarnationKeyForGroup(&identity_key, group);
-            var dropped: ?TableTransitionFence = null;
-            var confirmed = false;
-            for (rows) |candidate| {
-                if (std.mem.eql(u8, candidate.key, wanted)) dropped = try decodeTableTransitionFence(candidate.value);
-                if (std.mem.eql(u8, candidate.key, authority)) {
-                    const identity = try decodeMetadataIncarnationRecord(candidate.value);
-                    confirmed = identity.statement_format != .none and std.meta.eql(identity.incarnation, prepared.incarnation);
-                }
-            }
-            const fence = dropped orelse return error.InvalidMetadataSnapshot;
-            if (!confirmed or fence.generation -| prepared.generation < 3 or fence.active() or
-                !std.meta.eql(fence.range_membership, topology_protocol.RangeMembershipAccumulator{}))
-                return error.InvalidMetadataSnapshot;
+            try requireDroppedStatementTable(group, &pending, prepared.table, prepared.incarnation, prepared.generation);
             continue;
         }
         // A surviving activation always retains its exact receipt.

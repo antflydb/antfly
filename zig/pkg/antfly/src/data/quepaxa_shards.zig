@@ -428,13 +428,21 @@ pub const Host = struct {
     }
 
     pub fn splitDestination(self: *Host, group: u64, table_name: []const u8) !*table.TableHost {
+        return self.successorReceiver(group, table_name, true);
+    }
+
+    /// A sealed decision can recover an installed successor before an old
+    /// split child is public again. Ordinary routes still require publicServing.
+    pub fn successorReceiver(self: *Host, group: u64, table_name: []const u8, child: bool) !*table.TableHost {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const mounted = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
+        const entry = self.groups.get(group) orelse return error.GroupLeaderUnavailable;
+        if (entry.retained_merge != null) return error.TopologyChanged;
+        const mounted = entry.replica orelse return error.GroupLeaderUnavailable;
         switch (mounted) {
             inline else => |opened| {
                 const binding = opened.mount.binding;
-                if (binding.split_binding == null or !std.mem.eql(u8, binding.table, table_name))
+                if ((child and binding.split_binding == null) or !std.mem.eql(u8, binding.table, table_name))
                     return error.TopologyChanged;
             },
         }

@@ -450,9 +450,7 @@ const StatementClockRequest = struct {
             self.fence.route.group_id != group_id or self.fence.statement_timeline == null)
             return error.InvalidParticipantRequest;
         for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidParticipantRequest;
-        if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
-            if (self.fence.route.execution != .replicated) return error.InvalidParticipantRequest;
-        }
+        if (self.fence.route.execution != .replicated) return error.InvalidParticipantRequest;
         self.fence.validate() catch return error.InvalidParticipantRequest;
     }
 };

@@ -3801,13 +3801,13 @@ const StatementOwner = struct {
         if (!actual.satisfies(self.state.activation)) return error.TableTopologyProtocolUpgradeRequired;
     }
 
-    pub fn checkMountedSplitActivation(self: *StatementOwner, term: u64, request: StatementRequest) !void {
+    pub fn checkMountedSuccessorActivation(self: *StatementOwner, term: u64, request: StatementRequest) !void {
         if (term != self.term) return error.NotLeader;
         try self.ensureLinearizableReadWithContext(request);
         try self.requireDecoder(request);
     }
 
-    pub fn ensureMountedSplitActivation(_: *StatementOwner, _: StatementRequest) !void {
+    pub fn ensureMountedSuccessorActivation(_: *StatementOwner, _: StatementRequest) !void {
         // This fixture has only Raft voters and never enrolls a mounted group.
         return error.TableTopologyProtocolUpgradeRequired;
     }

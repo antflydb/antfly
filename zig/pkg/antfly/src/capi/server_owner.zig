@@ -3226,7 +3226,7 @@ pub fn metadataApplyStoreProjection(
                         },
                         .statement_split_delivery => |input| {
                             const value = handle.store.statementSplitDelivery(a, group_id, input.table, input.receiver, input.expected, budget) catch |err| break :blk storageOwnerStatusFromError(err);
-                            const bytes = std.mem.concat(alloc, u8, &.{ &value.parent_key, value.decision }) catch |err| break :blk storageOwnerStatusFromError(err);
+                            const bytes = value.encodeProjection(alloc) catch |err| break :blk storageOwnerStatusFromError(err);
                             out_json.* = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
                             break :blk .ok;
                         },

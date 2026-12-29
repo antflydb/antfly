@@ -2468,12 +2468,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = selected.group;
             const plan = install.plan;
-            if (plan.kind == .split and group == plan.destination) {
+            const child = plan.kind == .split and group == plan.destination;
+            if (child) {
                 const split = self.binding.split_binding orelse return error.InvalidTimelineOwner;
                 if (split.destination_group != group or split.reservation.transition_id != plan.transition or
                     split.reservation.attempt_epoch != plan.attempt or split.reservation.source_group_id != plan.source)
                     return error.InvalidTimelineOwner;
-            } else if (!self.publicServing()) return error.InvalidTimelineOwner;
+            }
             const quorum = try self.boundStatementWait(read);
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             const config = selected.quepaxa orelse return error.InvalidTimelineOwner;
@@ -2518,10 +2519,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     } else c.prefix = try peer.appliedPrefixLocked(index);
                 }
             };
-            var capture = Capture{ .mount = self, .expected = config, .member = mounted.placement.node, .parent = if (plan.kind == .split and group == plan.destination) null else install.parents.proofs[if (install.parents.proofs.len == 2) plan.receiver_slot else 0] };
+            var capture = Capture{ .mount = self, .expected = config, .member = mounted.placement.node, .parent = if (child) null else install.parents.proofs[if (install.parents.proofs.len == 2) plan.receiver_slot else 0] };
             _ = try quorum.run(.admission, Peer.readSnapshot, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds, &capture });
             const previous = try runtime.DataServer.storePriorTarget(a, store, group, plan);
             if (!previous.installed) {
+                // A previously published split child can reopen hidden after
+                // its bounds changed locally but before catalog publication.
+                // Only recover an exact installed receipt in that case. No
+                // new command may be proposed against a hidden predecessor.
+                if (!child and !self.publicServing()) return error.InvalidTimelineOwner;
                 const active = try store.raftBatchProtocolVersionForRequest(group);
                 // A hidden destination has only the bootstrap protocol.
                 // Probe the complete roster before the successor atomically

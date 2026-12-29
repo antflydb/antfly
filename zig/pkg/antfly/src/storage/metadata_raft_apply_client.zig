@@ -539,11 +539,8 @@ pub const RaftApplyStore = struct {
     pub fn statementSplitDelivery(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, receiver: u64, expected: [32]u8, budget: ProjectionBudget) !StatementSplit.Delivery {
         var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_delivery = .{ .table = table, .receiver = receiver, .expected = expected } }, budget);
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        const bytes = response.slice();
-        if (bytes.len < 36 or bytes.len > 32 + 4 * 1024 * 1024 or !StatementSplit.Decision.hasHeader(bytes[32..])) return error.StorageKernelFailure;
-        if (!std.meta.eql(StatementSplit.Publication.identity(bytes[32..]), expected)) return error.InvalidTableTransitionFence;
         try budget.checkpoint();
-        return .{ .parent_key = bytes[0..32].*, .decision = try alloc.dupe(u8, bytes[32..]) };
+        return StatementSplit.Delivery.decodeProjection(alloc, response.slice(), expected);
     }
 
     pub fn statementSplitParents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, input: @FieldType(contract.CatalogProjectionRequest, "statement_split_parents"), budget: ProjectionBudget) !?[]const @import("../metadata/storage/statement_activation.zig").SplitParent {

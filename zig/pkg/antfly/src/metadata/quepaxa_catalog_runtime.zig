@@ -711,14 +711,14 @@ pub fn StatementOwner(comptime Group: type) type {
             return &self.group.split_rounds;
         }
 
-        pub fn checkMountedSplitActivation(self: *Owner, generation: u64, request: Request) !void {
+        pub fn checkMountedSuccessorActivation(self: *Owner, generation: u64, request: Request) !void {
             if (try self.statementLeaderTerm(request) != generation) return error.NotLeader;
             try self.ensureLinearizableReadWithContext(request);
-            if (!try self.group.mountedSplitReady()) return error.TableTopologyProtocolUpgradeRequired;
+            if (!try self.group.mountedSuccessorReady()) return error.TableTopologyProtocolUpgradeRequired;
         }
 
-        pub fn ensureMountedSplitActivation(self: *Owner, request: Request) !void {
-            try self.checkMountedSplitActivation(self.token.generation, request);
+        pub fn ensureMountedSuccessorActivation(self: *Owner, request: Request) !void {
+            try self.checkMountedSuccessorActivation(self.token.generation, request);
         }
 
         fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {

@@ -15093,7 +15093,7 @@ pub const DataServer = struct {
         var visit = StatementStats.CloseVisit{ .last = close_start };
         defer {
             const elapsed_ns = visit.record(&self.statement_stats, self.dataRaftMonotonicNs());
-            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+            if (comptime trace_statement_rounds) {
                 const elapsed = elapsed_ns / std.time.ns_per_ms;
                 if (elapsed >= 100) std.log.warn("slow statement close group={d} phase={s} elapsed_ms={d}", .{ group, @tagName(visit.phase), elapsed });
             }
@@ -15120,9 +15120,7 @@ pub const DataServer = struct {
         if (route.group_id != group) return;
         const fence = snapshot.fenceForRoute(route);
         const timeline = fence.statement_timeline orelse return;
-        if (comptime @hasField(@TypeOf(fence.route), "execution")) {
-            if (fence.route.execution != .replicated) return;
-        }
+        if (fence.route.execution != .replicated) return;
         const owner_deadline = owner.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
         // Share one full definition across this table's bounded close pass.
         // The proposal still checks routing under admission and verifies
@@ -27208,9 +27206,10 @@ pub const DataServer = struct {
                 const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
                 const delivery = client.fetchStatementSplitDelivery(source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
-                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
+                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.InvalidTimelineOwner, error.InvalidTimelineRecord => return err,
                     else => {
-                        last_error = err;
+                        // A follower cannot explain a failed authority read.
+                        if (err != error.NotLeader or last_error == error.MissingMetadataApi) last_error = err;
                         continue;
                     },
                 };
@@ -27692,10 +27691,7 @@ pub const DataServer = struct {
         };
         if (selected.quepaxa != null) {
             const shards = self.quepaxa_shards orelse return error.InvalidTimelineOwner;
-            const host = if (child) try shards.splitDestination(group, table) else switch (shards.route(group)) {
-                .mounted => |m| m,
-                else => return error.ReadUnavailable,
-            };
+            const host = try shards.successorReceiver(group, table, child);
             if (!std.meta.eql(selected.bounds, @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(projected.start_key, projected.end_key orelse "")))
                 return error.InvalidTimelineOwner;
             const received = try host.deliverSuccessor(a, .{
@@ -35042,7 +35038,7 @@ pub const DataServer = struct {
         try cancellation.check();
         if (fence.statement_timeline == null) return error.MissingTimelineBaseline;
         if (group_id != fence.route.group_id) return error.InvalidTimelineOwner;
-        if (comptime @hasField(@TypeOf(fence.route), "execution")) if (fence.route.execution != .replicated) return error.InvalidTimelineOwner;
+        if (fence.route.execution != .replicated) return error.InvalidTimelineOwner;
         const routes = antfly.public_api.table_catalog;
         // Only the synchronous local validator borrows the combined token.
         var validation = fence;

@@ -2777,34 +2777,33 @@ pub const MetadataHttpClient = struct {
         try self.requestLifecycleMutation(void, base_uri, .DELETE, path, null, error.InvalidExtensionEnrichment, error.EnrichmentNotFound, error.TableTransitionActive);
     }
 
-    pub fn requestTableSplit(
-        self: *MetadataHttpClient,
-        base_uri: []const u8,
-        table_name: []const u8,
-        body: []const u8,
-    ) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_split_suffix,
-        });
-        defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .POST, path, body, null, null, error.DocIdentityNamespaceMismatch);
+    pub fn requestTableSplit(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, body: []const u8) !void {
+        try self.requestRangeTransition(base_uri, table_name, routes.Routes.internal_split_suffix, body);
     }
 
-    pub fn requestTableMerge(
-        self: *MetadataHttpClient,
-        base_uri: []const u8,
-        table_name: []const u8,
-        body: []const u8,
-    ) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_merge_suffix,
-        });
+    pub fn requestTableMerge(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, body: []const u8) !void {
+        try self.requestRangeTransition(base_uri, table_name, routes.Routes.internal_merge_suffix, body);
+    }
+
+    fn requestRangeTransition(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, suffix: []const u8, body: []const u8) !void {
+        const path = try std.mem.concat(self.alloc, u8, &.{ routes.Routes.internal_tables_prefix, table_name, suffix });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .POST, path, body, null, null, error.DocIdentityNamespaceMismatch);
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        // A broad leader hint can follow a committed nomination. Only
+        // repeat a POST if it provably never reached proposal admission.
+        var response = try self.executeWithRetryPolicy(.transport, .{
+            .method = .POST,
+            .uri = uri,
+            .body = body,
+            .content_type = "application/json",
+            .timeout_ms = default_request_timeout_ms,
+        }, null, .at_most_once);
+        defer response.deinit(self.alloc);
+        _ = try uniqueMutationOutcome(response);
+        if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
+        if (response.status >= 500) return error.MetadataMutationOutcomeUnknown;
+        try mapResponseStatus(response, null, null, error.DocIdentityNamespaceMismatch);
     }
 
     fn getJson(self: *MetadataHttpClient, comptime T: type, base_uri: []const u8, path: []const u8) !std.json.Parsed(T) {
@@ -4168,6 +4167,15 @@ fn consumerTests() type {
                     ambiguous_client.triggerReallocate("http://127.0.0.1:9000"),
                 );
                 try std.testing.expectEqual(@as(usize, 1), ambiguous.attempts);
+                for ([_]bool{ false, true }) |split| {
+                    var transition = ProofExecutor{ .proof = proof };
+                    var client = MetadataHttpClient.init(std.testing.allocator, transition.executor());
+                    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, if (split)
+                        client.requestTableSplit("http://127.0.0.1:9000", "docs", "{}")
+                    else
+                        client.requestTableMerge("http://127.0.0.1:9000", "docs", "{}"));
+                    try std.testing.expectEqual(1, transition.attempts);
+                }
             }
         }
 

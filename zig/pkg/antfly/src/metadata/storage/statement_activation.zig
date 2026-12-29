@@ -612,6 +612,33 @@ pub const Split = struct {
         decision: []u8,
         parent_key: [32]u8,
         other_parent_key: ?[32]u8 = null,
+
+        // The owner boundary carries a counted key vector in delivery order.
+        // An unaffected range in a merge still verifies only one predecessor.
+        pub fn encodeProjection(self: Delivery, a: std.mem.Allocator) ![]u8 {
+            const count: u8 = if (self.other_parent_key != null) 2 else 1;
+            if (self.decision.len > Decision.limit or !Decision.hasHeader(self.decision))
+                return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, 1 + 32 * count + self.decision.len);
+            bytes[0] = count;
+            bytes[1..33].* = self.parent_key;
+            if (self.other_parent_key) |key| bytes[33..65].* = key;
+            @memcpy(bytes[1 + 32 * count ..], self.decision);
+            return bytes;
+        }
+
+        pub fn decodeProjection(a: std.mem.Allocator, bytes: []const u8, expected: [32]u8) !Delivery {
+            if (bytes.len == 0 or (bytes[0] != 1 and bytes[0] != 2)) return error.StorageKernelFailure;
+            const start: usize = 1 + 32 * bytes[0];
+            if (bytes.len < start + 4 or bytes.len > start + Decision.limit or !Decision.hasHeader(bytes[start..]))
+                return error.StorageKernelFailure;
+            if (!std.meta.eql(Publication.identity(bytes[start..]), expected)) return error.InvalidTableTransitionFence;
+            return .{
+                .decision = try a.dupe(u8, bytes[start..]),
+                .parent_key = bytes[1..33].*,
+                .other_parent_key = if (bytes[0] == 2) bytes[33..65].* else null,
+            };
+        }
     };
 
     /// Exact authorities used by the local successor. The catalog delivers
@@ -2411,7 +2438,21 @@ test "metadata raft apply store statement frontier binds one native merge decisi
         // whether it falls to the left or right in the frozen cover.
         const receiver_key = f.keys[1 + plan.receiver_slot];
         const donor_key = f.keys[2 - plan.receiver_slot];
-        try Split.Parents.verifyDelivery(plan, plan.destination, &read, receiver_key, donor_key);
+        for ([_]Split.Delivery{
+            .{ .parent_key = receiver_key, .other_parent_key = donor_key, .decision = bytes },
+            .{ .parent_key = f.keys[0], .decision = bytes },
+        }) |delivery| {
+            const encoded = try delivery.encodeProjection(a);
+            const digest = Split.Publication.identity(bytes);
+            const decoded = try Split.Delivery.decodeProjection(a, encoded, digest);
+            try std.testing.expectEqualDeep(delivery, decoded);
+            const recipient = if (decoded.other_parent_key != null) plan.destination else read.prior.ranges[0].group;
+            try Split.Parents.verifyDelivery(plan, recipient, &read, decoded.parent_key, decoded.other_parent_key);
+            try std.testing.expectError(error.StorageKernelFailure, Split.Delivery.decodeProjection(a, encoded[0..32], digest));
+            try std.testing.expectError(error.InvalidTableTransitionFence, Split.Delivery.decodeProjection(a, encoded, @splat(0)));
+            encoded[0] = 3;
+            try std.testing.expectError(error.StorageKernelFailure, Split.Delivery.decodeProjection(a, encoded, digest));
+        }
         try Split.Parents.verifyDelivery(plan, read.prior.ranges[0].group, &read, f.keys[0], null);
         try std.testing.expectError(error.InvalidTimelineOwner, Split.Parents.verifyDelivery(plan, plan.destination, &read, donor_key, receiver_key));
         try std.testing.expectError(error.InvalidTimelineOwner, Split.Parents.verifyDelivery(plan, plan.destination, &read, receiver_key, null));

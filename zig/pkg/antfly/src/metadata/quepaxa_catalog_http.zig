@@ -1744,6 +1744,16 @@ fn AdapterFor(comptime Group: type) type {
             var queued = desired[0];
             try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
             try queued.table_contract.validateForMerge(queued.allow_doc_identity_reassignment);
+            // Just like a split, a merge must be resumable by the current
+            // decoder cohort before we install the table fence. Enrollment
+            // can advance the catalog, so still compare the original cut.
+            if (table.statement_timeline != null) {
+                session.group.ensureMountedSuccessorActivation(session.request) catch |err| switch (err) {
+                    error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                    error.PrefixChanged => return error.MetadataMutationNotApplied,
+                    else => return err,
+                };
+            }
             _ = try transition_commit.apply(session, session.request, .{ .upsert_merge_transition = queued });
             try merge.confirm(a, store, session.metadata_group_id);
         }

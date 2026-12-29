@@ -630,7 +630,7 @@ pub const managed_checkpoint_successor_version: u16 = 390;
 pub const split_vector_bootstrap_version: u16 = 391;
 /// Version 2 merge records seal base vector producers before snapshotting.
 pub const guarded_vector_merge_version: u16 = 392;
-/// 393..396 were partial pre-release statement decoders. The single
+/// 393..397 were partial pre-release statement decoders. The single
 /// native contract includes complete parent reservations and both cuts.
 pub const statement_version: u16 = 398;
 pub const current_version: u16 = statement_version;

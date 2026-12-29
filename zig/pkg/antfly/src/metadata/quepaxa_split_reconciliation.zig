@@ -286,7 +286,9 @@ fn admitAutomaticMerge(
             if (candidate.table_id == table) break candidate;
         } else continue;
         if (definition.awaitingStatementTimeline()) continue;
-        if (definition.statement_timeline == null) {
+        if (definition.statement_timeline != null) {
+            try group.ensureMountedSuccessorActivation(.{});
+        } else {
             if (!group.allow_online_merge_admissions) continue;
             try group.ensureOnlineMergeReady();
         }

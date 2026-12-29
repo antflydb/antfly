@@ -1321,7 +1321,7 @@ pub fn Group(comptime Peer: type) type {
 
         // Enroll before taking the first irreversible table fence. A new
         // work owner can recover with a quorum in the same configuration.
-        fn mountedSplitActivation(self: *const Self) topology_protocol.Activation {
+        fn mountedSuccessorActivation(self: *const Self) topology_protocol.Activation {
             var value = self.topologyActivation(topology_protocol.statement_version);
             value.statement_decoder_v1 = true;
             return value;
@@ -1330,9 +1330,9 @@ pub fn Group(comptime Peer: type) type {
         /// Install decoder readiness before proposing a reservation. The
         /// caller still compares its original catalog prefix at admission.
         /// A capability append invalidates that prefix like any other write.
-        pub fn ensureMountedSplitActivation(self: *Self, request: RequestContext) !void {
+        pub fn ensureMountedSuccessorActivation(self: *Self, request: RequestContext) !void {
             try request.ensureActive();
-            const activation = self.mountedSplitActivation();
+            const activation = self.mountedSuccessorActivation();
             const cut = try self.readCut();
             const enrolled = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, activation.version);
             if (try self.store.topologyActivation(cut.group)) |prior| {
@@ -1343,11 +1343,11 @@ pub fn Group(comptime Peer: type) type {
             defer self.peer.alloc.free(bytes);
             try self.applyObservedAfterInContext(observed, .{ .activate_topology_protocol = bytes }, request);
             try request.ensureActive();
-            if (!try self.mountedSplitReady()) return error.ApplicationDecoderUnavailable;
+            if (!try self.mountedSuccessorReady()) return error.ApplicationDecoderUnavailable;
         }
 
-        pub fn mountedSplitReady(self: *Self) !bool {
-            const activation = self.mountedSplitActivation();
+        pub fn mountedSuccessorReady(self: *Self) !bool {
+            const activation = self.mountedSuccessorActivation();
             const applied = try self.store.topologyActivation(self.peer.log.config.group) orelse return false;
             return applied.satisfies(activation) and try self.decoderCapabilityReady(statement_decoder_key, activation.version);
         }
@@ -1363,8 +1363,8 @@ pub fn Group(comptime Peer: type) type {
                     return planner.group.store;
                 }
 
-                pub fn ensureMountedSplitActivation(planner: *@This(), ctx: RequestContext) !void {
-                    try planner.group.ensureMountedSplitActivation(ctx);
+                pub fn ensureMountedSuccessorActivation(planner: *@This(), ctx: RequestContext) !void {
+                    try planner.group.ensureMountedSuccessorActivation(ctx);
                 }
             };
             if (record.attempt_epoch == 0 or record.attempt_epoch - 1 != expected) return error.InvalidSplitAdmission;
@@ -1489,33 +1489,22 @@ pub fn Group(comptime Peer: type) type {
 
         fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
-            const needs_timeline = switch (command) {
-                .prepare_statement_timeline, .activate_statement_timeline => true,
-                .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => blk: {
-                    // Check the payload before admission. A mounted split also
-                    // needs its roster-bound topology authorization.
-                    if (!try self.mountedSplitReady())
-                        return error.ApplicationDecoderUnavailable;
-                    break :blk true;
-                },
-                else => try command.reservesStatementTimeline(self.peer.alloc),
+            const successor = switch (command) {
+                .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
+                else => false,
             };
-            if (needs_timeline) {
+            if (successor or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+                try command.reservesStatementTimeline(self.peer.alloc))
+            {
                 const version = topology_protocol.statement_version;
-                if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                if (prefix == null) return error.ApplicationDecoderUnavailable;
+                const ready = if (successor) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
+                if (!ready) return error.ApplicationDecoderUnavailable;
                 try self.requireProofDecoders(version, .quorum);
             }
-            switch (command) {
-                .advance_statement_split => |step| {
-                    if (prefix == null) return error.WrongCatalogCut;
-                    // Only new reservations introduce the parent-bound
-                    // encoding. A V5 recovery tail must still be deliverable.
-                    if (step.previous == null) {
-                        if (step.parents.len == 0) return error.InvalidSplitAdmission;
-                        try self.peer.requireDecoderVersion(topology_protocol.statement_version);
-                    }
-                },
-                else => {},
+            if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
+                if (command.advance_statement_split.parents.len == 0) return error.InvalidSplitAdmission;
+                try self.peer.requireDecoderVersion(topology_protocol.statement_version);
             }
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
@@ -1548,10 +1537,10 @@ pub fn Group(comptime Peer: type) type {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
                 defer parsed.deinit();
                 const activation = parsed.value;
-                // Only mountedSplitActivation can certify statement support
+                // Only mountedSuccessorActivation can certify statement support
                 // on this backend. Numeric activation cannot confer it.
                 if (activation.statement_decoder_v1 and
-                    !std.meta.eql(activation, self.mountedSplitActivation())) return error.WrongCatalogCut;
+                    !std.meta.eql(activation, self.mountedSuccessorActivation())) return error.WrongCatalogCut;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null) return error.WrongCatalogCut;
@@ -1619,7 +1608,7 @@ pub fn Group(comptime Peer: type) type {
                         const version = topology_protocol.consensus_proof_version;
                         if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
-                    } else if (try self.mountedSplitReady()) {
+                    } else if (try self.mountedSuccessorReady()) {
                         // The mounted enrollment already covers every voter
                         // of this incarnation. Continue accepted placements
                         // after failover with a live decoder quorum.
