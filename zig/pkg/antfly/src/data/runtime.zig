@@ -14519,13 +14519,7 @@ pub const DataServer = struct {
             if (!raft.host.http_host.host.isLocalLeader(group) or status.hard.current_term != expected_term) return error.NotLeader;
             if (!dataRaftProtocolUsable(entry, expected_term, required)) {
                 if (preflight.activatable_version < required or preflight.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TableTopologyProtocolUpgradeRequired;
-                var accepted_barrier: ?u64 = null;
-                raft.host.http_host.proposeWithReceipt(group, barrier, &accepted_barrier) catch |err| {
-                    if (accepted_barrier == null) return err;
-                };
-                if (accepted_barrier == null) return error.RaftBatchWriteOutcomeUnknown;
-                entry.pending_version.store(required, .release);
-                entry.pending_term.store(expected_term, .release);
+                try proposeProtocolBarrierLocked(raft, group, entry, expected_term, required, barrier);
             }
             var accepted: ?u64 = null;
             raft.host.http_host.proposeWithReceipt(group, wire, &accepted) catch |err| {
@@ -31629,6 +31623,18 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         const store = raft.host.owned_data_store orelse return error.UnsupportedOperation;
         return try store.raftBatchProtocolVersionForRequest(group_id);
+    }
+
+    /// The activation and Raft owner locks cover admission and receipt publication.
+    /// Once assigned an index, delivery belongs to Raft even on a dispatch error.
+    fn proposeProtocolBarrierLocked(raft: *antfly.raft.ManagedHttpHostService, group: u64, entry: *DataRaftProtocolActivationEntry, term: u64, required: u16, barrier: []const u8) !void {
+        var accepted: ?u64 = null;
+        raft.host.http_host.proposeWithReceipt(group, barrier, &accepted) catch |err| {
+            if (accepted == null) return err;
+        };
+        if (accepted == null) return error.RaftBatchWriteOutcomeUnknown;
+        entry.pending_version.store(required, .release);
+        entry.pending_term.store(term, .release);
     }
 
     fn dataRaftProtocolUsable(
@@ -48935,7 +48941,7 @@ pub const DataServer = struct {
         // exact per-placement completion before allowing the catalog intent
         // to clear. Suppress equivalent records to avoid a proposal/epoch
         // feedback loop on every reconciliation pass.
-        try self.reportLocalRestoreProgress(
+        const decoder_pending = try self.reportLocalRestoreProgress(
             head.metadata_group_id,
             registration.node_id,
             local_group_ids,
@@ -48943,6 +48949,12 @@ pub const DataServer = struct {
             provisioning_ranges,
             snapshot.restore_progresses,
         );
+        // A Raft apply can finish without advancing the metadata head. Recheck
+        // progress on the next bounded refresh, preserving the storage fingerprint.
+        defer if (decoder_pending) {
+            self.last_provision_metadata_epoch = null;
+            self.provisioned_root_refresh_dirty.store(true, .release);
+        };
 
         // The serving kernel resolves each descriptor through a bounded
         // catalog read. A synthetic split destination has no public route
@@ -49141,6 +49153,84 @@ pub const DataServer = struct {
         }
     }
 
+    /// Independent table imports bypass the staged owner's validated and
+    /// published batches. Install the same decoder barrier before a minority
+    /// can go offline. Only a durable observation from this replica can clear
+    /// its progress gate, including after a lost reply or leadership change.
+    fn restoreProtocolReady(self: *DataServer, group: u64, table: []const u8, required: u16, deadline: u64) !bool {
+        const raft = self.data_raft orelse return false;
+        const host = raft.host.http_host.host;
+        const captured = blk: {
+            if (!self.data_raft_mutex.tryLock()) return false;
+            defer self.data_raft_mutex.unlock();
+            const epoch = host.runtime_host.group_incarnations.get(group) orelse return false;
+            break :blk .{ .epoch = epoch, .entry = try self.dataRaftProtocolActivationEntry(group) };
+        };
+        const entry = captured.entry;
+        defer entry.release(self.alloc);
+        if (!entry.activation_mutex.tryLock()) return false;
+        defer entry.activation_mutex.unlock();
+
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
+            error.ApplyStoreGroupRetired,
+            error.SplitSourceProjectionNotReady,
+            error.ApplyStoreShuttingDown,
+            error.ApplyStoreOwnerCachePinned,
+            error.ResourceBudgetExceeded,
+            => return false,
+            else => return err,
+        };
+        const authority = blk: {
+            if (!self.data_raft_mutex.tryLock()) return false;
+            defer self.data_raft_mutex.unlock();
+            if (host.runtime_host.group_incarnations.get(group) != captured.epoch) return false;
+            entry.observeDurable(durable);
+            if (durable >= required) return true;
+            const owner = self.localRaftWorkLocked(group) orelse return false;
+            if (entry.pendingForLeader(owner.term) >= required or self.dataRaftMonotonicNs() >= deadline) return false;
+            const status = host.raftStatus(group) orelse return false;
+            break :blk .{ .owner = owner, .plan = try self.dataRaftProtocolProbePlanLocked(self.alloc, raft, group, status.conf_state, host.cfg.local_node_id) };
+        };
+        var plan = authority.plan;
+        defer plan.deinit(self.alloc);
+        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(.fromAtomic(&self.background_jobs_shutdown));
+        const checked = self.dataRaftBatchProtocolPreflight(self.alloc, plan, required, deadline, &cancellation);
+        if (checked.activatable_version < required) return false;
+        const barrier = try data_raft_batch.encodeProtocolBarrier(self.alloc, table, required);
+        defer self.alloc.free(barrier);
+        if (!self.data_raft_mutex.tryLock()) return false;
+        defer self.data_raft_mutex.unlock();
+        if (!self.dataRaftProtocolProbeActive(deadline, &cancellation)) return false;
+        authority.owner.requireCurrent(self.localRaftWorkLocked(group)) catch return false;
+        const current = host.raftStatus(group) orelse return false;
+        if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(current.conf_state)) return false;
+        try proposeProtocolBarrierLocked(raft, group, entry, authority.owner.term, required, barrier);
+        return false;
+    }
+
+    fn gateRestoreProtocolProgress(self: *DataServer, local: []antfly.metadata.table_manager.RestoreProgressRecord, tables: []const antfly.metadata.table_manager.TableRecord) !bool {
+        if (local.len == 0 or !self.raft_directory_keys or self.data_raft == null) return false;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const required = if (self.raft_directory_transfer != null) protocol.raft_portable_native_snapshot_protocol_version else protocol.batch_nonhistory_producer_protocol_version;
+        // All ranges share one probe budget. Followers never probe peers,
+        // and no worker waits for a proposal to commit or apply.
+        const deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
+        var pending = false;
+        for (local) |*record| {
+            if (!record.primary_restored or !record.runtime_repair_complete) continue;
+            const table = findTableById(tables, record.table_id) orelse return error.TableNotFound;
+            if (try self.restoreProtocolReady(record.group_id, table.name, required, deadline)) continue;
+            // Keep primary_restored so the placement can boot from disk
+            // and participate in consensus while completion is pending.
+            const phase = try self.alloc.dupe(u8, "raft_protocol");
+            self.alloc.free(record.phase);
+            record.phase = phase;
+            record.runtime_repair_complete = false;
+            pending = true;
+        }
+        return pending;
+    }
+
     fn reportLocalRestoreProgress(
         self: *DataServer,
         metadata_group_id: u64,
@@ -49149,8 +49239,8 @@ pub const DataServer = struct {
         tables: []const antfly.metadata.table_manager.TableRecord,
         ranges: []const antfly.metadata.table_manager.RangeRecord,
         projected: []const antfly.metadata.table_manager.RestoreProgressRecord,
-    ) !void {
-        const remote_metadata = self.remote_metadata orelse return;
+    ) !bool {
+        const remote_metadata = self.remote_metadata orelse return false;
         const runtime = try self.ensureBackendRuntime();
         const local = try antfly.metadata.table_provisioner.collectLocalRestoreProgressWithOptions(
             self.alloc,
@@ -49170,6 +49260,7 @@ pub const DataServer = struct {
             self.alloc.free(local);
         }
 
+        const decoder_pending = try self.gateRestoreProtocolProgress(local, tables);
         var sync = try deriveRestoreProgressSync(
             self.alloc,
             local_node_id,
@@ -49198,6 +49289,7 @@ pub const DataServer = struct {
             upsert_offset += upsert_count;
             removal_offset += removal_count;
         }
+        return decoder_pending;
     }
 
     fn reportRuntimeSchemaProgress(
@@ -64464,6 +64556,93 @@ fn consumerTests() type {
             reader.catalog = source;
             try std.testing.expectError(error.Timeout, reader.read(std.testing.allocator));
             try std.testing.expectEqual(deadline, probe.deadline.?);
+        }
+
+        test "protected Raft restore publishes only a durable decoder barrier without writing rows" {
+            const t = std.testing;
+            const a = t.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const Fixture = struct {
+                fn apply(ptr: *anyopaque, group: u64, _: ?raft_engine.core.types.Snapshot, entries: []const raft_engine.core.Entry, _: []const raft_engine.core.types.ReadState) !void {
+                    if (entries.len == 0) return;
+                    const store: *DataRaftApplyStore = @ptrCast(@alignCast(ptr));
+                    const encoded = try antfly.raft.state_machine.encodeCommittedEntries(a, entries);
+                    defer a.free(encoded);
+                    const index = entries[entries.len - 1].index;
+                    if (comptime linked_storage) {
+                        try store.applyBatch(group, index, encoded);
+                    } else {
+                        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = encoded });
+                    }
+                }
+
+                fn expectPending(server: *DataServer, pending: bool) !void {
+                    var local = [_]antfly.metadata.table_manager.RestoreProgressRecord{.{
+                        .table_id = 7,
+                        .node_id = 1,
+                        .group_id = 601,
+                        .backup_id = "daily",
+                        .primary_restored = true,
+                        .runtime_repair_complete = true,
+                        .phase = try a.dupe(u8, "complete"),
+                    }};
+                    defer a.free(local[0].phase);
+                    const waiting = try server.gateRestoreProtocolProgress(&local, &.{.{ .table_id = 7, .name = "docs" }});
+                    try t.expectEqual(pending, waiting);
+                    try t.expect(local[0].primary_restored);
+                    try t.expectEqual(!pending, local[0].runtime_repair_complete);
+                    try t.expectEqualStrings(if (pending) "raft_protocol" else "complete", local[0].phase);
+                }
+            };
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-activation", .{tmp.sub_path});
+            defer a.free(root);
+            var projection = try DataRaftApplyStore.init(a, .{ .root_dir = root, .native_source_delegate = true });
+            defer projection.deinit();
+            var log = raft_engine.core.MemoryStorage.init(a);
+            defer log.deinit();
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = t.io, .runtime_hooks = .{ .state_machine = .{ .ptr = &projection, .vtable = &.{ .apply_ready = Fixture.apply } } } });
+            defer host.deinit();
+            _ = try host.runtime_host.ensureReplica(.{ .group = .{ .group_id = 601, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 601, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() }, .bootstrap = .empty });
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            managed.host.owned_data_store = &projection;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.data_raft = &managed;
+            server.backend_runtime = null;
+            server.data_raft_mutex = .unlocked;
+            server.background_jobs_shutdown = .init(false);
+            server.data_raft_protocol_activation_mutex = .unlocked;
+            server.data_raft_protocol_activations = .empty;
+            defer {
+                var it = server.data_raft_protocol_activations.valueIterator();
+                while (it.next()) |entry| entry.*.release(a);
+                server.data_raft_protocol_activations.deinit(a);
+            }
+            server.raft_directory_transfer = null;
+            server.raft_directory_keys = false;
+            try Fixture.expectPending(&server, false);
+            server.raft_directory_keys = true;
+            try Fixture.expectPending(&server, true);
+            try host.campaignGroup(601);
+            _ = try host.runProgressRoundBounded(64, 64);
+            try t.expect(host.isLocalLeader(601));
+            for ([_]u16{ protocol.batch_nonhistory_producer_protocol_version, protocol.raft_portable_native_snapshot_protocol_version }, 0..) |floor, i| {
+                if (i == 1) server.raft_directory_transfer = .{ .scope = @splat(1), .keyring_path = "unused" };
+                const before = host.raftStatus(601).?.last_index;
+                try Fixture.expectPending(&server, true);
+                try Fixture.expectPending(&server, true);
+                try t.expectEqual(before + 1, host.raftStatus(601).?.last_index);
+                try t.expect(try server.durableDataRaftBatchProtocolVersion(601) < floor);
+                _ = try host.runProgressRoundBounded(64, 64);
+                try t.expectEqual(floor, try server.durableDataRaftBatchProtocolVersion(601));
+                try Fixture.expectPending(&server, false);
+                try t.expectEqual(before + 1, host.raftStatus(601).?.last_index);
+            }
         }
 
         test "restore progress synchronization derives linear-time exact delta" {

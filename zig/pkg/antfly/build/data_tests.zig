@@ -62,6 +62,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft source scope",
         "context maintenance catalog",
         "data.runtime.consumerTests.Suite.test.restore progress synchronization",
+        "data.runtime.consumerTests.Suite.test.protected Raft restore",
         "data runtime commit requirements",
         "scalar window retirement ordered catalog requires the all-member protocol",
         "grouped source protocol negotiates coexisting graph envelope features",
