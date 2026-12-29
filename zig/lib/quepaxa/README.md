@@ -894,6 +894,13 @@ The [background publication audit](worker-fencing-audit.md) traces worker
 claims to their destinations. It distinguishes rejection of a former owner
 from safe retries of a durable intent and lists unresolved handoff tests.
 
+QuePaxa reads a merge or split plan and its assigned worker at one
+applied prefix. A report arriving between separate quorum reads used to
+invalidate the plan even if ownership was unchanged. The capture rejects
+an obsolete incarnation or assignment before opening the projection.
+Publication still checks the assignment and the expected catalog cut.
+Returning ownership to the same voter requires a new assignment.
+
 Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. Reads can use Antfly's `ReadSafetyBarrier` contract.
 
 Research and retrieval jobs capture a `GroupWorkAuthority` token when claiming an attempt. Every result chunk and the final job row carry that original token to the publication destination. The token binds the consensus engine, group ID, metadata incarnation, node and assignment. Raft compares the term and identity under its proposal lock. QuePaxa compares the committed owner and identity at the prefix on which it conditions the next slot. Restoring a rolled-back history requires provisioning a fresh incarnation before workers resume. [Worker claims and publication](../../pkg/antfly/src/api/research_jobs.zig)
@@ -1855,6 +1862,59 @@ an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
 from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
+
+### December 29 UTC encrypted merge and checkpoint recovery
+
+The [guarded merge test](../../e2e/antfly/test_encrypted_mixed_merge.py)
+discards the first successful proof adoption reply, holds the certified
+finish, and restarts both the data and metadata voters. During this window
+the receiver may already have the donor's documents. A pending proof
+for the current copy attempt excludes those documents from provider
+prefetch and retries. The receiver's existing range remains eligible.
+Completing the transfer still requires the original proofs and final cut.
+
+The encrypted APFS run passed guarded adoption, Raft mixed-index rejoin,
+split row grants and tenant grant withdrawal on stripped Debug CLI
+`c2e4207fd14fe3d7805a63b3814d0ede2fe685b8842d485a07027ead8da6e419`.
+An additional run under load missed the finish replay deadline and the
+child's generated-index coverage deadline. Both passed on separate reruns.
+The successful runs alone do not establish a recovery time bound.
+
+After changing planning to use one ownership read and pacing retries of
+topology-fenced artifact controls, the two scenarios passed together on
+stripped Debug CLI
+`7ef66dd98759f9bd3b8a1f791b420b61f17615fd4c13c22123774e6757573b32`.
+The receiver retried the withheld page 210 ms after the metadata restart
+helper returned. The split checked postings four times, including on
+the majority with the previously offline voter. Neither scenario made
+another provider request after the cutoff. The trace still recorded 223
+deferred artifact proposals during the split and nine during the merge.
+These counts depend on timing and concurrent work on the test host.
+
+The same CLI passed all 32 encrypted secondary-index recovery cases on
+APFS, including cold graph and vector recovery on both engines and
+five-voter QuePaxa split and merge recovery. In a live LEANN probe,
+publishing a new graph file between native verification and independent
+hashing invalidates that observation. The [live verifier](../../../scripts/recovery/encrypted_indexes.py)
+starts over at the authenticated selector only for a replacement inode on
+the same device with unchanged controls. Offline inventory verification
+still rejects a generation change.
+
+Mixed vector workloads also check generated receipts for rows without
+content. A write acknowledgment and a correct nearest neighbor can both
+precede a skip receipt. The [recovery check](../../e2e/antfly/replication_recovery_workload.py)
+polls the status endpoint for up to 45 seconds and requires healthy
+coverage with exact source, skip and production counts. A split must
+report the correct counts for each shard in a single response.
+
+The [frozen checkpoint scenarios](../../e2e/antfly/test_backup_restore.py)
+exercise an offline Raft voter and a new replacement voter. A local
+fault-injection run suppressed successful SQL replies at updates 54, 73
+and 93 in each case. Each run issued 40 distinct updates once apiece and
+recovered the checkpoint. This readback works because the fixture controls
+the only writer and assigns each value once. When the server supplies a
+transaction ID, the fixture also requires its durable committed decision.
+An arbitrary production write cannot infer commitment from a matching row.
 
 ### December 28 gateway recovery and cross-shard reads
 
@@ -3190,9 +3250,15 @@ restart.
 ## Verification
 
 Run the protocol, recovery and transport checks in stripped Debug from `zig/`.
+The [encrypted replica and index scenarios](../../ENCRYPTION.md) use supplied
+vectors and HTTP embedding fixtures, so their server build can omit local
+inference. Keep both flags on the Antfly build for repeatable comparisons.
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-successor-reconciliation-test -Dstrip=true
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test \
+  raft-metadata-snapshot-compat-test quepaxa-process-test \
+  quepaxa-successor-reconciliation-test -Dstrip=true -Dlocal-inference=false
+zig build antfly -Dstrip=true -Dlocal-inference=false -j1
 make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership
 ```
 
