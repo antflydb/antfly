@@ -143,20 +143,38 @@ def _artifact_poll_get(api, cluster, path, observation):
         return None
 
 
+def _read_manifest(api, table_name: str, doc_key: str) -> dict:
+    path = _document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)
+    return api.get(f"{path}?detail=raw")
+
+
+def _converged(manifest: dict) -> bool:
+    return (
+        manifest.get("artifact_name") == DOCUMENT_UNITS_ARTIFACT
+        and manifest.get("unit_count", 0) >= 1
+        and manifest.get("merge_status") == "converged"
+    )
+
+
 def _manifest_ready(api, table_name: str, doc_key: str) -> dict | None:
     try:
-        manifest = api.get(
-            f"{_document_artifact_path(table_name, doc_key, DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
-        )
+        manifest = _read_manifest(api, table_name, doc_key)
     except requests.RequestException:
         return None
-    if manifest.get("artifact_name") != DOCUMENT_UNITS_ARTIFACT:
-        return None
-    if manifest.get("unit_count", 0) < 1:
-        return None
-    if manifest.get("merge_status") != "converged":
-        return None
-    return manifest
+    return manifest if _converged(manifest) else None
+
+
+def _published_manifest(api, table_name: str, doc_key: str) -> dict:
+    # Once published, the first observation must still be converged.
+    # wait_until retries a transient 503 but propagates a missing row.
+    def read():
+        manifest = _read_manifest(api, table_name, doc_key)
+        assert _converged(manifest), manifest
+        return manifest
+
+    observed = wait_until(read, timeout_s=30)
+    assert observed is not None, f"manifest read unavailable for {table_name}/{doc_key}"
+    return observed
 
 
 def _table_has_artifact_enrichment(
@@ -1542,7 +1560,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert not provenance["quality"]["human_verified"]
     assert provenance["ocr_recovery"]["calls"] == 1
     assert api.post(endpoint, selection)["skipped"] == 1
-    assert _manifest_ready(api, table, "pdf")["generation"] == before["generation"]
+    assert _published_manifest(api, table, "pdf")["generation"] == before["generation"]
     calls = server.stats()["requests"][initial_calls:]
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
 
@@ -3047,7 +3065,7 @@ def test_pdf_reader_rotation_superseded_by_source_or_producer(
         )
         assert job["reprocessed"] == 1, job
         assert wait_until(lambda: server.stats()["png_requests"] == 2, timeout_s=60)
-        accepted = _manifest_ready(api, table, "first")["reprocess"]
+        accepted = _published_manifest(api, table, "first")["reprocess"]
         assert accepted["status"] == "pending"
         # Even a metadata-only write can retire the selected source without
         # producing a new extraction. A new PDF must run under the active model.
@@ -3183,7 +3201,8 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     second = insert("second")
     assert (
         second
-        and _manifest_ready(api, table, "first")["generation"] == first["generation"]
+        and _published_manifest(api, table, "first")["generation"]
+        == first["generation"]
     )
     assert [r["model"] for r in server.stats()["requests"]] == [
         model + "@" + letter * 40 for letter in "ab"
@@ -3205,10 +3224,12 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
 
     def finished():
         current = _manifest_ready(api, table, "second")
-        return current and current["generation"] > second["generation"]
+        if current and current["generation"] > second["generation"]:
+            return current
 
-    assert wait_until(finished, timeout_s=60)
-    assert _manifest_ready(api, table, "first")["generation"] == first["generation"]
+    replayed = wait_until(finished, timeout_s=60)
+    assert replayed
+    assert _published_manifest(api, table, "first")["generation"] == first["generation"]
     assert [r["model"] for r in server.stats()["requests"]] == [
         model + "@" + letter * 40 for letter in "abc"
     ]
@@ -3225,7 +3246,8 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     assert len(server.stats()["requests"]) == 3
 
     # The same ticket was already fulfilled before these later changes.
-    before = _manifest_ready(api, table, "second")
+    before = _published_manifest(api, table, "second")
+    assert before["generation"] == replayed["generation"]
     published = before["reprocess"]
     assert published["status"] == "published"
     pdf = _region_window_pdf(1, footer="AB87654321")
@@ -4335,7 +4357,7 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
 
         assert wait_until(replayed, timeout_s=60), stateful_api.debug_logs()[-2000:]
     if migrate:
-        generation = _manifest_ready(stateful_api, table, "parent")["generation"]
+        generation = _published_manifest(stateful_api, table, "parent")["generation"]
         assert generation == (2 if scenario == "after-replay" else 1)
         before = query({"match": "PAGE", "field": "text"})
         original = sorted(
@@ -4362,7 +4384,8 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
             path + "/indexes/pages"
         )["status"]
         assert (
-            _manifest_ready(stateful_api, table, "parent")["generation"] == generation
+            _published_manifest(stateful_api, table, "parent")["generation"]
+            == generation
         )
         after = query({"match": "PAGE", "field": "text"})
         assert (
@@ -5148,7 +5171,8 @@ def test_artifact_index_migration_keeps_serving_and_isolates_replay(stateful_api
 
     wait_for_indexes((pages, new, old), 90)
     assert (
-        _manifest_ready(api, table, "original")["generation"] == baseline["generation"]
+        _published_manifest(api, table, "original")["generation"]
+        == baseline["generation"]
     )
     # Standalone consumer scans isolate their dependency graph. An
     # ordered catalog also establishes historical work for every sibling.
