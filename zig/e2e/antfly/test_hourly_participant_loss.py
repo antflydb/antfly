@@ -526,6 +526,159 @@ def test_seed_retirement_tracks_aborted_attempts(tmp_path):
     reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
+def test_cross_table_batch_survives_coordinator_loss(
+    request, owner_link_fault, tmp_path, monkeypatch
+):
+    from test_pinned_joins import PAIRS, orders, sellers
+
+    left = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert re.fullmatch(r"hourly_[a-z0-9_]+", left)
+    right = left + "_sellers"
+    marker = tmp_path / "hold-cross-table-recovery"
+    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    cluster = request.getfixturevalue("debt_cluster")
+    assert cluster.host == "127.0.0.1"
+    groups = set()
+    with requests.Session() as session:
+        for table in (left, right):
+            backup._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1}
+            )
+            topology = wait_until(
+                lambda name=table: cluster.fully_replicated_topology(
+                    name, shard_count=1
+                ),
+                timeout_s=90,
+            )
+            assert topology, activation_errors(cluster)
+            groups.update(topology[1])
+    assert len(groups) == 2
+    for group in groups:
+        cluster.wait_for_group_leader(group)
+    # A metadata-only frontend cannot bypass the owner proxy locally.
+    frontend = cluster.metadata_leader_public_url()
+
+    def replace(version, code, status):
+        inserts = {left: orders(version), right: sellers(version)}
+        response = requests.post(
+            frontend + "/batch",
+            json={
+                "sync_level": "write",
+                "tables": {name: {"inserts": rows} for name, rows in inserts.items()},
+            },
+            timeout=60,
+        )
+        assert response.status_code == code, response.status_code
+        body = response.json()
+        assert body["status"] == status, body
+        assert all(body["tables"][name]["inserted"] == len(PAIRS) for name in inserts)
+
+    def joined(base):
+        # One primary statement. Two independent GETs could straddle recovery.
+        response = requests.post(
+            f"{base}/tables/{left}/query",
+            json={
+                "filter_query": {"doc_id": {"ids": list(PAIRS)}},
+                "fields": ["version"],
+                "join": {
+                    "right_table": right,
+                    "join_type": "inner",
+                    "strategy_hint": "index_lookup",
+                    "on": {
+                        "left_field": "seller",
+                        "right_field": "_id",
+                        "operator": "eq",
+                    },
+                    "right_fields": ["label", "generation"],
+                },
+            },
+            timeout=30,
+        )
+        assert response.status_code == 200, response.status_code
+        body = response.json()
+        result = body.get("responses", [body])[0]
+        assert result["status"] == 200
+        hits = result["hits"]["hits"]
+        assert len(hits) == len(PAIRS) and {h["_id"] for h in hits} == PAIRS.keys()
+        versions = set()
+        for hit in hits:
+            row = hit["_source"]
+            assert row[f"{right}.label"] == PAIRS[hit["_id"]]
+            versions.update((row["version"], row[f"{right}.generation"]))
+        assert len(versions) == 1, hits
+        return versions.pop()
+
+    replace(0, 201, "committed")
+    assert joined(frontend) == 0
+    gate = ParticipantGate(cluster, owner_link_fault, cluster.table_ids[left])
+    assert wait_until(gate.seed_retired, timeout_s=30)
+    before = gate.terminals()
+    marker.touch()
+    try:
+        replace(1, 202, "committed_recovery_pending")
+        (coordinator,) = groups - {gate.participant()}
+        observed = wait_until(lambda: gate.terminals() - before, timeout_s=10)
+        assert observed, gate.terminals()
+        ((gate.debt, phase),) = observed
+        assert phase == b"commit"
+        assert wait_until(
+            lambda: not gate.missing_commit(set(cluster.data_node_ids)), timeout_s=15
+        )
+        leader = cluster.wait_for_group_leader(coordinator)
+        victim = cluster.data_node_ids.index(int(leader["leader_store_id"]))
+        proc = cluster.data_procs[victim]
+        proc.kill()
+        proc.wait(timeout=10)
+        for group in groups:
+            cluster.wait_for_group_leader(group, catalog=0, excluded=victim)
+        assert (gate.debt, b"retire") not in gate.terminals()
+
+        def acquisitions():
+            with owner_link_fault.lock:
+                return sum(
+                    count
+                    for op, (count, _, _) in owner_link_fault.owner_timings.items()
+                    if op.startswith("retained-read:") and op != "retained-read:close"
+                )
+
+        # Start a joined read while only the coordinator has applied. Heal
+        # within its original deadline, without retrying the query or batch.
+        baseline = acquisitions()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(joined, frontend)
+            try:
+                assert wait_until(
+                    lambda: pending.done() or acquisitions() > baseline,
+                    timeout_s=3,
+                    interval_s=0.01,
+                )
+                if pending.done():
+                    assert pending.result() == 0
+                assert (gate.debt, b"retire") not in gate.terminals()
+            finally:
+                marker.unlink()
+                owner_link_fault.heal()
+            assert pending.result(timeout=30) in (0, 1)
+        assert wait_until(
+            lambda: (gate.debt, b"retire") in gate.terminals(), timeout_s=90
+        )
+        assert joined(frontend) == 1
+        cluster.restart_crashed_node(metadata=False, index=victim)
+        assert joined(cluster.data_api_urls[victim]) == 1
+        assert gate.terminals() - before == {
+            (gate.debt, b"commit"),
+            (gate.debt, b"retire"),
+        }
+    finally:
+        marker.unlink(missing_ok=True)
+        owner_link_fault.heal()
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the isolated Raft qualification cluster",
+)
+@pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_committed_participant_loss(
     request, owner_link_fault, tmp_path, monkeypatch
 ):

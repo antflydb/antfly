@@ -750,7 +750,7 @@ const Retirement = struct {
         return buf;
     }
 
-    fn readback(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8) !ParticipantState {
+    fn readback(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8, alternate: ?[]const u8) !ParticipantState {
         const buf = read.get(&makeSidecarKey(retirement_prefix, id)) catch |err| switch (err) {
             error.NotFound => return error.TxnNotFound,
             else => return err,
@@ -765,7 +765,8 @@ const Retirement = struct {
         if (timestamp == 0 or logical == std.math.maxInt(u128) or ordinal == 0) return error.InvalidTimelineRecord;
         const names = try decodeParticipantList(alloc, buf[92..]);
         errdefer freeParticipantList(alloc, names);
-        if (ordinal >= names.len or !std.mem.eql(u8, names[ordinal], destination)) return error.InvalidTimelineOwner;
+        const index = (try ParticipantState.findDestination(names, destination, alternate)) orelse return error.InvalidTimelineOwner;
+        if (index != ordinal) return error.InvalidTimelineOwner;
         return .{
             .phase = if (logical == 0) .aborted else .committed,
             .ordinal = ordinal,
@@ -794,7 +795,7 @@ pub fn reclaimTimelineRetirement(store: *DocStore, entry: range_visibility.Entry
         if (!std.meta.eql(owner, entry.owner)) return error.InvalidTimelineOwner;
         const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&txn) orelse return error.InvalidTimelinePosition;
         if (marker.index != entry.predecessor) return error.InvalidTimelinePosition;
-        const state = try Retirement.readback(store.alloc, &txn, owner, decision.id, destination);
+        const state = try Retirement.readback(store.alloc, &txn, owner, decision.id, destination, null);
         defer state.deinit(store.alloc);
         if (state.ordinal != ordinal or !participantListsEqual(state.members, decision.participants) or
             state.logical != decision.logical or state.timestamp != decision.resolutionTimestamp())
@@ -823,24 +824,37 @@ pub const ParticipantState = struct {
         freeParticipantList(alloc, self.members);
     }
 
+    fn findDestination(members: []const []const u8, destination: []const u8, alternate: ?[]const u8) !?u32 {
+        var ordinal: ?u32 = null;
+        for (members, 0..) |member, i| {
+            if (member.len == 0) return error.InvalidTimelineDecision;
+            for (members[0..i]) |prior| if (std.mem.eql(u8, prior, member)) return error.InvalidTimelineDecision;
+            if (std.mem.eql(u8, member, destination) or (alternate != null and std.mem.eql(u8, member, alternate.?))) {
+                if (ordinal != null) return error.InvalidTimelineDecision;
+                ordinal = @intCast(i);
+            }
+        }
+        return ordinal;
+    }
+
     pub fn read(alloc: Allocator, txn: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8) !ParticipantState {
+        return readMatching(alloc, txn, owner, id, destination, null);
+    }
+
+    /// For native statement readback the caller derives both exact names
+    /// from the local route. Reject ambiguity even in compacted receipts.
+    pub fn readMatching(alloc: Allocator, txn: anytype, owner: RecoveryOwner, id: TxnId, destination: []const u8, alternate: ?[]const u8) !ParticipantState {
         const held = try range_visibility.recoveryOwner(txn) orelse return error.MissingTimelineBaseline;
         if (!std.meta.eql(held, owner)) return error.InvalidTimelineOwner;
         const record = try decodeRecord(txn.get(&makeRecordKey(id)) catch |err| switch (err) {
-            error.NotFound => return Retirement.readback(alloc, txn, owner, id, destination),
+            error.NotFound => return Retirement.readback(alloc, txn, owner, id, destination, alternate),
             else => return err,
         });
         if (!record.coordinator_known or !record.prepared_known) return error.InvalidTimelineDecision;
         const members = try decodeParticipantList(alloc, try txn.get(&makeSidecarKey(participants_prefix, id)));
         errdefer freeParticipantList(alloc, members);
         if (members.len == 0 or members.len > 64) return error.InvalidTimelineDecision;
-        var ordinal: ?u32 = null;
-        for (members, 0..) |member, i| {
-            if (member.len == 0) return error.InvalidTimelineDecision;
-            for (members[0..i]) |prior| if (std.mem.eql(u8, prior, member)) return error.InvalidTimelineDecision;
-            if (std.mem.eql(u8, member, destination)) ordinal = @intCast(i);
-        }
-        const index = ordinal orelse return error.InvalidTimelineVote;
+        const index = (try findDestination(members, destination, alternate)) orelse return error.InvalidTimelineVote;
         if (record.coordinator != (index == 0)) return error.InvalidTimelineVote;
         var result = ParticipantState{ .phase = .begun, .ordinal = index, .members = members, .logical = null, .timestamp = record.begin_timestamp, .certified = false };
         const evidence = try range_visibility.outcome(txn, id);
@@ -10675,6 +10689,13 @@ test "docstore statement timeline lost follower release survives GC and restart 
             var view = try store.beginReadTxn();
             defer view.abort();
             try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&view, follower));
+            try std.testing.expectError(error.InvalidTimelineVote, ParticipantState.read(a, &view, follower, id, "local"));
+            try std.testing.expectError(error.InvalidTimelineDecision, ParticipantState.readMatching(a, &view, follower, id, "A", "B"));
+            try std.testing.expectError(error.InvalidTimelineOwner, ParticipantState.readMatching(a, &view, authority, id, "local", "B"));
+            const observed = try ParticipantState.readMatching(a, &view, follower, id, "local", "B");
+            defer observed.deinit(a);
+            try std.testing.expect(observed.ordinal == 1 and observed.phase == .aborted and !observed.retired);
+            try std.testing.expect(participantListsEqual(observed.members, &roster));
         }
         var release = abort;
         release.entry = entry(3);
@@ -10712,6 +10733,12 @@ test "docstore statement timeline lost follower release survives GC and restart 
         var read = try store.beginReadTxn();
         defer read.abort();
         try std.testing.expectError(error.InvalidTimelineOwner, ParticipantState.read(a, &read, follower, id, "A"));
+        try std.testing.expectError(error.InvalidTimelineOwner, ParticipantState.readMatching(a, &read, follower, id, "local", "A"));
+        try std.testing.expectError(error.InvalidTimelineDecision, ParticipantState.readMatching(a, &read, follower, id, "A", "B"));
+        const observed = try ParticipantState.readMatching(a, &read, follower, id, "local", "B");
+        defer observed.deinit(a);
+        try std.testing.expect(observed.ordinal == 1 and observed.phase == .aborted and observed.retired);
+        try std.testing.expect(participantListsEqual(observed.members, &roster));
         break :blk try ParticipantState.read(a, &read, follower, id, "B");
     };
     defer state.deinit(a);

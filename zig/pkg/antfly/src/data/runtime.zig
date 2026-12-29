@@ -13999,6 +13999,7 @@ pub const DataServer = struct {
                 .peers = try StatementPeers.forRecovery(server, job.table, group, deadline, .fromAtomic(&server.background_jobs_shutdown)),
             };
             defer driver.peers.deinit();
+            try driver.peers.bindRoster(&job.decision, false);
             const fence = driver.peers.fence;
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
@@ -14189,7 +14190,7 @@ pub const DataServer = struct {
 
     fn committedDecisionInstant(decision: @import("kernel_owner_abi").StatementParticipantResult, group: u64, version: u64, groups: []const u64) !u128 {
         try decision.validate(group);
-        if (decision.phase != .committed or decision.ordinal != 0 or decision.timestamp != version or
+        if (decision.crossTable() or decision.phase != .committed or decision.ordinal != 0 or decision.timestamp != version or
             !std.mem.eql(u64, decision.groups[0..decision.count], groups)) return error.InvalidTimelineDecision;
         return std.mem.readInt(u128, &decision.logical, .big);
     }
@@ -14230,7 +14231,7 @@ pub const DataServer = struct {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         const runtime = self.backend_runtime orelse return error.ResourceBudgetExceeded;
         if (runtime.durable_jobs.executesInline()) return error.ResourceBudgetExceeded;
-        try decision.validate(decision.groups[0]);
+        try decision.requireLineage(decision.groups[0], lineage);
         if (!try self.acceptsTimelineHint(decision.groups[0])) return error.NotLeader;
         const pending = decision.phase == .begun or decision.phase == .prepared;
         if (pending and (decision.created_at == 0 or retry_cut != 0)) return error.InvalidTimelineDecision;
@@ -14341,6 +14342,7 @@ pub const DataServer = struct {
             const job = self.job;
             job.mark(.destination);
             const dest = try self.peers.deliveryRoute(group);
+            const destination_name = try self.peers.nameFor(dest);
             var arena = std.heap.ArenaAllocator.init(self.peers.alloc);
             defer arena.deinit();
             const alloc = arena.allocator();
@@ -14365,21 +14367,25 @@ pub const DataServer = struct {
                 .resolve => .{ .resolve = .{ .txn_id = job.id, .status = if (committed) .committed else .aborted, .commit_version = result.timestamp, .statement_abort_group = if (committed) 0 else result.groups[0] } },
                 .seal, .retire => blk: {
                     const names = try alloc.alloc([]const u8, if (action == .seal) 1 else result.count);
-                    for (names, 0..) |*name, i| name.* = try @import("antfly_local_sources").api_local_transaction_contract.participantIdForGroup(alloc, job.table, result.groups[i]);
+                    const contract = @import("antfly_local_sources").api_local_transaction_contract;
+                    for (names, 0..) |*name, i| name.* = if (result.crossTable())
+                        try (contract.StatementMember{ .lineage = result.lineages[i], .group_id = result.groups[i] }).allocId(alloc)
+                    else
+                        try contract.participantIdForGroup(alloc, job.table, result.groups[i]);
                     break :blk .{ .acknowledge_many = .{ .txn_id = job.id, .participants = names } };
                 },
                 .purge => .{ .cleanup = .{ .txn_id = job.id, .cutoff_timestamp = job.retry_cut, .retained_cutoff_timestamp = job.retry_cut } },
             };
             try self.check();
             if (job.server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, job.table, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
+                .mounted => |host| return job.server.submitMountedStatementBatch(host, alloc, dest, destination_name, request, self.peers.cancellation, null, .{ .recovery = .{ .driver = self, .deadline = self.peers.deadline } }),
                 .unavailable => return error.ReadUnavailable,
                 .raft => {},
             };
             // Only this synchronous call borrows the transport adapter. Its
             // underlying token belongs to the server, never to the writer.
             const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(self.peers.cancellation);
-            try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, job.table, request, .{
+            try job.server.proposeRaftBatchGroupWithLeaderWait(alloc, group, destination_name, request, .{
                 .discovery = .catalog,
                 .write_route_fence = dest,
                 .cancellation = &signal,
@@ -14402,11 +14408,80 @@ pub const DataServer = struct {
         // participant. A changed topology ends the collection.
         routing: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null,
 
+        // Cross-table statements borrow the exact durable roster for the
+        // collection. A missing BEGIN has only a coordinator group hint.
+        // Resolve all names in one catalog cut, then check the coordinator
+        // roster before the missing abort can be appended.
+        roster: ?*const Probe = null,
+        cut: ?*RoutingSession = null,
+
         // Only the final, linearizable participant read can bind the
         // projection barrier. The earlier admission sample is merely a hint.
         selected_route: bool = false,
         confirmed: ?ParticipantOwner = null,
         replay_evidence: StatementEvidence = .decision,
+
+        const RoutingSession = antfly.public_api.table_catalog.RoutingSession;
+        const Fence = antfly.metadata_api.CatalogRouteFence;
+        const Probe = @import("statement_entry.zig").ParticipantProbe;
+
+        fn bindRoster(self: *@This(), held: *const Probe, missing: bool) !void {
+            if (!held.crossTable() and !missing) return;
+            const authority = self.fence.statement_timeline orelse return error.MissingTimelineBaseline;
+            try held.requireLineage(self.fence.route.group_id, authority.lineage);
+            self.deinit();
+            self.roster = held;
+        }
+
+        fn nameFor(self: *const @This(), peer: Fence) ![]const u8 {
+            const session = self.cut orelse return self.table;
+            const index = session.table_id_indexes.get(peer.table_id) orelse return error.TopologyChanged;
+            return session.snapshot.value.tables[index].name;
+        }
+
+        fn checkRoute(self: *const @This(), peer: Fence, budget: anytype) !void {
+            const session = self.cut orelse return error.TopologyChanged;
+            const held = self.roster orelse return error.InvalidTimelineDecision;
+            const timeline = peer.statement_timeline orelse return error.TopologyChanged;
+            if (peer.route.execution != .replicated or peer.metadata_group_id != self.fence.metadata_group_id or
+                !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation)) return error.TopologyChanged;
+            try timeline.requireAuthority(peer.metadata_incarnation, peer.table_id);
+            const name = try self.nameFor(peer);
+            const view = try session.tableRoutingView(name, budget);
+            if (view.table_id != peer.table_id or !view.covers_keyspace or view.topology_epoch != peer.topology_epoch)
+                return error.TopologyChanged;
+            if (peer.table_id == self.fence.table_id and
+                (!std.mem.eql(u8, name, self.table) or peer.topology_epoch != self.fence.topology_epoch or
+                    !std.meta.eql(peer.statement_timeline, self.fence.statement_timeline))) return error.TopologyChanged;
+            if (held.phase != .absent) {
+                const slot = std.mem.indexOfScalar(u64, held.groups[0..held.count], peer.route.group_id) orelse return error.InvalidTimelineDecision;
+                if (!std.meta.eql(held.lineages[slot], timeline.lineage)) return error.InvalidTimelineOwner;
+            }
+        }
+
+        fn selectedMember(self: *@This(), group: u64) !Fence {
+            const catalog = self.server.write_source.catalog;
+            const remaining = self.deadline -| platform_time.monotonicNs();
+            if (remaining == 0) return error.Timeout;
+            var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
+            budget.cancellation = self.cancellation;
+            if (self.cut == null) {
+                const session = try self.alloc.create(RoutingSession);
+                errdefer self.alloc.destroy(session);
+                session.* = try RoutingSession.initWithBudget(self.alloc, catalog, budget);
+                errdefer session.deinit();
+                self.cut = session;
+                errdefer self.cut = null;
+                const local = try session.groupFence(self.fence.route.group_id) orelse return error.TopologyChanged;
+                if (local.table_id != self.fence.table_id or !std.meta.eql(local.route, self.fence.route))
+                    return error.TopologyChanged;
+                try self.checkRoute(local, budget);
+            }
+            const peer = try self.cut.?.groupFence(group) orelse return error.TopologyChanged;
+            try self.checkRoute(peer, budget);
+            self.selected_route = true;
+            return peer;
+        }
 
         fn readOwner(self: *const @This(), group: u64, id: [16]u8, evidence: StatementEvidence) !ParticipantOwner {
             var budget = ObservationBudget{ .deadline = self.deadline };
@@ -14433,6 +14508,11 @@ pub const DataServer = struct {
         fn deinit(self: *@This()) void {
             if (self.routing) |*snapshot| snapshot.deinit(self.alloc);
             self.routing = null;
+            if (self.cut) |session| {
+                session.deinit();
+                self.alloc.destroy(session);
+                self.cut = null;
+            }
         }
 
         fn forRecovery(server: *DataServer, table: []const u8, group: u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@This() {
@@ -14456,6 +14536,9 @@ pub const DataServer = struct {
         // substitutes for coordinator or participant observation.
         fn deliveryRoute(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
             try self.cancellation.check();
+            // A delivery is a new operation. Acquire one fresh routing
+            // generation for the authority and destination together.
+            if (self.roster != null) self.deinit();
             var reused = false;
             if (self.routing) |*prior| {
                 const catalog = self.server.write_source.catalog;
@@ -14475,6 +14558,7 @@ pub const DataServer = struct {
         }
 
         fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
+            if (self.roster != null) return self.selectedMember(group);
             if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, .{ .deadline_ns = self.deadline, .cancellation = self.cancellation });
             const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, .init(self.deadline), null);
             self.selected_route = true;
@@ -14501,7 +14585,14 @@ pub const DataServer = struct {
         }
 
         fn readSelected(self: *const @This(), id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence, budget: *ObservationBudget) !@import("statement_entry.zig").ParticipantProbe {
-            return self.readWithBudget(budget, @import("statement_entry.zig").ParticipantProbe, observe, .{ self, peer.route.group_id, id, peer });
+            const result = try self.readWithBudget(budget, Probe, observe, .{ self, peer.route.group_id, id, peer });
+            if (self.roster) |held| {
+                // An absent follower cannot adopt an abort from a different
+                // table by matching just the numeric group ID.
+                if (held.phase == .absent and !result.crossTable() and peer.table_id != self.fence.table_id)
+                    return error.InvalidTimelineDecision;
+            }
+            return result;
         }
 
         // A committed participant can outlive the exact applied prefix in
@@ -14528,7 +14619,7 @@ pub const DataServer = struct {
         fn observe(self: *const @This(), group: u64, id: [16]u8, peer: antfly.metadata_api.CatalogRouteFence) !@import("statement_entry.zig").ParticipantProbe {
             const server = self.server;
             if (server.quepaxa_shards) |shards| switch (shards.route(group)) {
-                .mounted => return readStatementParticipantControlled(server, self.alloc, group, self.table, id, peer, self.deadline, self.cancellation),
+                .mounted => return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation),
                 .unavailable => return error.ReadUnavailable,
                 .raft => {},
             };
@@ -14539,7 +14630,7 @@ pub const DataServer = struct {
                 defer server.data_raft_mutex.unlock();
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
-            if (observation.here) return readStatementParticipantControlled(server, self.alloc, group, self.table, id, peer, self.deadline, self.cancellation);
+            if (observation.here) return readStatementParticipantControlled(server, self.alloc, group, try self.nameFor(peer), id, peer, self.deadline, self.cancellation);
             const endpoint_source = server.remote_metadata orelse return error.LeaderUnavailable;
             const budget = antfly.public_api.table_router.RouteBudget{
                 .clock = .{ .deadline_ns = self.deadline },
@@ -14590,7 +14681,7 @@ pub const DataServer = struct {
                 if (node == local_node or (i != 0 and preferred == node)) continue;
                 const url = peers.forwarding_nodes.get(node) orelse continue;
                 if (url.len == 0) continue;
-                const value = rpc.fetch(url, self.table, peer, id, self.deadline, self.cancellation) catch |err| {
+                const value = rpc.fetch(url, try self.nameFor(peer), peer, id, self.deadline, self.cancellation) catch |err| {
                     try self.cancellation.check();
                     if (err == error.ReadUnavailable) {
                         busy = true;
@@ -14626,7 +14717,11 @@ pub const DataServer = struct {
             // Worker tasks can poll the explicit thread-safe signal.
             // Fallible checkpoints belong to the parent task.
             const stop = peers.cancellation;
-            const local = StatementPeers{ .server = peers.server, .table = peers.table, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence, .cancellation = .{ .ptr = stop.ptr, .is_cancelled_fn = stop.is_cancelled_fn } };
+            const name = peers.nameFor(fence) catch |err| {
+                result.* = err;
+                return;
+            };
+            const local = StatementPeers{ .server = peers.server, .table = name, .alloc = scratch.allocator(), .deadline = peers.deadline, .fence = peers.fence, .cancellation = .{ .ptr = stop.ptr, .is_cancelled_fn = stop.is_cancelled_fn } };
             var budget = ObservationBudget{ .deadline = peers.deadline };
             result.* = local.readSelected(id, fence, &budget);
         }
@@ -14752,6 +14847,9 @@ pub const DataServer = struct {
         const txn = req.transaction orelse return;
         if (req.sync_level != .write or txn != .resolve or txn.resolve.status != .committed or
             proof.ordinal != 0 or proof.timestamp != txn.resolve.commit_version or proof.count > proof.groups.len) return;
+        // A single-table receipt cannot name a cross-table decision.
+        if (comptime @hasField(@TypeOf(proof.*), "lineages"))
+            if (!std.mem.allEqual(u8, &proof.lineages[0], 0)) return;
         if (comptime @hasField(@TypeOf(proof.*), "id")) {
             if (!std.meta.eql(txn.resolve.txn_id, proof.id)) return;
         } else if (proof.phase != .committed) return;
@@ -14872,6 +14970,7 @@ pub const DataServer = struct {
             peers.routing = peer_routes.*;
             peer_routes.* = null;
             defer peers.deinit();
+            try peers.bindRoster(&held, txn == .resolve and txn.resolve.status == .aborted and held.phase == .absent);
             // Retirement and sealing always route independently. Measure only
             // resolutions that can reuse the validated decision projection.
             defer if (txn == .resolve and peers.selected_route) {

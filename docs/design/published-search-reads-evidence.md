@@ -7,6 +7,34 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m67 and 2127m68
+
+- The m66 stripped local server passed all 12 cases in
+  `test_statement_merge.py` covering cold quorums, metadata owner loss,
+  refusal and interrupted receiver publication across both protocols.
+- b8a97f7baf passed seven offline projection and recovery checks, both
+  ranked suites (22 and 142), and all four public simulations for non-host
+  lifecycle, split, merge and delayed split. The lifecycle test checks
+  the projected table, persisted writes and final drop after a pending
+  acknowledgment. The new voter regression failed with
+  `MissingTimelineClock` before generating a proposal. The owner recovery
+  test also needed an explicit optional error type in its assertions.
+- 58b9d3cb0f passed 73 storage protection tests, nine committed-owner
+  recovery checks and two snapshot transfer checks. The voter fixture
+  reached seed validation after separating capture from ordered writes.
+  The generic asset rejected the submitted seed. This run passed 267 of
+  268 admission cases. Require a supported dense seed, no publication
+  during capture, no rejection receipt while the voter plan is behind,
+  then identical seeded vectors on leader and follower after refresh.
+- The same m68 build passed both ranked suites (22 and 143), six
+  public lifecycle and split simulations, four merge recovery simulations
+  and two split partition cases. The stripped server passed the sparse
+  producer and encrypted generated-page rollback tests on Raft and
+  QuePaxa, both direct-vector restart cases, the protected adoption
+  restart, and both live source-grant checks. The earlier Raft restarts
+  left unpublished segments and a QuePaxa proposal lost its admission
+  slot. Repeat these cases after the roster changes.
+
 ## Main run 2127m66
 
 On d3f44f3330 the stripped serial ranked suites passed 22 and 142 cases,

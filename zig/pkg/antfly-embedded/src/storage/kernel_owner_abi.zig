@@ -108,7 +108,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 164 binds cold FK inspection to the terminal ticket. A provider
 // expecting just a namespace must fail before reporting an absent table.
 // Version 165 requires the receiving owner to verify vector adoption before a copy is proposed.
-pub const abi_version: u32 = 165;
+// Version 166 returns the durable per-member lineage for cross-table statements.
+pub const abi_version: u32 = 166;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1743,12 +1744,36 @@ pub const StatementParticipantResult = extern struct {
             if (member == 0 or std.mem.indexOfScalar(u64, self.groups[0..i], member) != null) return error.InvalidTimelineDecision;
         }
         for (self.groups[self.count..]) |member| if (member != 0) return error.InvalidTimelineDecision;
+        const explicit = self.crossTable();
+        var distinct = false;
+        for (&self.lineages, 0..) |*lineage, i| {
+            const present = !std.mem.allEqual(u8, lineage, 0);
+            if (present != (explicit and i < self.count)) return error.InvalidTimelineDecision;
+            if (present and !std.meta.eql(lineage.*, self.lineages[0])) distinct = true;
+        }
+        if (explicit and !distinct) return error.InvalidTimelineDecision;
         const instant = std.mem.readInt(u128, &self.logical, .big);
         switch (self.phase) {
             .prepared, .committed => if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision,
             .begun, .aborted => if (instant != 0) return error.InvalidTimelineDecision,
             else => return error.InvalidTimelineDecision,
         }
+    }
+
+    pub fn crossTable(self: *const @This()) bool {
+        return !@import("std").mem.allEqual(u8, &self.lineages[0], 0);
+    }
+
+    pub fn requireLineage(self: *const @This(), group: u64, local: [16]u8) !void {
+        try self.validate(group);
+        if (self.crossTable() and !@import("std").meta.eql(self.lineages[self.ordinal], local))
+            return error.InvalidTimelineOwner;
+    }
+
+    pub fn sameRoster(self: *const @This(), other: anytype) bool {
+        const std = @import("std");
+        return self.count == other.count and std.mem.eql(u64, &self.groups, &other.groups) and
+            std.mem.eql(u8, std.mem.asBytes(&self.lineages), std.mem.asBytes(&other.lineages));
     }
 
     pub const Phase = enum(u32) { absent, begun, prepared, committed, aborted, _ };
@@ -1759,6 +1784,8 @@ pub const StatementParticipantResult = extern struct {
     certified: u32 = 0,
     retired: u32 = 0,
     groups: [64]u64 = @splat(0),
+    /// All zero for a roster in the receiving table's own timeline.
+    lineages: [64][16]u8 = @splat(@splat(0)),
     timestamp: u64 = 0,
     logical: [16]u8 = @splat(0),
     created_at: u64 = 0,

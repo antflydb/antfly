@@ -114,6 +114,29 @@ Only the separately built historical control measures the previous path.
    Revalidate placement and schema on admission. Retry the whole acquisition
    on mismatch. Never splice a new owner into an executing statement.
 
+### Transactions spanning document tables
+
+The transaction keeps a single logical decision across all participants.
+A single-table roster uses its owner table name and the ordered group IDs.
+For a batch across tables the roster binds each group to the lineage
+derived from its physical table ID, catalog incarnation and activation
+epoch. Only a complete roster from the same authoritative catalog
+generation can enter BEGIN. Each receiving owner verifies its own slot.
+
+Commands, participant probes and compact retirement receipts carry the
+same ordered membership through failover. Replay reconstructs the exact
+roster without reading mutable catalog names. For delivery a new coordinator
+selects current physical names and fences from one routing generation.
+An absent participant can establish purge only at its original lineage.
+Changing leaders preserves authority. A restore with a new lineage cannot
+complete or discard a previous transaction.
+
+A one-table receipt only describes one table. Cross-table proposals wait
+for participant application and take the ordinary seal and retirement path.
+Indexed writes wait for each required projection after delivery. Recovery
+uses the original durable decision and rechecks each destination before
+delivery. A missing BEGIN permits only an abort certified by the coordinator.
+
 ## Replicated storage owner boundary
 
 A prepared range identifies both a physical root and its logical namespace.

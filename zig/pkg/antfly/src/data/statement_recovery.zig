@@ -402,7 +402,7 @@ pub const Action = enum { resolve, seal, retire, purge };
 
 fn sameDecision(a: Probe, b: Probe) bool {
     return a.count == b.count and a.timestamp == b.timestamp and a.phase == b.phase and
-        std.meta.eql(a.logical, b.logical) and std.mem.eql(u64, a.groups[0..a.count], b.groups[0..b.count]);
+        std.meta.eql(a.logical, b.logical) and a.sameRoster(&b);
 }
 
 const Recovery = @import("antfly_local_sources").api_query_contract.operation_trace.Recovery;
@@ -437,7 +437,7 @@ fn follower(driver: anytype, stats: *Recovery, first: Probe, ordinal: usize, act
     try observed.validate(group);
     if (observed.phase == .absent) return observed;
     if (observed.ordinal != ordinal or observed.count != first.count or
-        !std.mem.eql(u64, observed.groups[0..observed.count], first.groups[0..first.count]))
+        !observed.sameRoster(&first))
         return error.InvalidTimelineDecision;
     if (observed.phase == .committed or observed.phase == .aborted) {
         if (!sameDecision(first, observed)) return error.InvalidTimelineDecision;
@@ -774,6 +774,11 @@ test "retained read client search cohort restarts every completion phase from du
 }
 
 test "retained read client search cohort replaces both range leaders after lost completion replies" {
+    try checkLeaderReplacement(false);
+    try checkLeaderReplacement(true);
+}
+
+fn checkLeaderReplacement(multiple_tables: bool) !void {
     const Plan = @import("statement_entry.zig").DecisionPlan;
     const id: [16]u8 = @splat(8);
     const Ranges = struct {
@@ -852,6 +857,10 @@ test "retained read client search cohort replaces both range leaders after lost 
     var decision = Probe{ .phase = .committed, .timestamp = 9, .count = 2, .logical = @splat(7) };
     decision.groups[0] = 11;
     decision.groups[1] = 22;
+    if (multiple_tables) {
+        decision.lineages[0] = @splat(23);
+        decision.lineages[1] = @splat(24);
+    }
     var vote = decision;
     vote.phase = .prepared;
     vote.ordinal = 1;
@@ -885,6 +894,14 @@ test "retained read client search cohort replaces both range leaders after lost 
         var moved = decision;
         moved.groups[1] = 23;
         try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&next, moved, 0));
+        if (multiple_tables) {
+            // A fresh owner is admissible. A restored table with a new
+            // authority at the very same group is not the former voter.
+            ranges.state[1].lineages[1][0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&next, decision, 0));
+            try std.testing.expectEqualDeep(applied, ranges.applied);
+            ranges.state[1].lineages[1][0] ^= 1;
+        }
         try resumeDecision(&next, decision, 0);
         try resumeDecision(&next, decision, 0);
         try std.testing.expectEqualDeep([4]u8{ 1, 1, 1, 1 }, ranges.applied);

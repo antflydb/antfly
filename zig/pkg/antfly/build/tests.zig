@@ -5719,6 +5719,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http client takes one exact table ID from a committed create reply",
             "metadata http client round-trips server endpoints",
             "metadata route authority client",
+            "metadata snapshot first page allocation failure",
             "metadata http client does not replay schema mutations after ambiguous transport failures",
             "metadata http client preserves unrecognized server outcomes for forwarded table mutations",
             "metadata http client does not replay reallocation after ambiguous transport failures",

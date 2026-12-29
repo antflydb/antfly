@@ -46,12 +46,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m66](published-search-reads-evidence.md#main-run-2127m66)
-includes upstream through a41203f0dc. The four simulated recovery
-checks, both encrypted direct restarts, sorted first pages and permission
-rechecks passed. The multi-table enrichment batch stopped before BEGIN.
-A separate Raft cold audit found an unfinished full-text segment after a
-successful rollback and retry. Neither counts as a qualification pass.
+[Main runs 2127m66 through 2127m68](published-search-reads-evidence.md#main-runs-2127m67-and-2127m68)
+include upstream through a41203f0dc. All 12 cold, interrupted, refused-page
+and receipt recovery cases passed on m66. All four public lifecycle and
+delayed split simulations passed on m67. Both snapshot transfer recovery
+checks, both split partitions and four merge recovery simulations passed
+on m68. Requalify the latest build for cross-table delivery,
+unpublished segment recovery and the stale-voter seed case before release.
 
 Require the following on the complete candidate on both branches.
 

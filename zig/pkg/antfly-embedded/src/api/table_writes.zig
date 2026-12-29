@@ -1314,6 +1314,10 @@ pub const BoundTableWriteSource = struct {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try ensurePreDecisionContextActive(context);
+        // A bound local DB cannot authenticate or persist a cross-table
+        // statement decision. Only the replicated owner may accept it.
+        for (participants) |participant| if (distributed_txn.StatementMember.parse(participant) != null)
+            return error.InvalidParticipant;
         if (context.external_decision_owner) |owner| {
             _ = try (try self.activeDb()).beginExternalTransaction(.{
                 .txn_id = txn_id,
@@ -1463,6 +1467,7 @@ pub const BoundTableWriteSource = struct {
     ) !?void {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
+        if (distributed_txn.StatementMember.parse(participant) != null) return error.InvalidParticipant;
         _ = group_id;
         _ = alloc;
         try (try self.activeDb()).markTransactionParticipantResolved(txn_id, participant);

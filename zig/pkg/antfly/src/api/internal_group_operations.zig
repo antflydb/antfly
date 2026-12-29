@@ -855,12 +855,20 @@ pub const Operations = struct {
                     return error.InvalidArgument,
                 .resolve => |resolve| if (resolve.status == .pending)
                     return error.InvalidArgument,
-                .acknowledge => |acknowledge| if (distributed_txn.parseParticipantRef(acknowledge.participant) == null)
-                    return error.InvalidArgument,
-                .acknowledge_many => |ack| {
-                    if (ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidArgument;
-                    for (ack.participants) |participant| if (distributed_txn.parseParticipantRef(participant) == null) return error.InvalidArgument;
-                },
+                .acknowledge => |ack| distributed_txn.validateAcknowledgementMany(.{
+                    .txn_id = ack.txn_id,
+                    .participants = &.{ack.participant},
+                    .external_decision_owner = ack.external_decision_owner,
+                    .restore_staging_scope = input.restore_staging_scope,
+                    .restore_staging_plan_id = input.restore_staging_plan_id,
+                }) catch return error.InvalidArgument,
+                .acknowledge_many => |ack| distributed_txn.validateAcknowledgementMany(.{
+                    .txn_id = ack.txn_id,
+                    .participants = ack.participants,
+                    .external_decision_owner = ack.external_decision_owner,
+                    .restore_staging_scope = input.restore_staging_scope,
+                    .restore_staging_plan_id = input.restore_staging_plan_id,
+                }) catch return error.InvalidArgument,
                 .publish_completion => |publication| if (publication.completion_owner.group_id != group_id) return error.InvalidArgument,
                 .cleanup => {},
             }

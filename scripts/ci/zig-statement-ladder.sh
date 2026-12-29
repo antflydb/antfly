@@ -71,7 +71,9 @@ if [[ "$stage" == release ]]; then
         "QuePaxa installed maintenance admits only isolated LEANN under the selected mounted owner"
         "Raft LEANN work requires the planned route, current marker and exclusive local dispatch"
         "retained read client search cohort replaces both range leaders after lost completion replies"
+        "retained read client search cohort authenticates cross-table participant lineages"
         "metadata route authority client preserves split barrier admission without misclassifying an unknown outcome"
+        "metadata snapshot first page allocation failure releases both transfer lanes"
         "shared network capacity wakes unrelated stream writers and rechecks disconnected peers"
         "metadata.query filtered member counts bind only the published mixed default list"
         "metadata.query routing preserves explicit text and retained reads on an active timeline"
@@ -90,10 +92,12 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge successor credits only verified generated outputs"
         "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence"
         "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
+        "db ordered timeline merge seed replay waits for a voter plan behind ordered authority"
         "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery"
         "ordered merge pages bind bounds, ordering, versions and binary values"
         "ordered merge refusal must still belong to the observed parent prefix"
         "metadata VOPR statement activation requires the exact stable voter roster"
+        "metadata VOPR public read convergence distinguishes lookup and query errors"
         "metadata VOPR canceled statement read stops before entering Raft"
         "metadata-only cluster preserves external data placements without shadow replicas"
         "full cluster production data plane baseline exact replay"
@@ -498,6 +502,7 @@ for required in \
     "metadata service can apply reconciliation plan proposals" \
     "api query contract ordered aggregates retain hidden inputs without a reranker" \
     "ranked relation aggregates keep full ordered input separate from a scored page" \
+    "distributed txn acknowledgement windows bind cross-table identities and reject foreign rosters" \
     "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" \
     "hosted retained local and remote carriers finalize short cursor windows once" \
     "retained relation aggregates use private rows without a current group reader" \
@@ -1007,6 +1012,7 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
         run_case "test_hourly_index_ddl_during_resolution[$transition-transaction_resolve]" "resolution-$transition" test_hourly_participant_loss
     done
     run_case 'test_hourly_committed_participant_loss[transaction_resolve]' participant-loss test_hourly_participant_loss
+    run_case 'test_cross_table_batch_survives_coordinator_loss[transaction_resolve]' cross-table-loss test_hourly_participant_loss
     for split in \
         'activated_raft_split[distributed]' 'activated_raft_split[individual]' \
         'signed_split_rollback[split_freeze]' \

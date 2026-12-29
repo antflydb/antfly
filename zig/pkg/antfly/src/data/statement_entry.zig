@@ -223,6 +223,9 @@ pub const Participant = struct {
     const Write = struct { key: []const u8, value: []const u8 };
     id: [16]u8,
     groups: []const u64,
+    /// Present only for a roster spanning table lineages. Topology,
+    /// coordinator ownership and live names never enter WAL replay.
+    lineages: ?[]const [16]u8 = null,
     operation: union(enum) {
         begin: struct { timestamp: u64, created: u64 },
         complete: struct { seal: bool, timestamp: u64, commit: ?[16]u8 },
@@ -243,6 +246,20 @@ pub const Participant = struct {
             prepared_v1: ?visibility.PreparedVoteV1 = null,
         },
     },
+
+    fn validateAt(self: Participant, a: std.mem.Allocator, fence: *const Fence) !void {
+        const index = try self.validate(a, fence.route.group_id);
+        const lineages = self.lineages orelse return;
+        if (lineages.len != self.groups.len) return error.InvalidTimelineDecision;
+        const authority = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(lineages[index], authority.lineage)) return error.InvalidTimelineOwner;
+        var mixed = false;
+        for (lineages) |lineage| {
+            if (std.mem.allEqual(u8, &lineage, 0)) return error.InvalidTimelineDecision;
+            if (!std.meta.eql(lineage, authority.lineage)) mixed = true;
+        }
+        if (!mixed) return error.InvalidTimelineDecision;
+    }
 
     fn validate(self: Participant, a: std.mem.Allocator, group: u64) !u32 {
         if (self.groups.len == 0 or self.groups.len > 64) return error.InvalidTimelineVote;
@@ -366,7 +383,13 @@ pub const Participant = struct {
     // Existing PREPARE bytes are durable and their canonical digest must
     // still match. Omit the new extension entirely for literal participants.
     fn encodeBodyAlloc(self: Participant, a: std.mem.Allocator) ![]u8 {
-        return std.json.Stringify.valueAlloc(a, self, .{ .emit_null_optional_fields = self.operation != .prepare });
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = self.operation != .prepare };
+        if (self.lineages == null) return std.json.Stringify.valueAlloc(a, .{
+            .id = self.id,
+            .groups = self.groups,
+            .operation = self.operation,
+        }, options);
+        return std.json.Stringify.valueAlloc(a, self, options);
     }
 
     fn digest(body: []const u8) [32]u8 {
@@ -379,7 +402,7 @@ pub const Participant = struct {
         if (body.len > max_bytes or !std.meta.eql(hash, digest(body))) return error.InvalidTimelineRecord;
         const parsed = try std.json.parseFromSlice(Participant, a, body, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
-        _ = try parsed.value.validate(a, fence.route.group_id);
+        try parsed.value.validateAt(a, fence);
         const canonical = try parsed.value.encodeBodyAlloc(a);
         defer a.free(canonical);
         if (!std.mem.eql(u8, body, canonical)) return error.InvalidTimelineRecord;
@@ -397,7 +420,13 @@ pub const Participant = struct {
         defer arena.deinit();
         const scratch = arena.allocator();
         const roster = try scratch.alloc([]const u8, self.groups.len);
-        for (self.groups, roster) |group, *name| name.* = try local.api_local_transaction_contract.participantIdForGroup(scratch, table, group);
+        const contract = local.api_local_transaction_contract;
+        for (self.groups, roster, 0..) |group, *name, i| {
+            name.* = if (self.lineages) |all|
+                try (contract.StatementMember{ .lineage = all[i], .group_id = group }).allocId(scratch)
+            else
+                try contract.participantIdForGroup(scratch, table, group);
+        }
         const entry = visibility.Entry{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index };
         const route = local.storage_transactions.DecisionRoute{ .ordinal = ordinal, .roster = roster };
         switch (self.operation) {
@@ -509,15 +538,9 @@ fn encodeTime(value: Time) [16]u8 {
     return @bitCast(std.mem.nativeToBig(u128, @backingInt(value)));
 }
 
-fn resolveRoster(a: std.mem.Allocator, table: []const u8, roster: []const []const u8, groups: *[64]u64) !void {
-    if (roster.len == 0 or roster.len > groups.len) return error.InvalidTimelineDecision;
-    for (roster, 0..) |member, i| {
-        const ref = local.api_local_transaction_contract.parseParticipantRef(member) orelse return error.InvalidTimelineDecision;
-        const expected = try local.api_local_transaction_contract.participantIdForGroup(a, table, ref.group_id);
-        defer a.free(expected);
-        if (!std.mem.eql(u8, expected, member)) return error.InvalidTimelineDecision;
-        groups[i] = ref.group_id;
-    }
+fn rosterLineages(record: anytype) ?[]const [16]u8 {
+    if (std.mem.allEqual(u8, &record.lineages[0], 0)) return null;
+    return record.lineages[0..record.count];
 }
 
 /// Recovery supplies the earlier of the service's ordinary and retained
@@ -547,7 +570,7 @@ pub const Purge = struct {
             if (authority.certified == 0 or authority.retired == 0) return error.IncompleteDelivery;
             if (authority.ordinal != 0 or authority.phase != here.phase or authority.timestamp != here.timestamp or
                 !std.meta.eql(authority.logical, here.logical) or authority.count != here.count or
-                !std.meta.eql(authority.groups, here.groups)) return error.InvalidTimelineDecision;
+                !authority.sameRoster(&here)) return error.InvalidTimelineDecision;
         }
         return .{ .id = id, .here = here, .retry_cut = retry_cut };
     }
@@ -555,7 +578,7 @@ pub const Purge = struct {
     pub fn encode(self: *const Purge, a: std.mem.Allocator, target: Target, observed: ParticipantProbe) ![]u8 {
         try observed.validate(target.fence.route.group_id);
         if (!std.meta.eql(observed, self.here) or observed.retired == 0) return error.InvalidTimelineDecision;
-        return encodeCommand(a, target, .{ .id = self.id, .groups = observed.groups[0..observed.count], .operation = .{ .purge = .{
+        return encodeCommand(a, target, .{ .id = self.id, .groups = observed.groups[0..observed.count], .lineages = rosterLineages(&observed), .operation = .{ .purge = .{
             .timestamp = observed.timestamp,
             .commit = if (observed.phase == .committed) observed.logical else null,
             .retry_cut = self.retry_cut,
@@ -565,7 +588,7 @@ pub const Purge = struct {
 
 fn encodeCommand(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
     try target.validate();
-    _ = try command.validate(a, target.fence.route.group_id);
+    try command.validateAt(a, target.fence);
     const body = try command.encodeBodyAlloc(a);
     defer a.free(body);
     if (body.len > max_bytes) return error.InvalidReplicatedBatch;
@@ -1318,6 +1341,7 @@ pub const DecisionPlan = union(enum) {
         id: [16]u8,
         timestamp: u64,
         groups: [64]u64,
+        lineages: [64][16]u8 = @splat(@splat(0)),
         count: u32,
         ordinal: u32,
         logical: ?[16]u8 = null,
@@ -1365,7 +1389,7 @@ pub const DecisionPlan = union(enum) {
             if (peer.phase == .absent or peer.phase == .begun or peer.phase == .prepared) return error.IncompleteDelivery;
             if (peer.phase != here.phase or peer.timestamp != here.timestamp or peer.ordinal != i or
                 peer.count != here.count or !std.meta.eql(peer.logical, here.logical) or
-                !std.mem.eql(u64, peer.groups[0..peer.count], here.groups[0..here.count])) return error.InvalidTimelineDecision;
+                !peer.sameRoster(&here)) return error.InvalidTimelineDecision;
             if (i == 0) {
                 if (peer.certified == 0) return error.IncompleteDelivery;
                 if (peer.retired != 0) return error.CompletionAdvanced;
@@ -1383,7 +1407,7 @@ pub const DecisionPlan = union(enum) {
         try observed.validate(target.fence.route.group_id);
         if (!std.meta.eql(held.*, observed) or held.retired != 0 or
             (held.phase != .committed and held.phase != .aborted)) return error.InvalidTimelineDecision;
-        return encodeCommand(a, target, .{ .id = self.completion.id, .groups = held.groups[0..held.count], .operation = .{ .complete = .{
+        return encodeCommand(a, target, .{ .id = self.completion.id, .groups = held.groups[0..held.count], .lineages = rosterLineages(held), .operation = .{ .complete = .{
             .seal = held.ordinal == 0 and held.certified == 0,
             .timestamp = held.timestamp,
             .commit = if (held.phase == .committed) held.logical else null,
@@ -1420,6 +1444,7 @@ pub const DecisionPlan = union(enum) {
             .id = id,
             .timestamp = version,
             .groups = @splat(0),
+            .lineages = coordinator.lineages,
             .count = @intCast(groups.len),
             .ordinal = @intCast(ordinal),
             .evidence = .{ .missing_abort = .{ .id = id, .destination = destination, .coordinator = coordinator } },
@@ -1438,7 +1463,7 @@ pub const DecisionPlan = union(enum) {
         try state.validate(self.groups[0]);
         if (state.phase != .aborted or state.ordinal != 0 or state.timestamp != self.timestamp or
             state.certified != 0 or state.retired != 0 or state.count != self.count or
-            !std.mem.eql(u64, self.groups[0..self.count], state.groups[0..state.count]))
+            !state.sameRoster(self))
             return error.InvalidTimelineDecision;
     }
 
@@ -1448,7 +1473,7 @@ pub const DecisionPlan = union(enum) {
         if (count == 0 or count > 64 or index >= count or version == 0) return error.InvalidTimelineDecision;
         if (local_state.phase == .committed or local_state.phase == .aborted) return error.DecisionConflict;
         if (local_state.phase != .prepared and (commit or local_state.phase != .begun)) return error.IncompletePrepare;
-        var result = DecisionPlan{ .resolve = .{ .id = id, .timestamp = version, .groups = local_state.groups, .count = count, .ordinal = index } };
+        var result = DecisionPlan{ .resolve = .{ .id = id, .timestamp = version, .groups = local_state.groups, .lineages = local_state.lineages, .count = count, .ordinal = index } };
         if (index == 0 and !commit) return result;
         if (index == 0) result.resolve.evidence = .{ .votes = undefined };
         var times: [64]Time = undefined;
@@ -1456,7 +1481,7 @@ pub const DecisionPlan = union(enum) {
         for (0..required) |i| {
             const sample = if (index == i) local_state else try reader.read(local_state.groups[i], id);
             if (sample.count != count or sample.ordinal != i or
-                !std.mem.eql(u64, sample.groups[0..count], local_state.groups[0..count])) return error.InvalidTimelineDecision;
+                !sample.sameRoster(&local_state)) return error.InvalidTimelineDecision;
             const instant = std.mem.readInt(u128, &sample.logical, .big);
             if (index != 0) {
                 if (sample.timestamp != version or (if (commit) sample.phase != .committed else sample.phase != .aborted)) return error.InvalidTimelineDecision;
@@ -1481,7 +1506,7 @@ pub const DecisionPlan = union(enum) {
         if (decision.ordinal >= decision.count or decision.count > 64 or decision.groups[decision.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
         if (decision.evidence == .missing_abort) try verifyMissingAbort(decision, target.fence.route.group_id);
         if ((decision.ordinal == 0 and decision.logical != null) != (decision.evidence == .votes)) return error.InvalidTimelineVote;
-        return encodeCommand(a, target, .{ .id = decision.id, .groups = decision.groups[0..decision.count], .operation = .{ .decision = .{
+        return encodeCommand(a, target, .{ .id = decision.id, .groups = decision.groups[0..decision.count], .lineages = rosterLineages(decision), .operation = .{ .decision = .{
             .timestamp = decision.timestamp,
             .commit = decision.logical,
             .votes = if (decision.evidence == .votes) decision.evidence.votes[0..decision.count] else &.{},
@@ -1521,7 +1546,7 @@ pub fn needsReplayConfirmation(a: std.mem.Allocator, table: []const u8, group: u
 
 fn sameReplayRecord(expected: anytype, current: *const ParticipantProbe) bool {
     return expected.timestamp == current.timestamp and expected.ordinal == current.ordinal and
-        expected.count == current.count and std.meta.eql(expected.groups, current.groups);
+        current.sameRoster(expected);
 }
 
 /// A background resolver can finish the same operation while a foreground
@@ -1582,10 +1607,12 @@ pub fn terminalReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows:
                     if (transaction.acknowledge.external_decision_owner != null) return error.UnsupportedTimelineEffect;
             } else try requireLiteralControl(transaction.acknowledge_many);
             const names: []const []const u8 = if (single) &.{transaction.acknowledge.participant} else transaction.acknowledge_many.participants;
-            var ids: [64]u64 = undefined;
-            try resolveRoster(a, table, names, &ids);
-            const seal = observed.ordinal == 0 and names.len == 1 and ids[0] == group;
-            if (!seal and !std.mem.eql(u64, ids[0..names.len], observed.groups[0..observed.count])) return error.InvalidTimelineDecision;
+            var roster: ParticipantProbe = .{};
+            try local.api_local_transaction_contract.resolveStatementRoster(a, table, names, &roster.groups, &roster.lineages);
+            roster.count = @intCast(names.len);
+            const seal = observed.ordinal == 0 and names.len == 1 and roster.groups[0] == group and
+                std.meta.eql(roster.lineages[0], observed.lineages[0]);
+            if (!seal and !observed.sameRoster(&roster)) return error.InvalidTimelineDecision;
             if (observed.retired != 0) return true;
             if (observed.ordinal == 0 and observed.count > 1) {
                 if (seal) return observed.certified != 0;
@@ -1654,7 +1681,7 @@ fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.Timelin
         if (comptime @hasField(@TypeOf(row), "prepared_domain")) if (row.prepared_domain != null) return error.UnsupportedTimelineEffect;
         out.* = .{ .key = row.key, .value = row.value };
     }
-    const bytes = try encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
+    const bytes = try encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .lineages = rosterLineages(&observed), .operation = .{ .prepare = .{
         .physical = assignment.physical,
         .dependency = encodeTime(assignment.dependency),
         .proposed = encodeTime(assignment.proposed),
@@ -1767,7 +1794,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
                 return collected.encode(a, target);
             }
             if (selected.count != observed.count or selected.ordinal != observed.ordinal or selected.count > 64 or
-                !std.mem.eql(u64, selected.groups[0..selected.count], observed.groups[0..observed.count])) return error.InvalidTimelineDecision;
+                !observed.sameRoster(selected)) return error.InvalidTimelineDecision;
             if (selected.logical) |instant| {
                 if (observed.phase != .prepared or std.mem.order(u8, &instant, &observed.logical) == .lt or
                     (selected.ordinal == 0 and (selected.evidence != .votes or !std.meta.eql(selected.evidence.votes[0], observed.logical)))) return error.InvalidTimelineVote;
@@ -1779,9 +1806,10 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             if (begin.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
             if (observed.phase != .absent) return error.DecisionConflict;
             try requireControlEnvelope(&ordinary);
-            var groups: [64]u64 = undefined;
-            try resolveRoster(a, target.table, begin.participants, &groups);
-            return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = groups[0..begin.participants.len], .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
+            var roster: ParticipantProbe = .{};
+            try local.api_local_transaction_contract.resolveStatementRoster(a, target.table, begin.participants, &roster.groups, &roster.lineages);
+            roster.count = @intCast(begin.participants.len);
+            return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = roster.groups[0..roster.count], .lineages = rosterLineages(&roster), .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
         },
         .prepare => return (try encodePrepare(a, target, probe, clock, rows, observed)).bytes,
         .publish_completion => return error.TimelineDecisionRequired,
@@ -2308,6 +2336,57 @@ fn checkOrderedOwnerControl(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectError(error.InvalidCatalogRouteFence, encodeOwnerControl(a, target, foreign));
 }
 
+fn checkRoster(a: std.mem.Allocator, target: Target) !void {
+    const contract = local.api_local_transaction_contract;
+    const lineage = target.fence.statement_timeline.?.lineage;
+    const other = try local.common_topology_records.TableRecord.StatementTimeline.derive(target.fence.metadata_incarnation.?, 3, 5);
+    const home: contract.StatementMember = .{ .group_id = target.fence.route.group_id, .lineage = lineage };
+    const foreign: contract.StatementMember = .{ .group_id = 9, .lineage = other.lineage };
+    const first = try home.allocId(a);
+    defer a.free(first);
+    const last = try foreign.allocId(a);
+    defer a.free(last);
+    const single = try contract.participantIdForGroup(a, target.table, home.group_id);
+    defer a.free(single);
+    var state = ParticipantProbe{ .phase = .aborted, .timestamp = 5, .count = 2 };
+    try std.testing.expectError(error.InvalidTimelineDecision, contract.resolveStatementRoster(a, target.table, &.{ single, last }, &state.groups, &state.lineages));
+    try std.testing.expectError(error.InvalidTimelineDecision, contract.resolveStatementRoster(a, target.table, &.{ first, first }, &state.groups, &state.lineages));
+    const leading = first[0];
+    first[0] = 'S';
+    try std.testing.expect(!contract.validAcknowledgement(first));
+    first[0] = leading;
+    try contract.resolveStatementRoster(a, target.table, &.{ first, last }, &state.groups, &state.lineages);
+    try state.requireLineage(home.group_id, lineage);
+    try std.testing.expectError(error.InvalidTimelineOwner, state.requireLineage(home.group_id, other.lineage));
+    var invalid = state;
+    invalid.lineages[1] = @splat(0);
+    try std.testing.expectError(error.InvalidTimelineDecision, invalid.validate(home.group_id));
+    invalid = state;
+    invalid.lineages[2] = lineage;
+    try std.testing.expectError(error.InvalidTimelineDecision, invalid.validate(home.group_id));
+
+    const id: [16]u8 = @splat(7);
+    var packet = Participant{ .id = id, .groups = state.groups[0..2], .operation = .{ .begin = .{ .created = 2, .timestamp = 3 } } };
+    const ordinary = try packet.encodeBodyAlloc(a);
+    defer a.free(ordinary);
+    try std.testing.expect(std.mem.indexOf(u8, ordinary, "lineages") == null);
+    packet.lineages = rosterLineages(&state);
+    const body = try packet.encodeBodyAlloc(a);
+    defer a.free(body);
+    const parsed = try Participant.parse(a, target.fence, Participant.digest(body), body);
+    defer parsed.deinit();
+    try std.testing.expectEqualSlices([16]u8, state.lineages[0..2], parsed.value.lineages.?);
+    var replacement = target.fence.*;
+    replacement.statement_timeline = other;
+    try std.testing.expectError(error.InvalidTimelineOwner, Participant.parse(a, &replacement, Participant.digest(body), body));
+    // Only the same authority can replay even an already-sealed decision.
+    const ack: Request = .{ .transaction = .{ .acknowledge_many = .{ .txn_id = id, .participants = &.{first} } }, .sync_level = .write };
+    state.certified = 1;
+    try std.testing.expect(try terminalReplay(a, target.table, home.group_id, ack, state));
+    const wrong: Request = .{ .transaction = .{ .acknowledge_many = .{ .txn_id = id, .participants = &.{single} } }, .sync_level = .write };
+    try std.testing.expectError(error.InvalidTimelineDecision, terminalReplay(a, target.table, home.group_id, wrong, state));
+}
+
 pub fn checkOrderedEnvelope() !void {
     const a = std.testing.allocator;
     const realm: [32]u8 = @splat('a');
@@ -2326,6 +2405,7 @@ pub fn checkOrderedEnvelope() !void {
         .fence = &fence,
         .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
+    try checkRoster(a, target);
     try checkPreparedSeedVote(a, target);
     try checkOrderedOwnerControl(a, target);
     try checkMergeCopy(a, target);

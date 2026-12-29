@@ -651,14 +651,8 @@ pub const StorageOwnerTransactionRecovery = struct {
         const table = self.timeline_table orelse return error.InvalidTimelineOwner;
         const contract = @import("antfly_local_sources").api_local_transaction_contract;
         var result = hint;
-        for (members, 0..) |member, i| {
-            const ref = contract.parseParticipantRef(member) orelse return error.InvalidParticipant;
-            const expected = try contract.participantIdForGroup(self.alloc, table, ref.group_id);
-            defer self.alloc.free(expected);
-            if (!std.mem.eql(u8, member, expected)) return error.InvalidTimelineOwner;
-            result.groups[i] = ref.group_id;
-        }
-        try result.validate(self.group_id);
+        try contract.resolveStatementRoster(self.alloc, table, members, &result.groups, &result.lineages);
+        try result.requireLineage(self.group_id, owner.lineage);
         const request: kernel_owner_abi.StatementParticipantRequest = .{
             .table_name = .fromSlice(table),
             .group_id = self.group_id,
@@ -7809,9 +7803,14 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
     const table = request.table_name.slice();
     const destination = contract.participantIdForGroup(handle.alloc, table, request.group_id) catch |err| return storageOwnerStatusFromError(err);
     defer handle.alloc.free(destination);
+    // Only this owner's exact name in either roster format may match.
+    // The same primary read authenticates its lineage and incarnation.
+    const local_member: contract.StatementMember = .{ .lineage = request.lineage, .group_id = request.group_id };
+    const alternate = local_member.allocId(handle.alloc) catch |err| return storageOwnerStatusFromError(err);
+    defer handle.alloc.free(alternate);
     var read = handle.db.core.store.beginReadTxn() catch |err| return storageOwnerStatusFromError(err);
     defer read.abort();
-    const state = modules.storage_transactions.ParticipantState.read(handle.alloc, &read, .{ .lineage = request.lineage, .incarnation = domain }, request.id, destination) catch |err| switch (err) {
+    const state = modules.storage_transactions.ParticipantState.readMatching(handle.alloc, &read, .{ .lineage = request.lineage, .incarnation = domain }, request.id, destination, alternate) catch |err| switch (err) {
         error.TxnNotFound => return .ok,
         else => return storageOwnerStatusFromError(err),
     };
@@ -7831,13 +7830,11 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
         .retired = @intFromBool(state.retired),
     };
     if (state.logical) |value| std.mem.writeInt(u128, &result.logical, @backingInt(value), .big);
-    for (state.members, 0..) |member, i| {
-        const ref = contract.parseParticipantRef(member) orelse return .invalid_argument;
-        const canonical = contract.participantIdForGroup(handle.alloc, table, ref.group_id) catch |err| return storageOwnerStatusFromError(err);
-        defer handle.alloc.free(canonical);
-        if (!std.mem.eql(u8, canonical, member)) return .invalid_argument;
-        result.groups[i] = ref.group_id;
-    }
+    contract.resolveStatementRoster(handle.alloc, table, state.members, &result.groups, &result.lineages) catch |err| switch (err) {
+        error.InvalidTimelineDecision => return .invalid_argument,
+        else => return storageOwnerStatusFromError(err),
+    };
+    result.requireLineage(request.group_id, request.lineage) catch return .invalid_argument;
     if (request.local_replay_sequence) |sequence| {
         if (state.replay_sequence != 0) {
             // Bind the participant to the journal in this exact primary

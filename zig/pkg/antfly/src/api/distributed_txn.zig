@@ -428,6 +428,8 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
 }
 
 const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
+const statement_ids = @import("antfly_local_sources").api_local_transaction_contract;
+const StatementMember = statement_ids.StatementMember;
 
 /// Only a live leader read-index callback may supply a participant observation.
 /// The callback must revalidate the supplied catalog fence at the read boundary.
@@ -591,8 +593,21 @@ pub const StatementParticipantResponse = struct {
     timestamp: u64,
     created_at: u64,
     logical_hex: [32]u8,
+    lineages: ?[64][16]u8 = null,
 
-    fn decode(self: @This(), group_id: u64, body: []const u8) !StatementResult {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            const omit = (comptime std.mem.eql(u8, field, "lineages")) and self.lineages == null;
+            if (!omit) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    fn decode(self: *const @This(), group_id: u64, lineage: [16]u8, body: []const u8) !StatementResult {
         if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body)) or self.certified > 1 or
             self.count > self.groups.len) return error.InvalidParticipantResponse;
         var result: StatementResult = .{
@@ -607,7 +622,11 @@ pub const StatementParticipantResponse = struct {
         };
         if ((result.phase == .begun or result.phase == .prepared) and result.created_at == 0) return error.InvalidParticipantResponse;
         _ = std.fmt.hexToBytes(&result.logical, &self.logical_hex) catch return error.InvalidParticipantResponse;
-        result.validate(group_id) catch return error.InvalidParticipantResponse;
+        if (self.lineages) |members| {
+            result.lineages = members;
+            if (!result.crossTable()) return error.InvalidParticipantResponse;
+        }
+        result.requireLineage(group_id, lineage) catch return error.InvalidParticipantResponse;
         return result;
     }
 };
@@ -630,8 +649,10 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
         .timestamp = result.timestamp,
         .created_at = result.created_at,
         .logical_hex = std.fmt.bytesToHex(result.logical, .lower),
+        // Include malformed nonzero tails in the self-check below.
+        .lineages = if (std.mem.allEqual(u8, std.mem.asBytes(&result.lineages), 0)) null else result.lineages,
     };
-    _ = try response.decode(group_id, body);
+    _ = try response.decode(group_id, parsed.value.fence.statement_timeline.?.lineage, body);
     return response;
 }
 
@@ -660,7 +681,7 @@ pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_ur
     try cancellation.check();
     const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
-    const result = try parsed.value.decode(group_id, body);
+    const result = try parsed.value.decode(group_id, fence.statement_timeline.?.lineage, body);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     return result;
 }
@@ -965,23 +986,184 @@ test "retained read client search cohort binds participant readback to transacti
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     const wire = try std.json.Stringify.valueAlloc(a, response, .{});
     defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\"lineages\"") == null);
+    const lineage = req.fence.statement_timeline.?.lineage;
     const parsed = try std.json.parseFromSlice(StatementParticipantResponse, a, wire, .{});
     defer parsed.deinit();
-    try std.testing.expect((try parsed.value.decode(6, bytes)).phase == .prepared);
-    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(5, bytes));
+    try std.testing.expect((try parsed.value.decode(6, lineage, bytes)).phase == .prepared);
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(5, lineage, bytes));
     var malformed = parsed.value;
     malformed.created_at = 0;
-    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, lineage, bytes));
     malformed = parsed.value;
     malformed.retired = 1;
-    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, lineage, bytes));
     malformed = parsed.value;
     malformed.certified = 1;
-    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, lineage, bytes));
     malformed = parsed.value;
     malformed.logical_hex = @splat('0');
-    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
-    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, "other transaction"));
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, lineage, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, lineage, "other transaction"));
+}
+
+fn crossTableFixtureForTest() ![2]ParticipantTxn {
+    var docs = (try statementReadbackFixture(1)).fence;
+    docs.requires_statement_timeline = true;
+    var notes = docs;
+    notes.table_id = 7;
+    notes.topology_epoch = 8;
+    const Timeline = @TypeOf(docs.statement_timeline.?);
+    notes.statement_timeline = try Timeline.derive(docs.metadata_incarnation.?, 7, 2);
+    notes.route = .{ .group_id = 9, .range_id = 9, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 9 } };
+    return .{
+        .{ .table_name = "docs", .group_id = 6, .topology_epoch = 4, .route_fence = docs, .source_producer = .ordinary },
+        .{ .table_name = "notes", .group_id = 9, .topology_epoch = 8, .route_fence = notes, .source_producer = .ordinary },
+    };
+}
+
+test "retained read client search cohort authenticates cross-table participant lineages" {
+    const a = std.testing.allocator;
+    const members = try crossTableFixtureForTest();
+    var req = try statementReadbackFixture(1);
+    req.fence = members[0].route_fence.?;
+    const body = try std.json.Stringify.valueAlloc(a, req, .{});
+    defer a.free(body);
+    const Probe = struct {
+        fn read(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+            const result: *StatementResult = @ptrCast(@alignCast(raw));
+            return result.*;
+        }
+    };
+    var state: StatementResult = .{ .phase = .prepared, .count = 2, .timestamp = 10, .created_at = 7, .logical = @splat(1) };
+    for (members, 0..) |member, i| {
+        state.groups[i] = member.group_id;
+        state.lineages[i] = member.route_fence.?.statement_timeline.?.lineage;
+    }
+    const reader: StatementParticipantReader = .{ .ptr = &state, .read = Probe.read, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
+    const until = platform_time.monotonicNs() + std.time.ns_per_s;
+    const reply = try readStatementParticipant(reader, a, 6, "docs", body, until);
+    const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, a, bytes, .{});
+    defer parsed.deinit();
+    const decoded = try parsed.value.decode(6, state.lineages[0], body);
+    try std.testing.expect(decoded.sameRoster(&state));
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, state.lineages[1], body));
+    state.lineages[1] = @splat(0);
+    try std.testing.expectError(error.InvalidParticipantResponse, readStatementParticipant(reader, a, 6, "docs", body, until));
+}
+
+test "distributed txn acknowledgement windows bind cross-table identities and reject foreign rosters" {
+    const a = std.testing.allocator;
+    const members = try crossTableFixtureForTest();
+    const roster = try statementParticipants(&members);
+    try std.testing.expect(roster == .cross_table);
+    const first = try participantRosterId(a, &members[0], roster);
+    defer a.free(first);
+    const second = try participantRosterId(a, &members[1], roster);
+    defer a.free(second);
+    const legacy = try participantRosterId(a, &members[0], try statementParticipants(members[0..1]));
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("docs", parseParticipantRef(legacy).?.table_name);
+
+    var wrong = members;
+    wrong[1].route_fence.?.metadata_group_id += 1;
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+    wrong = members;
+    const Timeline = @TypeOf(wrong[1].route_fence.?.statement_timeline.?);
+    wrong[1].route_fence.?.metadata_incarnation = @as([32]u8, @splat('b'));
+    wrong[1].route_fence.?.statement_timeline = try Timeline.derive(@splat('b'), 7, 2);
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+    wrong = members;
+    wrong[1].route_fence.?.catalog_revision += 1;
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+    wrong = members;
+    wrong[1].route_fence.?.statement_timeline = members[0].route_fence.?.statement_timeline;
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+    wrong = members;
+    wrong[1].route_fence.?.statement_timeline = null;
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+    wrong = members;
+    wrong[1].group_id = 6;
+    wrong[1].route_fence.?.route.group_id = 6;
+    try std.testing.expectError(error.IncompatibleTimeline, statementParticipants(&wrong));
+
+    var begin: TxnBeginRequest = .{
+        .txn_id = @splat(1),
+        .begin_timestamp = 3,
+        .topology_epoch = members[1].topology_epoch,
+        .source_producer = .ordinary,
+        .route_fence = members[1].route_fence,
+        .participants = &.{ first, second },
+    };
+    const encoded = try encodeTxnBeginRequest(a, begin);
+    defer a.free(encoded);
+    var parsed = try parseTxnBeginRequest(a, encoded);
+    defer freeTxnBeginRequest(a, &parsed);
+    try std.testing.expectEqualStrings(second, parsed.participants[1]);
+    begin.retain_terminal = true;
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnBeginRequest(a, begin));
+    begin.retain_terminal = false;
+    begin.route_fence = (try statementReadbackFixture(2)).fence;
+    begin.route_fence.?.requires_statement_timeline = true;
+    begin.topology_epoch = begin.route_fence.?.topology_epoch;
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnBeginRequest(a, begin));
+
+    var ack = TxnAcknowledgeManyRequest{ .txn_id = begin.txn_id, .participants = begin.participants };
+    const bulk = try encodeTxnAcknowledgeManyRequest(a, ack);
+    defer a.free(bulk);
+    var decoded = try parseTxnAcknowledgeManyRequest(a, bulk);
+    defer freeTxnAcknowledgeManyRequest(a, &decoded);
+    try std.testing.expectEqualStrings(second, decoded.participants[1]);
+    ack.participants = &.{ first, first };
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnAcknowledgeManyRequest(a, ack));
+    ack.participants = &.{ first, legacy };
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnAcknowledgeManyRequest(a, ack));
+    const single = try encodeTxnAcknowledgeRequest(a, .{ .txn_id = begin.txn_id, .participant = first });
+    defer a.free(single);
+    var seal = try parseTxnAcknowledgeRequest(a, single);
+    defer freeTxnAcknowledgeRequest(a, &seal);
+    try std.testing.expectEqualStrings(first, seal.participant);
+    seal.restore_staging_scope = @as([32]u8, @splat(2));
+    seal.restore_staging_plan_id = @as([16]u8, @splat(3));
+    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnAcknowledgeRequest(a, seal));
+
+    var floor: ?db_mod.types.StatementMinimum = null;
+    const options: ExecuteOptions = .{ .completion_context = .{ .batch_decision = &floor }, .report_post_commit_failure = false };
+    const committed = DecisionReceipt.fromCommitted(members[0].route_fence.?, begin.txn_id, 42, &.{ 6, 9 }, @splat(1)).?;
+    bindDecisionReceipt(options, &members, begin.txn_id, 42, committed);
+    try std.testing.expect(floor == null);
+    const Probe = struct {
+        calls: usize = 0,
+        fn acknowledge(raw: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnAcknowledgeManyRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const wire = try encodeTxnAcknowledgeManyRequest(alloc, req);
+            defer alloc.free(wire);
+            var parsed_ack = try parseTxnAcknowledgeManyRequest(alloc, wire);
+            defer freeTxnAcknowledgeManyRequest(alloc, &parsed_ack);
+            const follower = self.calls == 1;
+            try std.testing.expectEqual(@as(u64, if (follower) 9 else 6), group);
+            try std.testing.expectEqualStrings(if (follower) "notes" else "docs", table);
+            try std.testing.expectEqual(@as(usize, if (self.calls == 0) 1 else 2), parsed_ack.participants.len);
+            self.calls += 1;
+        }
+    };
+    var probe: Probe = .{};
+    const worker: ParticipantWorker = .{ .ptr = &probe, .vtable = &.{
+        .begin_group = undefined,
+        .prepare_group = undefined,
+        .resolve_group = undefined,
+        .status_group = undefined,
+        .acknowledge_many_group = Probe.acknowledge,
+    } };
+    var slots: [2]ParticipantFanoutSlot = @splat(.{});
+    var pending: usize = 0;
+    try std.testing.expectError(error.IncompleteDelivery, finishStatementParticipants(worker, begin.txn_id, &members, begin.participants, &slots, options, &pending));
+    try std.testing.expectEqual(0, probe.calls);
+    slots[1].acknowledgement_ready = true;
+    try finishStatementParticipants(worker, begin.txn_id, &members, begin.participants, &slots, options, &pending);
+    try std.testing.expectEqual(3, probe.calls);
 }
 
 pub const TxnStatusResponse = struct {
@@ -1012,6 +1194,7 @@ pub const TxnAcknowledgeManyRequest = struct {
 };
 
 pub fn acknowledgeGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeRequest, signal: db_mod.types.CancellationToken) !?void {
+    try validateStatementAcknowledgement(req, &.{req.participant});
     const admission = DecisionRecoveryCancellation.init(req, signal);
     const cancellation = admission.token();
     try cancellation.check();
@@ -1048,11 +1231,43 @@ pub fn acknowledgeGroupLocalWithRequest(writes: table_writes.TableWriteSource, a
     return writes.txnAcknowledgeGroupLocal(alloc, group_id, table_name, req.txn_id, req.participant);
 }
 
-fn validateAcknowledgementMany(req: TxnAcknowledgeManyRequest) !void {
+fn explicitStatementRoster(names: []const []const u8, allow_seal: bool) !bool {
+    var groups: [64]u64 = undefined;
+    return statement_ids.decodeExplicitRoster(names, allow_seal, &groups, null);
+}
+
+fn validateStatementBegin(req: TxnBeginRequest) !void {
+    if (!try explicitStatementRoster(req.participants, false)) return;
+    if (req.external_decision_owner != null or req.source_producer != .ordinary or req.retain_terminal or
+        req.restore_staging_scope != null or req.restore_staging_plan_id != null or
+        req.document_revision_scope != null or req.sql_locks != null) return error.InvalidTxnRequest;
+    const fence = req.route_fence orelse return error.InvalidTxnRequest;
+    fence.validate() catch return error.InvalidTxnRequest;
+    if (fence.route.execution != .replicated or !fence.requires_statement_timeline or fence.catalog_revision == 0 or
+        fence.topology_epoch == 0 or req.topology_epoch != fence.topology_epoch) return error.InvalidTxnRequest;
+    const timeline = fence.statement_timeline orelse return error.InvalidTxnRequest;
+    for (req.participants) |name| {
+        const member = StatementMember.parse(name).?;
+        if (member.group_id == fence.route.group_id and std.meta.eql(member.lineage, timeline.lineage)) return;
+    }
+    return error.InvalidTxnRequest;
+}
+
+fn validateStatementAcknowledgement(req: anytype, names: []const []const u8) !void {
+    if (try explicitStatementRoster(names, true)) {
+        if (req.route_fence != null or req.external_decision_owner != null or
+            req.restore_staging_scope != null or req.restore_staging_plan_id != null) return error.InvalidTxnRequest;
+    }
+}
+
+/// This is also the only accepted list grammar for an ACK forwarded
+/// through the generic batch transport. The owner verifies exact membership.
+pub fn validateAcknowledgementMany(req: TxnAcknowledgeManyRequest) !void {
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
     if (req.restore_staging_scope != null and req.restore_staging_plan_id == null) return error.InvalidTxnRequest;
     if (req.participants.len == 0 or req.participants.len > 64) return error.InvalidTxnRequest;
-    for (req.participants) |participant| if (parseParticipantRef(participant) == null) return error.InvalidTxnRequest;
+    for (req.participants) |participant| if (!statement_ids.validAcknowledgement(participant)) return error.InvalidTxnRequest;
+    try validateStatementAcknowledgement(req, req.participants);
 }
 
 pub fn acknowledgeManyGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest, signal: db_mod.types.CancellationToken) !?void {
@@ -1307,6 +1522,7 @@ pub const ParticipantWorker = struct {
         // Select the local adapter before dispatch. A failed remote delivery
         // always leaves recovery debt and never starts a second protocol.
         if (self.vtable.acknowledge_many_group) |callback| return callback(self.ptr, alloc, group_id, table_name, req);
+        if (try explicitStatementRoster(req.participants, true)) return error.TimelineDecisionRequired;
         for (req.participants) |participant| try self.acknowledgeGroup(alloc, group_id, table_name, .{ .admission_deadline_ns = req.admission_deadline_ns, .txn_id = req.txn_id, .participant = participant, .restore_staging_scope = req.restore_staging_scope, .restore_staging_plan_id = req.restore_staging_plan_id, .route_fence = req.route_fence, .external_decision_owner = req.external_decision_owner });
     }
 };
@@ -2699,7 +2915,7 @@ pub const StatementRetirement = struct {
     fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn, observation: ?*Observation) bool {
         const table = participants[0].table_name;
         if (table.len == 0 or table.len > 1024 or participants.len < 2 or participants.len > 64) return false;
-        if (!(statementParticipants(participants) catch return false)) return false;
+        if ((statementParticipants(participants) catch return false) != .single_table) return false;
         var job = StatementRetirement{ .txn_id = id, .count = participants.len, .len = table.len };
         @memcpy(job.table[0..table.len], table);
         for (participants, 0..) |member, i| {
@@ -4598,9 +4814,14 @@ fn executeMultiTableCommitOnce(
         }
     }
 
-    // Before BEGIN, reject a mixed timeline or an owner incapable of
-    // the ordered completion round. Do not discover it after commit.
-    const native_timeline = try statementParticipants(participants.items);
+    // Prove the complete roster before dispatching BEGIN. A mixed table
+    // transaction still has exactly one decision and one ordered seal.
+    const roster = try statementParticipants(participants.items);
+    if (roster == .cross_table) {
+        if (special_routes or options.retain_terminal or worker.owned_prepare != null) return error.IncompatibleTimeline;
+        if (options.completion_context.batch_decision) |output| output.* = null;
+    }
+    const native_timeline = roster != .ordinary;
     if (native_timeline) {
         if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
     }
@@ -4611,8 +4832,8 @@ fn executeMultiTableCommitOnce(
         for (participant_ids[0..participant_ids_initialized]) |participant_id| alloc.free(@constCast(participant_id));
         alloc.free(participant_ids);
     }
-    for (participants.items, 0..) |participant, i| {
-        participant_ids[i] = try participantIdForGroupScoped(alloc, participant.table_name, participant.group_id, participant.restore_staging_scope, participant.restore_staging_plan_id);
+    for (participants.items, 0..) |*participant, i| {
+        participant_ids[i] = try participantRosterId(alloc, participant, roster);
         participant_ids_initialized += 1;
     }
 
@@ -4955,7 +5176,8 @@ fn executeMultiTableCommitOnce(
         (sync_level == .full_index or sync_level == .enrichments or sync_level == .full_text);
     // Hosted ingress can collect a verified floor without hosting a
     // recovery lane. Collection does not authorize deferred delivery.
-    const collect_decision = native_timeline and !special_routes and !resume_committed and
+    // A one-table receipt cannot describe the other tables' lineages.
+    const collect_decision = roster == .single_table and !special_routes and !resume_committed and
         wantsDecisionReceipt(options, participants.items.len, sync_level);
     var confirmed: ?DecisionReceipt = null;
     if (participants.items.len > 0) {
@@ -5137,7 +5359,7 @@ fn executeMultiTableCommitOnce(
         // A follower proposal has no durable acknowledgement. If no
         // worker accepted delivery, finish the original decision at write
         // level so the coordinator can seal without a recovery scan.
-        if (collect_decision or defer_visibility) .write else sync_level,
+        if (collect_decision or defer_visibility or (roster == .cross_table and sync_level == .propose)) .write else sync_level,
         resume_committed,
         if (defer_visibility) sync_level else null,
         fanout_slots,
@@ -6703,6 +6925,7 @@ pub fn producerBeginConflictMatches(a: std.mem.Allocator, bytes: []const u8, req
 
 pub fn encodeTxnBeginRequest(alloc: std.mem.Allocator, req: TxnBeginRequest) ![]u8 {
     try requireDocumentRevisionBegin(req);
+    try validateStatementBegin(req);
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
     if (req.external_decision_owner) |owner| {
         if (req.source_producer != .unlabelled) return error.InvalidTxnRequest;
@@ -7092,6 +7315,7 @@ fn parseNativeDecisionControl(a: std.mem.Allocator, object: std.json.ObjectMap) 
 }
 
 pub fn encodeTxnAcknowledgeRequest(alloc: std.mem.Allocator, req: TxnAcknowledgeRequest) ![]u8 {
+    try validateStatementAcknowledgement(req, &.{req.participant});
     const txn_hex = encodeTxnIdHex(req.txn_id);
     const base = try std.fmt.allocPrint(
         alloc,
@@ -7207,6 +7431,7 @@ pub fn parseTxnBeginRequest(alloc: std.mem.Allocator, body: []const u8) !TxnBegi
         .participants = out,
     };
     try requireDocumentRevisionBegin(result);
+    try validateStatementBegin(result);
     return result;
 }
 
@@ -7911,12 +8136,13 @@ pub fn parseTxnAcknowledgeRequest(alloc: std.mem.Allocator, body: []const u8) !T
         else => return error.InvalidTxnRequest,
     };
     const participant = requireString(obj, "participant");
-    if (participant.len == 0 or parseParticipantRef(participant) == null) return error.InvalidTxnRequest;
+    if (!statement_ids.validAcknowledgement(participant)) return error.InvalidTxnRequest;
     const native_control = try parseNativeDecisionControl(alloc, obj);
     const scope: ?[32]u8 = if (obj.get("restore_staging_scope")) |value| try integrity_wire.parseGenerationSet(value) else null;
     const plan_id = try parseRestorePlan(obj, scope);
     if (native_control != null and scope != null) return error.InvalidTxnRequest;
     if ((scope == null) != (plan_id == null)) return error.InvalidTxnRequest;
+    if ((native_control != null or scope != null) and StatementMember.parse(participant) != null) return error.InvalidTxnRequest;
     return .{
         .route_fence = if (native_control) |control| control.route_fence else null,
         .external_decision_owner = if (native_control) |control| control.owner else null,
@@ -7942,7 +8168,7 @@ pub fn parseTxnAcknowledgeManyRequest(alloc: std.mem.Allocator, body: []const u8
     if (obj.get("participant") != null) return error.InvalidTxnRequest;
     const values = obj.get("participants") orelse return error.InvalidTxnRequest;
     if (values != .array or values.array.items.len == 0 or values.array.items.len > 64) return error.InvalidTxnRequest;
-    for (values.array.items) |value| if (value != .string or parseParticipantRef(value.string) == null) return error.InvalidTxnRequest;
+    for (values.array.items) |value| if (value != .string or !statement_ids.validAcknowledgement(value.string)) return error.InvalidTxnRequest;
     const native_control = try parseNativeDecisionControl(alloc, obj);
     const scope: ?[32]u8 = if (obj.get("restore_staging_scope")) |value| try integrity_wire.parseGenerationSet(value) else null;
     const plan_id = try parseRestorePlan(obj, scope);
@@ -7959,7 +8185,9 @@ pub fn parseTxnAcknowledgeManyRequest(alloc: std.mem.Allocator, body: []const u8
         participant.* = try alloc.dupe(u8, value.string);
         initialized += 1;
     }
-    return .{ .route_fence = if (native_control) |control| control.route_fence else null, .external_decision_owner = if (native_control) |control| control.owner else null, .txn_id = txn_id, .participants = participants, .restore_staging_scope = scope, .restore_staging_plan_id = plan_id };
+    const req: TxnAcknowledgeManyRequest = .{ .route_fence = if (native_control) |control| control.route_fence else null, .external_decision_owner = if (native_control) |control| control.owner else null, .txn_id = txn_id, .participants = participants, .restore_staging_scope = scope, .restore_staging_plan_id = plan_id };
+    try validateStatementAcknowledgement(req, req.participants);
+    return req;
 }
 
 pub fn freeTxnAcknowledgeManyRequest(alloc: std.mem.Allocator, req: *TxnAcknowledgeManyRequest) void {
@@ -8404,7 +8632,7 @@ const AbortFollowerFanoutTask = struct {
 
 fn bindDecisionReceipt(options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, ack: DecisionReceipt) void {
     const output = options.completion_context.batch_decision orelse return;
-    if (participants.len == 0 or participants.len > 64) return;
+    if (participants.len == 0 or participants.len > 64 or spansTables(participants)) return;
     const fence = participants[0].route_fence orelse return;
     const timeline = fence.statement_timeline orelse return;
     var groups: [64]u64 = undefined;
@@ -8421,7 +8649,7 @@ fn wantsDecisionReceipt(options: ExecuteOptions, count: usize, level: db_mod.typ
 const DecisionBackgroundWork = enum { none, retirement, delivery };
 
 fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, level: db_mod.types.SyncLevel) DecisionBackgroundWork {
-    if (!wantsDecisionReceipt(options, participants.len, level)) return .none;
+    if (!wantsDecisionReceipt(options, participants.len, level) or spansTables(participants)) return .none;
     const port = options.decision_handoff orelse return .none;
     const receipt = options.completion_context.batch_decision orelse return .none;
     const first = participants[0];
@@ -8472,20 +8700,68 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     return .none;
 }
 
-fn statementParticipants(participants: []const ParticipantTxn) !bool {
+const StatementRoster = enum { ordinary, single_table, cross_table };
+
+fn spansTables(participants: []const ParticipantTxn) bool {
+    if (participants.len < 2) return false;
+    for (participants[1..]) |member| if (!std.mem.eql(u8, participants[0].table_name, member.table_name)) return true;
+    return false;
+}
+
+fn statementParticipants(participants: []const ParticipantTxn) !StatementRoster {
     var activated: usize = 0;
     for (participants) |member| {
         const fence = member.route_fence orelse continue;
-        const timeline = fence.statement_timeline orelse continue;
-        const first = participants[0].route_fence orelse return error.IncompatibleTimeline;
-        if (member.group_id != fence.route.group_id or fence.table_id != first.table_id or
-            !std.mem.eql(u8, member.table_name, participants[0].table_name) or
-            !std.meta.eql(first.statement_timeline orelse return error.IncompatibleTimeline, timeline) or
-            member.restore_staging_scope != null or member.restore_staging_plan_id != null) return error.IncompatibleTimeline;
+        if (fence.statement_timeline == null) {
+            if (fence.requires_statement_timeline) return error.IncompatibleTimeline;
+            continue;
+        }
+        if (member.group_id != fence.route.group_id or member.restore_staging_scope != null or
+            member.restore_staging_plan_id != null) return error.IncompatibleTimeline;
         activated += 1;
     }
-    if (activated != 0 and (activated != participants.len or activated > 64)) return error.IncompatibleTimeline;
-    return activated != 0;
+    if (activated == 0) return .ordinary;
+    if (activated != participants.len or activated > 64) return error.IncompatibleTimeline;
+    const first = participants[0].route_fence.?;
+    if (!spansTables(participants)) {
+        for (participants[1..]) |member| {
+            const fence = member.route_fence.?;
+            if (fence.table_id != first.table_id or !std.meta.eql(fence.statement_timeline, first.statement_timeline))
+                return error.IncompatibleTimeline;
+        }
+        return .single_table;
+    }
+
+    // The same metadata generation supplies every owner. Epochs and
+    // lineages are table-local, and each group occurs in exactly one slot.
+    if (first.metadata_incarnation == null or first.catalog_revision == 0) return error.IncompatibleTimeline;
+    for (participants, 0..) |member, i| {
+        const fence = member.route_fence.?;
+        fence.validate() catch return error.IncompatibleTimeline;
+        if (member.table_name.len == 0 or fence.route.execution != .replicated or !fence.requires_statement_timeline or
+            fence.metadata_group_id != first.metadata_group_id or !std.meta.eql(fence.metadata_incarnation, first.metadata_incarnation) or
+            fence.catalog_revision != first.catalog_revision or fence.topology_epoch == 0 or fence.topology_epoch != member.topology_epoch or
+            member.document_revision_handoff != null or member.range_guards.items.len != 0 or member.relational_schema_version != null or
+            member.relational_repair or member.relational_integrity_generation_set != null or member.relational_activation != null or
+            member.relational_retirement != null or member.relational_index_maintenance != null or member.integrity.items.len != 0 or
+            member.integrity_commands.items.len != 0 or member.source_producer != .ordinary) return error.IncompatibleTimeline;
+        for (participants[0..i]) |prior| {
+            const prior_fence = prior.route_fence.?;
+            const same = std.mem.eql(u8, member.table_name, prior.table_name);
+            if (member.group_id == prior.group_id or same != (fence.table_id == prior_fence.table_id) or
+                same != std.meta.eql(fence.statement_timeline, prior_fence.statement_timeline) or
+                (same and fence.topology_epoch != prior_fence.topology_epoch)) return error.IncompatibleTimeline;
+        }
+    }
+    return .cross_table;
+}
+
+fn participantRosterId(alloc: std.mem.Allocator, member: *const ParticipantTxn, roster: StatementRoster) ![]u8 {
+    if (roster == .cross_table) return (StatementMember{
+        .group_id = member.group_id,
+        .lineage = member.route_fence.?.statement_timeline.?.lineage,
+    }).allocId(alloc);
+    return participantIdForGroupScoped(alloc, member.table_name, member.group_id, member.restore_staging_scope, member.restore_staging_plan_id);
 }
 
 /// All follower windows must finish before sealing the coordinator.

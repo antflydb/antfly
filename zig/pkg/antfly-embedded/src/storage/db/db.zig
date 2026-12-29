@@ -185967,6 +185967,7 @@ test "db ordered timeline merge blocks direct ingress until the generated catalo
 
 test "db ordered timeline merge seed replay waits for a voter plan behind ordered authority" {
     const a = std.testing.allocator;
+    var counting = CountingDenseEmbedder{};
     const options = OpenOptions{
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
         .online_source_authority = .raft,
@@ -185978,16 +185979,22 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     defer origin.cleanup();
     var target = try TestDirectory.init("seed-replica");
     defer target.cleanup();
-    var leader = try DB.open(a, origin.path(), options);
+    var origin_options = options;
+    origin_options.enrichment = .{ .owner_id = "seed-worker", .dense_embedder = counting.interface() };
+    var leader = try DB.open(a, origin.path(), origin_options);
     defer leader.close();
     var voter = try DB.open(a, target.path(), options);
     defer voter.close();
     const configs = [_]types.EnrichmentConfig{
-        .{ .name = "org_cypher", .kind = .asset, .field = "body", .content_type = "application/json" },
-        .{ .name = "org_sql", .kind = .asset, .field = "body", .content_type = "application/json" },
+        .{ .name = "org_cypher", .kind = .asset, .field = "aux", .content_type = "application/json" },
+        .{ .name = "org_sql", .kind = .asset, .field = "aux", .content_type = "application/json" },
     };
     try leader.setSchemaJson(a, "{}");
     try voter.setSchemaJson(a, "{}");
+    // The seed targets a real dense producer. Only the order of the
+    // auxiliary producers differs across replicas at the initial cut.
+    try addSeededDenseTestIndex(&leader);
+    try addSeededDenseTestIndex(&voter);
     try leader.addEnrichment(configs[1]);
     try leader.addEnrichment(configs[0]);
     _ = try voter.upsertEnrichments(&configs);
@@ -186010,7 +186017,7 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
         .timestamp_ns = 3,
         .document_version_scheme = .revision_v1,
         .writes = &.{.{ .key = "doc", .value =
-        \\{"body":"shared","_artifacts":{"org_sql":{"value":{"ok":true}}}}
+        \\{"body":"shared","_artifacts":{"body_dense_v1":{"value":[1,2,3]}}}
         }},
         .sync_level = .write,
     };
@@ -186029,6 +186036,8 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     try std.testing.expect(!(try voter.upsertEnrichments(&configs)).changed());
     const result = (try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
     try std.testing.expectEqual(expected, result);
+    try expectSeededDenseVector(a, &leader, "doc", "shared", &.{ 1, 2, 3 });
+    try expectSeededDenseVector(a, &voter, "doc", "shared", &.{ 1, 2, 3 });
     try std.testing.expect(try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true) == null);
 }
 
