@@ -6655,6 +6655,9 @@ pub const ProvisionedTableWriteSource = struct {
         /// admitted eventually, but observing an existing group cannot replace
         /// its exact wake generation, retry deadline, or owner backoff.
         observe_debt,
+        /// A new repair has been persisted. Protect it from the previous
+        /// owner's final audit, but do not reenter the DB from this hook.
+        enqueue_intent,
         /// The caller has released every structural and DB lease that could
         /// conflict with repair, so the runtime may admit the queued work
         /// immediately instead of waiting for its control-loop poll.
@@ -13861,12 +13864,15 @@ pub const ProvisionedTableWriteSource = struct {
                 }
                 const targeted_repair = self.fenceRuntimeStatusForRepairEdgeBestEffort(table_name, event.repair);
                 if (!targeted_repair) self.markRepairHandoffPendingBestEffort(table_name, group_id);
-                // Preserve every exact debt edge even while structural
-                // reconciliation owns the table status fence. This level
-                // observation only updates the deduplicated exact-debt queue;
-                // the structural owner emits a runnable signal after it has
-                // transferred status authority and released admission.
-                self.notifyLocalIndexRepairDebt(table_name, group_id, .observe_debt);
+                // Artifact baseline adoption can create repair work without
+                // a subsequent structural handoff. A previous audit must not
+                // consume this new intent. Keep progress and observer replay
+                // level-triggered, including replay of revision one.
+                const action: LocalIndexRepairDebtAction = if (event.repair != null and event.repair.?.created)
+                    .enqueue_intent
+                else
+                    .observe_debt;
+                self.notifyLocalIndexRepairDebt(table_name, group_id, action);
                 self.notifyLocalChange(table_name, .data);
                 return;
             },
@@ -44924,7 +44930,7 @@ fn implementationTests() type {
                 fn onDebt(ptr: *anyopaque, _: []const u8, group_id: u64, action: ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     switch (action) {
-                        .observe_debt => {
+                        .observe_debt, .enqueue_intent => {
                             self.notification_count += 1;
                             self.observation_count += 1;
                             if (group_id == 7003) self.unrelated_observation_count += 1;
@@ -56113,7 +56119,7 @@ fn implementationTests() type {
                         .cancel => self.cancel_count += 1,
                         .clear_cancel => self.clear_cancel_count += 1,
                         .signal_runnable => self.runnable_count += 1,
-                        .observe_debt, .remove => {},
+                        .observe_debt, .enqueue_intent, .remove => {},
                     }
                 }
             };
@@ -57667,7 +57673,7 @@ fn implementationTests() type {
                     std.debug.assert(std.mem.eql(u8, table_name, "docs"));
                     std.debug.assert(group_id == 7001);
                     switch (action) {
-                        .observe_debt => self.notification_count += 1,
+                        .observe_debt, .enqueue_intent => self.notification_count += 1,
                         .signal_runnable => {
                             self.notification_count += 1;
                             self.runnable_signal_count += 1;
@@ -58417,6 +58423,23 @@ fn implementationTests() type {
             try std.testing.expectEqual(changes_before_progress, hooks.changes);
 
             source.retireCachesAfterIndexRepairCompletion("docs", .{ .cleared_debt = true }, false);
+            try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
+
+            var pending: db_mod.QueryVisibilityEvent = .{
+                .change = .index_repair_pending,
+                .repair = .{
+                    .index_name = "semantic_idx",
+                    .revision = 1,
+                    .created = true,
+                    .previous_admission = .serviceable,
+                    .admission = .serviceable,
+                },
+            };
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.enqueue_intent, hooks.debt.?);
+            pending.repair.?.created = false;
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.observe_debt, hooks.debt.?);
             try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
         }
 

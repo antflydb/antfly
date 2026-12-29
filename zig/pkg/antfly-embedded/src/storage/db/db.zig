@@ -6624,22 +6624,22 @@ pub const DB = struct {
 
     fn notifyIndexRepairVisibilityHook(
         ctx: *AsyncContext,
-        change: QueryVisibilityChange,
+        transition: enum { created, updated, cleared },
         intent: index_repair_state.IndexRepairIntent,
         persisted_revision: u64,
         previous_admission: IndexRepairAdmission,
         previous_action_required: bool,
         group_repair_debt_remains: bool,
     ) void {
-        std.debug.assert(change == .index_repair_pending or change == .index_repair_cleared);
-        const admission: IndexRepairAdmission = if (change == .index_repair_cleared)
+        const admission: IndexRepairAdmission = if (transition == .cleared)
             .serviceable
         else
             indexRepairAdmission(intent);
         notifyQueryVisibilityEvent(ctx, .{
-            .change = change,
+            .change = if (transition == .cleared) .index_repair_cleared else .index_repair_pending,
             .repair = .{
                 .index_name = intent.index_name,
+                .created = transition == .created,
                 .work_class = switch (intent.work_class) {
                     .repair => .repair,
                     .initial_build => .initial_build,
@@ -6651,7 +6651,7 @@ pub const DB = struct {
                 .previous_admission = previous_admission,
                 .admission = admission,
                 .previous_action_required = previous_action_required,
-                .action_required = change != .index_repair_cleared and indexRepairActionRequired(intent),
+                .action_required = transition != .cleared and indexRepairActionRequired(intent),
             },
             .group_repair_debt_remains = group_repair_debt_remains,
         });
@@ -20922,7 +20922,7 @@ pub const DB = struct {
         {
             notifyIndexRepairVisibilityHook(
                 self.async_context,
-                .index_repair_pending,
+                .updated,
                 entry.intent,
                 persisted_revision,
                 previous_admission,
@@ -21322,7 +21322,7 @@ pub const DB = struct {
         control_locked = false;
         notifyIndexRepairVisibilityHook(
             self.async_context,
-            .index_repair_pending,
+            .created,
             intent,
             persisted_revision,
             .serviceable,
@@ -22115,7 +22115,7 @@ pub const DB = struct {
         control_locked = false;
         notifyIndexRepairVisibilityHook(
             ctx,
-            .index_repair_cleared,
+            .cleared,
             entry.intent,
             entry.intent.revision,
             indexRepairAdmission(entry.intent),
@@ -22762,7 +22762,7 @@ pub const DB = struct {
             catalog_incarnation.release();
             notifyIndexRepairVisibilityHook(
                 self.async_context,
-                .index_repair_pending,
+                .created,
                 intent,
                 1,
                 .serviceable,

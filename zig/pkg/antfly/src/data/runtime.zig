@@ -35542,7 +35542,7 @@ pub const DataServer = struct {
                     return;
                 };
             },
-            .signal_runnable => {
+            .enqueue_intent, .signal_runnable => {
                 _ = self.provisioned_index_repair_runnable_wake_events.fetchAdd(1, .monotonic);
                 self.signalProvisionedIndexRepairRunnableForTable(table_name, group_id) catch |err| {
                     _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
@@ -35550,6 +35550,10 @@ pub const DataServer = struct {
                     std.log.warn("provisioned index repair runnable signal failed group={} err={s}", .{ group_id, @errorName(err) });
                     return;
                 };
+                // The insertion callback may still be inside a structural
+                // mutation. Leave immediate admission to the next control
+                // tick or the structural owner's post-release signal.
+                if (action == .enqueue_intent) return;
                 self.maybeRequestProvisionedIndexRepair() catch |err| {
                     // The exact durable queue remains dirty, and the control
                     // loop is a lost-wakeup fallback. Admission pressure must
@@ -70039,16 +70043,30 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u32, 3), entry.transient_failure_count);
             try std.testing.expect(!entry.immediate_wake_pending);
 
+            // A new repair can commit after the selected owner has audited
+            // the group but before it removes its receipt. The visibility
+            // hook still holds DB leases and may only queue the new work.
+            DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .enqueue_intent);
+            try std.testing.expect(!server.removeProvisionedIndexRepairIfUnchanged(7001, selected_generation));
+            const new_generation = entry.wake_generation;
+            try std.testing.expect(new_generation != selected_generation);
+            try std.testing.expect(entry.immediate_wake_pending);
+            try std.testing.expectEqual(@as(u64, 0), entry.next_retry_at_ms);
+            try std.testing.expectEqual(@as(u32, 0), entry.transient_failure_count);
+            DataServer.onLocalIndexRepairDebtChanged(&server, "docs", 7001, .observe_debt);
+            try std.testing.expectEqual(new_generation, entry.wake_generation);
+            try std.testing.expect(server.consumeProvisionedIndexRepairImmediateWakeIfUnchanged(7001, new_generation));
+
             // A structural/operator handoff is a causal edge even when another owner
             // is active. Minting a newer receipt prevents that older owner from
             // removing the post-completion audit when it retires its selected work.
             server.provisioned_index_repair_active.store(true, .release);
             try server.signalProvisionedIndexRepairRunnableForTable("docs", 7001);
-            try std.testing.expect(entry.wake_generation != selected_generation);
+            try std.testing.expect(entry.wake_generation != new_generation);
             try std.testing.expectEqual(@as(u64, 0), entry.next_retry_at_ms);
             try std.testing.expectEqual(@as(u32, 0), entry.transient_failure_count);
             try std.testing.expect(entry.immediate_wake_pending);
-            try std.testing.expect(!server.removeProvisionedIndexRepairIfUnchanged(7001, selected_generation));
+            try std.testing.expect(!server.removeProvisionedIndexRepairIfUnchanged(7001, new_generation));
             try std.testing.expect(server.provisioned_index_repair_group_ages.contains(7001));
             server.provisioned_index_repair_active.store(false, .release);
         }

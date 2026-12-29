@@ -5,6 +5,7 @@ test_catalog_resilience.py::test_concurrent_tenant_schema_migrations_preserve_do
 test_catalog_resilience.py::test_large_inventory_uses_bounded_control_and_diagnostic_transfers[{engine}]
 test_catalog_resilience.py::test_schema_progress_batches_validate_apply_and_replay[{engine}]
 test_catalog_resilience.py::test_skewed_schema_migrations_keep_foreground_traffic_available[{engine}]
+test_distributed_query_finalization.py::test_distributed_member_sort_cursor_keeps_both_identities[{engine}]
 test_commit_requirements.py::test_distributed_direct_enrichment_gate[{engine}]
 test_context_sources.py::test_forwarded_enrichment_wait_reports_committed_pending[caller-deadline-{engine}]
 test_context_sources.py::test_forwarded_enrichment_wait_reports_committed_pending[forwarding-deadline-{engine}]

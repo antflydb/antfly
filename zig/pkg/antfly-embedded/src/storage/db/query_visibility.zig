@@ -56,6 +56,9 @@ pub const IndexLifecycleWorkClass = enum {
 /// retain an event must clone them.
 pub const IndexRepairVisibility = struct {
     index_name: []const u8,
+    /// True only at the successful durable insertion. Reattaching an
+    /// observer may replay the same revision and must not reset backoff.
+    created: bool = false,
     work_class: IndexLifecycleWorkClass = .repair,
     repair_id: u128 = 0,
     revision: u64 = 0,
