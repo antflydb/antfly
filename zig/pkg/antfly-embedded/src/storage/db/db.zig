@@ -49182,6 +49182,7 @@ pub const DB = struct {
             .storage_io = self.backend_runtime.io(),
             .worker_stop = worker_stop,
             .postprocess_ctx = &result_context,
+            .load_page_documents = SearchResultContext.projectedPage,
             .hydrate_native_members = if (chunk_backed_for_filter) hydrateNativeMemberPage else null,
             .count_present_members = if (execution_req.count_only and chunk_backed_for_filter and member_mode_for_filter) countPresentTextMembers else null,
             .filter_candidate_presence = true,
@@ -49194,7 +49195,6 @@ pub const DB = struct {
             .load_stored = loadStoredSearchDocumentCallback,
             .load_many_stored_values = loadStoredSearchDocumentManyCallback,
             .open_logical_sources = openStoredLogicalSourcesCallback,
-            .load_projected_documents = loadProjectedSearchDocumentManyCallback,
             .is_expired_key = isNonvisibleStoredSearchKeyCallback,
             .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
             .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
@@ -50442,6 +50442,7 @@ pub const DB = struct {
             .hbc_search_profiled = if (speculative) speculativeHbcSearchProfiled else hbcSearchProfiledCallback,
             .exact_dense_search = if (builtin.is_test and speculative) speculativeExactDenseSearch else exactDenseSearchCallback,
             .postprocess_ctx = &result_context,
+            .load_page_documents = SearchResultContext.projectedPage,
             .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
@@ -50597,6 +50598,7 @@ pub const DB = struct {
             .hbc_search_profiled = hbcSearchProfiledCallback,
             .exact_dense_search = exactDenseSearchCallback,
             .postprocess_ctx = &result_context,
+            .load_page_documents = SearchResultContext.projectedPage,
             .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
@@ -50666,8 +50668,8 @@ pub const DB = struct {
             .lookup_doc_ordinal = lookupLiveDocOrdinalNoLockCallback,
             .lookup_doc_ordinals = lookupLiveDocOrdinalsNoLockCallback,
             .load_projected_document = loadRequiredProjectedSearchDocumentCallback,
-            .load_projected_documents = loadProjectedSearchDocumentManyCallback,
             .postprocess_ctx = &result_context,
+            .load_page_documents = SearchResultContext.projectedPage,
             .hydrate_native_members = hydrateNativeMemberPage,
             .postprocess = postprocessVectorSearchResultCallback,
         });
@@ -54713,11 +54715,21 @@ pub const DB = struct {
         errdefer freeOptionalOwnedBytes(alloc, loaded);
 
         var project_ns: u64 = 0;
+        // Synthetic fields read additional records. Fork the pinned view
+        // per row so their cursors and borrowed values cannot outlive it.
+        var special: ?SourceResolver = if (pinned_read != null and db_query_projection.buildSearchFieldSelectionPlan(req).special.any())
+            .{ .db = self, .read = pinned_read.?, .special_projection = true }
+        else
+            null;
+        defer if (special) |*resolver| resolver.deinit();
         for (loaded, 0..) |maybe_stored, i| {
             if (maybe_stored) |stored| {
                 const project_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-                loaded[i] = null; // The projector consumes stored even on error.
-                loaded[i] = try projectOwnedStoredBytesForSearch(self, alloc, req, keys[i], stored);
+                loaded[i] = null;
+                loaded[i] = if (special) |*resolver| blk: {
+                    defer alloc.free(stored);
+                    break :blk try SourceResolver.project(resolver, alloc, req, keys[i], stored);
+                } else try projectOwnedStoredBytesForSearch(self, alloc, req, keys[i], stored);
                 if (bench_profile) project_ns += platform_time.monotonicNs() - project_start_ns;
             }
         }
@@ -55179,7 +55191,7 @@ const SearchResultContext = struct {
         // Preserve cheap probes on unfiltered primary-only and source pages.
         // Unit grouping also reads member bodies in windows before projection.
         const residual = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0;
-        self.pin_batches = (residual and (chunk_backed or count > db_query_result_shape.member_batch_size)) or
+        self.pin_batches = (residual and (chunk_backed or (!req.count_only and (req.include_stored or self.direct)) or count > db_query_result_shape.member_batch_size)) or
             (chunk_backed and (req.return_mode == .unit or req.return_mode == .unit_with_chunks));
         return .{
             .ctx = self.db,
@@ -55215,6 +55227,12 @@ const SearchResultContext = struct {
     fn projected(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
         return self.db.loadProjectedSearchDocumentManyAt(a, req, keys, try self.batchRead());
+    }
+
+    fn projectedPage(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (try self.batchRead()) |cut| return self.db.loadProjectedSearchDocumentManyAt(a, req, keys, cut);
+        return DB.loadProjectedSearchDocumentManyCallback(self.db, a, req, keys);
     }
 
     fn projectedOne(ctx: ?*anyopaque, a: Allocator, req: types.SearchRequest, key: []const u8) !?[]u8 {
@@ -110613,6 +110631,54 @@ test "db source visibility selects unit descendants at the member presence snaps
     try std.testing.expectEqual(1, reads);
 }
 
+test "db source visibility projects literal primary hits on the predicate snapshot" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("primary-member-page-cut");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const id = "doc:primary";
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    try segment.addStoredDoc(id, "{}");
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    try db.core.textIndex("text").?.indexSegment(bytes);
+    const key = try internal_keys.documentKeyAlloc(a, id);
+    defer a.free(key);
+    try db.core.store.put(key, "{\"body\":\"old\"}");
+    const Replace = struct {
+        threadlocal var next: ?[]const u8 = null;
+        fn afterRead(owner: *DB, keys: []const []const u8) !void {
+            const document = next orelse return;
+            if (keys.len == 0 or !std.mem.eql(u8, keys[0], id)) return;
+            try owner.core.store.put(document, "{\"body\":\"new\"}");
+            next = null;
+        }
+    };
+    Replace.next = key;
+    defer Replace.next = null;
+    test_stored_search_batch = Replace.afterRead;
+    defer test_stored_search_batch = null;
+    const req: types.SearchRequest = .{
+        .index_name = "text",
+        .return_mode = .member,
+        .include_stored = true,
+        .filter_query_json = "{\"term\":{\"body\":\"old\"}}",
+        .limit = 1,
+    };
+    var page = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer page.deinit();
+    try std.testing.expect(Replace.next == null);
+    try std.testing.expectEqual(1, page.hits.len);
+    try std.testing.expectEqualStrings("{\"body\":\"old\"}", page.hits[0].stored_data.?);
+    var changed = try db.searchTextQuery(a, req, .{ .match_all = {} });
+    defer changed.deinit();
+    try std.testing.expectEqual(0, changed.hits.len);
+}
+
 test "db source visibility pins member bodies, producer revisions and ancestors across batches" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("member-page-cut");
@@ -142542,7 +142608,15 @@ test "db lookup includes primary and derived fields from one pinned revision" {
     var second = (try db.lookup(alloc, key, opts)).?;
     defer second.deinit(alloc);
     try std.testing.expect(!std.mem.eql(u8, &first.expected_content_digest.?, &second.expected_content_digest.?));
-    for ([_][]const u8{ first.json, second.json }, [_]i64{ 1, 2 }, [_][]const u8{ "first", "second" }) |body, revision, expected_chunk| {
+    // Grouped search projects parent fields through a batched loader.
+    // Its synthetic fields must use the same cut as the primary row.
+    const parents = try db.loadProjectedSearchDocumentManyAt(alloc, .{
+        .include_stored = true,
+        .fields = opts.fields,
+        .include_all_fields = false,
+    }, &.{key}, .{ .txn = &pinned, .schema = null, .primary_filter = true });
+    defer freeOptionalOwnedBytes(alloc, parents);
+    for ([_][]const u8{ first.json, second.json, parents[0].? }, [_]i64{ 1, 2, 1 }, [_][]const u8{ "first", "second", "first" }) |body, revision, expected_chunk| {
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer parsed.deinit();
         const fields = parsed.value.object;
