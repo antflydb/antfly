@@ -3835,20 +3835,12 @@ def assert_public_sql_recovery(
         return (2, 3)
 
     def restart_data_majority(voters):
-        def stores():
-            status, body = request(
-                cluster,
-                catalog_readers()[0],
-                "POST",
-                "/internal/v1/catalog/linearizable-snapshot",
-                {},
-            )
-            if status == 503:
-                return {}
-            assert status == 200, (status, body)
-            return {store["store_id"]: store for store in json.loads(body)["stores"]}
 
-        previous = stores()
+        def stores(deadline):
+            snapshot = recovery_snapshot(cluster, catalog_readers()[0], deadline)
+            return {store["store_id"]: store for store in snapshot["stores"]}
+
+        previous = stores(time.monotonic() + 8)
         assert all(node in previous for node in voters), previous
         for process in processes.values():
             process.kill()
@@ -3857,7 +3849,7 @@ def assert_public_sql_recovery(
             start_data(node)
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
-            current = stores()
+            current = stores(deadline)
             if all(
                 node in current
                 and current[node]["live"]
@@ -3888,18 +3880,7 @@ def assert_public_sql_recovery(
 
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
-        status, body = request(
-            cluster,
-            catalog_readers()[0],
-            "POST",
-            "/internal/v1/catalog/linearizable-snapshot",
-            {},
-        )
-        if status == 503 and placement_backend == "raft":
-            time.sleep(0.25)
-            continue
-        assert status == 200, (status, body)
-        snapshot = json.loads(body)
+        snapshot = recovery_snapshot(cluster, catalog_readers()[0], deadline)
         ranges = [
             row for row in snapshot["ranges"] if row["table_id"] in table_ids.values()
         ]
@@ -4121,15 +4102,8 @@ def assert_public_sql_recovery(
     root_cli = sql_fk or sql_validation_cli or sql_unique_index_cli
     if root_cli:
         readers = catalog_readers()
-        status, body = request(
-            cluster,
-            readers[0],
-            "POST",
-            "/internal/v1/catalog/linearizable-snapshot",
-            {},
-        )
-        assert status == 200, (status, body)
-        metadata_incarnation = json.loads(body)["status"]["metadata_incarnation"]
+        snapshot = recovery_snapshot(cluster, readers[0], time.monotonic() + 8)
+        metadata_incarnation = snapshot["status"]["metadata_incarnation"]
         enroll_store_roots(
             cluster,
             root_cli,
@@ -4278,11 +4252,7 @@ def assert_public_sql_recovery(
 
     def partition_owner(table):
         voter = catalog_readers()[0]
-        status, body = request(
-            cluster, voter, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
-        )
-        assert status == 200, (status, body)
-        snapshot = json.loads(body)
+        snapshot = recovery_snapshot(cluster, voter, time.monotonic() + 8)
         (row,) = (item for item in snapshot["ranges"] if item["table_id"] == table)
         group = row["group_id"]
         namespace = b"".join(
