@@ -1968,8 +1968,8 @@ pub const ClusterTableBackupEntry = struct {
     table_backup_id: []const u8,
     /// Current Go cluster backups publish table metadata under a derived ID
     /// while naming portable shard artifacts with the cluster backup ID.
-    /// Native Zig manifests leave this null because their table manifest
-    /// already declares every artifact path.
+    /// New Zig backup cohorts retain the attempt-specific capture ID here.
+    /// Released manifests may omit it and pin it on the native owner instead.
     artifact_backup_id: ?[]const u8 = null,
 
     pub fn cloneTarget(alloc: std.mem.Allocator, target: ?system_catalog.Target) !?system_catalog.Target {

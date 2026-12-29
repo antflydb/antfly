@@ -15103,7 +15103,7 @@ pub const ApiHttpServer = struct {
         if (manifest.cohort_json.len == 0) return error.BackupCohortChanged;
         const proof = try std.json.parseFromSlice(@import("antfly_local_sources").metadata_backup_cohort.Job, self.alloc, manifest.cohort_json, .{});
         defer proof.deinit();
-        if (proof.value.id != session.parsed.value.id or !std.mem.eql(u8, &(try proof.value.planDigest(self.alloc)), &session.plan_digest)) return error.BackupCohortChanged;
+        try session.requirePublication(proof.value, &manifest);
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, manifest, .{});
         defer self.alloc.free(encoded);
         var digest: [32]u8 = undefined;
@@ -26097,6 +26097,10 @@ pub const ApiHttpServer = struct {
             defer manifest.deinit(op_alloc);
             if (cohort_session) |*session| {
                 session.exported() catch |err| return trace.internal(err) catch |zig017_err| {
+                    zig017_return_error = zig017_err;
+                    return zig017_err;
+                };
+                session.requireAggregate(&manifest, .publishing) catch |err| return trace.internal(err) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 };

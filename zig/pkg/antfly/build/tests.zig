@@ -405,6 +405,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const cohort_recovery_filters = selectTestFilters(b, &.{
         "backup cohort admission waits",
         "backup cohort ambiguous publication",
+        "backup cohort recovery binds published owner seals",
         "backup cohort discovery pins",
         "catalog convergence checks fresh voter reports",
         "catalog convergence blocks restoring ranges",
@@ -3515,6 +3516,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "FK publication",
         "backup cohort admission waits for producer drain",
         "backup cohort ambiguous publication",
+        "backup cohort recovery binds published owner seals",
         "MCP restore forwards destination policy",
         "api http server serves fielded full-text search through mcp tools",
         "backup preparation preserves interruption errors",
@@ -5529,6 +5531,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "subscription receipt RPC binds internal service",
             "backup cohort admission waits",
             "backup cohort ambiguous publication",
+            "backup cohort recovery binds published owner seals",
             "backup cohort discovery pins",
             "api session maintenance fences publication",
             "api session maintenance skips revoked",

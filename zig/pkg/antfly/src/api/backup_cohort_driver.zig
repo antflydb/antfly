@@ -440,6 +440,67 @@ pub fn Session(comptime Source: type) type {
             if (self.parsed.value.state.phase != .publishing) return error.BackupCohortChanged;
         }
 
+        /// Recovery can be the first observer of the immutable aggregate.
+        /// The admission digest excludes progress and native seal receipts.
+        /// Check those against the durable checkpoint before releasing locks
+        /// or pins. During reclamation committed() also pins the full digest.
+        pub fn requirePublication(self: *const Self, proof: cohort.Job, manifest: *const @import("backups.zig").ClusterBackupManifest) !void {
+            const current = self.parsed.value;
+            switch (current.state.phase) {
+                .publishing => if (proof.revision != current.revision) return error.BackupCohortChanged,
+                .reclaiming => if (current.manifest_sha256 == null or proof.revision >= current.revision) return error.BackupCohortChanged,
+                else => return error.BackupCohortChanged,
+            }
+            if (proof.id != current.id or proof.state.phase != .publishing or proof.state.cursor != 0 or proof.manifest_sha256 != null or
+                proof.seals.len != current.state.owners.len or !sameSeals(proof.seals, current.seals) or
+                !std.mem.eql(u8, &(try proof.planDigest(self.alloc)), &self.plan_digest)) return error.BackupCohortChanged;
+
+            try self.requireAggregate(manifest, .recovery);
+        }
+
+        /// Both publication and recovery bind the same physical table set.
+        /// The manifest preserves request order. The cohort sorts by
+        /// physical table name, with no owners for schema-only entries.
+        pub fn requireAggregate(self: *const Self, manifest: *const @import("backups.zig").ClusterBackupManifest, mode: enum { publishing, recovery }) !void {
+            const current = self.parsed.value;
+            if (!std.mem.eql(u8, manifest.backup_id, current.backup_id) or !std.mem.eql(u8, manifest.location, current.location) or
+                manifest.tables.len == 0 or manifest.tables.len != current.tables.len) return error.BackupCohortChanged;
+            const attempt = current.attempt_id;
+            if (attempt.len != 37 or !std.mem.startsWith(u8, attempt, "afbg-")) return error.BackupCohortChanged;
+            for (attempt[5..]) |digit| switch (digit) {
+                '0'...'9', 'a'...'f' => {},
+                else => return error.BackupCohortChanged,
+            };
+            // v0.3.12 omitted every aggregate artifact ID. Each owner
+            // still pins its ordinal under the attempt, including when
+            // the single-table endpoint advertises the public backup ID.
+            const released = manifest.tables[0].artifact_backup_id == null;
+            if (released and mode == .publishing) return error.BackupCohortChanged;
+            var positions: std.StringHashMapUnmanaged(usize) = .empty;
+            defer positions.deinit(self.alloc);
+            try positions.ensureTotalCapacity(self.alloc, @intCast(manifest.tables.len));
+            var buf: [64]u8 = undefined;
+            for (manifest.tables, 0..) |entry, index| {
+                if ((entry.artifact_backup_id == null) != released) return error.BackupCohortChanged;
+                const single = manifest.tables.len == 1 and std.mem.eql(u8, entry.table_backup_id, current.backup_id);
+                if (!single and !std.mem.eql(u8, entry.table_backup_id, try std.fmt.bufPrint(&buf, "{s}-t-{d}", .{ attempt, index }))) return error.BackupCohortChanged;
+                if (entry.artifact_backup_id) |artifact| {
+                    if (!std.mem.eql(u8, artifact, try std.fmt.bufPrint(&buf, "{s}-a-{d}", .{ attempt, index }))) return error.BackupCohortChanged;
+                }
+                positions.putAssumeCapacity(entry.name, index);
+            }
+            if (positions.count() != current.tables.len) return error.BackupCohortChanged;
+            for (current.tables) |table| {
+                if (!positions.contains(table.name)) return error.BackupCohortChanged;
+                if (released and (table.required_policy != null or table.schema_only or table.trigger_source_columns_digest != null)) return error.BackupCohortChanged;
+            }
+            for (current.state.owners) |owner| {
+                const index = positions.get(owner.table_name) orelse return error.BackupCohortChanged;
+                const artifact = manifest.tables[index].artifact_backup_id orelse try std.fmt.bufPrint(&buf, "{s}-a-{d}", .{ attempt, index });
+                if (!std.mem.eql(u8, artifact, owner.artifact_id)) return error.BackupCohortChanged;
+            }
+        }
+
         pub fn committed(self: *Self, digest: [32]u8) !void {
             if (self.parsed.value.state.phase == .publishing) try self.checkpoint(.reclaiming, 0, null, digest);
             if (self.parsed.value.manifest_sha256 == null or !std.mem.eql(u8, &self.parsed.value.manifest_sha256.?, &digest)) return error.BackupCohortChanged;
@@ -704,6 +765,104 @@ test "backup cohort discovery pins the repository and plan across concurrent pro
     try std.testing.expectError(error.BackupCohortChanged, listed.requireCurrent(job, try job.planDigest(a)));
     job.id ^= 2;
     try std.testing.expectError(error.InvalidBackupCohort, RecoverySource.fromListed(a, job));
+}
+
+test "backup cohort recovery binds published owner seals and retained artifacts before reclamation" {
+    const a = std.testing.allocator;
+    const Stored = struct {
+        job: cohort.Job,
+        fn getBackupCohort(self: @This(), alloc: std.mem.Allocator, id: u64, _: operation.RequestContext) !?[]u8 {
+            try std.testing.expectEqual(self.job.id, id);
+            return try std.json.Stringify.valueAlloc(alloc, self.job, .{});
+        }
+    };
+    const attempt = "afbg-0123456789abcdef0123456789abcdef";
+    const fence: topology.Fence = .{ .transition_id = idForAttempt(attempt), .attempt = 1, .owner_group_id = 301, .peer_group_id = 301, .role = .backup_snapshot, .namespace = .{ .table_id = 9, .shard_id = 301, .range_id = 301 }, .catalog_digest = @splat(1) };
+    const owner: cohort.Owner = .{ .table_name = "docs", .range_start = "", .range_end = "", .fence = fence, .artifact_id = attempt ++ "-a-1", .capture_node_id = 44 };
+    const receipt: cohort.SealReceipt = .{ .source_node_id = 44, .handle = .{ .fence = fence, .digest = @splat(2) } };
+    const published: cohort.Job = .{
+        .id = fence.transition_id,
+        .revision = 9,
+        .attempt_id = attempt,
+        .backup_id = "daily",
+        .location = "file:///fixture",
+        .connection = "default",
+        .tables = &.{
+            .{ .table_id = 9, .name = "docs", .definition = @splat(1) },
+            .{ .table_id = 10, .name = "scratch", .definition = @splat(2), .schema_only = true },
+        },
+        .state = .{ .phase = .publishing, .metadata_digest = @splat(3), .owners = &.{owner} },
+        .seals = &.{receipt},
+    };
+    var session = (try Session(Stored).load(a, .{ .job = published }, undefined, undefined, .{}, published.id)).?;
+    defer session.deinit();
+    const backups = @import("backups.zig");
+    var tables = [_]backups.ClusterTableBackupEntry{
+        .{ .name = "scratch", .table_backup_id = attempt ++ "-t-0", .artifact_backup_id = attempt ++ "-a-0" },
+        .{ .name = "docs", .table_backup_id = attempt ++ "-t-1", .artifact_backup_id = attempt ++ "-a-1" },
+    };
+    const manifest: backups.ClusterBackupManifest = .{ .backup_id = published.backup_id, .location = published.location, .timestamp = "now", .antfly_version = "test", .expected_table_count = 2, .completed_table_count = 2, .tables = &tables };
+    try session.requireAggregate(&manifest, .publishing);
+    try session.requirePublication(published, &manifest);
+    var changed = published;
+    changed.seals = &.{};
+    try std.testing.expectEqual(session.plan_digest, try changed.planDigest(a));
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    var other = receipt;
+    other.handle.digest[0] ^= 1;
+    changed.seals = &.{other};
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    changed = published;
+    changed.revision -= 1;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    changed = published;
+    changed.state.phase = .exporting;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(changed, &manifest));
+    tables[0].artifact_backup_id = attempt ++ "-a-1";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[0].artifact_backup_id = attempt ++ "-a-0";
+    tables[1].table_backup_id = attempt ++ "-t-2";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].table_backup_id = attempt ++ "-t-1";
+    tables[1].artifact_backup_id = "older-capture";
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].artifact_backup_id = null;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    tables[1].artifact_backup_id = attempt ++ "-a-1";
+    session.parsed.value.state.phase = .reclaiming;
+    session.parsed.value.revision += 1;
+    try std.testing.expectError(error.BackupCohortChanged, session.requirePublication(published, &manifest));
+    session.parsed.value.manifest_sha256 = @as([32]u8, @splat(4));
+    try session.requirePublication(published, &manifest);
+
+    var original = published;
+    original.tables = published.tables[0..1];
+    var retained = owner;
+    retained.artifact_id = attempt ++ "-a-0";
+    original.state.owners = &.{retained};
+    var old = (try Session(Stored).load(a, .{ .job = original }, undefined, undefined, .{}, original.id)).?;
+    defer old.deinit();
+    tables[1].artifact_backup_id = null;
+    tables[1].table_backup_id = attempt ++ "-t-0";
+    var legacy = manifest;
+    legacy.tables = tables[1..];
+    legacy.expected_table_count = 1;
+    legacy.completed_table_count = 1;
+    try std.testing.expectError(error.BackupCohortChanged, old.requireAggregate(&legacy, .publishing));
+    try old.requirePublication(original, &legacy);
+    tables[1].table_backup_id = attempt ++ "-t-1";
+    try std.testing.expectError(error.BackupCohortChanged, old.requirePublication(original, &legacy));
+    tables[1].table_backup_id = original.backup_id;
+    try old.requirePublication(original, &legacy);
+
+    var protected = original.tables[0];
+    protected.required_policy = .{ .generation = 4, .catalog_epoch = 2 };
+    original.tables = &.{protected};
+    var current = (try Session(Stored).load(a, .{ .job = original }, undefined, undefined, .{}, original.id)).?;
+    defer current.deinit();
+    try std.testing.expectError(error.BackupCohortChanged, current.requirePublication(original, &legacy));
+    tables[1].artifact_backup_id = retained.artifact_id;
+    try current.requirePublication(original, &legacy);
 }
 
 test "backup cohort ambiguous publication requires exact durable state without resubmission" {
