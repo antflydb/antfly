@@ -165,11 +165,12 @@ fn additionalMultilingualProfiles(node: *Node, transport: *Loopback, directory: 
             1 => try batchPool(node, transport, directory, .multi, cases, &batch_sizes),
             4 => {
                 for ([_]usize{ 0, 2 }) |i| {
-                    // The one-byte diagnostic remains outside the serving
-                    // profile. Exercise its rejection and the clean floor.
-                    const invalid = try batch.batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
-                    defer a.free(invalid);
-                    try rejectBeforeDeviceWork(node, transport, invalid);
+                    // The one-byte diagnostic is outside the measured rows,
+                    // yet serving bounds geometry by exact plans rather than
+                    // capture floors: it is served. Then the clean floor.
+                    const diagnostic = try batch.batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
+                    defer a.free(diagnostic);
+                    a.free(try response(transport, diagnostic));
                     var cohort = [_]batch.BatchCase{ cases[i], cases[i + 1] };
                     cohort[0].text = "a.";
                     try batchPool(node, transport, directory, .multi, &cohort, &batch_sizes);

@@ -534,13 +534,12 @@ fn additionalMultiBatchProfiles(node: *Node, transport: *Loopback, directory: []
             4 => {
                 for ([_]usize{ 0, 2 }) |i| {
                     // The one-byte "a" capture is a numerical diagnostic, not
-                    // a serving row. Preserve that rejection; mix the measured
-                    // clean two-byte floor with the realistic long capture.
-                    const invalid = try batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
-                    defer a.free(invalid);
-                    var rejected = try transport.request(.POST, "/ai/v1/extract", invalid);
-                    defer rejected.deinit();
-                    try std.testing.expectEqual(@as(u16, 413), rejected.status.code);
+                    // a measured row, yet serving bounds geometry by exact
+                    // plans rather than capture floors: it is served. Batch
+                    // the measured clean two-byte floor with the long capture.
+                    const diagnostic = try batchBody(a, std.fs.path.basename(directory), cases[i..][0..1], 2, false);
+                    defer a.free(diagnostic);
+                    a.free(try responseAt(transport, "/ai/v1/extract", diagnostic));
                     var cohort = [_]BatchCase{ cases[i], cases[i + 1] };
                     cohort[0].text = "a.";
                     try batchPool(node, transport, directory, &cohort, false);
