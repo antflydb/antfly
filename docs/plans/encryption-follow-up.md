@@ -102,6 +102,34 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### Interrupted restore jobs across released upgrades
+
+The [Raft upgrade fixture](../../zig/e2e/antfly/test_backup_restore.py)
+passed all four `released-restore-jobs` cases on macOS arm64 and encrypted
+APFS. These were plaintext stores created by released binaries. The stripped
+Debug candidate `dde6c91f179d` predates the merge of #2290. The times below
+include setup and teardown for both backup formats.
+
+| Released CLI | Native restore | Portable restore | Total elapsed |
+| --- | --- | --- | --- |
+| v0.3.10 `158465942293` | Passed | Passed | 251.32 s |
+| v0.3.12 `d9c0ce1e605d` | Passed | Passed | 236.49 s |
+
+The first failing run exposed two changes to bytes covered by an admitted
+restore plan. Re-encoding the topology included new default fields and
+the live schema writer produced a different digest. The compatibility path
+preserves the released topology commitments and verifies an exact version
+25 schema encoding only when it round-trips to the current schema. New
+plans keep the current encoder.
+
+Each run recovered the original job without a second submission. It
+checked the document and relational targets, the row versions and a conditional
+write after a cold quorum restart. The fixture then enrolled distinct
+ML-DSA-87 verifiers for the unchanged store identities, checked each
+publication gate and built a unique index. These cases cover the two schema
+fixtures in this drill. They do not qualify arbitrary historical extensions
+or a hosted restore.
+
 ### Recovery-shard regressions from the main merge
 
 The [Linux recovery shard](https://github.com/antflydb/antfly/actions/runs/52479839966/job/162487898386)
@@ -520,6 +548,23 @@ They exercised grant withdrawal for embeddings, sparse retrieval, graph
 walks and snippets across protected QuePaxa storage. This was one run of
 two cases in `encrypted-quepaxa-derived-grants`. It does not establish a
 production backfill latency bound.
+
+### Overlapping managed inventories
+
+Two audits of a stopped replica can report identical directory envelopes
+while disagreeing on a retained checkpoint capture. A rewrap can change the
+capture without touching those envelopes. The [fleet verifier](../../scripts/verify_key_retirement_evidence.py)
+now compares each managed file's physical path, replica root, format and
+authenticated digest across complete inventories. If a second inventory
+omits the capture, or describes different bytes at the same location,
+both rotation progress and final retirement stay blocked. Independent
+copies retain their own key dependencies.
+
+All 2,255 retirement checks passed on macOS arm64. The offline run covered
+2,233 cases. The other 22 used stripped ReleaseFast CLI `ce6f01ba6d78`
+and embedded library `ce79f2b52934`. Seven of the offline cases cover
+overlapping inventories, including a retry, a nested root, a detached copy
+and a live dependency on the retiring key. This evidence is local.
 
 ### Recovery roles and predecessor retirement
 

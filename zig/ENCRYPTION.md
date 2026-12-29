@@ -14023,15 +14023,30 @@ or supply evidence of an encrypted volume.
 Use a trusted SHA-256 for the extracted release executable, supplied
 independently of the executable under test. The runner requires distinct
 release and candidate bytes and checks file generations through completion.
-Both commands require disposable encrypted volumes and loopback listeners.
+These checks require disposable encrypted volumes and loopback listeners.
 
 ```sh
-for focus in released-standby-upgrade released-raft-verifiers; do
+for focus in released-standby-upgrade released-raft-verifiers released-restore-jobs; do
   PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
     --focus "$focus" --binary zig/zig-out/bin/antfly \
     --released "$RELEASED_ANTFLY" --released-sha256 "$RELEASED_SHA256" || exit 1
 done
 ```
+
+The [restore job drill](e2e/antfly/test_backup_restore.py) interrupts a native
+or portable restore admitted by a released Raft cluster. Restart all catalog
+voters with the candidate before starting its data voters. The catalog must
+retain the original job, idempotency key, target ranges and plan commitments.
+After recovery, verify both tables and a conditional update across a cold
+quorum restart. Enroll the ML-DSA-87 verifier on each original physical root
+before requesting a **new** unique index.
+
+The compatibility check accepts the current schema encoding first. A
+released archive may also match the exact version 25 schema commitment when
+the schema can be represented without loss. It rejects newer semantics and
+checks that decoding the released bytes produces the same current schema.
+This path supports interrupted plaintext upgrades. It does not recognize
+intermediate encrypted formats.
 
 The [standby drill](e2e/antfly/test_standby.py) captures a real plaintext
 seed, releases its slot and stops the release primary. A fresh candidate
