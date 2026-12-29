@@ -46,7 +46,7 @@ pub const Registry = struct {
     anchor: ?struct { incarnation: [16]u8, standalone: bool, head: u64 } = null,
 
     pub fn authority(self: *@This()) distributed.ExternalAuthority {
-        return .{ .ptr = self, .dag_preparation = self.server.cfg.dag_preparation, .dag_source_resolver = self.server.cfg.dag_source_resolver, .read = read, .admit = admit, .advance = advance, .next_version = nextVersion, .prepare_locks = prepareLocks, .resolve_locks = resolveLocks, .retire_native = retireNative, .reserve_capture = reserveCapture, .observe_capture = observeCapture, .observe_terminal = observeTerminal, .drive_catalog = driveCatalog, .publish_history = publishHistory, .dispatch_history = dispatchHistory };
+        return .{ .ptr = self, .statement_reader = self.server.cfg.statement_participant, .statement_cancellation = self.context.cancellation, .dag_preparation = self.server.cfg.dag_preparation, .dag_source_resolver = self.server.cfg.dag_source_resolver, .read = read, .admit = admit, .advance = advance, .next_version = nextVersion, .prepare_locks = prepareLocks, .resolve_locks = resolveLocks, .retire_native = retireNative, .reserve_capture = reserveCapture, .observe_capture = observeCapture, .observe_terminal = observeTerminal, .drive_catalog = driveCatalog, .publish_history = publishHistory, .dispatch_history = dispatchHistory };
     }
 
     const Publication = @import("../../logical_replication_capture_worker.zig");
@@ -299,7 +299,7 @@ pub const Registry = struct {
     fn advance(raw: *anyopaque, a: A, record: registry.Record, input: registry.Action) anyerror!registry.Record {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var action = input;
-        if (action == .prepare and record.phase == .preparing) {
+        if ((action == .prepare or action == .prepare_statement) and record.phase == .preparing) {
             if (record.identity.catalog_participant) |participant| try self.preflightCatalogPredecessors(a, participant);
         }
         if (action == .commit and record.publicationCaptureMask() != 0)

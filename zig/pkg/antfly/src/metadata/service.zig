@@ -5652,6 +5652,7 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
         .cancel_admission => |canceled| @max(minimum, canceled.original.identity.minimumParticipantDecoderVersion(canceled.original.participants)),
         .reject_unadmitted_graph => metadata_topology_protocol.graph_unadmitted_abort_version,
         .advance => |advance| switch (advance.action) {
+            .prepare_statement => metadata_topology_protocol.statement_version,
             .catalog_complete => metadata_topology_protocol.sql_catalog_completion_version,
             .history_published, .history_released => metadata_topology_protocol.sql_external_completion_version,
             inline .publication_capacity, .publication_vote, .publication_terminal, .publication_abort_fence => |receipt| if (receipt.proof.quepaxa_prefix != null)

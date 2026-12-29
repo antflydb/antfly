@@ -846,6 +846,23 @@ pub const Owner = struct {
             return self.participantWithReplay(lineage, id, null);
         }
 
+        pub fn externalVote(self: Timeline, lineage: [16]u8, id: [16]u8, authority: *const [88]u8) ![16]u8 {
+            var result: abi.StatementParticipantResult = .{};
+            try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{
+                .table_name = .fromSlice(self.table),
+                .group_id = self.group,
+                .lineage = lineage,
+                .domain = self.binding.domain() orelse return error.InvalidTimelineOwner,
+                .id = id,
+                .external_authority = authority,
+            }, &result));
+            const vote = result.logical;
+            result.logical = @splat(0);
+            if (!std.meta.eql(result, abi.StatementParticipantResult{}) or
+                std.mem.allEqual(u8, &vote, 0) or std.mem.allEqual(u8, &vote, 255)) return error.InvalidTimelineVote;
+            return vote;
+        }
+
         pub fn participantWithReplay(self: Timeline, lineage: [16]u8, id: [16]u8, local_replay_sequence: ?*u64) !abi.StatementParticipantResult {
             var result: abi.StatementParticipantResult = .{};
             try statusToError(abi.antfly_storage_owner_statement_participant(self.owner.handle, &.{

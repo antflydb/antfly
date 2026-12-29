@@ -100,6 +100,8 @@ pub const TxnResolveRequest = struct {
     /// Routing hint only. A missing follower re-reads the sealed roster
     /// and terminal abort from this group's authenticated leader.
     statement_abort_group: u64 = 0,
+    /// Exact registry decision on a marked participant. Independent of the external version.
+    statement_time: ?[16]u8 = null,
     route_fence: ?@import("../metadata/catalog_route_contract.zig").CatalogRouteFence = null,
     restore_staging_scope: ?[32]u8 = null,
     restore_staging_plan_id: ?[16]u8 = null,

@@ -10334,6 +10334,17 @@ pub const DataServerHotStandbyConfig = struct {
     primary_sync_wait: HotStandbySyncWaitConfig = .{},
     standby_replication: ?HotStandbyStandbyReplicationConfig = null,
 
+    /// The standalone stream lacks consensus range reservations and close
+    /// positions. Reject both sides of a physical stream before mounting a
+    /// voter. Journal controls without a physical stream remain supported.
+    fn validatePlacement(self: *const DataServerHotStandbyConfig, hosts_consensus: bool) !void {
+        if (!hosts_consensus) return;
+        if (self.internal_primary != null or self.standby_replication != null) return error.UnsupportedHotStandbyDeployment;
+        if (self.admin_context) |ctx| {
+            if (ctx.primary != null or ctx.standby != null) return error.UnsupportedHotStandbyDeployment;
+        }
+    }
+
     fn mirrorPrimary(self: *const DataServerHotStandbyConfig) ?*hot_standby_protocol.primary.Primary {
         if (self.admin_context) |ctx| {
             if (ctx.standby != null) return null;
@@ -14982,7 +14993,7 @@ pub const DataServer = struct {
             .write, .propose => .decision,
             .full_index, .full_text, .enrichments => .projection,
         };
-        const delivered = replay_evidence == .projection and route.delivered_projection and
+        const delivered = transaction_id != null and replay_evidence == .projection and route.delivered_projection and
             route.expired_coordinator == null and !route.received_forwarded_request and !route.forwarded_participant_only and
             req.transaction != null and req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed;
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
@@ -15007,7 +15018,11 @@ pub const DataServer = struct {
                 try antfly.public_api.table_catalog.validateRaftDecision(source.catalog, table_name, fence, budget);
         }
         if (req.transaction) |txn| {
-            const id = transaction_id.?;
+            if (txn.externalOwner() != null) {
+                if (route.expired_coordinator != null or delivered) return error.InvalidTimelineDecision;
+                return .{ .proposal = sample };
+            }
+            const id = transaction_id orelse return error.InvalidTimelineDecision;
             const held = sample.participant orelse return error.ReadUnavailable;
             if (route.expired_coordinator) |expected| {
                 const local_authority = if (sample.before.quepaxa != null)
@@ -20872,6 +20887,7 @@ pub const DataServer = struct {
 
     pub fn initApiServer(self: *DataServer) !void {
         if (self.http_server != null) return;
+        try self.hot_standby_cfg.validatePlacement(self.data_raft != null or self.quepaxa_shards != null);
         var api_server_cfg = self.api_server_cfg;
         if (api_server_cfg.artifact_reprocess_job_directory == null and api_server_cfg.deployment_mode == .distributed and
             self.remote_metadata != null and self.write_source.replica_root_dir.len != 0)
@@ -21145,7 +21161,7 @@ pub const DataServer = struct {
         self.configureHotStandbyPublicGateState();
         self.attachHotStandbyExecutors(&api_server_cfg);
         if (comptime linked_storage) if (self.data_raft != null) {
-            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .assignment = readStatementClock, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
+            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .external_vote = readExternalStatementVote, .assignment = readStatementClock, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
             api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent, .merge_page = receiveMergePage };
         };
         if (self.backend_runtime) |runtime| {
@@ -34137,7 +34153,24 @@ pub const DataServer = struct {
         return .ok;
     }
 
-    fn resolveDurableDagAuthority(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), status: antfly.db.types.TxnStatus, version: u64) DagKernelAbi.Status {
+    /// A committed marked member uses the coordinator's original instant.
+    /// Never infer it from the version or attach it to an abort or an
+    /// unmarked member of the same transaction.
+    fn requireDagResolution(fence: antfly.metadata_api.CatalogRouteFence, status: antfly.db.types.TxnStatus, terminal: DagEffects.PreparedSourceRequest.Terminal) !void {
+        try terminal.validate();
+        try fence.validate();
+        try fence.requireStatementReady();
+        if (fence.route.execution != .replicated) return error.OrderedApplyRequired;
+        if (fence.metadata_incarnation == null or !std.mem.eql(u8, &fence.metadata_incarnation.?, &terminal.owner.metadata_incarnation))
+            return error.ExternalTransactionDecisionChanged;
+        if (status == .pending or (terminal.statement_time != null) != (status == .committed and fence.statement_timeline != null))
+            return error.InvalidBatchRequest;
+    }
+
+    fn resolveDurableDagAuthority(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), status: antfly.db.types.TxnStatus, version: u64, statement_time: ?[16]u8) DagKernelAbi.Status {
+        const dag = member.dag orelse return DagKernelAbi.statusFromError(error.InvalidDagDomain);
+        if (!dag.votesAsAuthority() or dag.capturesSource()) return DagKernelAbi.statusFromError(error.InvalidDagDomain);
+        requireDagResolution(member.route, status, .{ .owner = owner, .commit_version = version, .statement_time = statement_time }) catch |err| return DagKernelAbi.statusFromError(err);
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
@@ -34148,6 +34181,7 @@ pub const DataServer = struct {
                 .txn_id = transaction,
                 .status = status,
                 .commit_version = version,
+                .statement_time = statement_time,
                 .external_decision_owner = owner,
                 .dag_authority_terminal_journal = true,
             } },
@@ -34178,18 +34212,23 @@ pub const DataServer = struct {
         return leadership.isLocalLeader(group);
     }
 
-    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner")) DagKernelAbi.Status {
-        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants, completion_owner) catch |err| return DagKernelAbi.statusFromError(err);
+    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner"), statement_time: ?[16]u8) DagKernelAbi.Status {
+        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants, completion_owner, statement_time) catch |err| return DagKernelAbi.statusFromError(err);
         return .ok;
     }
 
-    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner")) !void {
-        if (commit_version == 0) return error.InvalidBatchRequest;
+    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant, completion_owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "completion_owner"), statement_time: ?[16]u8) !void {
+        const terminal: DagEffects.PreparedSourceRequest.Terminal = .{ .owner = owner, .commit_version = commit_version, .statement_time = statement_time };
+        try requireDagResolution(fence, .committed, terminal);
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const source_route = activationRouteForFence(fence);
-        try source_route.validate();
-        if (fence.route.execution == .native_local) return error.OrderedApplyRequired;
-        try owner.validate();
+        if (completion_owner) |binding| {
+            try binding.validate();
+            if (binding.metadata_group_id != fence.metadata_group_id or binding.group_id != fence.route.group_id or
+                binding.topology_epoch != fence.topology_epoch or !std.mem.eql(u8, &binding.namespace, &source_route.namespace) or
+                !std.mem.eql(u8, &binding.metadata_incarnation, &owner.metadata_incarnation))
+                return error.TopologyChanged;
+        }
 
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -34200,7 +34239,7 @@ pub const DataServer = struct {
         // A lost reply can arrive after authority vote retention expired.
         // Confirm that the exact source decision already landed before probing
         // any authority or allocating the proof batch.
-        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &source_bytes, source_deadline.token()) catch |err|
+        const source = (self.readDagPreparedSource(scratch, table, source_route, transaction, terminal, &source_bytes, source_deadline.token()) catch |err|
             return classifyDagEvidenceError(&source_deadline, err)) orelse return;
         // Prepare bounded the sum of all sealed source packets. The accepted
         // votes partition those same replacements among domains. Each vote
@@ -34222,7 +34261,11 @@ pub const DataServer = struct {
         var verified: usize = 0;
         for (participants) |participant| {
             const dag = participant.dag orelse continue;
-            if (!dag.votesAsAuthority() or !std.mem.eql(u8, table, participant.table_name)) continue;
+            if (!dag.votesAsAuthority() or participant.route.table_id != fence.table_id) continue;
+            if (!std.mem.eql(u8, table, participant.table_name) or participant.route.metadata_group_id != fence.metadata_group_id or
+                participant.route.topology_epoch != fence.topology_epoch or !std.meta.eql(participant.route.metadata_incarnation, fence.metadata_incarnation))
+                return error.TopologyChanged;
+            try fence.validateStatementRoute(participant.route);
             const route = activationRouteForFence(participant.route);
             var requested: [DagEffects.AcceptedVotesRequest.max_domains]DagAuthority.Digest = undefined;
             var count: usize = 0;
@@ -34273,6 +34316,7 @@ pub const DataServer = struct {
                 .txn_id = transaction,
                 .status = .committed,
                 .commit_version = commit_version,
+                .statement_time = terminal.statement_time,
                 .external_decision_owner = owner,
                 .completion_owner = completion_owner,
                 .dag_source_acceptances = acceptances,
@@ -35530,11 +35574,18 @@ pub const DataServer = struct {
         return readStatementParticipantControlled(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, .none);
     }
 
+    fn readExternalStatementVote(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, id: [16]u8, authority: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, deadline: u64, cancellation: antfly.db.types.CancellationToken) anyerror![16]u8 {
+        if (!std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, authority.metadata_incarnation)) return error.InvalidTimelineOwner;
+        const result = try readStatementParticipantOwner(ptr, alloc, fence.route.group_id, table, id, fence, deadline, cancellation, .{ .external = try authority.encode() });
+        return result.external_vote orelse error.InvalidTimelineVote;
+    }
+
     fn readStatementParticipantControlled(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
         return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation, .decision)).participant;
     }
 
     const ParticipantOwner = struct {
+        external_vote: ?[16]u8 = null,
         participant: @import("kernel_owner_abi").StatementParticipantResult,
         target: AppliedTarget,
         history: @import("antfly_local_sources").storage_db_apply_receipts.visibility.Owner,
@@ -35544,7 +35595,8 @@ pub const DataServer = struct {
         // probes under one lease. A later lookup could name a different root.
         fn fromObservation(observed: *const antfly.public_api.ProvisionedKernelOwnerSource.StatementObservation) !@This() {
             return .{
-                .participant = observed.participant orelse return error.ReadUnavailable,
+                .participant = observed.participant orelse if (observed.external_vote != null) .{} else return error.ReadUnavailable,
+                .external_vote = observed.external_vote,
                 .target = .{ .root = observed.progress.binding.root, .sequence = observed.replay_sequence },
                 .history = observed.progress.progress.owner,
             };
@@ -39668,7 +39720,7 @@ pub const DataServer = struct {
             const statement_commands = @import("statement_entry.zig");
             var vote: ?statement_commands.StagedPrepare = prepare: {
                 const input = stamped orelse break :prepare null;
-                if (req.transaction == null or req.transaction.? != .prepare) break :prepare null;
+                if (req.transaction == null or req.transaction.? != .prepare or req.transaction.?.externalOwner() != null) break :prepare null;
                 const fence = proposal_fence.?;
                 const physical = self.dataRaftRealtimeNs();
                 // Staging transforms the request before the per-peer
@@ -55293,6 +55345,7 @@ pub const DataServer = struct {
         cfg: DataServerConfig,
         metadata_api_urls: []const []const u8,
     ) !DataServer {
+        try cfg.hot_standby.validatePlacement(cfg.enable_data_raft);
         if (cfg.native_raft_returns.len != 0 and (!cfg.enable_data_raft or
             cfg.store_registration == null or cfg.data_raft_state_backend != .wal))
             return error.UnsupportedRaftReturnHost;
@@ -78587,6 +78640,50 @@ fn consumerTests() type {
             ));
         }
 
+        test "raft DAG source and journal recovery bind the assigned instant to the committed member" {
+            const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
+            var terminal: DataServer.DagEffects.PreparedSourceRequest.Terminal = .{
+                .owner = .{ .metadata_incarnation = realm, .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+                .commit_version = 9,
+            };
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = 1,
+                .table_id = 2,
+                .topology_epoch = 1,
+                .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+            };
+            try DataServer.requireDagResolution(fence, .committed, terminal);
+            const unmarked = fence;
+            fence.requires_statement_timeline = true;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireDagResolution(fence, .committed, terminal));
+            fence.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 2, 1);
+            try DataServer.requireDagResolution(fence, .aborted, terminal);
+
+            // Neither port may perform I/O with only the 64-bit version.
+            var server: DataServer = undefined;
+            const resolver = server.dagSourceResolver();
+            const invalid = DataServer.DagKernelAbi.statusFromError(error.InvalidBatchRequest);
+            const authority: DataServer.DagParticipant = .{
+                .table_name = "docs",
+                .route = fence,
+                .dag = .{ .role = .authority, .domains = &.{@splat(4)} },
+            };
+            try std.testing.expectEqual(invalid, resolver.resolve_journaled_authority.?(resolver.ptr, std.testing.allocator, authority, @splat(4), terminal.owner, .committed, 9, null));
+            try std.testing.expectEqual(invalid, resolver.resolve(resolver.ptr, std.testing.allocator, "docs", fence, @splat(4), terminal.owner, 9, &.{authority}, null, null));
+            terminal.statement_time = @as([16]u8, @splat(255));
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireDagResolution(fence, .committed, terminal));
+            var instant: [16]u8 = undefined;
+            std.mem.writeInt(u128, &instant, (@as(u128, 1) << 80) | 9, .big);
+            terminal.statement_time = instant;
+            try DataServer.requireDagResolution(fence, .committed, terminal);
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireDagResolution(fence, .aborted, terminal));
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireDagResolution(unmarked, .committed, terminal));
+            terminal.owner.metadata_incarnation[0] = 'b';
+            try std.testing.expectError(error.ExternalTransactionDecisionChanged, DataServer.requireDagResolution(fence, .committed, terminal));
+        }
+
         test "hosted DAG activation rejects a route for a different authority root" {
             const manifest = try DataServer.DagEffects.ScanManifest.init(&.{.{
                 .id = @splat(2),
@@ -78612,6 +78709,7 @@ fn consumerTests() type {
                 undefined,
                 0,
                 &.{},
+                null,
                 null,
             ));
             var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
@@ -82051,6 +82149,33 @@ fn consumerTests() type {
             observed.statement_head = native;
             observed.statement_target = @as([32]u8, @splat(2));
             try std.testing.expectError(error.InvalidTimelineOwner, permit.matchesRetirement(observed, native));
+        }
+
+        test "raft DAG journal admission rejects physical standby roles before consensus startup" {
+            const Host = struct {
+                fn open(cfg: DataServerConfig) !void {
+                    var server = try DataServer.initFromMetadataApiUrls(std.testing.failing_allocator, cfg, &.{});
+                    defer server.deinit();
+                }
+            };
+            // No live role may be opened, allocated or dereferenced here.
+            var primary: hot_standby_protocol.primary.Primary = undefined;
+            var standby: hot_standby_protocol.standby.Standby = undefined;
+            const roles = [_]DataServerHotStandbyConfig{
+                .{ .internal_primary = &primary },
+                .{ .admin_context = .{ .primary = &primary } },
+                .{ .admin_context = .{ .standby = &standby } },
+                .{ .standby_replication = .{ .upstream_base_uri = "http://unused", .slot_name = "backup" } },
+            };
+            for (roles) |role| {
+                try role.validatePlacement(false);
+                var cfg: DataServerConfig = .{ .replica_root_dir = "unused", .hot_standby = role };
+                try std.testing.expectError(error.UnsupportedHotStandbyDeployment, Host.open(cfg));
+                cfg.quepaxa_peer_key = @as([32]u8, @splat(1));
+                try std.testing.expectError(error.UnsupportedHotStandbyDeployment, Host.open(cfg));
+            }
+            const detached: DataServerHotStandbyConfig = .{ .admin_context = .{}, .restore_owner_metadata_root = "private" };
+            try detached.validatePlacement(true);
         }
 
         test "standby journal readers follow the publishing primary across Raft and QuePaxa admissions" {

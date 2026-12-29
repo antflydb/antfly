@@ -109,7 +109,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // expecting just a namespace must fail before reporting an absent table.
 // Version 165 requires the receiving owner to verify vector adoption before a copy is proposed.
 // Version 166 returns the durable per-member lineage for cross-table statements.
-pub const abi_version: u32 = 166;
+// Version 167 binds external statement votes to the prepared-registry owner.
+pub const abi_version: u32 = 167;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1725,6 +1726,9 @@ pub const StatementParticipantRequest = extern struct {
     /// Borrowed output for local visibility waits only. Participant results
     /// also cross peers, where an owner-local journal offset is meaningless.
     local_replay_sequence: ?*u64 = null,
+    /// Separate from peer-roster proofs. Only logical is returned for
+    /// this branch. Borrowed for the duration of the synchronous call.
+    external_authority: ?*const [88]u8 = null,
 };
 
 pub const StatementParticipantResult = extern struct {

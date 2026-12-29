@@ -46,6 +46,7 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
+        antfly-api-transactions-test antfly-metadata-sql-prepared-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
@@ -94,6 +95,13 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge authenticates sparse generated outputs and the replacement receipt"
         "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
         "db ordered timeline merge seed replay waits for a voter plan behind ordered authority"
+        "db ordered timeline DAG external ACK and DAG release keep terminal proof across retries"
+        "db ordered timeline DAG external source seal preserves the source vote and verifies covered receipts"
+        "docstore statement timeline external prepared commit keeps metadata version and logical time across restart"
+        "docstore statement timeline external zero row DAG votes attach once and preserve the abort fence"
+        "SQL prepared transaction timeline graph votes require exact coverage and survive decision replay"
+        "distributed txn external statement reservation cannot substitute for a participant read or handoff"
+        "raft DAG source and journal recovery bind the assigned instant to the committed member"
         "db ordered timeline merge rejects a different producer after a mixed page and recovers the retry proof cold"
         "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery"
         "ordered merge pages bind bounds, ordering, versions and binary values"
@@ -342,6 +350,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="raft DAG" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data raft apply completion notifications fence reuse deadlines and bounded ownership" \
     -Dtest-filter="data runtime hosted FK retirement shares one metadata deadline and cancellation" \
@@ -903,6 +912,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_snapshot_rechecks_reader_grant sorted-reader-grant test_distributed_query_finalization 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting graph-authority test_graph
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2

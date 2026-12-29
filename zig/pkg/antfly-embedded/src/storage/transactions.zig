@@ -603,6 +603,12 @@ pub const TimelineRecovery = union(enum) {
     }
 
     fn capture(txn: anytype, owner: RecoveryOwner, id: TxnId, record: TxnRecord) !TimelineRecovery {
+        if (record.external_decision_owner) |registry| {
+            // A metadata decision cannot be presumed aborted by an expired
+            // native coordinator or redelivered through its COMPLETE path.
+            _ = try externalVisibility(txn, id, record, registry);
+            return .participant;
+        }
         const outcome = try range_visibility.outcome(txn, id);
         if (record.status == .pending) {
             if (outcome != null) return .invalid;
@@ -850,7 +856,7 @@ pub const ParticipantState = struct {
             error.NotFound => return Retirement.readback(alloc, txn, owner, id, destination, alternate),
             else => return err,
         });
-        if (!record.coordinator_known or !record.prepared_known) return error.InvalidTimelineDecision;
+        if (record.external_decision_owner != null or !record.coordinator_known or !record.prepared_known) return error.InvalidTimelineDecision;
         const members = try decodeParticipantList(alloc, try txn.get(&makeSidecarKey(participants_prefix, id)));
         errdefer freeParticipantList(alloc, members);
         if (members.len == 0 or members.len > 64) return error.InvalidTimelineDecision;
@@ -962,7 +968,7 @@ pub const CoordinatorDecision = struct {
     // order. No cached votes or coordinator memory are necessary.
     pub fn read(alloc: Allocator, txn: anytype, id: TxnId) !CoordinatorDecision {
         const record = try decodeRecord(try txn.get(&makeRecordKey(id)));
-        if (!record.coordinator_known or !record.coordinator or record.status == .pending or
+        if (record.external_decision_owner != null or !record.coordinator_known or !record.coordinator or record.status == .pending or
             !record.intents_resolved_known or !record.intents_resolved) return error.InvalidTimelineDecision;
         const evidence = (try range_visibility.outcome(txn, id)) orelse return error.MissingTimelineDecision;
         if ((record.status == .committed) != (evidence.commit != null)) return error.InvalidTimelineDecision;
@@ -979,7 +985,118 @@ pub const CoordinatorDecision = struct {
     }
 };
 
+// External transactions use the same durable reservation index as native
+// 2PC. Their metadata registry owns enlistment, activation and the decision.
+// Never infer an ordinal or a coordinator role from its participant list.
+fn externalVisibility(read: anytype, id: TxnId, record: TxnRecord, expected: ExternalDecisionOwner) !?VisibilityTime {
+    const held = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+    if (!held.eql(expected)) return error.ExternalTransactionDecisionChanged;
+    if (record.native_pin != null or !record.retain_terminal or !record.prepared_known or
+        !record.coordinator_known or record.prepared != (record.intent_revision != 0)) return error.InvalidTimelineRecord;
+    const terminal = try range_visibility.outcome(read, id);
+    if (record.status == .pending) {
+        if (terminal != null or record.intents_resolved) return error.InvalidTimelineDecision;
+        if (record.prepared) {
+            const vote = try range_visibility.readReservation(read, id);
+            if (vote.ordinal != null) return error.InvalidTimelineVote;
+            return vote.at;
+        }
+    }
+    if (read.get(&range_visibility.intentKey(id))) |_| return error.InvalidTimelineVote else |err| if (err != error.NotFound) return err;
+    if (record.status == .pending) return null;
+    const prior = terminal orelse return error.MissingTimelineDecision;
+    if (prior.ordinal != null or !record.intents_resolved_known or !record.intents_resolved or
+        (record.status == .committed) != (prior.commit != null) or record.finalized_at == 0 or
+        (record.status == .committed and record.commit_version != record.finalized_at))
+        return error.InvalidTimelineDecision;
+    return prior.commit;
+}
+
+const ExternalTimeline = struct {
+    owner: ExternalDecisionOwner,
+    binding: range_visibility.Binding,
+    phase: Phase = .normal,
+
+    const Phase = enum { normal, repeat_vote, missing_abort, reserved_abort, expired_abort };
+
+    fn init(stamp: anytype, requested: ?ExternalDecisionOwner) !?ExternalTimeline {
+        const owner = stamp.external_owner orelse {
+            if (requested != null or stamp.external_binding != null) return error.InvalidTimelineDecision;
+            return null;
+        };
+        try owner.validate();
+        if (!owner.eql(requested orelse return error.ExternalTransactionDecisionRequired))
+            return error.ExternalTransactionDecisionChanged;
+        const binding = stamp.external_binding orelse return error.InvalidTimelineOwner;
+        if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, stamp.entry.owner.incarnation))
+            return error.InvalidTimelineOwner;
+        return .{ .owner = owner, .binding = binding };
+    }
+
+    fn requireMarkers(writes: []const docstore.KVPair) !void {
+        if (writes.len != 2 or !std.mem.eql(u8, writes[0].key, &internal_keys.ordered_document_applied_entry_key) or
+            !range_visibility.reserved(writes[1].key) or std.mem.eql(u8, writes[0].key, writes[1].key))
+            return error.InvalidTimelinePosition;
+    }
+
+    // An additional DAG authority vote attaches to the existing prepared
+    // image. It consumes its own ordered position without moving the vote,
+    // adding a debt or advancing the closed time. An expired, absent ABORT
+    // similarly retains the existing admission floor without a new record.
+    fn advance(self: ExternalTimeline, batch: anytype, entry: range_visibility.Entry) !void {
+        const prior = try visibility_receipts.readOrderedApplyReceiptTxn(batch) orelse return error.InvalidTimelinePosition;
+        if (entry.predecessor != prior.index) return error.InvalidTimelinePosition;
+        var metadata: range_visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareBoundControl(batch, .{ .term = entry.term, .index = entry.index }, self.binding, entry.owner.lineage) orelse
+            return error.InvalidTimelinePosition;
+        for (markers) |marker| try batch.put(marker.key, marker.value);
+    }
+
+    fn stage(self: ExternalTimeline, batch: anytype, id: TxnId, effect: TimelineEffect) !void {
+        if (effect.unstarted or effect.decision_route != null or effect.prepare_roster != null or effect.votes.len != 0)
+            return error.InvalidTimelineDecision;
+        switch (self.phase) {
+            .expired_abort, .missing_abort => {
+                if (batch.get(&makeRecordKey(id))) |_| return error.InvalidTimelineDecision else |err| if (err != error.NotFound) return err;
+                if (self.phase == .expired_abort) {
+                    if (try TxnManager.readExternalExpiryFloor(batch) < self.owner.expires_at_unix_ns or
+                        try range_visibility.outcome(batch, id) != null) return error.InvalidTimelineDecision;
+                    if (batch.get(&range_visibility.intentKey(id))) |_| return error.InvalidTimelineVote else |err| if (err != error.NotFound) return err;
+                    return self.advance(batch, effect.entry);
+                }
+            },
+            .reserved_abort => {
+                const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
+                if (record.status != .pending or record.external_decision_owner != null or !record.document_revisions or
+                    record.prepared or record.intent_revision != 0 or record.coordinator or record.retain_terminal)
+                    return error.ExternalTransactionDecisionChanged;
+            },
+            .normal, .repeat_vote => {
+                const record = try decodeRecord(try batch.get(&makeRecordKey(id)));
+                const at = try externalVisibility(batch, id, record, self.owner);
+                if (self.phase == .repeat_vote) {
+                    if (record.status != .pending or at == null or record.external_commit_started) return error.InvalidTimelineVote;
+                    return self.advance(batch, effect.entry);
+                }
+                switch (effect.command) {
+                    .prepare => if (record.status != .pending or at != null) return error.InvalidTimelineVote,
+                    .resolve => |resolution| {
+                        if (record.status != .pending or at == null or record.external_commit_started != (resolution.commit != null))
+                            return error.InvalidTimelineDecision;
+                    },
+                    .abort_unprepared => if (record.status != .pending or at != null) return error.InvalidTimelineDecision,
+                    .confirm => |confirmation| if (record.status == .pending or at != confirmation.commit) return error.InvalidTimelineDecision,
+                    else => return error.InvalidTimelineRecord,
+                }
+            },
+        }
+        if (try visibility_receipts.stageVisibility(batch, effect.entry, effect.command) != .apply)
+            return error.InvalidTimelinePosition;
+    }
+};
+
 const TimelineEffect = struct {
+    external: ?ExternalTimeline = null,
     independent_worker: bool = false,
     unstarted: bool = false,
     decision_route: ?DecisionRoute = null,
@@ -1001,8 +1118,13 @@ const TimelineEffect = struct {
             else => return error.InvalidTimelineRecord,
         };
         const roster_key = makeSidecarKey(participants_prefix, id);
-        for (writes) |pair| if (std.mem.eql(u8, pair.key, &roster_key)) return error.InvalidTimelineRecord;
+        // Only metadata-owned pre-BEGIN aborts construct a local roster
+        // in these writes. Native absent-BEGIN delivery constructs its own.
+        if (self.external == null or (self.external.?.phase != .missing_abort and self.external.?.phase != .reserved_abort)) {
+            for (writes) |pair| if (std.mem.eql(u8, pair.key, &roster_key)) return error.InvalidTimelineRecord;
+        }
         for (deletes) |key| if (std.mem.eql(u8, key, &roster_key)) return error.InvalidTimelineRecord;
+        if (self.external) |external| return external.stage(batch, id, self);
         if (self.unstarted) {
             const route = self.decision_route orelse return error.InvalidTimelineDecision;
             if (self.command != .abort_unprepared or route.ordinal == 0 or route.ordinal >= route.roster.len or
@@ -1058,10 +1180,16 @@ pub fn verifyDecisionReplay(store: *DocStore, id: TxnId, version: u64, decision:
 fn verifyDecisionInRead(alloc: Allocator, read: anytype, id: TxnId, version: u64, decision: TimelineDecision) !void {
     const marker = try visibility_receipts.readOrderedApplyReceiptTxn(read) orelse return error.InvalidTimelinePosition;
     try range_visibility.verifyHead(read, decision.entry.owner, marker);
+    const external = try ExternalTimeline.init(decision, decision.external_owner);
+    if (external != null and (decision.route != null or decision.fence_unstarted or decision.votes.len != 0))
+        return error.InvalidTimelineDecision;
     const evidence = try range_visibility.outcome(read, id) orelse return error.MissingTimelineDecision;
     if (decision.route) |route| try route.verify(alloc, read, id, false);
     if (evidence.ordinal != decision.ordinal() or !std.meta.eql(evidence.commit, decision.commit)) return error.InvalidTimelineDecision;
     const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+    if (external) |proof| {
+        if (try externalVisibility(read, id, record, proof.owner) != decision.commit) return error.InvalidTimelineDecision;
+    } else if (record.external_decision_owner != null) return error.ExternalTransactionDecisionRequired;
     if (version == 0 or record.finalized_at != version or !record.intents_resolved_known or !record.intents_resolved or
         (if (decision.commit != null) record.status != .committed or record.commit_version != version else record.status != .aborted))
         return error.InvalidTimelineDecision;
@@ -1094,6 +1222,10 @@ pub const DecisionRoute = struct {
 };
 
 pub const TimelineDecision = struct {
+    /// Metadata owns this decision. Its physical version is independent of
+    /// the local statement reservation. Neither field grants a native vote.
+    external_owner: ?ExternalDecisionOwner = null,
+    external_binding: ?range_visibility.Binding = null,
     /// Local scheduling only. Never encoded in the decision or receipt.
     independent_worker: bool = false,
     /// Only an authenticated participant delivery may fence an absent BEGIN.
@@ -1252,6 +1384,10 @@ pub const DagPublicationActivation = struct {
 };
 
 pub const TimelinePrepare = struct {
+    /// Metadata owns this decision. Its physical version is independent of
+    /// the local statement reservation. Neither field grants a native vote.
+    external_owner: ?ExternalDecisionOwner = null,
+    external_binding: ?range_visibility.Binding = null,
     /// Local scheduling only. Never included in the replicated vote.
     independent_worker: bool = false,
     roster: ?[]const []const u8 = null,
@@ -2331,15 +2467,31 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
-        if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
-        if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0 or extra_batch.publication_prepare_sink != null or extra_batch.external_decision_owner != null or record.dag_source_required)) return error.InvalidTimelineVote;
+        const external: ?ExternalTimeline = if (extra_batch.timeline_vote) |vote| blk: {
+            var participant = try ExternalTimeline.init(vote, extra_batch.external_decision_owner) orelse break :blk null;
+            if (vote.ordinal != null or vote.roster != null or record.native_pin != null or
+                record.external_commit_started or extra_batch.publication_prepare_sink != null) return error.InvalidTimelineVote;
+            if (!first_prepare) {
+                // Only the existing immutable source/authority repeat paths
+                // may reach the writer after an external vote has been cast.
+                if (!record.prepared or (!record.dag_source_required and !record.dag_prepared))
+                    return error.TimelineDecisionRequired;
+                participant.phase = .repeat_vote;
+            }
+            break :blk participant;
+        } else null;
+        if (external == null) {
+            if (!first_prepare and try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
+            if (extra_batch.timeline_vote != null and (!first_prepare or intents.len == 0 or extra_batch.publication_prepare_sink != null or
+                extra_batch.external_decision_owner != null or record.dag_source_required)) return error.InvalidTimelineVote;
+        }
         if (extra_batch.timeline_vote != null and record.coordinator) {
             const resolved = try self.getResolvedParticipants(self.alloc, txn_id);
             defer freeParticipantList(self.alloc, resolved);
             if (resolved.len != 0) return error.InvalidTimelineVote;
         }
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_vote) |vote|
-            .{ .independent_worker = vote.independent_worker, .entry = vote.entry, .prepare_roster = vote.roster, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
+            .{ .external = external, .independent_worker = vote.independent_worker, .entry = vote.entry, .prepare_roster = vote.roster, .command = .{ .prepare = .{ .id = txn_id, .vote = vote.assignment, .ordinal = vote.ordinal } } }
         else
             null;
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
@@ -2355,6 +2507,7 @@ pub const TxnManager = struct {
             if (record.dag_prepared) return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{
                 .previous = 0,
                 .next = 0,
+                .timeline = timeline_effect,
                 .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = vote } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
                 .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
@@ -2373,6 +2526,7 @@ pub const TxnManager = struct {
             const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
                 .previous = 0,
                 .next = 0,
+                .timeline = timeline_effect,
                 .dag_batch = .{ .attach_vote = .{ .id = txn_id, .payload = vote } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
                 .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
@@ -2389,7 +2543,10 @@ pub const TxnManager = struct {
                 return error.InvalidTxnRecord;
             if (record.dag_source_required) {
                 if (!try self.dagSourcePrepareStatus(txn_id, owner, digest)) return error.IntentSnapshotChanged;
-                return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, null, null);
+                return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, if (timeline_effect) |effect|
+                    .{ .previous = 0, .next = 0, .timeline = effect }
+                else
+                    null, null);
             }
             if (!first_prepare) return error.GraphConstraintAttemptConflict;
             record.dag_source_required = true;
@@ -2406,11 +2563,13 @@ pub const TxnManager = struct {
             return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{
                 .previous = 0,
                 .next = 0,
+                .timeline = timeline_effect,
                 .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = replay } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
                 .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
             }, null);
         }
+        if (!first_prepare and external != null) return error.InvalidTimelineVote;
         if (!first_prepare and extra_batch.dag_prepare != null) return error.GraphConstraintAttemptConflict;
         record.dag_prepared = extra_batch.dag_prepare != null;
         if (extra_batch.replication_prepare) |source| {
@@ -2763,7 +2922,8 @@ pub const TxnManager = struct {
             // and publication hooks still require the full conflict set.
             .primary_only = timeline_effect != null and extra_batch.writes.len == 0 and extra_batch.deletes.len == 0 and
                 extra_batch.replication_prepare == null and extra_batch.publication_capture == null and
-                extra_batch.publication_prepare_sink == null and extra_batch.dag_prepare == null and extra_batch.dag_source == null,
+                extra_batch.publication_prepare_sink == null and extra_batch.dag_prepare == null and extra_batch.dag_source == null and
+                !extra_batch.dag_source_provisional,
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
             .timeline_id = txn_id,
@@ -2804,6 +2964,14 @@ pub const TxnManager = struct {
         const held = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
         if (!held.eql(owner)) return error.ExternalTransactionDecisionChanged;
         if (!record.prepared or record.status == .aborted) return error.DecisionConflict;
+        {
+            var read = try self.store.beginProbe();
+            defer read.abort();
+            if (try range_visibility.hasInstalledTimeline(&read)) {
+                _ = try externalVisibility(&read, txn_id, record, owner) orelse return error.MissingTimelineVote;
+                try ExternalTimeline.requireMarkers(extra.writes);
+            }
+        }
         if (extra.dag_publication_activation) |journal| {
             if (journal.source_bound != record.dag_source_required or record.status != .pending or
                 (journal.already_applied and !record.external_commit_started))
@@ -2882,14 +3050,25 @@ pub const TxnManager = struct {
         };
     }
 
+    fn externalAbortReservation(id: TxnId, extra: ResolutionExtraBatch, phase: ExternalTimeline.Phase) !ReservationChange {
+        var change = orderedTerminalReservation(extra) orelse ReservationChange{ .previous = 0, .next = 0 };
+        change.timeline_id = id;
+        if (extra.timeline_decision) |decision| {
+            var proof = try ExternalTimeline.init(decision, extra.external_decision_owner) orelse return error.InvalidTimelineDecision;
+            proof.phase = phase;
+            change.timeline = .{ .external = proof, .entry = decision.entry, .command = .{ .abort_unprepared = .{ .id = id } } };
+        }
+        return change;
+    }
+
     fn fenceMissingExternalAbort(self: *TxnManager, id: TxnId, timestamp: u64, extra: ResolutionExtraBatch) !StagedResolutionOutcome {
         const owner = extra.external_decision_owner.?;
         try owner.validate();
         const source = extra.replication_resolution;
         if (source) |input| try requireReplicationResolution(id, owner, input);
         if (source == null and try self.externalExpiryFloor() >= owner.expires_at_unix_ns) {
-            const ticket = if (extra.completion_writes.len != 0 or extra.completion_deletes.len != 0 or extra.preseal_graph_abort != null or extra.dag_authority_outbox != null)
-                try self.applyBatchStaged(extra.completion_writes, extra.completion_deletes, null, orderedTerminalReservation(extra), null)
+            const ticket = if (extra.timeline_decision != null or extra.completion_writes.len != 0 or extra.completion_deletes.len != 0 or extra.preseal_graph_abort != null or extra.dag_authority_outbox != null)
+                try self.applyBatchStaged(extra.completion_writes, extra.completion_deletes, null, try externalAbortReservation(id, extra, .expired_abort), null)
             else
                 null;
             return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
@@ -2918,11 +3097,8 @@ pub const TxnManager = struct {
                 try writes.append(self.alloc, .{ .key = &resolved_key, .value = value });
         }
         try writes.appendSlice(self.alloc, extra.completion_writes);
-        const reservation: ?ReservationChange = if (source) |input| .{
-            .previous = 0,
-            .next = 0,
-            .source_resolution = .{ .input = input, .revision = 0, .status = .aborted },
-        } else orderedTerminalReservation(extra);
+        var reservation = try externalAbortReservation(id, extra, .missing_abort);
+        if (source) |input| reservation.source_resolution = .{ .input = input, .revision = 0, .status = .aborted };
         const ticket = try self.applyBatchStaged(writes.items, extra.completion_deletes, null, reservation, null);
         return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
     }
@@ -2998,7 +3174,7 @@ pub const TxnManager = struct {
         }
         for (extra.completion_writes) |write| try plan.put(write.key, write.value);
         for (extra.completion_deletes) |key| try plan.erase(key);
-        const ticket = try self.applyBatchStaged(plan.writes.items, plan.deletes.items, null, orderedTerminalReservation(extra), extra.commit_participant);
+        const ticket = try self.applyBatchStaged(plan.writes.items, plan.deletes.items, null, try externalAbortReservation(id, extra, .reserved_abort), extra.commit_participant);
         return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
     }
 
@@ -3186,7 +3362,15 @@ pub const TxnManager = struct {
         extra_batch: ResolutionExtraBatch,
         legacy_terminal: ?LegacyTerminalResolution,
     ) !StagedResolutionOutcome {
-        if (extra_batch.timeline_decision != null and (extra_batch.external_decision_owner != null or legacy_terminal != null or extra_batch.source_retirement != null)) return error.InvalidTimelineDecision;
+        const external: ?ExternalTimeline = if (extra_batch.timeline_decision) |decision| blk: {
+            if (legacy_terminal != null or extra_batch.source_retirement != null or timestamp == 0 or
+                status == .pending or (status == .committed) != (decision.commit != null)) return error.InvalidTimelineDecision;
+            const participant = try ExternalTimeline.init(decision, extra_batch.external_decision_owner);
+            if (participant != null and (decision.route != null or decision.fence_unstarted or decision.votes.len != 0 or
+                extra_batch.native_pin != null or extra_batch.publication_terminal_sink != null))
+                return error.InvalidTimelineDecision;
+            break :blk participant;
+        } else null;
         if (extra_batch.preseal_graph_abort != null and (status != .aborted or extra_batch.external_decision_owner == null or
             extra_batch.dag_upload_completion != null or extra_batch.completion_owner != null or extra_batch.replication_resolution != null or
             extra_batch.publication_terminal_sink != null or extra_batch.replay != null or legacy_terminal != null))
@@ -3213,6 +3397,8 @@ pub const TxnManager = struct {
                 return self.fenceMissingExternalAbort(txn_id, timestamp, extra_batch);
             return err;
         };
+        if (extra_batch.timeline_decision != null and record.external_decision_owner != null and external == null)
+            return error.ExternalTransactionDecisionRequired;
         if (extra_batch.dag_authority_outbox != null and (record.dag_source_required or record.replication_source_required or record.publication_capture_required))
             return error.InvalidTxnRecord;
         if (extra_batch.dag_upload_completion) |generated| {
@@ -3331,21 +3517,20 @@ pub const TxnManager = struct {
         }
         const was_terminal = record.status != .pending;
         const timeline_effect: ?TimelineEffect = if (extra_batch.timeline_decision) |decision| blk: {
-            if (timestamp == 0 or status == .pending or (status == .committed) != (decision.commit != null)) return error.InvalidTimelineDecision;
             if (was_terminal and record.intents_resolved_known and record.intents_resolved) {
                 if (record.status != status or record.finalized_at != timestamp or
                     (status == .committed and record.commit_version != timestamp))
                     return error.InvalidTimelineDecision;
-                break :blk .{ .entry = decision.entry, .decision_route = decision.route, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
+                break :blk .{ .external = external, .entry = decision.entry, .decision_route = decision.route, .command = .{ .confirm = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
             }
             // A failed prepare can leave a durable BEGIN on the
             // coordinator or a participant. Missing evidence on a prepared
             // record must still fail through the ordinary reservation check.
             if (status == .aborted and !was_terminal and record.prepared_known and !record.prepared and record.intent_revision == 0) {
                 if (decision.votes.len != 0) return error.InvalidVote;
-                break :blk .{ .entry = decision.entry, .decision_route = decision.route, .command = .{ .abort_unprepared = .{ .id = txn_id, .ordinal = decision.ordinal() } } };
+                break :blk .{ .external = external, .entry = decision.entry, .decision_route = decision.route, .command = .{ .abort_unprepared = .{ .id = txn_id, .ordinal = decision.ordinal() } } };
             }
-            break :blk .{ .independent_worker = decision.independent_worker, .entry = decision.entry, .decision_route = decision.route, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
+            break :blk .{ .external = external, .independent_worker = decision.independent_worker, .entry = decision.entry, .decision_route = decision.route, .votes = decision.votes, .command = .{ .resolve = .{ .id = txn_id, .commit = decision.commit, .ordinal = decision.ordinal() } } };
         } else null;
         if (record.external_decision_owner) |owner| {
             if (extra_batch.external_decision_owner) |requested| {
@@ -3371,7 +3556,7 @@ pub const TxnManager = struct {
         };
         if (was_terminal and record.intents_resolved_known and record.intents_resolved) {
             const confirmation: ?ReservationChange = if (timeline_effect) |effect|
-                .{ .previous = 0, .next = 0, .timeline = effect }
+                .{ .previous = 0, .next = 0, .timeline = effect, .preseal_graph_abort = extra_batch.preseal_graph_abort, .ordered_publication_outbox = extra_batch.dag_authority_outbox }
             else if (try self.keyExists(&range_visibility.decisionKey(txn_id)))
                 return error.TimelineDecisionRequired
             else
@@ -3805,6 +3990,9 @@ pub const TxnManager = struct {
         if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
         if (record.status != .pending) return TxnError.DecisionConflict;
         if (!record.dag_source_required) return false;
+        if (try range_visibility.hasInstalledTimeline(&read)) {
+            _ = try externalVisibility(&read, txn_id, record, owner) orelse return error.MissingTimelineVote;
+        }
         const stored = try read.get(&makeSidecarKey(dag_source_input_prefix, txn_id));
         if (!std.mem.eql(u8, stored, &digest)) return error.GraphConstraintAttemptConflict;
         return true;
@@ -3817,7 +4005,55 @@ pub const TxnManager = struct {
         const record = try decodeRecord(raw);
         if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved)
             return null;
+        if (try range_visibility.hasInstalledTimeline(read)) {
+            if (!record.dag_source_required) return null;
+            const owner = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+            _ = try externalVisibility(read, txn_id, record, owner) orelse return error.MissingTimelineVote;
+        }
+        // Keep the packet lookup last. Its bytes borrow this view.
         return DagPreparedSource.readPacket(read, txn_id);
+    }
+
+    /// A covered position cannot stand in for a pending source seal. Check
+    /// the packet and authority together, even after the upload was consumed.
+    /// Resolution removes the packet and leaves the durable decision.
+    pub fn verifyRegistryDagSourcePacket(
+        alloc: Allocator,
+        store: *DocStore,
+        txn_id: TxnId,
+        owner: ExternalDecisionOwner,
+        version: u64,
+        position: @import("db/types.zig").OrderedApplyReceipt,
+        binding: range_visibility.Binding,
+        lineage: [16]u8,
+        seal: ?@import("db/artifact_publication_transport.zig").DagSeal,
+    ) !void {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const marker = try visibility_receipts.readOrderedApplyReceiptTxn(&read) orelse return error.InvalidTimelinePosition;
+        if (try visibility_receipts.orderedApplyDisposition(marker, position) != .already_applied) return error.InvalidTimelinePosition;
+        try range_visibility.verifyHead(&read, .{ .lineage = lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner }, marker);
+        const record = try decodeRecord(try read.get(&makeRecordKey(txn_id)));
+        if (!record.dag_source_required) return error.GraphConstraintNotReady;
+        _ = try externalVisibility(&read, txn_id, record, owner);
+        // A source seals its preview before the registry chooses the
+        // terminal physical version. They need not be equal.
+        if (version == 0) return error.InvalidBatchRequest;
+        if (record.status != .pending) return;
+        const custody = try @import("db/artifact_publication_transport.zig").DagCustody.read(&read, txn_id);
+        if (seal) |expected| {
+            if (!std.meta.eql(custody orelse return error.GraphConstraintAttemptConflict, expected.upload))
+                return error.GraphConstraintAttemptConflict;
+        } else if (custody != null) return error.GraphConstraintAttemptConflict;
+        const packet = (try DagPreparedSource.readPacket(&read, txn_id)) orelse return error.GraphConstraintNotReady;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const image = try DagPreparedSource.decode(arena.allocator(), packet);
+        const namespace = @import("db/online_source_contract.zig").namespaceBytes(binding.namespace);
+        if (!std.mem.eql(u8, &image.transaction, &txn_id) or !std.mem.eql(u8, &image.namespace, &namespace))
+            return error.GraphConstraintAttemptConflict;
+        if (seal) |expected| if (!std.mem.eql(u8, &expected.source_binding_digest, &try image.authorityBindingDigest()))
+            return error.GraphConstraintAttemptConflict;
     }
 
     /// Capture a separately routed authority's BEGIN under the source apply
@@ -4079,6 +4315,11 @@ pub const TxnManager = struct {
             const actual = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
             if (!actual.eql(expected) or record.external_commit_started or !record.dag_source_required) return error.ExternalTransactionDecisionChanged;
         }
+        if (try range_visibility.hasInstalledTimeline(&writer)) {
+            // A journal prepare image alone cannot create a native vote.
+            _ = try externalVisibility(&writer, source.transaction, record, owner orelse return error.ExternalTransactionDecisionRequired) orelse
+                return error.MissingTimelineVote;
+        }
         const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
         if (already_sealed) {
             const sealed = try @import("db/artifact_publication_transport.zig").DagCustody.read(&writer, source.transaction);
@@ -4110,12 +4351,21 @@ pub const TxnManager = struct {
     }
 
     pub fn isResolvedDagSource(read: anytype, txn_id: TxnId, owner: ExternalDecisionOwner, commit_version: u64) !bool {
+        return isResolvedDagSourceAt(read, txn_id, owner, commit_version, null);
+    }
+
+    pub fn isResolvedDagSourceAt(read: anytype, txn_id: TxnId, owner: ExternalDecisionOwner, commit_version: u64, statement_time: ?[16]u8) !bool {
         const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return false else return err;
         const record = try decodeRecord(raw);
         const saved_owner = record.external_decision_owner orelse return false;
         if (!saved_owner.eql(owner)) return error.ExternalTransactionDecisionChanged;
         if (record.status == .pending) return false;
         if (record.status != .committed or record.commit_version != commit_version) return TxnError.DecisionConflict;
+        if (try range_visibility.recoveryOwner(read) != null) {
+            const bytes = statement_time orelse return TxnError.DecisionConflict;
+            const committed = try externalVisibility(read, txn_id, record, owner) orelse return error.MissingTimelineDecision;
+            if (std.mem.readInt(u128, &bytes, .big) != @backingInt(committed)) return TxnError.DecisionConflict;
+        } else if (statement_time != null) return TxnError.DecisionConflict;
         return record.intents_resolved_known and record.intents_resolved;
     }
 
@@ -4668,6 +4918,24 @@ pub const TxnManager = struct {
         return .{ .id = id, .participant = participant, .at = observed.logical orelse return error.InvalidTimelineVote };
     }
 
+    /// External enlistment is authenticated by the metadata registry, not
+    /// the native coordinator's participant ordinal. Read all proof from a
+    /// single physical snapshot, including the outstanding ordered debt.
+    pub fn readExternalTimelineVote(self: *TxnManager, id: TxnId, owner: ExternalDecisionOwner, expected: RecoveryOwner) !?VisibilityTime {
+        try owner.validate();
+        var read = try self.store.beginRead();
+        defer read.abort();
+        const active = try range_visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
+        if (!std.meta.eql(active, expected)) return error.InvalidTimelineOwner;
+        const record = try self.decodeOwnedRecord(read.get(&makeRecordKey(id)) catch |err| switch (err) {
+            error.NotFound => return error.TxnNotFound,
+            else => return err,
+        });
+        const at = try externalVisibility(&read, id, record, owner);
+        if (record.status != .pending) return TxnError.DecisionConflict;
+        return at;
+    }
+
     /// An expired coordinator is a proposal candidate only. Recheck the
     /// entire scan identity and prepare vote in a single read before enqueue.
     pub fn readRecoveryPending(self: *TxnManager, alloc: Allocator, item: TxnSummary) !ParticipantState {
@@ -4720,7 +4988,13 @@ pub const TxnManager = struct {
     fn recoverySummary(read: anytype, owner: ?RecoveryOwner, txn_id: TxnId, record: TxnRecord) !TxnSummary {
         const recovery: TimelineRecovery = if (owner) |bound|
             TimelineRecovery.capture(read, bound, txn_id, record) catch |err| switch (err) {
-                error.InvalidTimelineRecord, error.NotFound => .invalid,
+                error.InvalidTimelineRecord,
+                error.InvalidTimelineVote,
+                error.MissingTimelineVote,
+                error.InvalidTimelineDecision,
+                error.MissingTimelineDecision,
+                error.NotFound,
+                => .invalid,
                 else => return err,
             }
         else
@@ -4819,6 +5093,7 @@ pub const TxnManager = struct {
     fn requireTimelineCompletion(self: *TxnManager, txn_id: TxnId, members: []const []const u8, extra: MutationExtraBatch) !void {
         if (try self.keyExists(&range_visibility.intentKey(txn_id))) return error.TimelineDecisionRequired;
         if (extra.timeline_completion) |ack| {
+            if (ack.decision.external_owner != null or ack.decision.external_binding != null) return error.InvalidTimelineDecision;
             const route = ack.decision.route orelse return error.InvalidTimelineDecision;
             if (extra.writes.len != 2 or !participantListsEqual(route.roster, members)) return error.InvalidTimelineDecision;
             var read = try self.store.beginRead();
@@ -4828,11 +5103,22 @@ pub const TxnManager = struct {
                 const held = try range_visibility.outcome(&read, txn_id) orelse return error.MissingTimelineDecision;
                 if (!held.certified) return error.IncompleteDelivery;
             }
-        } else if (try self.keyExists(&range_visibility.decisionKey(txn_id))) {
-            var read = try self.store.beginRead();
+        } else {
+            var read = try self.store.beginProbe();
             defer read.abort();
-            const held = try range_visibility.outcome(&read, txn_id) orelse return error.MissingTimelineDecision;
+            const outcome = try range_visibility.outcome(&read, txn_id);
+            if (!try range_visibility.hasInstalledTimeline(&read)) {
+                if (outcome != null) return error.MissingTimelineBaseline;
+                return;
+            }
+            const held = outcome orelse return error.MissingTimelineDecision;
             if (held.ordinal != null) return error.TimelineDecisionRequired;
+            const record = try decodeRecord(try read.get(&makeRecordKey(txn_id)));
+            if (record.external_decision_owner != null) {
+                const requested = extra.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+                _ = try externalVisibility(&read, txn_id, record, requested);
+                try ExternalTimeline.requireMarkers(extra.writes);
+            } else if (extra.external_decision_owner != null) return error.ExternalTransactionDecisionChanged;
         }
     }
 
@@ -6082,6 +6368,13 @@ pub const TxnManager = struct {
         var read = try self.store.beginRead();
         defer read.abort();
         const outcome = try range_visibility.outcome(&read, id) orelse return false;
+        if (outcome.ordinal == null) {
+            const record = try decodeRecord(try read.get(&makeRecordKey(id)));
+            if (record.external_decision_owner) |owner| {
+                _ = try externalVisibility(&read, id, record, owner);
+                return true;
+            }
+        }
         return outcome.ordinal == 0;
     }
 
@@ -6457,6 +6750,13 @@ pub const TxnManager = struct {
     }
 
     fn deleteMetadataOrdered(self: *TxnManager, txn_id: TxnId, record: TxnRecord, extra_batch: MutationExtraBatch, purge: bool) !void {
+        // Ordinary native cleanup cannot release metadata-owned statement
+        // evidence. Neither an elapsed TTL nor a local ACK proves handoff.
+        if (record.external_decision_owner != null) {
+            var read = try self.store.beginProbe();
+            defer read.abort();
+            if (try range_visibility.hasInstalledTimeline(&read)) return error.ExternalTransactionDecisionRequired;
+        }
         // All deletion paths retain the native decision until lock retirement,
         // including bulk GC and direct cleanup after coordinator ACK.
         if (!try self.nativeLockCleanupReady(txn_id)) return error.LockOwnerBusy;
@@ -6727,6 +7027,7 @@ pub const TxnManager = struct {
     fn primaryResolution(change: ReservationChange, writes: []const docstore.KVPair, deletes: []const []const u8) bool {
         const resolution = change.dag_source_resolution orelse return false;
         if (change.timeline == null or change.dag_batch != null or change.publication != null or
+            change.ordered_publication_outbox != null or change.preseal_graph_abort != null or
             change.capture != null or change.terminal != null or change.source_ack != null or change.source_resolution != null or
             resolution.required or resolution.acceptances.len != 0 or resolution.upload_completion != null) return false;
         for (writes) |kv| if (!primaryResolutionKey(kv.key)) return false;
@@ -12353,6 +12654,201 @@ test "transaction participant batch releases migration allocations on every fail
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+const ExternalStatementFixture = struct {
+    const binding: range_visibility.Binding = .{ .root = 13, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
+    const registry: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    const id: TxnId = @splat(83);
+
+    fn entry(index: u64) range_visibility.Entry {
+        return .{ .owner = .{ .lineage = @splat(21), .incarnation = binding.domain().? }, .term = 2, .index = index, .predecessor = index - 1 };
+    }
+
+    fn markers(store: *DocStore, metadata: *range_visibility.MetadataReceipt, index: u64) ![]const docstore.KVPair {
+        return (try metadata.prepareAt(store, .{ .term = 2, .index = index }, .{ .control = entry(index).owner.lineage }, binding)).?;
+    }
+
+    fn begin(store: *DocStore, manager: *TxnManager) !void {
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try visibility_receipts.stageVisibility(&txn, entry(1), .{ .baseline = VisibilityTime.tick(1) });
+            try txn.commit();
+        }
+        var metadata: range_visibility.MetadataReceipt = .{};
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, &.{"owner"}, true, true, .{
+            .external_decision_owner = registry,
+            .ordered_begin = true,
+            .writes = try markers(store, &metadata, 2),
+        });
+    }
+
+    fn checkRecovery(manager: *TxnManager) !void {
+        const page = try manager.listTransactionsPage(std.testing.allocator, null, 2);
+        defer std.testing.allocator.free(page.items);
+        try std.testing.expectEqual(1, page.items.len);
+        try std.testing.expect(page.items[0].timeline_recovery == .participant);
+        try std.testing.expect(try manager.deliverySummary(id) == null);
+    }
+
+    fn prepare(index: u64) TimelinePrepare {
+        return .{
+            .external_owner = registry,
+            .external_binding = binding,
+            .entry = entry(index),
+            .assignment = .{ .physical = index, .dependency = VisibilityTime.tick(0), .proposed = VisibilityTime.tick(index) },
+        };
+    }
+
+    fn decision(index: u64, at: ?VisibilityTime) TimelineDecision {
+        return .{ .external_owner = registry, .external_binding = binding, .entry = entry(index), .commit = at };
+    }
+};
+
+test "docstore statement timeline external prepared commit keeps metadata version and logical time across restart" {
+    const H = ExternalStatementFixture;
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "external-statement-commit");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    const owner = H.entry(1).owner;
+    var changed = H.registry;
+    changed.admission_digest[0] ^= 1;
+    const at = try VisibilityTime.tick(8).next();
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var manager = try TxnManager.init(a, &store);
+        defer manager.deinit();
+        try H.begin(&store, &manager);
+        try std.testing.expect(try manager.readExternalTimelineVote(H.id, H.registry, owner) == null);
+        const rows = [_]WriteIntent{.{ .key = "held", .value = "value" }};
+        var extra = MutationExtraBatch{ .external_decision_owner = H.registry, .timeline_vote = H.prepare(3) };
+        extra.timeline_vote.?.external_binding.?.root += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, manager.writeIntentsExtraBatch(H.id, &rows, &.{}, extra));
+        extra.timeline_vote = H.prepare(3);
+        try manager.writeIntentsExtraBatch(H.id, &rows, &.{}, extra);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, manager.readExternalTimelineVote(H.id, changed, owner));
+        var displaced = owner;
+        displaced.incarnation[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, manager.readExternalTimelineVote(H.id, H.registry, displaced));
+        try std.testing.expectError(error.InvalidTimelineDecision, manager.readTimelineVote(H.id, owner, &.{"owner"}, "owner"));
+    }
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var manager = try TxnManager.init(a, &store);
+        defer manager.deinit();
+        try std.testing.expectEqual(VisibilityTime.tick(3), (try manager.readExternalTimelineVote(H.id, H.registry, owner)).?);
+        try H.checkRecovery(&manager);
+        var metadata: range_visibility.MetadataReceipt = .{};
+        try std.testing.expectError(error.InvalidTimelinePosition, manager.activateExternalDecision(H.id, H.registry, .{}));
+        try manager.activateExternalDecision(H.id, H.registry, .{ .writes = try H.markers(&store, &metadata, 4) });
+        const delivery = ResolutionExtraBatch{ .external_decision_owner = H.registry, .timeline_decision = H.decision(5, at) };
+        var wrong = delivery;
+        wrong.timeline_decision.?.commit = VisibilityTime.tick(2);
+        try std.testing.expectError(error.InvalidTimelineDecision, manager.resolveIntentsWithExtraBatch(H.id, .committed, 77, wrong));
+        try std.testing.expect(try manager.hasIntents(H.id));
+        _ = try manager.resolveIntentsWithExtraBatch(H.id, .committed, 77, delivery);
+        try verifyDecisionReplay(&store, H.id, 77, delivery.timeline_decision.?);
+        try std.testing.expectError(error.InvalidTimelineDecision, verifyDecisionReplay(&store, H.id, 78, delivery.timeline_decision.?));
+        try std.testing.expectError(error.InvalidTimelineDecision, verifyDecisionReplay(&store, H.id, 77, H.decision(5, VisibilityTime.tick(8))));
+        try std.testing.expectError(error.ExternalTransactionDecisionRequired, manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{}));
+        try std.testing.expectError(error.InvalidTimelinePosition, manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{ .external_decision_owner = H.registry }));
+        try manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{
+            .external_decision_owner = H.registry,
+            .writes = try H.markers(&store, &metadata, 6),
+        });
+        try std.testing.expect(!try manager.cleanupTransactionMetadataIfEligible(H.id, 2000, 2000));
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try TxnManager.init(a, &store);
+    defer manager.deinit();
+    try H.checkRecovery(&manager);
+    _ = try manager.resolveIntentsWithExtraBatch(H.id, .committed, 77, .{ .external_decision_owner = H.registry, .timeline_decision = H.decision(7, at) });
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, @backingInt(at), .big);
+    try std.testing.expect(try TxnManager.isResolvedDagSourceAt(&read, H.id, H.registry, 77, bytes));
+    bytes[15] ^= 1;
+    try std.testing.expectError(error.DecisionConflict, TxnManager.isResolvedDagSourceAt(&read, H.id, H.registry, 77, bytes));
+    try std.testing.expectError(error.DecisionConflict, TxnManager.isResolvedDagSource(&read, H.id, H.registry, 77));
+}
+
+test "docstore statement timeline external zero row DAG votes attach once and preserve the abort fence" {
+    const H = ExternalStatementFixture;
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "external-statement-dag");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try TxnManager.init(a, &store);
+    defer manager.deinit();
+    try H.begin(&store, &manager);
+    const domain: dag.Digest = @splat(12);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("db/doc_identity.zig").writeNamespaceTxn(&txn, H.binding.namespace);
+        try dag.Storage.create(&txn, domain, 1);
+        try dag.Storage.activateNewIncarnation(&txn, domain, 1);
+        try txn.commit();
+    }
+    var source_vote = MutationExtraBatch{ .external_decision_owner = H.registry, .timeline_vote = H.prepare(3), .dag_source_provisional = true, .dag_source_input_digest = @splat(1) };
+    try manager.writeIntentsExtraBatch(H.id, &.{}, &.{}, source_vote);
+    source_vote.timeline_vote = H.prepare(4);
+    try manager.writeIntentsExtraBatch(H.id, &.{}, &.{}, source_vote);
+    const revision = (try manager.loadTransactionRecord(H.id)).intent_revision;
+    var metadata: range_visibility.MetadataReceipt = .{};
+    const namespace = @import("db/online_source_contract.zig").namespaceBytes(H.binding.namespace);
+    const source = try DagPreparedSource.init(H.id, namespace, &.{});
+    try manager.commitDagSourceSeal(source, revision, H.registry, null, &.{}, .{ .markers = try H.markers(&store, &metadata, 5) });
+    const clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, H.id, @splat(0), &.{});
+    var authority = MutationExtraBatch{
+        .external_decision_owner = H.registry,
+        .timeline_vote = H.prepare(6),
+        .journaled_dag_vote = true,
+        .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
+    };
+    try manager.writeIntentsExtraBatch(H.id, &.{}, &.{}, authority);
+    authority.timeline_vote = H.prepare(7);
+    try manager.writeIntentsExtraBatch(H.id, &.{}, &.{}, authority);
+    try std.testing.expectEqual(revision, (try manager.loadTransactionRecord(H.id)).intent_revision);
+    try std.testing.expectEqual(VisibilityTime.tick(3), (try manager.readExternalTimelineVote(H.id, H.registry, H.entry(7).owner)).?);
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const progress = try range_visibility.Progress.load(&read, H.entry(7).owner);
+        try std.testing.expectEqual(@as(u64, 7), progress.position.index);
+        try std.testing.expectEqual(VisibilityTime.tick(3), progress.last);
+    }
+    const absent: TxnId = @splat(77);
+    _ = try manager.resolveIntentsWithExtraBatch(absent, .aborted, 25, .{
+        .external_decision_owner = H.registry,
+        .timeline_decision = H.decision(8, null),
+        .resolved_participant = "owner",
+    });
+    try verifyDecisionReplay(&store, absent, 25, H.decision(8, null));
+    try std.testing.expectError(error.ExternalTransactionDecisionRequired, manager.initTransactionWithParticipantsCreatedAtAndRole(absent, 10, 1, &.{"owner"}, false));
+    try std.testing.expectEqual(VisibilityTime.tick(3), (try manager.readExternalTimelineVote(H.id, H.registry, H.entry(8).owner)).?);
+    _ = try manager.resolveIntentsWithExtraBatch(H.id, .aborted, 26, .{ .external_decision_owner = H.registry, .timeline_decision = H.decision(9, null) });
+    try verifyDecisionReplay(&store, H.id, 26, H.decision(9, null));
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectError(error.MissingTimelineVote, range_visibility.readReservation(&read, H.id));
 }
 
 test "external prepared coordinator retains LSM vote across cold timeout and requires exact resolution authority" {

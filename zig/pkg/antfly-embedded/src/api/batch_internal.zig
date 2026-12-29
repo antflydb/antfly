@@ -2096,6 +2096,15 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_abort_upload_phase != object.contains("dag_abort_upload")) return error.InvalidBatchRequest;
         const dag_authority_terminal = std.mem.eql(u8, phase_value.string, "external_resolve_dag_authority_journal_v1");
         const external_resolve = dag_authority_terminal or dag_abort_upload_phase or dag_publication_cycle or dag_resolve or external_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_v1");
+        const statement_time: ?[16]u8 = if (object.get("statement_time")) |item| decoded: {
+            if (!external_resolve or item != .string or item.string.len != 32 or out.req.restore_staging_scope != null)
+                return error.InvalidBatchRequest;
+            var time: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&time, item.string) catch return error.InvalidBatchRequest;
+            if (std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255) or
+                !std.mem.eql(u8, item.string, &std.fmt.bytesToHex(time, .lower))) return error.InvalidBatchRequest;
+            break :decoded time;
+        } else null;
         const external_ack = std.mem.eql(u8, phase_value.string, "external_acknowledge_v1");
         const dag_receipt_release = std.mem.eql(u8, phase_value.string, "external_release_dag_receipts_v1");
         if (dag_receipt_release != object.contains("dag_receipt_release")) return error.InvalidBatchRequest;
@@ -2348,7 +2357,9 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                     return error.InvalidBatchRequest;
                 };
             }
+            if (statement_time != null and status != .committed) return error.InvalidBatchRequest;
             break :transaction .{ .resolve = .{
+                .statement_time = statement_time,
                 .dag_publication_cycle = dag_publication_cycle,
                 .dag_abort_upload = abort_upload,
                 .dag_authority_terminal_journal = dag_authority_terminal,
@@ -3480,6 +3491,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                 }
             },
             .resolve => |resolve| {
+                if (resolve.statement_time) |time| {
+                    if (resolve.status != .committed or resolve.external_decision_owner == null or
+                        resolve.replication_source_permit != null or req.restore_staging_scope != null or
+                        std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255)) return error.InvalidBatchRequest;
+                }
                 if (resolve.statement_abort_group != 0) {
                     if (resolve.dag_abort_upload != null or resolve.dag_authority_terminal_journal or resolve.replication_source_permit != null or resolve.status != .aborted or resolve.commit_version == 0 or req.restore_staging_scope != null or resolve.external_decision_owner != null or resolve.completion_owner != null or resolve.source_scope != null or resolve.source_purpose != null or resolve.dag_publication_cycle or resolve.dag_source_acceptances.len != 0)
                         return error.InvalidBatchRequest;
@@ -3523,6 +3539,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
                         if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) (if (resolve.completion_owner != null) "external_resolve_dag_completion_v1" else "external_resolve_dag_v1") else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
                     });
+                    if (resolve.statement_time) |time| try writer.print(",\"statement_time\":\"{s}\"", .{&std.fmt.bytesToHex(time, .lower)});
                     if (resolve.dag_abort_upload) |upload| try writer.print(",\"dag_abort_upload\":{f}", .{std.json.fmt(upload, .{})});
                     if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
                     if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
@@ -6054,6 +6071,34 @@ test "completion begin wire nonhistory producer phases cannot downgrade or acqui
             try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, promoted));
         }
     }
+}
+
+test "external statement commit binds the full registry time without changing the logical version" {
+    const a = std.testing.allocator;
+    const authority: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    const time: [16]u8 = @splat(0xab);
+    var request: db_types.BatchRequest = .{ .transaction = .{ .resolve = .{
+        .txn_id = @splat(8),
+        .status = .committed,
+        .commit_version = 91,
+        .external_decision_owner = authority,
+        .statement_time = time,
+    } } };
+    const raw = try encodeBatchRequest(a, request);
+    defer a.free(raw);
+    var parsed = try parseInternalBatchRequest(a, raw);
+    defer parsed.deinit(a);
+    try std.testing.expectEqualDeep(request.transaction.?.resolve, parsed.req.transaction.?.resolve);
+    try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, raw));
+    const resolution = &request.transaction.?.resolve;
+    resolution.status = .aborted;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    resolution.status = .committed;
+    resolution.statement_time = @splat(0);
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    resolution.statement_time = time;
+    resolution.external_decision_owner = null;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }
 
 test "routed statement abort preserves coordinator only for typed recovery" {

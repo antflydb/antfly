@@ -100,7 +100,9 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 // index changes, owner retirement, predecessor and DAG fences. Earlier drafts
 // from 127 onward are not valid barriers.
 // It grants no permission to transfer a protected checkpoint.
-pub const statement_version: u16 = 136;
+// A registry-owned transaction carries its reservation on prepare and
+// the immutable registry time on commit. Do not drop either on replay.
+pub const statement_version: u16 = 137;
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;

@@ -25259,7 +25259,7 @@ pub const ProvisionedTableWriteSource = struct {
             defer self.endGroupOperation(table_name, group_id);
             if (topology_epoch != 0)
                 try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
-            if (request.external_decision_owner == null) return error.InvalidExternalDecisionOwner;
+            if (request.external_decision_owner == null or request.statement_time != null) return error.InvalidExternalDecisionOwner;
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnResolveGroupLocalWithRequest(alloc, group_id, table_name, request, cancellation);
         };
@@ -25276,6 +25276,7 @@ pub const ProvisionedTableWriteSource = struct {
                     .status = status,
                     .commit_version = commit_version,
                     .external_decision_owner = request.external_decision_owner,
+                    .statement_time = request.statement_time,
                 } },
             };
             if (topology_epoch != 0) {
@@ -25352,7 +25353,7 @@ pub const ProvisionedTableWriteSource = struct {
             defer cached.deinit(alloc);
             try applyReplicatedTransactionMutationWithCancellation(alloc, cached.db, table_name, group_id, .{
                 .sync_level = sync_level,
-                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner } },
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
             }, cancellation);
             // Transaction resolution already honors the requested sync level.
             // In particular, `.write` must not become coupled to an external
@@ -25367,7 +25368,7 @@ pub const ProvisionedTableWriteSource = struct {
             try validateProvisionedDbIdentityNamespace(alloc, self.catalog, table_name, group_id, &db);
             try applyReplicatedTransactionMutationWithCancellation(alloc, &db, table_name, group_id, .{
                 .sync_level = sync_level,
-                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner } },
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = status, .commit_version = commit_version, .external_decision_owner = request.external_decision_owner, .statement_time = request.statement_time } },
             }, cancellation);
             if (status == .committed) try drainManagedDbBeforeClose(&db);
             if (status == .committed) self.finishTransientManagedDbWriteBeforeClose(table_name, group_id, &db);
@@ -29060,6 +29061,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .status = status,
                 .commit_version = commit_version,
                 .external_decision_owner = request.external_decision_owner,
+                .statement_time = request.statement_time,
             } },
         }, topology_epoch, cancellation);
     }

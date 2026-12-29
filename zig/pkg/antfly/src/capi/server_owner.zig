@@ -7805,6 +7805,18 @@ pub fn storageOwnerStatementParticipant(owner: ?*anyopaque, request: *const kern
     if (!std.meta.eql(domain, request.domain)) return .invalid_argument;
     const modules = @import("antfly_local_sources");
     const contract = modules.api_local_transaction_contract;
+    if (request.external_authority) |bytes| {
+        if (request.local_replay_sequence != null) return .invalid_argument;
+        const authority = modules.storage_transactions.ExternalDecisionOwner.decode(bytes) catch return .invalid_argument;
+        var manager = handle.db.core.initTxnManager() catch |err| return storageOwnerStatusFromError(err);
+        defer manager.deinit();
+        const vote = (manager.readExternalTimelineVote(request.id, authority, .{
+            .lineage = request.lineage,
+            .incarnation = domain,
+        }) catch |err| return storageOwnerStatusFromError(err)) orelse return storageOwnerStatusFromError(error.InvalidTimelineVote);
+        std.mem.writeInt(u128, &out.logical, @backingInt(vote), .big);
+        return .ok;
+    }
     const table = request.table_name.slice();
     const destination = contract.participantIdForGroup(handle.alloc, table, request.group_id) catch |err| return storageOwnerStatusFromError(err);
     defer handle.alloc.free(destination);
@@ -8060,6 +8072,11 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     }
     if (payload == .seal) {
         ordered.applySeal(handle.alloc, &handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err|
+            return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+        return .ok;
+    }
+    if (payload == .registry) {
+        ordered.applyRegistry(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), entry._reserved0 != 0) catch |err|
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
         return .ok;
     }

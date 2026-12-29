@@ -356,6 +356,14 @@ pub const ArtifactEffect = struct {
     }
 };
 
+/// Constructed by the ordered owner after verifying the mounted range
+/// and predecessor. No caller supplies this through the batch API.
+pub const RegistryApply = struct {
+    entry: Entry,
+    vote: ?Assignment,
+    independent_worker: bool = false,
+};
+
 pub const Assignment = struct {
     physical: u64,
     dependency: Time,

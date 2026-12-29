@@ -11821,7 +11821,7 @@ pub const DB = struct {
             return self.applyDagReceiptRelease(frame.transaction, frame.owner, frame.commit_version, switch (frame.scope) {
                 .authority => null,
                 .source => |upload| upload,
-            }, frame.participants, frame.entry, .{ .frame = frame, .sequence = sequence });
+            }, frame.participants, frame.entry, null, .{ .frame = frame, .sequence = sequence });
         }
         if (mutation.dag_authority_terminal) |frame| {
             if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
@@ -11854,7 +11854,7 @@ pub const DB = struct {
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
             try frame.validate();
             if (!frame.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
-            return self.applyExternalTransactionActivation(frame.transaction, frame.owner, frame.entry, null, .{
+            return self.applyExternalTransactionActivation(frame.transaction, frame.owner, frame.entry, null, null, .{
                 .binding = .{ .authority = .{ .seal = frame.seal, .vote_digest = frame.vote_digest } },
                 .sequence = sequence,
             });
@@ -11876,7 +11876,7 @@ pub const DB = struct {
                 mutation.dag_publication_activation != null or mutation.dag_publication_resolution != null)
                 return error.InvalidBatchRequest;
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
-            return self.applyDagPresealAbort(frame, sequence);
+            return self.applyDagPresealAbort(frame, sequence, null);
         }
         if (mutation.dag_publication_resolution) |frame| {
             if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
@@ -11898,7 +11898,7 @@ pub const DB = struct {
                 return error.InvalidBatchRequest;
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
             try frame.validate();
-            return self.applyExternalTransactionActivation(frame.seal.upload.transactionId(), frame.owner, frame.entry, null, .{
+            return self.applyExternalTransactionActivation(frame.seal.upload.transactionId(), frame.owner, frame.entry, null, null, .{
                 .binding = .{ .source = frame.seal },
                 .sequence = sequence,
             });
@@ -36443,21 +36443,22 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
-        if (request.ordered_receipt) |identity| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), identity)) {
-            .already_applied => return request.txn_id,
-            .apply => {},
-        };
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers: []const docstore_mod.KVPair = if (request.ordered_receipt) |identity|
+            try metadata.prepareAt(self.core.store, identity, .{ .control = request.statement_lineage }, self.statementBinding()) orelse return request.txn_id
+        else if (request.statement_lineage != null)
+            return error.OrderedApplyRequired
+        else
+            &.{};
         try request.owner.requireFreshVoteAt(if (request.ordered_receipt != null) request.admission_timestamp_ns else @max(1, currentTimeNs()));
         if (self.local_execution.restore_staging_required.load(.acquire) or request.restore_staging_scope != null) {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             try @import("restore_staging.zig").requireMutableScope(self.alloc, &read, request.restore_staging_scope);
         }
-        var receipt_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = if (request.ordered_receipt) |identity| orderedApplyReceiptWrite(identity, &receipt_buf) else null;
         var writes: std.ArrayList(docstore_mod.KVPair) = .empty;
         defer writes.deinit(self.alloc);
-        if (marker) |write| try writes.append(self.alloc, write);
+        try writes.appendSlice(self.alloc, markers);
         const lock_key = @import("../pessimistic_lock/transaction.zig").key(request.txn_id);
         var lock_bytes: ?[]u8 = null;
         defer if (lock_bytes) |bytes| self.alloc.free(bytes);
@@ -36471,6 +36472,7 @@ pub const DB = struct {
             try writes.append(self.alloc, .{ .key = &lock_key, .value = lock_bytes.? });
         }
         const extra: transactions_mod.MutationExtraBatch = .{
+            .ordered_begin = request.statement_lineage != null,
             .document_revision_scope = request.document_revision_scope,
             .external_decision_owner = request.owner,
             .native_pin = try self.relationPhysicalPin(),
@@ -38018,6 +38020,52 @@ pub const DB = struct {
     }
 
     pub fn sealReplicatedDagSource(self: *DB, txn_id: types.TxnId, owner: transactions_mod.ExternalDecisionOwner, commit_version: u64, identity: OrderedApplyReceipt) !void {
+        return self.sealOrderedDagSource(txn_id, owner, commit_version, identity, null, null);
+    }
+
+    pub fn sealReplicatedDagPublicationSource(
+        self: *DB,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        entry: OrderedApplyReceipt,
+        seal: @import("artifact_publication_transport.zig").DagSeal,
+    ) !void {
+        return self.sealOrderedDagSource(txn_id, owner, commit_version, entry, seal, null);
+    }
+
+    pub fn sealRegistryDagSource(
+        self: *DB,
+        id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        version: u64,
+        receipt: OrderedApplyReceipt,
+        upload: ?@import("artifact_publication_transport.zig").DagSeal,
+        lineage: [16]u8,
+    ) !void {
+        return self.sealOrderedDagSource(id, owner, version, receipt, upload, lineage);
+    }
+
+    fn sealOrderedDagSource(
+        self: *DB,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        identity: OrderedApplyReceipt,
+        upload: ?@import("artifact_publication_transport.zig").DagSeal,
+        lineage: ?[16]u8,
+    ) !void {
+        if (upload) |seal| {
+            const mirror = self.local_execution.replication_async_batch_mirror;
+            if (mirror != null) {
+                try self.enforceReplicationWriteGate();
+                try self.ensureDurableReplicationStartupBarrier();
+                try self.flushDurableReplicationOutboxes();
+            }
+            try self.commitOrderedDagPublicationSeal(txn_id, owner, commit_version, identity, seal, null, lineage);
+            if (mirror != null) try self.flushDurableReplicationOutboxes();
+            return;
+        }
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (commit_version == 0) return error.InvalidBatchRequest;
         try owner.validate();
@@ -38029,25 +38077,7 @@ pub const DB = struct {
             }
         };
         var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = Clock.now } };
-        _ = try local_mutation.sealPreparedTransactionDagSource(self, txn_id, commit_version, scratch.allocator(), &budget, identity, owner);
-    }
-
-    pub fn sealReplicatedDagPublicationSource(
-        self: *DB,
-        txn_id: types.TxnId,
-        owner: transactions_mod.ExternalDecisionOwner,
-        commit_version: u64,
-        entry: OrderedApplyReceipt,
-        seal: @import("artifact_publication_transport.zig").DagSeal,
-    ) !void {
-        const mirror = self.local_execution.replication_async_batch_mirror;
-        if (mirror != null) {
-            try self.enforceReplicationWriteGate();
-            try self.ensureDurableReplicationStartupBarrier();
-            try self.flushDurableReplicationOutboxes();
-        }
-        try self.commitReplicatedDagPublicationSeal(txn_id, owner, commit_version, entry, seal, null);
-        if (mirror != null) try self.flushDurableReplicationOutboxes();
+        _ = try local_mutation.sealPreparedTransactionDagSourceAt(self, txn_id, commit_version, scratch.allocator(), &budget, identity, owner, lineage);
     }
 
     const JournalPublicationOutbox = struct {
@@ -38078,6 +38108,45 @@ pub const DB = struct {
         seal: @import("artifact_publication_transport.zig").DagSeal,
         replay: ?DagPublicationSealReplay,
     ) !void {
+        return self.commitOrderedDagPublicationSeal(txn_id, owner, commit_version, entry, seal, replay, null);
+    }
+
+    fn dagPublicationSealMarkers(
+        self: *DB,
+        metadata: *apply_receipts.visibility.MetadataReceipt,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        version: u64,
+        entry: OrderedApplyReceipt,
+        seal: @import("artifact_publication_transport.zig").DagSeal,
+        lineage: ?[16]u8,
+    ) !?[]const docstore_mod.KVPair {
+        const binding = self.statementBinding();
+        if (try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, binding)) |writes| return writes;
+        if (lineage) |active| try transactions_mod.TxnManager.verifyRegistryDagSourcePacket(
+            self.alloc,
+            self.core.store,
+            txn_id,
+            owner,
+            version,
+            entry,
+            binding,
+            active,
+            seal,
+        );
+        return null;
+    }
+
+    fn commitOrderedDagPublicationSeal(
+        self: *DB,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        entry: OrderedApplyReceipt,
+        seal: @import("artifact_publication_transport.zig").DagSeal,
+        replay: ?DagPublicationSealReplay,
+        lineage: ?[16]u8,
+    ) !void {
         const effects = @import("dag_graph_effects.zig");
         const transport = @import("artifact_publication_transport.zig");
         const upload = seal.upload;
@@ -38089,11 +38158,21 @@ pub const DB = struct {
         const mirror = if (replay == null) self.local_execution.replication_async_batch_mirror else null;
         var replication_mutation = if (replay == null) self.acquireReplicationMutationShared() else null;
         defer releaseReplicationMutationShared(&replication_mutation);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         if (replay == null) {
             try self.enforceReplicationWriteGate();
             if (mirror != null) try self.preflightReplicationBatchSyncCommit();
-            if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
-        } else if (try self.replicationMutationAlreadyApplied(replay.?.sequence)) return;
+            if (try self.dagPublicationSealMarkers(&metadata, txn_id, owner, commit_version, entry, seal, lineage) == null) return;
+        } else {
+            // The standby journal has its own sequence and no statement
+            // stamp. It cannot synthesize a reservation on a marked owner.
+            {
+                var read = try self.core.store.beginProbeTxn();
+                defer read.abort();
+                try apply_receipts.visibility.requireLegacyMutation(&read);
+            }
+            if (try self.replicationMutationAlreadyApplied(replay.?.sequence)) return;
+        }
 
         const query: @import("dag_activation_contract.zig").StagedPublicationPreviewRequest = .{
             .namespace = upload.namespace,
@@ -38124,12 +38203,20 @@ pub const DB = struct {
         try self.tryLockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (replay) |frame| if (try self.replicationMutationAlreadyApplied(frame.sequence)) return;
-        const persisted = try readOrderedApplyReceipt(self.alloc, self.core.store);
-        if (replay != null) {
+        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+        var replication_bytes: [replication_applied_lsn_value_len]u8 = undefined;
+        var journal_writes: [2]docstore_mod.KVPair = undefined;
+        var covered = false;
+        const markers: []const docstore_mod.KVPair = if (replay) |frame| blk: {
+            var read = try self.core.store.beginProbeTxn();
+            defer read.abort();
+            try apply_receipts.visibility.requireLegacyMutation(&read);
+            const persisted = try apply_receipts.readOrderedApplyReceiptTxn(&read);
             if (persisted) |previous| if (previous.index > entry.index) return error.ConflictingOrderedApplyReceipt;
-        }
-        const disposition = try orderedApplyDisposition(persisted, entry);
-        if (disposition == .already_applied and replay == null) return;
+            covered = try orderedApplyDisposition(persisted, entry) == .already_applied;
+            journal_writes = .{ orderedApplyReceiptWrite(entry, &marker_bytes), replicationAppliedSequenceWrite(frame.sequence, &replication_bytes) };
+            break :blk &journal_writes;
+        } else (try self.dagPublicationSealMarkers(&metadata, txn_id, owner, commit_version, entry, seal, lineage)) orelse return;
         if (!std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
             return error.GraphConstraintOwnerChanged;
         {
@@ -38138,15 +38225,11 @@ pub const DB = struct {
             _ = try @import("../source_authority.zig").require(&read, .raft, upload.namespace);
             _ = try stagedDagPublicationBytes(&read, query);
         }
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-        var replication_bytes: [replication_applied_lsn_value_len]u8 = undefined;
-        const markers: []const docstore_mod.KVPair = if (replay) |frame| &.{ marker, replicationAppliedSequenceWrite(frame.sequence, &replication_bytes) } else &.{marker};
         var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
         defer manager.deinit();
         const held_inputs = if (replay) |frame| frame.frame.fenced_inputs_digest else null;
         if (try manager.replayDagPublicationSealWithMarkers(txn_id, owner, seal, markers, held_inputs)) return;
-        if (disposition == .already_applied) return error.ConflictingOrderedApplyReceipt;
+        if (covered) return error.ConflictingOrderedApplyReceipt;
         {
             const publication = @import("artifact_publication.zig");
             try publication.validateRequest(self.alloc, types.BatchRequest{ .artifact_publication = decoded.command, .sync_level = .write });
@@ -38355,9 +38438,55 @@ pub const DB = struct {
         return self.writeTransactionInternalMode(txn_id, req, ordered_receipt, null, null);
     }
 
+    /// Registry transactions share the native prepare/decision visibility
+    /// machinery. Activation only changes ownership of the existing vote.
+    pub fn writeRegistryTransaction(
+        self: *DB,
+        txn_id: types.TxnId,
+        req: types.TransactionIntentRequest,
+        stamp: apply_receipts.visibility.RegistryApply,
+    ) !void {
+        const entry = stamp.entry;
+        const identity = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+        const binding = self.statementBinding();
+        if (!std.meta.eql(entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+            return error.InvalidTimelineOwner;
+        if (req.external_activation) {
+            if (stamp.vote != null) return error.InvalidTimelineVote;
+            return self.activateExternalTransaction(txn_id, req, identity, entry.owner.lineage);
+        }
+        const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, .{
+            .entry = entry,
+            .independent_worker = stamp.independent_worker,
+            .assignment = stamp.vote orelse return error.InvalidTimelineVote,
+            .external_owner = req.external_decision_owner orelse return error.InvalidTimelineVote,
+            .external_binding = binding,
+        });
+        try ticket.wait();
+    }
+
+    /// Called under ordered apply only after the original input was matched.
+    /// A fresh delivery of an existing prepare cannot pick another vote.
+    fn recordMatchedPrepare(
+        self: *DB,
+        manager: *transactions_mod.TxnManager,
+        id: types.TxnId,
+        identity: OrderedApplyReceipt,
+        timeline_vote: ?transactions_mod.TimelinePrepare,
+    ) !void {
+        const lineage: ?[16]u8 = if (timeline_vote) |vote| block: {
+            const owner = vote.external_owner orelse return error.InvalidTimelineVote;
+            _ = try manager.readExternalTimelineVote(id, owner, vote.entry.owner) orelse return error.InvalidTimelineVote;
+            break :block vote.entry.owner.lineage;
+        } else null;
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareAt(self.core.store, identity, .{ .control = lineage }, self.statementBinding()) orelse return;
+        try self.core.store.putBatch(markers, &.{});
+    }
+
     const TransactionPolicyPhase = enum { shape, verify, principal_gate, raw_gate, prepare };
     fn writeTransactionInternalMode(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered_receipt: ?OrderedApplyReceipt, atomic_execution: ?*NativeAtomicExecution, timeline_vote: ?transactions_mod.TimelinePrepare) !backend_erased_mod.Ticket {
-        if (req.dag_authority_journal and (timeline_vote != null or ordered_receipt == null or atomic_execution != null or
+        if (req.dag_authority_journal and ((timeline_vote != null and timeline_vote.?.external_owner == null) or ordered_receipt == null or atomic_execution != null or
             req.dag_domains.len == 0 or req.external_decision_owner == null or req.external_activation or
             req.dag_source_provisional or req.document_revision_handoff != null or req.replication_source_permit != null or
             req.completion_owner != null or req.publication_capture != null or req.restore_staging_scope != null))
@@ -38370,7 +38499,7 @@ pub const DB = struct {
         // Native standalone capture needs the standby publication sink.
         if (req.publication_capture != null and ordered_receipt == null) return error.LogicalPublicationTransactionRequired;
         if (req.external_activation) {
-            try self.activateExternalTransaction(txn_id, req, ordered_receipt);
+            try self.activateExternalTransaction(txn_id, req, ordered_receipt, null);
             return backend_erased_mod.Ticket.alreadyDurable();
         }
         var policy_phase: TransactionPolicyPhase = .shape;
@@ -38539,14 +38668,12 @@ pub const DB = struct {
                 try manager.completionPrepareProducerStatus(txn_id, req.completion_input_digest, source_purpose, req.completion_owner, req.completion_source_scope, req.completion_ordinary_producer, req.completion_legacy_producer);
             if (dag_source_input_digest) |digest| {
                 if (try manager.dagSourcePrepareStatus(txn_id, req.external_decision_owner.?, digest)) {
-                    var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-                    const marker = orderedApplyReceiptWrite(ordered_receipt.?, &value_buf);
-                    try self.core.store.putBatch(&.{marker}, &.{});
+                    try self.recordMatchedPrepare(&manager, txn_id, ordered_receipt.?, timeline_vote);
                     return backend_erased_mod.Ticket.alreadyDurable();
                 }
             }
             if (completion_prepared) |prepared| {
-                if (timeline_vote != null) return error.InvalidTimelineVote;
+                if (timeline_vote != null and timeline_vote.?.external_owner == null) return error.InvalidTimelineVote;
                 if (ordered_receipt == null) {
                     var read = try self.core.store.beginReadTxn();
                     defer read.abort();
@@ -38555,11 +38682,8 @@ pub const DB = struct {
                 if (prepared and !req.dag_source_provisional) {
                     // Keep first materialized images; only this actual entry's
                     // applied marker advances on a fresh ordered retry.
-                    if (ordered_receipt) |identity| {
-                        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-                        const marker = orderedApplyReceiptWrite(identity, &value_buf);
-                        try self.core.store.putBatch(&.{marker}, &.{});
-                    }
+                    if (ordered_receipt) |identity|
+                        try self.recordMatchedPrepare(&manager, txn_id, identity, timeline_vote);
                     return backend_erased_mod.Ticket.alreadyDurable();
                 }
             }
@@ -38620,12 +38744,7 @@ pub const DB = struct {
                             .already_applied => return backend_erased_mod.Ticket.alreadyDurable(),
                             .apply => {},
                         }
-                        // The non-timeline shortcut writes only a marker. A
-                        // new vote must also install its assignment and head.
-                        if (timeline_vote != null) return error.InvalidTimelineVote;
-                        var marker_value: [ordered_apply_receipt_value_len]u8 = undefined;
-                        const marker = orderedApplyReceiptWrite(identity, &marker_value);
-                        try self.core.store.putBatch(&.{marker}, &.{});
+                        try self.recordMatchedPrepare(&manager, txn_id, identity, timeline_vote);
                     }
                     return backend_erased_mod.Ticket.alreadyDurable();
                 }
@@ -39919,12 +40038,44 @@ pub const DB = struct {
         );
     }
 
+    /// A registry decision owns both the receipt and the visibility update.
+    /// A delivery after loss of the reply must prove the participant outcome,
+    /// even if the upload or authority outbox has since been reclaimed.
+    fn externalDecisionReplayed(
+        self: *DB,
+        id: types.TxnId,
+        version: u64,
+        entry: OrderedApplyReceipt,
+        decision: ?transactions_mod.TimelineDecision,
+        lsn: ?u64,
+    ) !bool {
+        if (decision) |stamp| {
+            if (lsn != null or stamp.entry.index != entry.index or stamp.entry.term != entry.term or
+                !std.meta.eql(stamp.external_binding, @as(?apply_receipts.visibility.Binding, self.statementBinding())))
+                return error.InvalidTimelineDecision;
+        }
+        var receipt: apply_receipts.visibility.MetadataReceipt = .{};
+        if (try receipt.prepareAt(self.core.store, entry, if (decision == null) .legacy_resolution else .metadata, self.statementBinding()) != null) return false;
+        if (lsn != null) return error.ConflictingOrderedApplyReceipt;
+        if (decision) |stamp| try transactions_mod.verifyDecisionReplay(self.core.store, id, version, stamp);
+        return true;
+    }
+
     pub fn resolveExternalTransaction(self: *DB, request: types.ExternalTransactionResolution) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("resolveExternalTransaction", .{ self, request });
         if (request.dag_source_acceptances.len != 0 and
             (request.status != .committed or request.ordered_receipt == null))
             return error.InvalidBatchRequest;
         try request.owner.validate();
+        if (request.statement_decision) |stamp| {
+            const owner = stamp.external_owner orelse return error.InvalidTimelineDecision;
+            if (!owner.eql(request.owner) or request.status == .pending or
+                (request.status == .committed) != (stamp.commit != null) or request.replication_source_permit != null or
+                stamp.route != null or stamp.fence_unstarted or stamp.votes.len != 0)
+                return error.InvalidTimelineDecision;
+            const entry = request.ordered_receipt orelse return error.OrderedApplyRequired;
+            if (try self.externalDecisionReplayed(request.txn_id, request.commit_version, entry, stamp, null)) return;
+        }
         if (request.dag_authority_terminal_journal and (request.status == .pending or request.commit_version == 0 or
             request.ordered_receipt == null or request.dag_abort_upload != null or request.dag_publication_cycle or
             request.dag_source_acceptances.len != 0 or request.completion_owner != null or request.replication_source_permit != null))
@@ -39956,7 +40107,7 @@ pub const DB = struct {
                 return error.InvalidBatchRequest;
             if (try self.resolveHeldDagPublication(request, null)) return;
             const entry = request.ordered_receipt.?;
-            if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            if (try self.externalDecisionReplayed(request.txn_id, request.commit_version, entry, request.statement_decision, null)) return;
             // A terminal retry must prove the prior abort before it can
             // advance a new ordered receipt without the retired upload.
             if (try self.externalTransactionStatus(request.txn_id, request.owner) != .aborted)
@@ -39973,9 +40124,9 @@ pub const DB = struct {
             .upload = upload,
             .commit_version = request.commit_version,
             .resolved_participant = request.resolved_participant,
-        }, null);
+        }, null, request.statement_decision);
         if (request.dag_authority_terminal_journal) return self.resolveDagAuthorityTerminal(request, null);
-        try local_mutation.resolveExternalTransactionIntents(self, request.txn_id, request.status, request.commit_version, request.sync_level, request.visibility_cancellation, request.ordered_receipt, request.resolved_participant, request.owner, replication_resolution, request.completion_owner, request.dag_source_acceptances);
+        try local_mutation.resolveExternalTransactionIntents(self, request.statement_decision, request.txn_id, request.status, request.commit_version, request.sync_level, request.visibility_cancellation, request.ordered_receipt, request.resolved_participant, request.owner, replication_resolution, request.completion_owner, request.dag_source_acceptances);
     }
 
     const DagAuthorityTerminalReplay = struct {
@@ -40012,10 +40163,7 @@ pub const DB = struct {
             _ = try @import("../source_authority.zig").require(&read, .raft, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
             break :bound digest;
         };
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
-            if (lsn != null) return error.ConflictingOrderedApplyReceipt;
-            return;
-        }
+        if (try self.externalDecisionReplayed(request.txn_id, request.commit_version, entry, request.statement_decision, lsn)) return;
         var pending: JournalPublicationOutbox = undefined;
         const payload = if (mirror) |publisher| encoded: {
             try self.preflightReplicationBatchSyncCommit();
@@ -40050,7 +40198,8 @@ pub const DB = struct {
         var resolution = try manager.resolveIntentsWithExtraBatchStaged(request.txn_id, request.status, request.commit_version, .{
             .external_decision_owner = request.owner,
             .resolved_participant = request.resolved_participant,
-            .completion_writes = markers,
+            .timeline_decision = request.statement_decision,
+            .completion_writes = if (request.statement_decision == null) markers else &.{},
             .dag_authority_outbox = if (payload != null) pending.writer() else null,
         });
         if (resolution.ticket) |*ticket| try ticket.wait();
@@ -40060,7 +40209,7 @@ pub const DB = struct {
         if (payload != null) try self.flushDurableReplicationOutboxes();
     }
 
-    fn applyDagPresealAbort(self: *DB, frame: replicated_mutation.DagPublicationPresealAbort, lsn: ?u64) !void {
+    fn applyDagPresealAbort(self: *DB, frame: replicated_mutation.DagPublicationPresealAbort, lsn: ?u64, decision: ?transactions_mod.TimelineDecision) !void {
         const transport = @import("artifact_publication_transport.zig");
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         try frame.validate();
@@ -40079,10 +40228,7 @@ pub const DB = struct {
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
         if (lsn) |sequence| if (try self.replicationMutationAlreadyApplied(sequence)) return;
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), frame.entry) == .already_applied) {
-            if (lsn != null) return error.ConflictingOrderedApplyReceipt;
-            return;
-        }
+        if (try self.externalDecisionReplayed(frame.upload.transactionId(), frame.commit_version, frame.entry, decision, lsn)) return;
 
         const payload = if (mirror) |publisher| blk: {
             const encoded = try replication_effects_mod.encodeDagPublicationPresealAbortAlloc(self.alloc, frame);
@@ -40126,7 +40272,8 @@ pub const DB = struct {
         var resolved = try manager.resolveIntentsWithExtraBatchStaged(frame.upload.transactionId(), .aborted, frame.commit_version, .{
             .external_decision_owner = frame.owner,
             .resolved_participant = frame.resolved_participant,
-            .completion_writes = markers,
+            .timeline_decision = decision,
+            .completion_writes = if (decision == null) markers else &.{},
             .preseal_graph_abort = .{ .context = &abort, .call = Abort.stage },
         });
         if (resolved.ticket) |*ticket| try ticket.wait();
@@ -40238,10 +40385,7 @@ pub const DB = struct {
         try self.tryLockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (lsn) |sequence| if (try self.replicationMutationAlreadyApplied(sequence)) return;
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
-            if (lsn != null) return error.ConflictingOrderedApplyReceipt;
-            return;
-        }
+        if (try self.externalDecisionReplayed(request.txn_id, request.commit_version, entry, request.statement_decision, lsn)) return;
         if (!std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
             return error.GraphConstraintOwnerChanged;
         const Rejection = struct {
@@ -40271,15 +40415,16 @@ pub const DB = struct {
         var result = try manager.resolveIntentsWithExtraBatchStaged(request.txn_id, .aborted, request.commit_version, .{
             .external_decision_owner = request.owner,
             .resolved_participant = request.resolved_participant,
-            .writes = markers,
-            .completion_writes = markers,
+            .writes = if (request.statement_decision == null) markers else &.{},
+            .timeline_decision = request.statement_decision,
+            .completion_writes = if (request.statement_decision == null) markers else &.{},
             .dag_upload_completion = .{ .upload = upload, .ordered_index = entry.index, .discard_for_retry = rejected == null, .context = &rejection, .stage_metadata = Rejection.stage },
         });
         if (result.ticket) |*ticket| try ticket.wait();
         if (!result.outcome.applied) return error.GraphConstraintAttemptConflict;
     }
 
-    fn activateExternalTransaction(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered: ?OrderedApplyReceipt) !void {
+    fn activateExternalTransaction(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered: ?OrderedApplyReceipt, lineage: ?[16]u8) !void {
         const owner = req.external_decision_owner orelse return error.InvalidBatchRequest;
         if (req.asBatch(txn_id, 0).externalActivationOwner() == null) return error.InvalidBatchRequest;
         const replication_activation: ?transactions_mod.ReplicationOrderedPhase = if (req.replication_source_permit) |permit| blk: {
@@ -40294,7 +40439,7 @@ pub const DB = struct {
             try self.ensureDurableReplicationStartupBarrier();
             try self.flushDurableReplicationOutboxes();
         }
-        try self.applyExternalTransactionActivation(txn_id, owner, ordered, replication_activation, null);
+        try self.applyExternalTransactionActivation(txn_id, owner, ordered, replication_activation, lineage, null);
         if (mirror != null) try self.flushDurableReplicationOutboxes();
     }
 
@@ -40315,6 +40460,7 @@ pub const DB = struct {
         owner: transactions_mod.ExternalDecisionOwner,
         ordered: ?OrderedApplyReceipt,
         replication_activation: ?transactions_mod.ReplicationOrderedPhase,
+        lineage: ?[16]u8,
         replay: ?DagPublicationActivationReplay,
     ) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -40329,18 +40475,23 @@ pub const DB = struct {
         if (replay) |frame| if (try self.replicationMutationAlreadyApplied(frame.sequence)) return;
         if (mirror != null) try self.enforceReplicationWriteGate();
 
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         var markers: [2]docstore_mod.KVPair = undefined;
         var count: usize = 0;
         var receipt_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
         var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
         var already_applied = false;
-        if (ordered) |entry| {
+        if (replay == null) {
+            if (ordered) |entry| {
+                const writes = try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding()) orelse return;
+                @memcpy(markers[0..writes.len], writes);
+                count = writes.len;
+            } else if (lineage != null) return error.OrderedApplyRequired;
+        } else if (ordered) |entry| {
+            if (lineage != null) return error.InvalidTimelineOwner;
             const saved = try readOrderedApplyReceipt(self.alloc, self.core.store);
-            if (replay != null) {
-                if (saved) |previous| if (previous.index > entry.index) return error.ConflictingOrderedApplyReceipt;
-            }
+            if (saved) |previous| if (previous.index > entry.index) return error.ConflictingOrderedApplyReceipt;
             already_applied = (try orderedApplyDisposition(saved, entry)) == .already_applied;
-            if (already_applied and replay == null) return;
             markers[count] = orderedApplyReceiptWrite(entry, &receipt_bytes);
             count += 1;
         }
@@ -41054,9 +41205,8 @@ pub const DB = struct {
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
                 if (prepared.terminal) |terminal| {
-                    try terminal.owner.validate();
-                    if (terminal.commit_version == 0) return error.InvalidBatchRequest;
-                    if (try transactions_mod.TxnManager.isResolvedDagSource(&read, prepared.transaction, terminal.owner, terminal.commit_version)) {
+                    try terminal.validate();
+                    if (try transactions_mod.TxnManager.isResolvedDagSourceAt(&read, prepared.transaction, terminal.owner, terminal.commit_version, terminal.statement_time)) {
                         try stream.write(null);
                         return .{ .json = try output.toOwnedSlice() };
                     }
@@ -42833,6 +42983,18 @@ pub const DB = struct {
         fn prepareFor(self: *@This(), db: *DB, opts: BatchExecutionOptions, entry: OrderedApplyReceipt, dag_fence: bool) !?[]const docstore_mod.KVPair {
             if (opts.timeline_assignment != null) return error.InvalidTimelinePosition;
             const binding = db.statementBinding();
+            if (opts.dag_publication_resolution) |held| {
+                const request = held.request;
+                if (request.statement_decision) |decision| {
+                    if (dag_fence or opts.timeline_clock != null or opts.transaction_resolution != null or
+                        decision.commit == null or request.status != .committed) return error.InvalidTimelineDecision;
+                    if (try db.externalDecisionReplayed(request.txn_id, request.commit_version, entry, decision, opts.replication_applied_lsn_marker))
+                        return null;
+                    // The transaction manager stages the receipt together with
+                    // the publication, the terminal record and the new head.
+                    return &.{};
+                }
+            }
             {
                 var read = try db.core.store.beginProbeTxn();
                 defer read.abort();
@@ -43658,6 +43820,7 @@ pub const DB = struct {
             var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
             defer manager.deinit();
             var result = try manager.resolveIntentsWithExtraBatchStaged(generated.request.txn_id, .committed, generated.request.commit_version, .{
+                .timeline_decision = generated.request.statement_decision,
                 .dag_source_acceptances = generated.request.dag_source_acceptances,
                 .dag_upload_completion = .{ .upload = generated.upload, .ordered_index = entry.index, .context = &guard, .stage_metadata = Guard.stageGenerated },
                 .external_decision_owner = generated.request.owner,
@@ -44801,13 +44964,20 @@ pub const DB = struct {
         participants: []const []const u8,
         entry: OrderedApplyReceipt,
     ) !void {
-        try owner.validate();
-        if (self.local_execution.replication_async_batch_mirror != null) {
-            try self.enforceReplicationWriteGate();
-            try self.ensureDurableReplicationStartupBarrier();
-            try self.flushDurableReplicationOutboxes();
-        }
-        try self.applyDagReceiptRelease(txn_id, owner, commit_version, upload, participants, entry, null);
+        return self.applyDagReceiptRelease(txn_id, owner, commit_version, upload, participants, entry, null, null);
+    }
+
+    pub fn releaseRegistryDagReceipts(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        upload: ?@import("artifact_publication_transport.zig").DagCustody,
+        participants: []const []const u8,
+        entry: OrderedApplyReceipt,
+        lineage: [16]u8,
+    ) !void {
+        return self.applyDagReceiptRelease(txn_id, owner, commit_version, upload, participants, entry, lineage, null);
     }
 
     const DagReceiptReleaseReplay = struct {
@@ -44823,11 +44993,22 @@ pub const DB = struct {
         upload: ?@import("artifact_publication_transport.zig").DagCustody,
         participants: []const []const u8,
         entry: OrderedApplyReceipt,
+        lineage: ?[16]u8,
         replay: ?DagReceiptReleaseReplay,
     ) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (entry.term == 0 or entry.index == 0 or commit_version == 0 or participants.len == 0 or participants.len > 64) return error.InvalidBatchRequest;
+        try owner.validate();
+        if (lineage != null) {
+            if (replay != null) return error.InvalidTimelineDecision;
+            try validateRegistryAckMembers(participants);
+        }
         const mirror = if (replay == null) self.local_execution.replication_async_batch_mirror else null;
+        if (mirror != null) {
+            try self.enforceReplicationWriteGate();
+            try self.ensureDurableReplicationStartupBarrier();
+            try self.flushDurableReplicationOutboxes();
+        }
         var replication_mutation = if (replay == null) self.acquireReplicationMutationShared() else null;
         defer releaseReplicationMutationShared(&replication_mutation);
         if (replay == null) try self.enforceReplicationWriteGate();
@@ -44837,14 +45018,22 @@ pub const DB = struct {
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
         const lsn = if (replay) |frame| frame.sequence else null;
-        if (lsn) |sequence| if (try self.replicationMutationAlreadyApplied(sequence)) return;
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
+        if (lsn) |sequence| {
+            // Standby replay has its own sequence, never a statement stamp.
+            {
+                var read = try self.core.store.beginProbeTxn();
+                defer read.abort();
+                try apply_receipts.visibility.requireLegacyMutation(&read);
+            }
+            if (try self.replicationMutationAlreadyApplied(sequence)) return;
+        }
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const ordered = (try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding())) orelse &.{};
+        if (ordered.len == 0) {
             if (lsn != null) return error.ConflictingOrderedApplyReceipt;
-            return;
+            if (lineage == null) return;
         }
 
-        var entry_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &entry_bytes);
         const ReleaseScope = @FieldType(replicated_mutation.DagReceiptRelease, "scope");
         const binding: ?ReleaseScope = bound: {
             var read = try self.core.store.beginReadTxn();
@@ -44853,6 +45042,7 @@ pub const DB = struct {
             _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
             const participant = (try transactions_mod.externalParticipant(&read, txn_id)) orelse {
                 if (replay != null) return error.GraphConstraintNotReady;
+                if (lineage != null) return transactions_mod.TxnError.TxnNotFound;
                 break :bound null;
             };
             const held = participant.owner orelse return error.ExternalTransactionDecisionRequired;
@@ -44872,7 +45062,7 @@ pub const DB = struct {
         const scope = binding orelse {
             // A retry of the metadata handoff may arrive after native GC.
             // There is no participant metadata left to change on the standby.
-            try self.core.store.putBatch(&.{marker}, &.{});
+            try self.core.store.putBatch(ordered, &.{});
             return;
         };
         if (replay) |frame| if (!std.meta.eql(frame.frame.scope, scope)) return error.GraphConstraintRevisionChanged;
@@ -44886,6 +45076,7 @@ pub const DB = struct {
             .participants = participants,
         };
         try frame.validate();
+        if (ordered.len == 0) return self.verifyRegistryAckReplay(txn_id, participants, owner);
         var pending: JournalPublicationOutbox = undefined;
         const payload = if (mirror) |publisher| encoded: {
             try self.preflightReplicationBatchSyncCommit();
@@ -44903,7 +45094,7 @@ pub const DB = struct {
         defer if (payload) |encoded| self.alloc.free(encoded);
 
         var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
-        const markers: []const docstore_mod.KVPair = if (lsn) |sequence| &.{ marker, replicationAppliedSequenceWrite(sequence, &lsn_bytes) } else &.{marker};
+        const markers: []const docstore_mod.KVPair = if (lsn) |sequence| &.{ ordered[0], replicationAppliedSequenceWrite(sequence, &lsn_bytes) } else ordered;
         try self.core.markTransactionParticipantsResolvedExtraBatch(txn_id, participants, .{
             .external_decision_owner = owner,
             .ordered_coordinator_ack = true,
@@ -44991,19 +45182,122 @@ pub const DB = struct {
         });
     }
 
+    fn validateRegistryAckMembers(participants: []const []const u8) !void {
+        if (participants.len == 0 or participants.len > 64) return error.InvalidParticipant;
+        for (participants, 0..) |id, index| {
+            if (id.len == 0) return error.InvalidParticipant;
+            for (participants[0..index]) |prior| if (std.mem.eql(u8, id, prior)) return error.InvalidParticipant;
+        }
+    }
+
+    /// The apply lock excludes cleanup and enlistment changes. A covered
+    /// receipt can acknowledge only members already in durable storage.
+    fn verifyRegistryAckReplay(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        participants: []const []const u8,
+        owner: transactions_mod.ExternalDecisionOwner,
+    ) !void {
+        const before_prepare = blk: {
+            var read = try self.core.store.beginProbeTxn();
+            defer read.abort();
+            const held = (try transactions_mod.externalParticipant(&read, txn_id)) orelse return transactions_mod.TxnError.TxnNotFound;
+            if (held.native_pin != null or !owner.eql(held.owner orelse return error.ExternalTransactionDecisionRequired))
+                return error.ExternalTransactionDecisionChanged;
+            try transactions_mod.requireResolvedExternalLockControl(&read, txn_id);
+            const visibility = apply_receipts.visibility;
+            const outcome = (try visibility.outcome(&read, txn_id)) orelse return error.MissingTimelineDecision;
+            if (outcome.ordinal != null or (outcome.commit != null) != (held.status == .committed)) return error.InvalidTimelineDecision;
+            if (read.get(&visibility.intentKey(txn_id))) |_| return error.TimelineDecisionRequired else |err| if (err != error.NotFound) return err;
+            break :blk held.status == .aborted and !held.prepared;
+        };
+        var manager = try self.core.initTxnManager();
+        defer manager.deinit();
+        const resolved = try manager.getResolvedParticipants(self.alloc, txn_id);
+        defer transactions_mod.freeParticipantList(self.alloc, resolved);
+        if (before_prepare and participants.len > 1 and resolved.len == 1 and !try manager.retainsCoordinatorAcknowledgement(txn_id)) {
+            // A pre-BEGIN abort only installs and acknowledges the local
+            // member. Replaying the global ACK must never expand its roster.
+            const roster = try manager.getParticipants(self.alloc, txn_id);
+            defer transactions_mod.freeParticipantList(self.alloc, roster);
+            if (roster.len == 1 and std.mem.eql(u8, roster[0], resolved[0])) {
+                for (participants) |member| if (std.mem.eql(u8, roster[0], member)) return;
+            }
+        }
+        for (participants) |member| {
+            for (resolved) |existing| {
+                if (std.mem.eql(u8, member, existing)) break;
+            } else return error.InvalidParticipant;
+        }
+    }
+
+    const RegistryAck = struct {
+        owner: transactions_mod.ExternalDecisionOwner,
+        stamp: apply_receipts.visibility.RegistryApply,
+    };
+
+    pub fn acknowledgeRegistryTransaction(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        participants: []const []const u8,
+        owner: transactions_mod.ExternalDecisionOwner,
+        stamp: apply_receipts.visibility.RegistryApply,
+    ) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        try owner.validate();
+        try validateRegistryAckMembers(participants);
+        if (stamp.vote != null) return error.InvalidTimelineVote;
+        const position: OrderedApplyReceipt = .{ .term = stamp.entry.term, .index = stamp.entry.index };
+        return self.acknowledgeOrderedParticipants(txn_id, participants, position, null, .{ .owner = owner, .stamp = stamp });
+    }
+
     pub fn markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(self: *DB, txn_id: transactions_mod.TxnId, participants: []const []const u8, identity: OrderedApplyReceipt, completion: ?@import("../../api/replication_source_apply.zig").AckCompletion) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("markReplicatedTransactionParticipantsResolvedAtOrderedReceipt", .{ self, txn_id, participants, identity, completion });
-        lockApply(self);
+        return self.acknowledgeOrderedParticipants(txn_id, participants, identity, completion, null);
+    }
+
+    fn acknowledgeOrderedParticipants(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        participants: []const []const u8,
+        identity: OrderedApplyReceipt,
+        completion: ?@import("../../api/replication_source_apply.zig").AckCompletion,
+        registry: ?RegistryAck,
+    ) !void {
+        if (registry) |external| {
+            if (completion != null) return error.InvalidTimelineDecision;
+            try self.admitOrderedMetadata(external.stamp.independent_worker);
+        } else lockApply(self);
         defer self.core.unlockApply();
+        const binding = self.statementBinding();
+        if (registry) |external| {
+            if (!std.meta.eql(external.stamp.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelineOwner;
+        }
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
-        const markers = (try metadata.prepareAt(self.core.store, identity, .metadata, self.statementBinding())) orelse return;
+        // Only the original permit path can record a replication source
+        // completion. A local ACK without an external owner stays metadata.
+        const effect: apply_receipts.visibility.MetadataReceipt.Effect = if (registry) |external|
+            .{ .control = external.stamp.entry.owner.lineage }
+        else if (completion != null)
+            .{ .control = null }
+        else
+            .metadata;
+        const markers = (try metadata.prepareAt(self.core.store, identity, effect, binding)) orelse {
+            if (registry) |external| try self.verifyRegistryAckReplay(txn_id, participants, external.owner);
+            return;
+        };
+        if (registry) |external| {
+            const prior = (try readOrderedApplyReceipt(self.alloc, self.core.store)) orelse return error.InvalidTimelinePosition;
+            if (external.stamp.entry.predecessor != prior.index) return error.InvalidTimelinePosition;
+        }
         self.core.markTransactionParticipantsResolvedExtraBatch(
             txn_id,
             participants,
             .{
                 .ordered_coordinator_ack = completion == null,
                 .writes = markers,
-                .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
+                .external_decision_owner = if (registry) |external| external.owner else if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{
                     .completion = ack,
                     .physical_root = ack.permit.receivingIncarnation(self.root_incarnation),
@@ -45011,7 +45305,7 @@ pub const DB = struct {
                 } else null,
             },
         ) catch |err| switch (err) {
-            transactions_mod.TxnError.TxnNotFound => if (completion != null) return err else try self.core.store.putBatch(markers, &.{}),
+            transactions_mod.TxnError.TxnNotFound => if (registry != null or completion != null) return err else try self.core.store.putBatch(markers, &.{}),
             else => return err,
         };
     }
@@ -220121,6 +220415,28 @@ test "db DAG staged publication resolves remote authority votes and retries afte
             resolution.dag_source_acceptances = &.{certified};
             resolution.resolved_participant = "source";
             try source.resolveExternalTransaction(resolution);
+            // Lost-reply recovery may skip the authority proof only for
+            // the exact decision. A legacy receipt cannot attest a stamp.
+            const contract = @import("dag_activation_contract.zig");
+            var probe = .{
+                .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+                .dag_prepared = contract.PreparedSourceRequest{
+                    .namespace = upload.namespace,
+                    .transaction = transaction,
+                    .terminal = .{ .owner = owner, .commit_version = resolution.commit_version },
+                },
+            };
+            const legacy = try std.json.Stringify.valueAlloc(a, probe, .{ .emit_strings_as_arrays = true });
+            try std.testing.expect(std.mem.indexOf(u8, legacy, "statement_time") == null);
+            var terminal = (try source.lookup(a, "", .{ .relational_topology_json = legacy })).?;
+            defer terminal.deinit(a);
+            try std.testing.expectEqualStrings("null", terminal.json);
+            probe.dag_prepared.terminal.?.statement_time = @as([16]u8, @splat(0));
+            const invalid = try std.json.Stringify.valueAlloc(a, probe, .{ .emit_strings_as_arrays = true });
+            try std.testing.expectError(error.InvalidBatchRequest, source.lookup(a, "", .{ .relational_topology_json = invalid }));
+            probe.dag_prepared.terminal.?.statement_time.?[0] = 1;
+            const stamped = try std.json.Stringify.valueAlloc(a, probe, .{ .emit_strings_as_arrays = true });
+            try std.testing.expectError(error.DecisionConflict, source.lookup(a, "", .{ .relational_topology_json = stamped }));
             try std.testing.expect(!try source.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
             try authority.markReplicatedTransactionParticipantResolvedAtOrderedReceipt(transaction, "authority", .{ .term = 2, .index = index + 8 });
             try std.testing.expect(try authority.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
@@ -220155,6 +220471,214 @@ test "db DAG staged publication resolves remote authority votes and retries afte
             try std.testing.expectEqualStrings(&std.fmt.bytesToHex(command.publication_digest, .lower), diagnostic.object.get("latest_rejection").?.object.get("candidate").?.string);
         }
     }
+}
+
+test "db ordered timeline DAG external ACK and DAG release keep terminal proof across retries" {
+    const a = std.testing.allocator;
+    const visibility = apply_receipts.visibility;
+    const Instant = @import("../statement_timeline.zig").Time;
+    const dag = @import("../../graph/dag_authority.zig");
+    const validation = @import("../../graph/dag_validation.zig");
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var directory = try TestDirectory.init("registry-ack-release");
+    defer directory.cleanup();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const lineage: [16]u8 = @splat(21);
+    const owner: transactions_mod.ExternalDecisionOwner = .{
+        .metadata_incarnation = @splat('1'),
+        .operation_id = @splat(2),
+        .admission_digest = @splat(3),
+        .expires_at_unix_ns = 1000,
+    };
+    var wrong = owner;
+    wrong.admission_digest[0] ^= 1;
+    const absent: types.TxnId = @splat(80);
+    const id: types.TxnId = @splat(81);
+    const cohort = &[_][]const u8{ "authority", "peer" };
+    const release: OrderedApplyReceipt = .{ .term = 2, .index = 8 };
+    const expected = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        const domain: dag.Digest = @splat(12);
+        {
+            var writer = try db.core.store.beginWriteTxn();
+            errdefer writer.abort();
+            try doc_identity.writeNamespaceTxn(&writer, db.core.identity_namespace);
+            try dag.Storage.create(&writer, domain, 1);
+            try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+            try writer.commit();
+        }
+        const binding = db.statementBinding();
+        const identity: visibility.Owner = .{ .lineage = lineage, .incarnation = binding.domain().? };
+        const active = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, Instant.tick(1), bounds);
+        var manager = try db.core.initTxnManager();
+        defer manager.deinit();
+        _ = try manager.resolveIntentsWithExtraBatch(absent, .aborted, 10, .{
+            .external_decision_owner = owner,
+            .resolved_participant = "authority",
+            .timeline_decision = .{
+                .entry = .{ .owner = identity, .term = 1, .index = 2, .predecessor = 1 },
+                .external_owner = owner,
+                .external_binding = binding,
+                .commit = null,
+            },
+        });
+        var ack: visibility.RegistryApply = .{ .entry = .{ .owner = identity, .term = 1, .index = 3, .predecessor = 1 }, .vote = null };
+        try std.testing.expectError(error.InvalidTimelinePosition, db.acknowledgeRegistryTransaction(absent, cohort, owner, ack));
+        ack.entry.predecessor = 2;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.acknowledgeRegistryTransaction(absent, cohort, wrong, ack));
+        try std.testing.expectError(error.InvalidParticipant, db.acknowledgeRegistryTransaction(absent, &.{"peer"}, owner, ack));
+        try std.testing.expectEqual(@as(u64, 2), (try db.orderedApplyReceipt()).?.index);
+        try db.acknowledgeRegistryTransaction(absent, cohort, owner, ack);
+        try db.acknowledgeRegistryTransaction(absent, cohort, owner, ack);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.acknowledgeRegistryTransaction(absent, cohort, wrong, ack));
+        const held = try manager.getResolvedParticipants(a, absent);
+        defer transactions_mod.freeParticipantList(a, held);
+        try std.testing.expectEqual(1, held.len);
+        try std.testing.expectEqualStrings("authority", held[0]);
+
+        var metadata: visibility.MetadataReceipt = .{};
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, cohort, true, true, .{
+            .ordered_begin = true,
+            .external_decision_owner = owner,
+            .writes = (try metadata.prepareAt(db.core.store, .{ .term = 1, .index = 4 }, .{ .control = lineage }, binding)).?,
+        });
+        var budget: validation.Budget = .{ .clock = .{ .context = &db, .now = Clock.now } };
+        var witness: validation.Witness = .{};
+        const vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, 0, id, @splat(0), &.{});
+        try manager.writeIntentsExtraBatch(id, &.{}, &.{}, .{
+            .external_decision_owner = owner,
+            .journaled_dag_vote = true,
+            .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
+            .timeline_vote = .{
+                .entry = .{ .owner = identity, .term = 1, .index = 5, .predecessor = 4 },
+                .assignment = .{ .physical = 11, .dependency = Instant.tick(0), .proposed = Instant.tick(11) },
+                .external_owner = owner,
+                .external_binding = binding,
+            },
+        });
+        try manager.activateExternalDecision(id, owner, .{
+            .writes = (try metadata.prepareAt(db.core.store, .{ .term = 1, .index = 6 }, .{ .control = lineage }, binding)).?,
+        });
+        _ = try manager.resolveIntentsWithExtraBatch(id, .committed, 20, .{
+            .external_decision_owner = owner,
+            .timeline_decision = .{
+                .entry = .{ .owner = identity, .term = 2, .index = 7, .predecessor = 6 },
+                .external_owner = owner,
+                .external_binding = binding,
+                .commit = try Instant.tick(12).next(),
+            },
+        });
+        var progress = (try db.probeMountedTimeline(lineage, bounds)).?.progress;
+        try std.testing.expectError(error.MissingTimelineStamp, db.releaseReplicatedDagReceipts(id, owner, 20, null, cohort, release));
+        try std.testing.expectError(error.IncompatibleTimeline, db.releaseRegistryDagReceipts(id, owner, 20, null, cohort, release, @splat(22)));
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.releaseRegistryDagReceipts(id, owner, 21, null, cohort, release, lineage));
+        try std.testing.expectError(error.InvalidParticipant, db.releaseRegistryDagReceipts(id, owner, 20, null, &.{"other"}, release, lineage));
+        try std.testing.expectEqualDeep(progress, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        try db.releaseRegistryDagReceipts(id, owner, 20, null, cohort, release, lineage);
+        progress.position = release;
+        try std.testing.expectEqualDeep(progress, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        break :blk .{ .progress = progress, .bounds = bounds };
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    try db.releaseRegistryDagReceipts(id, owner, 20, null, cohort, release, lineage);
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.releaseRegistryDagReceipts(id, wrong, 20, null, cohort, release, lineage));
+    try std.testing.expectError(error.InvalidParticipant, db.releaseRegistryDagReceipts(id, owner, 20, null, &.{"other"}, release, lineage));
+    try std.testing.expectEqualDeep(expected.progress, (try db.probeMountedTimeline(lineage, expected.bounds)).?.progress);
+    var last = expected.progress;
+    last.position.index += 1;
+    try db.releaseRegistryDagReceipts(id, owner, 20, null, cohort, last.position, lineage);
+    try std.testing.expectEqualDeep(last, (try db.probeMountedTimeline(lineage, expected.bounds)).?.progress);
+}
+
+test "db ordered timeline DAG external source seal preserves the source vote and verifies covered receipts" {
+    const a = std.testing.allocator;
+    const Instant = @import("../statement_timeline.zig").Time;
+    var directory = try TestDirectory.init("timeline-external-dag-seal");
+    defer directory.cleanup();
+    const options: OpenOptions = .{
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const id: types.TxnId = @splat(83);
+    const lineage: [16]u8 = @splat(21);
+    const owner: transactions_mod.ExternalDecisionOwner = .{
+        .metadata_incarnation = @splat('1'),
+        .operation_id = @splat(2),
+        .admission_digest = @splat(3),
+        .expires_at_unix_ns = 1000,
+    };
+    const receipt: OrderedApplyReceipt = .{ .term = 2, .index = 4 };
+    const expected = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        {
+            var writer = try db.core.store.beginWriteTxn();
+            errdefer writer.abort();
+            try doc_identity.writeNamespaceTxn(&writer, db.core.identity_namespace);
+            try writer.commit();
+        }
+        const binding = db.statementBinding();
+        const identity: apply_receipts.visibility.Owner = .{ .lineage = lineage, .incarnation = binding.domain().? };
+        const active = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, Instant.tick(1), bounds);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        var manager = try db.core.initTxnManager();
+        defer manager.deinit();
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, &.{"owner"}, true, true, .{
+            .ordered_begin = true,
+            .external_decision_owner = owner,
+            .writes = (try metadata.prepareAt(db.core.store, .{ .term = 1, .index = 2 }, .{ .control = lineage }, binding)).?,
+        });
+        try manager.writeIntentsExtraBatch(id, &.{.{ .key = "left", .value = "{}" }}, &.{}, .{
+            .dag_source_provisional = true,
+            .dag_source_input_digest = @splat(1),
+            .external_decision_owner = owner,
+            .timeline_vote = .{
+                .entry = .{ .owner = identity, .term = 1, .index = 3, .predecessor = 2 },
+                .assignment = .{ .physical = 11, .dependency = Instant.tick(0), .proposed = Instant.tick(11) },
+                .external_owner = owner,
+                .external_binding = binding,
+            },
+        });
+        const before = (try db.probeMountedTimeline(lineage, bounds)).?.progress;
+        try std.testing.expectError(error.MissingTimelineStamp, db.sealReplicatedDagSource(id, owner, 20, receipt));
+        try std.testing.expectError(error.IncompatibleTimeline, db.sealRegistryDagSource(id, owner, 20, receipt, null, @splat(22)));
+        try std.testing.expectError(error.GraphConstraintNotReady, db.sealRegistryDagSource(id, owner, 20, before.position, null, lineage));
+        try std.testing.expectEqualDeep(before, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
+        var after = before;
+        after.position = receipt;
+        try std.testing.expectEqualDeep(after, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        try std.testing.expectEqual(Instant.tick(11), (try manager.readExternalTimelineVote(id, owner, identity)).?);
+        break :blk .{ .progress = after, .bounds = bounds };
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    var wrong = owner;
+    wrong.admission_digest[0] ^= 1;
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.sealRegistryDagSource(id, wrong, 20, receipt, null, lineage));
+    try std.testing.expectError(error.MissingTimelineStamp, db.sealReplicatedDagSource(id, owner, 20, receipt));
+    try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.sealRegistryDagSource(id, owner, 20, .{ .term = 3, .index = receipt.index }, null, lineage));
+    try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
+    try std.testing.expectEqualDeep(expected.progress, (try db.probeMountedTimeline(lineage, expected.bounds)).?.progress);
+    try std.testing.expect((try db.get(a, "left")) == null);
 }
 
 test "db transaction DAG authority prepare commits and exposes durable receipts" {
