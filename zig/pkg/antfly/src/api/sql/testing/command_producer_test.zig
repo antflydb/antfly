@@ -268,7 +268,7 @@ test "SQL command producer native cold recovery never replays SQL and retires bo
                 defer owned.deinit();
                 try native.submit(owned.value, .{ .bind = .{ .command = ticket.command, .transaction = id(90) } });
                 for (0..3) |resource| try native.submit(owned.value, .{ .effect = .{ .command = ticket.command, .effect = .{ .backend = owned.value.registration.lease.backend, .sequence = resource + 1, .nonce = id(200 + resource), .action = .{ .acquire = .{ .resource = try authority.locks.advisoryResource(@splat(0x11), 1, .{ .single = @intCast(resource) }), .mode = .{ .advisory = .exclusive }, .scope = .session } } } } });
-                try producer.requestRecovery(&source, "alice", owned.value);
+                try producer.requestRecovery(&source, "alice", owned.value, .{});
                 try native.step(&source, instance, 2); // persist fence before delivery
                 try std.testing.expectEqual(.fencing, try phase(&source));
             } else if (pass == 1) {
@@ -580,7 +580,7 @@ test "SQL command producer native orphaned connections retire through native fen
         try txn.delete(&try @import("../session/connection_record.zig").key(&connection));
         try txn.commit();
     }
-    try producer.requestRecovery(&source, "alice", executing.value);
+    try producer.requestRecovery(&source, "alice", executing.value, .{});
     for (0..32) |_| {
         var current = (try producer.load(&source, a, connection)) orelse break;
         defer current.deinit();
@@ -619,7 +619,7 @@ test "SQL command producer native closure survives a delayed renewal after its o
     var pending = (try producer.load(&source, a, connection)).?;
     defer pending.deinit();
     const renewal = pending.value.pending.?;
-    try producer.requestRecovery(&source, "alice", pending.value);
+    try producer.requestRecovery(&source, "alice", pending.value, .{});
     try native.step(&source, instance, 999);
     try std.testing.expectEqual(.fencing, try phase(&source));
     // The old renewal RPC arrives after closure replaced its source outbox.
@@ -663,7 +663,7 @@ test "SQL command producer native retired sources preserve independent connectio
         {
             var executing = (try producer.load(&source, a, connection)).?;
             defer executing.deinit();
-            try producer.requestRecovery(&source, "alice", executing.value);
+            try producer.requestRecovery(&source, "alice", executing.value, .{});
         }
         try native.until(&source, .retired, 2);
         var restored = try connections.loadReconciled(&source, &registry, a, connection, "alice", 0, 2);
@@ -2225,6 +2225,14 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     try std.testing.expectEqual(.executing, try phase(&source));
     try std.testing.expectError(error.SqlConnectionBusy, execute(&source, ticket));
     try std.testing.expectEqual(before_take + 1, host.proposals);
+    // A foreground retirement of the unresolved permit shares its
+    // journal deadline and must never set the statement witness.
+    host.cleanup_deadline = context.deadline_ns;
+    try timed.retire(a);
+    var retiring = (try producer.load(&source, a, connection)).?;
+    defer retiring.deinit();
+    try std.testing.expect(retiring.value.recovery);
+    try std.testing.expect(!submitted_sql);
 }
 
 test "SQL command producer native idle renewal during admission grants exactly one command" {
@@ -2643,7 +2651,7 @@ test "SQL command producer native idle renewal during observation preserves one 
                 },
                 .completed, .before_read => try producer.maintain(self.store, a, prior.value, instance, 25000, self.native.nonce(), self.native.port(), .idle),
                 .unproven => try self.native.submit(prior.value, .{ .renew = .{ .expected_expiry = 60002, .expires_at_ms = 85000, .observed_at_ms = 25000 } }),
-                .recovery => try producer.requestRecovery(self.store, "alice", prior.value),
+                .recovery => try producer.requestRecovery(self.store, "alice", prior.value, .{}),
             }
         }
 
@@ -3919,14 +3927,15 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     const owner = try lifetimes.ownerFromConnection(logical.value, instance, 9);
     const previous_calls = native.calls;
     source.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, producer.markTemporaryOwner(&source, owner, fence, "main", 2));
+    try std.testing.expectError(error.DeadlineExceeded, producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{ .deadline_ns = 1 }));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{}));
     source.fail_writes_for_test = false;
     {
         var unchanged = (try producer.load(&source, a, connection)).?;
         defer unchanged.deinit();
         try std.testing.expect(unchanged.value.temporary_owner == null);
     }
-    try producer.markTemporaryOwner(&source, owner, fence, "main", 2);
+    try producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{});
     var revision: u64 = undefined;
     {
         var marked = (try producer.load(&source, a, connection)).?;
@@ -3971,11 +3980,11 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     const third = try begin(&native, &source, 700);
     const close_fence = try execute(&source, third);
     const successor = try lifetimes.ownerFromConnection(refreshed.value, instance, 9);
-    try producer.markTemporaryOwner(&source, successor, close_fence, "main", 2);
+    try producer.markTemporaryOwner(&source, successor, close_fence, "main", 2, .{});
     {
         var current = (try producer.load(&source, a, connection)).?;
         defer current.deinit();
-        try producer.requestRecovery(&source, "alice", current.value);
+        try producer.requestRecovery(&source, "alice", current.value, .{});
     }
     cleanup.complete = false;
     try native.until(&source, .retired, 2);
@@ -4095,6 +4104,36 @@ test "SQL command producer native shutdown drains only current issuer and retain
             try std.testing.expectEqual(producer.Phase.idle, foreign.value.phase);
         }
         server.sql_connection_admission.instance = instance;
+        // A writer can hold the command journal between the local work
+        // scan and the retirement compare. The shutdown budget must also
+        // apply inside that wait. Always release the lock before joining a
+        // broken implementation so a regression cannot hang the suite.
+        {
+            const Drain = struct {
+                server: *Server,
+                done: std.Io.Event = .unset,
+                fn run(self: *@This()) !void {
+                    defer self.done.set(std.testing.io);
+                    try self.server.drainSqlConnections(Deadline.afterMilliseconds(30));
+                }
+            };
+            var drain: Drain = .{ .server = &server };
+            const lock = durable.mutationMutex();
+            try std.testing.expect(lock.tryLock());
+            var task = std.testing.io.concurrent(Drain.run, .{&drain}) catch |err| {
+                lock.unlock();
+                return err;
+            };
+            const completed = drain.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            lock.unlock();
+            const result = task.await(std.testing.io);
+            try completed;
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, result);
+            var blocked = (try producer.load(&durable, a, connection)).?;
+            defer blocked.deinit();
+            try std.testing.expect(!blocked.value.recovery);
+            try std.testing.expectEqual(producer.Phase.idle, blocked.value.phase);
+        }
         forward.reject = true;
         try std.testing.expectError(error.SqlRelationRecoveryIncomplete, server.drainSqlConnections(Deadline.afterMilliseconds(20)));
         {

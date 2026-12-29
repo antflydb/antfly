@@ -83,13 +83,13 @@ pub const Scope = struct {
         }, now, root.context);
         self.native = .{ .server = server, .context = root.context };
         self.controller = self.native.controller(id, root.identity.*) catch |err| {
-            _ = connections.mutate(store, .{ .close = id }, principal, node, now) catch {};
+            _ = connections.mutateControlled(store, .{ .close = id }, principal, node, now, @import("session.zig").cleanupContext(.{})) catch {};
             return err;
         };
         self.io = io;
         self.admission = try server.sql_connection_admission.acquire(server.alloc, io, .init(id, principal));
         if (!try self.command.start(server, root.context, root.identity.*, &self.admission.?, .{ .execution_nonce = random, .statement_kind = @tagName(statement), .parameters = parameters, .database = root.database, .namespace = root.namespace })) return error.SqlConnectionUnavailable;
-        self.connection = try connections.load(store, a, id, principal, node, now);
+        self.connection = try connections.loadControlled(store, a, id, principal, node, now, null, root.context);
     }
 
     pub const Binding = struct {
@@ -140,16 +140,22 @@ pub const Scope = struct {
         if (self.admission) |*admission| admission.release(self.io);
         // Exact native retirement precedes deleting its connection. Cancellation
         // or uncertain decisions leave both durable owners for existing upkeep.
-        if (self.controller) |controller| retire(self.native.server, controller.store, controller, controller.connection, controller.principal, controller.node);
+        if (self.controller) |controller| {
+            // Both the controller and its journal port borrow native.context.
+            // Cleanup needs one bounded budget even if the statement timed out.
+            self.native.context = @import("session.zig").cleanupContext(.{});
+            retire(self.native.server, controller);
+        }
     }
 };
 
-fn retire(server: *http.ApiHttpServer, store: *@import("../../transactions.zig").DurableSessionStore, controller: commands.Controller, id: [32]u8, principal: []const u8, node: u64) void {
-    var enrolled = @import("command_producer.zig").load(store, server.alloc, id) catch return;
+fn retire(server: *http.ApiHttpServer, controller: commands.Controller) void {
+    const cleanup = controller.port.journalContext();
+    var enrolled = @import("command_producer.zig").loadControlled(controller.store, server.alloc, controller.connection, cleanup) catch return;
     defer if (enrolled) |*owned| owned.deinit();
     if (enrolled != null) {
         controller.retire(server.alloc) catch return;
         controller.retireAndWait(server.alloc) catch return;
     }
-    _ = connections.mutate(store, .{ .close = id }, principal, node, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) catch {};
+    _ = connections.mutateControlled(controller.store, .{ .close = controller.connection }, controller.principal, controller.node, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, cleanup) catch {};
 }
