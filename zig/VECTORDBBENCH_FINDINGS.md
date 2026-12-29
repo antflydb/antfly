@@ -344,7 +344,6 @@ Most are resolved into `ResourceManager` fields in `resource_manager.zig`.
 | `ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE` | Vector-block write cache intent: `all` (normal caching) or `wal` (WAL output only) | cold sequential | experiment |
 | `ANTFLY_EXPERIMENT_INLINE_NATIVE_RESIDUAL_READS` | Skip helper scheduling for native residual completion | off | experiment |
 | `ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE` | Acquire replay source capture after window collection, before apply | off | experiment |
-| `ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES` | One ordered, deduplicated union of replay deletes and replacements per capture | off | experiment |
 | `ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS` | Load each surviving leaf's transformed vectors once during eager batch deletion | off | experiment |
 | `ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS` | Keep surviving rows' codes and scoring origin on delete instead of re-encoding | off | experiment |
 | `ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS` | Native posting row-delta mutation path (native-authoritative indexes only) | off | experiment |

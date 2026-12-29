@@ -30,14 +30,9 @@ REFINEMENTS = {
     "certified_subgroups": ["ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"],
     "reused_posting_rows": ["ANTFLY_EXPERIMENT_REUSE_POSTING_ROWS"],
     "deferred_capture": ["ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"],
-    "coalesced_deletes": ["ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"],
     "reused_delete_vectors": ["ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"],
     "stable_posting_origins": ["ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS"],
     "posting_row_deltas": ["ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS"],
-    "dense_delete_plan": [
-        "ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES",
-        "ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS",
-    ],
 }
 
 
@@ -190,48 +185,30 @@ def validate_workload_lines(lines, filename="workload log"):
 def delete_preparation_evidence(lines, environment):
     """Require actual work reduction; ordinary lifecycle/recall gates still apply."""
     result = {}
-    for flag, marker, key in (
+    for flag, marker, field, key in (
         (
             "ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS",
             "dense delete preserved rows ",
+            "native_rows",
             "native_vector_rows",
-        ),
-        (
-            "ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES",
-            "dense replay delete plan ",
-            "deduplicated_keys",
         ),
         (
             "ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS",
             "dense delete apply ",
+            "reused_rows",
             "reused_vector_rows",
         ),
         (
             "ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS",
             "dense delete preserved rows ",
+            "rows",
             "preserved_vector_rows",
         ),
     ):
         if environment.get(flag) != "1":
             continue
         try:
-            rows = events(lines, marker)
-            values = [
-                (
-                    int(row["requested"]) - int(row["unique"])
-                    if key == "deduplicated_keys"
-                    else int(
-                        row["native_rows"]
-                        if key == "native_vector_rows"
-                        else (
-                            row["rows"]
-                            if key == "preserved_vector_rows"
-                            else row["reused_rows"]
-                        )
-                    )
-                )
-                for row in rows
-            ]
+            values = [int(row[field]) for row in events(lines, marker)]
         except (KeyError, ValueError) as error:
             raise RuntimeError(f"invalid delete treatment evidence: {flag}") from error
         # Stable-origin filtering can eliminate every eager refresh. When
