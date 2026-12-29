@@ -422,7 +422,7 @@ function reviewControls(side, original, page, version, pipeline) {
           verification.append(edit);
           // Only an attributable full-page suggestion can fill a page.
           // Crops remain visible as evidence above. This is a local edit.
-          const frame = failure?.review_evidence;
+          const frame = failure ? failure.review_evidence : data.comparison.review_evidence;
           const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
           if (frame?.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&

@@ -175,6 +175,10 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved") && failed === "completed") return reply({version:"fixture:1",row_version:"49",
+      text:"Footer",comparison:{v1:"Prior",v2:"Prior",review_evidence:{whole_page:true,width:120,height:30,
+        candidates:[{box:[0,0,120,30],text:"Sign on wall\nFooter"}]}},
+      verification:{generation:"7",reason:"footer_only",change:"literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "inherited") return reply({version:"fixture:1",row_version:"49",
       text:"Readable", comparison:{inherited_failed_pages:[7], v1:"Prior",v2:"Prior"},
       verification:{generation:"7",change:"both_literal_regression"},decision:{event:""}});
@@ -226,6 +230,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Unverified AI checklist · advisor\n<script>Check the label"));
   assert.ok(descendants(panel).some(el => el.textContent?.includes('Table 1 row 2 column 3   "<script>" → (absent)') && el.textContent.includes("Partial comparison")));
   assert.ok(reviewButton("Displaced text"));
+  assert.equal(reviewButton("Use full-page suggestion as draft"), undefined);
   assert.ok(reviewButton("<script>suggestion"));
   assert.ok(descendants(panel).some(el => el.textContent?.includes("rotated 90° counterclockwise · Code 128 123 (verify separately)")));
   const field = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
@@ -275,6 +280,15 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
   assert.equal(reviewButton("Publish corrected transcript"), undefined);
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  failed = "completed";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  const draftCalls = f.calls.length;
+  const draft = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
+  await reviewButton("Use full-page suggestion as draft").onclick();
+  assert.equal(draft.value, "Sign on wall\nFooter");
+  assert.equal(reviewButton("I verified the entire transcript").disabled, true);
+  assert.equal(reviewButton("Publish corrected transcript").disabled, false);
+  assert.equal(f.calls.length, draftCalls);
   failed = "inherited";
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("I verified the entire transcript"));

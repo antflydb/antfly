@@ -1847,9 +1847,11 @@ matching boxes. Inspect the entire original even when every detection falls
 in the bottom margin. Missing evidence, empty detections and malformed boxes
 provide no hint. Opening the comparison runs no inference and grants no
 verification. The reviewer decision remains bound to the published page.
-Only an attributable whole-page suggestion can fill a draft. When it differs
-from either earlier transcript, confirm before loading it. Remove generated
-commentary and check every visible word before publishing.
+For a failed page or a completed page flagged for review, **Use full-page
+suggestion as draft** loads an attributable whole-page alternative into
+the editor. It never submits the draft. Crops stay read-only. When a
+suggestion differs from either earlier transcript, confirm before loading it.
+Remove generated commentary and check every visible word before publishing.
 
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the
