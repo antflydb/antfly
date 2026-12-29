@@ -420,6 +420,9 @@ pub const DenseSearchExecutor = struct {
     /// Native providers can page groups in the shaper and defer direct
     /// member bodies until the visible candidate window is final.
     hydrate_native_members: ?HydrateNativeMembers = null,
+    /// A partition supplies keys for tie breaking. The coordinator reads
+    /// the selected member payloads after it merges the partition pages.
+    merge_member_pages: bool = false,
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
@@ -556,6 +559,9 @@ pub const SparseSearchExecutor = struct {
     /// Native providers can page groups in the shaper and defer direct
     /// member bodies until the visible candidate window is final.
     hydrate_native_members: ?HydrateNativeMembers = null,
+    /// A partition supplies keys for tie breaking. The coordinator reads
+    /// the selected member payloads after it merges the partition pages.
+    merge_member_pages: bool = false,
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
@@ -20099,12 +20105,14 @@ const VectorPage = struct {
         return self.direct_members and self.hydrate != null;
     }
 
+    fn identityOnly(req: *types.SearchRequest) void {
+        req.include_stored = false;
+        req.hierarchy_include_source = false;
+        req.hierarchy_include_unit = false;
+    }
+
     fn prepare(self: *const @This(), req: *types.SearchRequest, window: u32) void {
-        if (self.deferMembers()) {
-            req.include_stored = false;
-            req.hierarchy_include_source = false;
-            req.hierarchy_include_unit = false;
-        }
+        if (self.deferMembers()) identityOnly(req);
         if (self.pageInShaper()) {
             req.offset = self.paging.offset;
             req.limit = self.paging.limit;
@@ -20321,6 +20329,8 @@ fn searchDenseInternalScoped(
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
     const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
+    if (chunk_backed and page.deferMembers() and executor.merge_member_pages)
+        VectorPage.identityOnly(&postprocess_req);
     const score_order_k = scoreOrderCandidateWindowK(dense.k, paging);
     const effort = resolvedSearchEffort(req.search_effort);
     const resolved_epsilon = resolveSearchEpsilon(effort);
@@ -22865,6 +22875,8 @@ pub fn searchSparse(
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
     const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
+    if (chunk_backed and page.deferMembers() and executor.merge_member_pages)
+        VectorPage.identityOnly(&postprocess_req);
     const bounded_sparse_candidate_count: u64 = if (native_constraints.positive_filter)
         @as(u64, native_constraints.filter_doc_ids.len) +| @as(u64, native_constraints.filter_doc_nums.len)
     else
