@@ -1883,6 +1883,7 @@ fn routePinnedCatalogForFence(
 }
 
 const PhysicalLocalQueryDbOwner = union(enum) {
+    borrowed: *db_mod.DB,
     resident: struct {
         lease: ResidentDbLease,
         alloc: std.mem.Allocator,
@@ -1908,6 +1909,7 @@ const PhysicalLocalQueryDbOwner = union(enum) {
 
     fn db(self: *@This()) *db_mod.DB {
         return switch (self.*) {
+            .borrowed => |borrowed| borrowed,
             .resident => |*resident| resident.lease.db,
             .cached => |*cached| cached.db,
             .owned => |owned| owned.value,
@@ -1916,6 +1918,7 @@ const PhysicalLocalQueryDbOwner = union(enum) {
 
     pub fn deinit(self: *@This()) void {
         switch (self.*) {
+            .borrowed => {},
             .resident => |*resident| resident.lease.release(resident.alloc),
             .cached => |*cached| cached.release(),
             .owned => |owned| {
@@ -3107,6 +3110,15 @@ pub const BoundTableReadSource = struct {
         return queryWithDelivery(ptr, alloc, table_name, req, consistency, null);
     }
 
+    fn executeAdmitted(self: *BoundTableReadSource, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !LocalQueryExecution {
+        if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
+        return executeAdmittedQuery(alloc, .{ .borrowed = self.db }, req, self.table_name, .{
+            .decision_registry = self.decision_registry,
+            .provider_runtime = self.provider_runtime,
+            .backend_runtime = self.db.backend_runtime,
+        });
+    }
+
     fn queryWithDelivery(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -3134,15 +3146,10 @@ pub const BoundTableReadSource = struct {
         // that token with the result. Sampling here first creates an avoidable
         // writer race and causes the entire query to be replayed.
         const snapshot_ns: u64 = 0;
-        var policy = try self.db.beginSearchPolicyLease();
-        var transferred = false;
-        defer if (!transferred) policy.release();
         const search_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
-        var execution = try executeLocalStatement(self.db, alloc, search_req);
+        var execution = try self.executeAdmitted(alloc, search_req);
         defer execution.releaseDb();
         const search_ns = if (phase_profile) platform_time.monotonicNs() - search_start_ns else 0;
-        execution.policy = policy;
-        transferred = true;
         var result = execution.result;
         defer result.deinit();
         try checkQueryDeadline(execution.request);
@@ -3156,7 +3163,7 @@ pub const BoundTableReadSource = struct {
         defer meta.deinit(alloc);
         const agg_start_ns = if (phase_profile) platform_time.monotonicNs() else 0;
         if (collection_req != null) try requireCompleteAggregationFullResult(search_req, result, "bound-single-pass");
-        try applyBoundQueryAggregations(self, alloc, execution.request, &result, &meta, if (execution.aggregation_lease) |*lease| lease else null, consistency);
+        try applyCapturedDbQueryAggregations(alloc, self.reads, table_name, "bound", execution.request, &result, &meta, execution.db(), if (execution.aggregation_lease) |*lease| lease else null, consistency);
         if (collection_req != null) discardAggregationOnlyHits(&result);
         execution.releaseAggregation();
         const agg_ns = if (phase_profile) platform_time.monotonicNs() - agg_start_ns else 0;
@@ -3204,9 +3211,7 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try self.reads.reads.prepareSearchWithConsistency(self.reads.group_id, req, consistency);
-        var summary = try self.db.preflightSearchRequest(alloc, req, max_work);
-        annotateVectorWorkerPreflight(alloc, &summary, req);
-        return summary;
+        return try preflightPhysicalOwner(alloc, self.db, req, max_work);
     }
 
     fn preflightQueryGroupLocal(
@@ -3281,7 +3286,12 @@ pub const BoundTableReadSource = struct {
     ) !?db_mod.types.SearchResult {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-        return try self.reads.searchWithConsistency(alloc, self.db, req, consistency);
+        try self.reads.reads.prepareSearchWithConsistency(self.reads.group_id, req, consistency);
+        var execution = try self.executeAdmitted(alloc, req);
+        defer execution.releaseDb();
+        errdefer execution.result.deinit();
+        try LocalQueryExecution.validateDelivery(&execution);
+        return execution.result;
     }
 
     fn textStatsGroupLocal(
@@ -8193,7 +8203,7 @@ pub const ProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try collectProvisionedHostedLocalTextStats(self.resident_db, self.cache, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, self.callerReadActivityHeld());
+        return try collectHostedFragment(.text_stats, self.resident_db, self.cache, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, self.callerReadActivityHeld());
     }
 
     fn algebraicPartialsGroupLocal(
@@ -8230,7 +8240,7 @@ pub const ProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try collectProvisionedHostedLocalAlgebraicPartials(self.resident_db, self.cache, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, self.callerReadActivityHeld());
+        return try collectHostedFragment(.algebraic, self.resident_db, self.cache, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, self.callerReadActivityHeld());
     }
 
     fn joinPartitionGroupRemote(
@@ -9062,13 +9072,13 @@ pub const HostedProvisionedTableReadSource = struct {
 
     fn requireTextStatsLocal(self: *HostedProvisionedTableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8) !query_api.QueryResponse {
         if (self.local_read_source) |local| return (try local.textStatsGroupLocal(alloc, group_id, table_name, body)) orelse error.TableNotFound;
-        return (try collectProvisionedHostedLocalTextStats(null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false)) orelse error.TableNotFound;
+        return (try collectHostedFragment(.text_stats, null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false)) orelse error.TableNotFound;
     }
 
     fn requireAlgebraicPartialsLocal(self: *HostedProvisionedTableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8) !query_api.QueryResponse {
         if (self.local_read_source) |local| return local.requireAlgebraicPartialsGroupLocal(alloc, group_id, table_name, body);
         if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
-        return (try collectProvisionedHostedLocalAlgebraicPartials(null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false)) orelse error.TableNotFound;
+        return (try collectHostedFragment(.algebraic, null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false)) orelse error.TableNotFound;
     }
 
     fn bindRouteFence(
@@ -10625,7 +10635,7 @@ pub const HostedProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try collectProvisionedHostedLocalTextStats(null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false);
+        return try collectHostedFragment(.text_stats, null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false);
     }
 
     fn algebraicPartialsGroupLocal(
@@ -10647,7 +10657,7 @@ pub const HostedProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        return try collectProvisionedHostedLocalAlgebraicPartials(null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false);
+        return try collectHostedFragment(.algebraic, null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false);
     }
 
     fn joinPartitionGroupLocal(
@@ -14326,6 +14336,7 @@ fn mergeSearchResultsWithTableRuntimeSchema(
     offset: u32,
     limit: u32,
 ) !db_mod.types.SearchResult {
+    if (req.native_query_cut) |cut| try @import("native_retained_cut.zig").validateCapture(alloc, cut, shard_results);
     const runtime_schema = if (req.native_query_cut) |cut|
         try tableMergeRuntimeSchemaAlloc(alloc, cut.recipe orelse return error.CatalogGenerationChanged)
     else
@@ -16206,6 +16217,11 @@ fn queryProvisionedAcrossGroups(
 
 // Parent admission remains a source-row operation. Member owners may have no
 // local copy of that row, so carry only a private proof after this exact lookup.
+fn creatingRetainedPage(req: db_mod.types.SearchRequest) bool {
+    const cut = req.native_query_cut orelse return false;
+    return cut.create and cut.cover.len != 0;
+}
+
 fn memberParentAdmissionRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, parents: []const []const u8) !db_mod.types.SearchRequest {
     var candidates = parents;
     if (req.filter_doc_ids_positive or req.filter_doc_ids.len != 0) {
@@ -16346,7 +16362,8 @@ fn queryProvisionedAcrossGroupsAtGenerations(
         const single = [_][]const u8{children.parent_id};
         const parent_ids = if (children.parent_ids.len != 0) children.parent_ids else &single;
         const admission = try memberParentAdmissionRequest(admitted_arena.allocator(), req, parent_ids);
-        if (admission.filter_doc_ids.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        // Even an empty result must open every generation promised by a new cursor.
+        if (admission.filter_doc_ids.len == 0 and !creatingRetainedPage(req)) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
         var parent = try queryProvisionedAcrossGroupsPhase(self, alloc, group_ids, admission, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
         defer parent.deinit();
         if (parent.hits.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
@@ -16436,6 +16453,9 @@ fn requestRoutedSpanSnapshot(alloc: std.mem.Allocator, catalog: table_catalog.Ca
         var current = try table_catalog.routedSpanSnapshotUntil(alloc, catalog, table_name, "", "", deadline);
         errdefer current.deinit(alloc);
         if (current.table_id != cut.table_id or current.group_ids.len == 0) return error.CatalogGenerationChanged;
+        const lineage: ?[16]u8 = if (current.statement_timeline) |timeline| timeline.lineage else null;
+        const bound: ?[16]u8 = if (cut.visibility) |binding| binding.lineage else null;
+        if (!std.meta.eql(lineage, bound)) return error.CatalogGenerationChanged;
         if (cut.create) {
             // A topology race during capture must not yield a partial original
             // cover. Every physical owner additionally validates its namespace.
@@ -16541,7 +16561,8 @@ fn queryHostedAcrossGroupsAtGenerations(
         const single = [_][]const u8{children.parent_id};
         const parent_ids = if (children.parent_ids.len != 0) children.parent_ids else &single;
         const admission = try memberParentAdmissionRequest(admitted_arena.allocator(), req, parent_ids);
-        if (admission.filter_doc_ids.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        // Even an empty result must open every generation promised by a new cursor.
+        if (admission.filter_doc_ids.len == 0 and !creatingRetainedPage(req)) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
         var parent = try queryHostedAcrossGroupsPhase(active_self, alloc, group_ids, admission, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
         defer parent.deinit();
         if (parent.hits.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
@@ -17972,11 +17993,21 @@ fn queryDbDetailed(
     table_name: []const u8,
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !LocalQueryExecution {
+    var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
+    reads.reads.prepareSearchWithConsistency(group_id, req, consistency) catch |err| {
+        var abandoned = db_owner;
+        abandoned.deinit();
+        return err;
+    };
+    return executeAdmittedQuery(alloc, db_owner, req, table_name, runtime_cfg);
+}
+
+// Both directly bound and hosted owners enter with one prepared read.
+// Keep live authority separate from the optional immutable data owner.
+fn executeAdmittedQuery(alloc: std.mem.Allocator, db_owner: LocalQueryDbOwner, req: db_mod.types.SearchRequest, table_name: []const u8, runtime_cfg: ManagedReadRuntimeConfig) !LocalQueryExecution {
     var owner = db_owner;
     errdefer owner.deinit();
     var db = owner.db();
-    var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
-    try reads.reads.prepareSearchWithConsistency(group_id, req, consistency);
     var live_owner: ?LocalQueryDbOwner = null;
     errdefer if (live_owner) |*live| live.deinit();
     var policy = try db.beginSearchPolicyLease();
@@ -18004,6 +18035,7 @@ fn queryDbDetailed(
         db = owner.db();
     }
     var execution = try executeLocalStatement(db, alloc, req);
+    execution.result.retained_capture = db.retained_capture;
     execution.db_owner = owner;
     execution.policy_owner = live_owner;
     execution.policy = policy;
@@ -18079,8 +18111,20 @@ fn preflightHostedLocal(
         try policy.check();
         return summary;
     }
-    var summary = try owner.db().preflightSearchRequest(alloc, req, max_work);
+    return preflightPhysicalOwner(alloc, owner.db(), req, max_work);
+}
+
+fn preflightPhysicalOwner(alloc: std.mem.Allocator, live: *db_mod.DB, req: db_mod.types.SearchRequest, max_work: u32) !db_mod.RuntimePreflightSummary {
+    var policy = if (req.native_query_cut != null) try live.beginSearchPolicyLease() else null;
+    defer if (policy) |*lease| lease.release();
+    var retained = if (req.native_query_cut) |cut| try live.openQueryCut(cut, req.cancellation orelse .none) else null;
+    defer if (retained) |*db| db.close();
+    const db = if (retained) |*db| db else live;
+    var summary = try db.preflightSearchRequest(alloc, req, max_work);
+    errdefer summary.deinit(alloc);
     annotateVectorWorkerPreflight(alloc, &summary, req);
+    try checkQueryDeadline(req);
+    if (policy) |*lease| try lease.check();
     return summary;
 }
 
@@ -19069,38 +19113,6 @@ fn discardAggregationOnlyHits(result: *db_mod.types.SearchResult) void {
     result.hits = &.{};
 }
 
-fn applyBoundQueryAggregations(
-    self: *BoundTableReadSource,
-    alloc: std.mem.Allocator,
-    req: db_mod.types.SearchRequest,
-    result: *db_mod.types.SearchResult,
-    meta: *query_api.QueryResponseMeta,
-    lease: ?*QueryReadLease,
-    consistency: raft_mod.ReadConsistency,
-) !void {
-    if (req.aggregations_json.len == 0) return;
-    if (meta.takeStatementAggregations(result)) return;
-    const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
-    if (lease != null and try tryApplyCapturedTemporalAggregations(alloc, aggregation_req, self.db, meta)) return;
-    if (aggregationCanUseCurrentResult(req, result.*)) {
-        return try applyAggregationResults(alloc, aggregation_req, result.*, try aggregationContextForCapturedResultDb(alloc, aggregation_req, self.db), meta);
-    }
-
-    const full_req = try aggregationFullResultRequest(req, result.*, "bound");
-    var prepared = false;
-    var full_result = if (lease) |held|
-        try collectAggregationFullResult(alloc, req, full_req, LeaseAggregationSearcher{ .lease = held }, "bound")
-    else
-        try collectAggregationFullResult(alloc, req, full_req, BarrieredDbAggregationSearcher{
-            .reads = &self.reads,
-            .db = self.db,
-            .consistency = consistency,
-            .prepared = &prepared,
-        }, "bound");
-    defer full_result.deinit();
-    return try applyCapturedFullResultAggregations(alloc, full_req, full_result, self.db, meta, "bound");
-}
-
 fn applyCapturedFullResultAggregations(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
@@ -19119,8 +19131,7 @@ fn applyCapturedFullResultAggregations(
 
 fn applyCapturedDbQueryAggregations(
     alloc: std.mem.Allocator,
-    read_safety_barrier: raft_mod.ReadSafetyBarrier,
-    group_id: u64,
+    prepared_reads: raft_mod.FeatureDBReads,
     table_name: []const u8,
     scope: []const u8,
     req: db_mod.types.SearchRequest,
@@ -19130,7 +19141,7 @@ fn applyCapturedDbQueryAggregations(
     lease: ?*QueryReadLease,
     consistency: raft_mod.ReadConsistency,
 ) !void {
-    if (meta.takeStatementAggregations(result)) return;
+    if (req.aggregations_json.len == 0 or meta.takeStatementAggregations(result)) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
     if (lease != null and try tryApplyCapturedTemporalAggregations(alloc, aggregation_req, db, meta)) return;
     if (aggregationCanUseCurrentResult(req, result.*)) {
@@ -19143,7 +19154,7 @@ fn applyCapturedDbQueryAggregations(
         );
     }
 
-    var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
+    var reads = prepared_reads;
     const full_req = aggregationFullResultRequest(req, result.*, scope) catch |err| {
         std.log.warn("local aggregation full-result planning failed table={s} relation={s} total_hits={d} request_generation={?d} result_generation={?d} err={s}", .{
             table_name,
@@ -19218,12 +19229,11 @@ fn applyProvisionedQueryAggregations(
     if (req.aggregations_json.len == 0) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
     if (comptime !control_only_storage_sources) {
-        if (group_ids.len == 1 and (captured_db != null or !usesRetainedQueryCarrier(req))) {
+        if (group_ids.len == 1 and (captured_db != null or req.native_query_cut == null)) {
             if (captured_db) |db| {
                 return try applyCapturedDbQueryAggregations(
                     alloc,
-                    self.read_safety_barrier,
-                    group_ids[0],
+                    .init(group_ids[0], self.read_safety_barrier),
                     table_name,
                     "provisioned-local",
                     req,
@@ -19247,7 +19257,7 @@ fn applyProvisionedQueryAggregations(
                 self.callerReadActivityHeld(),
             );
             defer db_owner.deinit();
-            return try applyCapturedDbQueryAggregations(alloc, self.read_safety_barrier, group_ids[0], table_name, "provisioned-local", req, result, meta, db_owner.db(), null, consistency);
+            return try applyCapturedDbQueryAggregations(alloc, .init(group_ids[0], self.read_safety_barrier), table_name, "provisioned-local", req, result, meta, db_owner.db(), null, consistency);
         }
     }
 
@@ -19484,21 +19494,21 @@ fn applyHostedProvisionedQueryAggregations(
 ) !void {
     if (req.aggregations_json.len == 0) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
-    if (comptime !control_only_storage_sources) if (group_ids.len == 1 and (captured_db != null or !usesRetainedQueryCarrier(req))) {
+    if (comptime !control_only_storage_sources) if (group_ids.len == 1 and (captured_db != null or req.native_query_cut == null)) {
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
         defer route.deinit(alloc);
 
         switch (route) {
             .local => {
                 if (captured_db) |db| {
-                    return try applyCapturedDbQueryAggregations(alloc, self.read_safety_barrier, group_ids[0], table_name, "hosted-local", req, result, meta, db, lease, consistency);
+                    return try applyCapturedDbQueryAggregations(alloc, .init(group_ids[0], self.read_safety_barrier), table_name, "hosted-local", req, result, meta, db, lease, consistency);
                 }
                 const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_ids[0]);
                 defer alloc.free(path);
                 var db = try openProvisionedQueryDbForTableWithRuntime(alloc, path, self.catalog, table_name, group_ids[0], self.visibleRootGeneration(group_ids[0]), self.backend_runtime);
                 defer db.close();
 
-                return try applyCapturedDbQueryAggregations(alloc, self.read_safety_barrier, group_ids[0], table_name, "hosted-local", req, result, meta, &db, null, consistency);
+                return try applyCapturedDbQueryAggregations(alloc, .init(group_ids[0], self.read_safety_barrier), table_name, "hosted-local", req, result, meta, &db, null, consistency);
             },
             .remote => {},
         }
@@ -21375,7 +21385,7 @@ fn collectBoundLocalTextStats(
     body: []const u8,
 ) !?query_api.QueryResponse {
     if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-    return .{ .json = try executeStorageKernelTextStats(alloc, self.db, table_name, body) };
+    return try executeLocalFragment(.text_stats, alloc, self.db, table_name, body);
 }
 
 pub const executeStorageKernelTextStats = physical_local_query.executeStorageKernelTextStats;
@@ -21387,50 +21397,42 @@ fn collectBoundLocalAlgebraicPartials(
     body: []const u8,
 ) !?query_api.QueryResponse {
     if (!std.mem.eql(u8, self.table_name, table_name)) return null;
-    return .{ .json = try executeStorageKernelAlgebraicPartials(alloc, self.db, body) };
+    return try executeLocalFragment(.algebraic, alloc, self.db, table_name, body);
 }
 
 pub const executeStorageKernelAlgebraicPartials = physical_local_query.executeStorageKernelAlgebraicPartials;
 
-fn collectProvisionedHostedLocalTextStats(
-    resident_db: ?ResidentDbSource,
-    cache: ?*ProvisionedTableReadCache,
-    replica_root_dir: []const u8,
-    catalog: table_catalog.CatalogSource,
-    alloc: std.mem.Allocator,
-    group_id: u64,
-    lsm_root_generation: u64,
-    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
-    table_name: []const u8,
-    body: []const u8,
-    read_activity_held: bool,
-) !?query_api.QueryResponse {
-    var parsed = try parseTextStatsRequest(alloc, table_name, body);
-    defer parsed.deinit(alloc);
-    var owner = try provisionedLocalQueryDbOwner(resident_db, cache, replica_root_dir, catalog, alloc, group_id, lsm_root_generation, backend_runtime, table_name, read_activity_held);
-    defer owner.deinit();
-    if (catalog.vtable.privacy_policy_binding != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
-        const version = try capturePrivacyPolicyVersion(alloc, catalog, table_name, .{});
-        if (!std.mem.allEqual(u8, &version, 0)) {
-            var summary = try owner.db().collectPlanningStats(alloc, .{ .privacy_policy_version = version }, 1);
-            summary.deinit(alloc);
-        }
-    }
-    return switch (parsed) {
-        .background_fields => blk: {
-            const stats = try collectBackgroundTextStatsFromDbForRequest(alloc, owner.db(), parsed);
-            defer db_mod.aggregations.deinitDistributedBackgroundTextStats(alloc, stats);
-            break :blk .{ .json = try encodeBackgroundTextStatsResponse(alloc, stats) };
-        },
-        else => blk: {
-            const stats = try collectTextStatsFromDbForRequest(alloc, owner.db(), parsed);
-            defer distributed_stats_mod.deinitTextFieldStats(alloc, stats);
-            break :blk .{ .json = try encodeTextStatsResponse(alloc, stats) };
-        },
+const LocalFragment = enum { text_stats, algebraic };
+
+/// Fragment RPCs can carry the same cut as ranking. Open the narrow
+/// generation before delegating to the shared physical implementation.
+/// The current owner retains authority through the encoded response.
+fn executeLocalFragment(comptime kind: LocalFragment, alloc: std.mem.Allocator, live: *db_mod.DB, table_name: []const u8, body: []const u8) !query_api.QueryResponse {
+    const Cut = @typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child;
+    const Fields = struct { _native_cut: ?Cut = null };
+    const Envelope = struct { _native_cut: ?Cut = null, query_request: ?Fields = null };
+    var parsed = try std.json.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const cut = if (parsed.value.query_request) |nested| blk: {
+        if (parsed.value._native_cut != null) return error.InvalidQueryRequest;
+        break :blk nested._native_cut;
+    } else parsed.value._native_cut;
+    var policy = if (cut != null) try live.beginSearchPolicyLease() else null;
+    defer if (policy) |*lease| lease.release();
+    var retained = if (cut) |request| try live.openQueryCut(request, .none) else null;
+    defer if (retained) |*db| db.close();
+    const reader = if (retained) |*db| db else live;
+    const json = switch (kind) {
+        .text_stats => try executeStorageKernelTextStats(alloc, reader, table_name, body),
+        .algebraic => try executeStorageKernelAlgebraicPartials(alloc, reader, body),
     };
+    errdefer alloc.free(json);
+    if (policy) |*lease| try lease.check();
+    return .{ .json = json };
 }
 
-fn collectProvisionedHostedLocalAlgebraicPartials(
+fn collectHostedFragment(
+    comptime kind: LocalFragment,
     resident_db: ?ResidentDbSource,
     cache: ?*ProvisionedTableReadCache,
     replica_root_dir: []const u8,
@@ -21452,7 +21454,7 @@ fn collectProvisionedHostedLocalAlgebraicPartials(
             summary.deinit(alloc);
         }
     }
-    return .{ .json = try executeStorageKernelAlgebraicPartials(alloc, owner.db(), body) };
+    return try executeLocalFragment(kind, alloc, owner.db(), table_name, body);
 }
 
 fn collectProvisionedSearchRequestTextStats(
@@ -22113,7 +22115,8 @@ fn requestRemoteQuery(
     // need private retrieval fields for reranking, evaluation or select.
     const carrier = usesRetainedQueryCarrier(req);
     const complete_page = carrier and purpose == .response;
-    const vector_body = if (carrier or req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
+    // A vector worker cannot carry the immutable cut, including on page one.
+    const vector_body = if (req.native_query_cut != null or req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
     var result = if (vector_body) |body| vector: {
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
@@ -39475,7 +39478,7 @@ fn implementationTests() type {
             var metric = try db.refreshGraphMetric(alloc, "graph_idx", "degree");
             defer metric.deinit(alloc);
             try std.testing.expectEqual(graph_mod.GraphIndex.GraphMetricState.fresh, metric.state);
-            var source = BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
+            const source = BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
 
             // Both the default oversampling window and an explicit one-hit
             // candidate window must leave aggregations over all matches.
@@ -39502,7 +39505,7 @@ fn implementationTests() type {
 
                 var meta: query_api.QueryResponseMeta = .{};
                 defer meta.deinit(alloc);
-                try applyBoundQueryAggregations(&source, alloc, first.request, &first.result, &meta, null, .read_index);
+                try applyCapturedDbQueryAggregations(alloc, source.reads, source.table_name, "bound", first.request, &first.result, &meta, source.db, null, .read_index);
                 try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
                 const Stats = struct { count: i64, sum: f64, min: f64, max: f64, avg: f64 };
                 var stats = try std.json.parseFromSlice(Stats, alloc, meta.aggregation_results[0].value_json.?, .{ .ignore_unknown_fields = true });
@@ -39554,7 +39557,7 @@ fn implementationTests() type {
                 writes.appendAssumeCapacity(.{ .key = key, .value = value });
             }
             try db.batch(.{ .writes = writes.items, .sync_level = .full_index });
-            var source = BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
+            const source = BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
             const req: db_mod.types.SearchRequest = .{
                 .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
                 .dense_queries = &.{
@@ -39578,7 +39581,7 @@ fn implementationTests() type {
             }
             var meta: query_api.QueryResponseMeta = .{};
             defer meta.deinit(alloc);
-            try applyBoundQueryAggregations(&source, alloc, first.request, &first.result, &meta, null, .read_index);
+            try applyCapturedDbQueryAggregations(alloc, source.reads, source.table_name, "bound", first.request, &first.result, &meta, source.db, null, .read_index);
             // Domain: every text match, plus the top 30 of each vector index at
             // the caller's effort. Not the whole index, the page, or text alone.
             // Vector windows come from single-index searches on the same DB, so
@@ -39733,7 +39736,7 @@ fn implementationTests() type {
             };
             var barrier = Barrier{ .db = &db };
             const callback = raft_mod.read_gate.CallbackReadSafetyBarrier.init(&barrier, Barrier.wait);
-            var source = BoundTableReadSource.init("docs", 77, &db, callback.barrier());
+            const source = BoundTableReadSource.init("docs", 77, &db, callback.barrier());
             const req: db_mod.types.SearchRequest = .{
                 .limit = 0,
                 .count_only = true,
@@ -39752,7 +39755,7 @@ fn implementationTests() type {
             try std.testing.expect(!writer_entered);
             var meta: query_api.QueryResponseMeta = .{};
             defer meta.deinit(alloc);
-            try applyBoundQueryAggregations(&source, alloc, first.request, &first.result, &meta, &lease.?, .read_index);
+            try applyCapturedDbQueryAggregations(alloc, source.reads, source.table_name, "bound", first.request, &first.result, &meta, source.db, &lease.?, .read_index);
             try std.testing.expectEqual(@as(usize, 1), barrier.calls);
             try std.testing.expectEqual(@as(usize, 1), meta.aggregation_results.len);
             const Stats = struct { count: i64, sum: f64 };

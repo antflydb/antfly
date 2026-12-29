@@ -1550,35 +1550,17 @@ fn sequenceDomain(opts: Options, readers: anytype) ?[16]u8 {
 // The windows belong to readers that have already been pinned and
 // validated. Intersect their coverage after releasing every fence. A gap
 // requires a new intersection proof after any substitution.
-fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?visibility_clock.Time {
-    if (readers.len == 0) return null;
-    const components = try alloc.alloc(visibility_clock.Component, readers.len);
-    defer alloc.free(components);
-    const spans = try alloc.alloc(visibility_clock.Interval, readers.len);
-    defer alloc.free(spans);
-    const cursors = try alloc.alloc(usize, readers.len);
-    defer alloc.free(cursors);
-    for (readers, 0..) |entry, i| {
+fn commonInstant(readers: anytype, opts: Options) !?visibility_clock.Time {
+    var pins: visibility_clock.PinnedIntersection = .{};
+    for (readers) |entry| {
         try opts.check();
         const proof = entry.proof;
         const window = proof.visibility_window orelse return error.CatalogGenerationChanged;
         const domain = proof.sequence_domain orelse return error.CatalogGenerationChanged;
-        // An empty history still contributes its lineage and close proof.
-        // Validate later owners even if this component rules out a cut.
-        const span = window.interval(domain) catch return error.CatalogGenerationChanged;
         if (proof.publication == null or proof.range_digest == null) return error.CatalogGenerationChanged;
-        const usable = span != null and proof.coversReaders();
-        if (span) |value| spans[i] = value;
-        components[i] = .{
-            .lineage = window.lineage,
-            .closed = if (span) |value| @fromBackingInt(@backingInt(value.upper) - 1) else visibility_clock.Time.tick(0),
-            .close_position = window.close_position,
-            .applied_position = window.applied_position,
-            .unresolved_min = null,
-            .history = if (usable) spans[i..][0..1] else &.{},
-        };
+        pins.include(window, domain, proof.coversReaders()) catch return error.CatalogGenerationChanged;
     }
-    return visibility_clock.select(components, @fromBackingInt(opts.floor_time orelse 0), cursors) catch return error.CatalogGenerationChanged;
+    return pins.latest(opts.floor_time orelse 0);
 }
 
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), requested: Options) !Cohort(Pin) {
@@ -1748,7 +1730,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     // Validate the complete logical proof before classifying freshness.
     // Even a caught-up owner may contain a partially resolved decision.
     const versioned = opts.required_lineage != null;
-    var selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
+    var selected = if (versioned) try commonInstant(readers, opts) else null;
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
         return error.InvalidQueryRequest;
@@ -1802,7 +1784,7 @@ fn captureAttempt(comptime Pin: type, alloc: std.mem.Allocator, part: Participan
             if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
             // A stale range must not mask a malformed close proof.
             // Only a complete cohort may use the selected instant.
-            _ = try commonInstant(alloc, &[_]Reader(Pin){reader}, opts);
+            _ = try commonInstant(&[_]Reader(Pin){reader}, opts);
             return error.ReadUnavailable;
         }
     }
@@ -2218,7 +2200,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         }
         if (!replaced) continue;
         if (opts.capture_turn) |turn| turn.enter(.visibility, 0);
-        if (try commonInstant(alloc, readers, opts)) |instant| return instant;
+        if (try commonInstant(readers, opts)) |instant| return instant;
     }
     return null;
 }

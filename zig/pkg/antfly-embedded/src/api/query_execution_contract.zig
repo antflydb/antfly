@@ -5528,6 +5528,15 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
     errdefer if (result.value_search_profile_json) |json| alloc.free(json);
     if (response.profile) |profile| {
         if (profile != .object) return error.InvalidRemoteResponse;
+        if (profile.object.get("_retained_capture")) |value| {
+            const Capture = @typeInfo(@FieldType(db_mod.types.SearchResult, "retained_capture")).optional.child;
+            var parsed = std.json.parseFromValue(Capture, alloc, value, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidRemoteResponse,
+            };
+            defer parsed.deinit();
+            result.retained_capture = parsed.value;
+        }
         if (profile.object.get("document_authority_version")) |version| {
             if (version != .integer or version.integer != 1) return error.InvalidRemoteResponse;
             result.document_authority_version = 1;
@@ -5567,6 +5576,32 @@ fn remoteSortProfile(wire: metadata_openapi.SortProfile) !db_mod.types.SortProfi
         }
     }
     return profile;
+}
+
+test "retained page contributions survive owner transport without enabling public profiling" {
+    const a = std.testing.allocator;
+    const result: db_mod.types.SearchResult = .{
+        .alloc = a,
+        .hits = &.{},
+        .total_hits = 0,
+        .retained_capture = .{ .generation = @splat(10), .window = .{
+            .since = @splat(0),
+            .upper = @splat(199),
+            .lineage = @splat(11),
+            .incarnation = @splat(9),
+            .close_position = 3,
+            .applied_position = 4,
+        } },
+    };
+    var response = try query_api.encodeQueryResponses(a, "docs", .{}, .{}, result);
+    defer response.deinit(a);
+    var parsed = try parseRemoteSearchResult(a, response.json);
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(result.retained_capture, parsed.retained_capture);
+    parsed.retained_capture = null;
+    var page = try query_api.encodeQueryResponses(a, "docs", .{}, .{}, parsed);
+    defer page.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, page.json, "_retained_capture") == null);
 }
 
 pub fn parseStorageKernelSearchResult(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.SearchResult {

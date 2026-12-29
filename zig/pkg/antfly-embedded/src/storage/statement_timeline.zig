@@ -94,6 +94,39 @@ pub const Window = struct {
     }
 };
 
+fn requireApplied(close_position: u64, applied_position: u64) !void {
+    if (close_position == 0 or applied_position < close_position) return error.CloseNotApplied;
+}
+
+/// A pin contributes one contiguous interval. Intersect it directly for
+/// both in-flight statements and sealed paging generations. Keep checking
+/// every owner even when an earlier pin has no usable coverage.
+pub const PinnedIntersection = struct {
+    lineage: ?[16]u8 = null,
+    since: u128 = 0,
+    upper: u128 = std.math.maxInt(u128),
+
+    pub fn include(self: *@This(), window: Window, expected: [16]u8, covered: bool) !void {
+        const span = try window.interval(expected);
+        try requireApplied(window.close_position, window.applied_position);
+        if (self.lineage) |lineage| {
+            if (!std.meta.eql(lineage, window.lineage)) return error.IncompatibleTimeline;
+        }
+        self.lineage = window.lineage;
+        if (!covered or span == null) {
+            self.upper = 0;
+            return;
+        }
+        self.since = @max(self.since, @backingInt(span.?.since));
+        self.upper = @min(self.upper, @backingInt(span.?.upper));
+    }
+
+    pub fn latest(self: @This(), minimum: u128) ?Time {
+        if (self.lineage == null or @max(minimum, self.since) >= self.upper) return null;
+        return @fromBackingInt(@intCast(self.upper - 1));
+    }
+};
+
 pub const Component = struct {
     lineage: [16]u8,
     closed: Time,
@@ -105,7 +138,7 @@ pub const Component = struct {
 
     fn validate(c: Component, lineage: [16]u8) !void {
         if (!std.meta.eql(c.lineage, lineage)) return error.IncompatibleTimeline;
-        if (c.close_position == 0 or c.applied_position < c.close_position) return error.CloseNotApplied;
+        try requireApplied(c.close_position, c.applied_position);
         if (@backingInt(c.closed) == std.math.maxInt(u128)) return error.InvalidInstant;
         var end: u128 = 0;
         for (c.history) |span| {
@@ -204,4 +237,33 @@ test "logical time rejects invalid coverage and reserved timestamps" {
     try std.testing.expectError(error.InvalidHistory, select(&.{owner}, first, &scratch));
     owner.history = &.{try Interval.point(last)};
     try std.testing.expectEqual(@as(?Time, last), try select(&.{owner}, last, &scratch));
+}
+
+test "pinned visibility agrees with sparse selection, checks empty and invalid pins and enforces the floor" {
+    const origin: [16]u8 = @splat(5);
+    const a: [16]u8 = @splat(1);
+    const b: [16]u8 = @splat(2);
+    const first = Window.init(origin, a, .{ .since = Time.tick(1), .upper = Time.tick(7) }, 2, 3);
+    var second = Window.init(origin, b, .{ .since = Time.tick(5), .upper = Time.tick(8) }, 11, 11);
+    var pins: PinnedIntersection = .{};
+    try std.testing.expect(pins.latest(0) == null);
+    try pins.include(first, a, true);
+    try pins.include(second, b, true);
+    var spans = [_]Interval{ (try first.interval(a)).?, (try second.interval(b)).? };
+    const components = [_]Component{
+        .{ .history = spans[0..1], .closed = @fromBackingInt(@backingInt(Time.tick(7)) - 1), .close_position = 2, .applied_position = 3, .lineage = origin, .unresolved_min = null },
+        .{ .history = spans[1..2], .closed = @fromBackingInt(@backingInt(Time.tick(8)) - 1), .close_position = 11, .applied_position = 11, .lineage = origin, .unresolved_min = null },
+    };
+    var cursors: [2]usize = undefined;
+    for (0..9) |n| {
+        const floor = Time.tick(n);
+        try std.testing.expectEqual(try select(&components, floor, &cursors), pins.latest(@backingInt(floor)));
+    }
+    try pins.include(first, a, false);
+    try std.testing.expect(pins.latest(0) == null);
+    second.applied_position = 10;
+    try std.testing.expectError(error.CloseNotApplied, pins.include(second, b, true));
+    second.applied_position = 11;
+    second.lineage = a;
+    try std.testing.expectError(error.IncompatibleTimeline, pins.include(second, b, true));
 }

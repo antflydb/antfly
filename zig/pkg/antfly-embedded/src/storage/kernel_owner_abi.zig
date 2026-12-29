@@ -104,7 +104,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 160 returns the applied row timestamp to the local close scheduler.
 // Version 161 returns pending parent work for either kind of range change.
 // Version 162 carries both enrolled predecessor keys for merge receivers.
-pub const abi_version: u32 = 162;
+// Version 163 binds retained capture results to their sealed visibility windows.
+pub const abi_version: u32 = 163;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;

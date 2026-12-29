@@ -249,6 +249,7 @@ fn executeSearch(
     };
     var result = captured.result;
     defer result.deinit();
+    result.retained_capture = db.retained_capture;
     var meta: query_api.QueryResponseMeta = .{
         .remote_snapshot = if (owned.req.remote_snapshot) |token| if (std.mem.startsWith(u8, token, "native2:") and db.open_mode == .query_readonly) alloc.dupe(u8, token) catch |err| return fail(err, executeOperation(request.dialect), out_failure) else null else null,
         .dense_search = if (captured.dense_profile) |profile|

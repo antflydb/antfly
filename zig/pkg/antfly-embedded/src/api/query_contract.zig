@@ -5596,7 +5596,7 @@ pub fn encodeValidatedQueryResponses(
     else
         null;
 
-    const profile = if (req.profile or result.document_authority_version != 0) try buildProfileValue(arena, table_name, req, meta, result) else null;
+    const profile = if (req.profile or result.document_authority_version != 0 or result.retained_capture != null) try buildProfileValue(arena, table_name, req, meta, result) else null;
     const graph_metric_results = if (result.graph_metric_results.len > 0)
         try buildGraphMetricResults(arena, result.graph_metric_results)
     else
@@ -8388,6 +8388,10 @@ fn buildProfileValue(
     if (result.sort_profile) |sort_profile| {
         if (parsed.value != .object) return error.InvalidQueryRequest;
         try parsed.value.object.put(alloc, "sort", try buildSortProfileValue(alloc, req, sort_profile));
+    }
+    if (result.retained_capture) |proof| {
+        const bytes = try std.json.Stringify.valueAlloc(alloc, proof, .{});
+        try parsed.value.object.put(alloc, "_retained_capture", try std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{}));
     }
     if (result.document_authority_version != 0) try parsed.value.object.put(alloc, "document_authority_version", .{ .integer = result.document_authority_version });
     if (meta.aggregation_execution) |execution| try parsed.value.object.put(alloc, "aggregation_execution", .{ .string = execution });

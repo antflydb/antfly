@@ -3570,6 +3570,7 @@ pub const DB = struct {
     resolver_query_schema_epoch: ?ResolverQuerySchemaEpoch = null,
     resolver_query_schema_digest: [32]u8 = undefined,
     /// Installed only after immutable query-cut admission. Never persisted.
+    retained_capture: ?@import("native_query_cut_contract.zig").Capture = null,
     retained_value_scope: ?@import("../../search/value_membership.zig").Scope = null,
     lite_query_snapshot: ?LiteQuerySnapshot = null,
     owned_lite_query_handle: ?*anyopaque = null,
@@ -31721,7 +31722,7 @@ pub const DB = struct {
                 errdefer readonly.close();
                 try self.copyQueryCutRowPolicyAuthority(&readonly);
                 try self.attachRetainedQueryRecovery(&readonly);
-                try readonly.requireRetainedQueryInstant();
+                try readonly.requireRetainedQueryInstant(request);
                 try control.token().check();
                 readonly.retained_value_scope = @import("../../search/value_membership.zig").Scope.init(self.core.path, request.id, origin, request.expires_ms);
                 readonly.retained_remote_query_lease = lease;
@@ -31770,7 +31771,7 @@ pub const DB = struct {
         errdefer readonly.close();
         try self.copyQueryCutRowPolicyAuthority(&readonly);
         try self.attachRetainedQueryRecovery(&readonly);
-        try readonly.requireRetainedQueryInstant();
+        try readonly.requireRetainedQueryInstant(request);
         try control.token().check();
         readonly.retained_value_scope = @import("../../search/value_membership.zig").Scope.init(self.core.path, request.id, origin, request.expires_ms).withSourceProof(source_proof);
         readonly.retained_query_lease = reader;
@@ -62065,20 +62066,31 @@ pub const DB = struct {
 
     // A sealed primary can move to a different physical owner. Check the
     // original receipt before exposing any search, aggregation or row lease.
-    fn requireRetainedQueryInstant(self: *DB) !void {
+    fn requireRetainedQueryInstant(self: *DB, request: @import("native_query_cut_contract.zig").Request) !void {
         var primary = try self.core.store.beginReadTxn();
         defer primary.abort();
-        const owner = try apply_receipts.visibility.recoveryOwner(&primary) orelse return;
-        try requirePinnedInstant(&primary, owner.incarnation);
+        const owner = try apply_receipts.visibility.recoveryOwner(&primary) orelse {
+            if (request.visibility != null) return error.CatalogGenerationChanged;
+            return;
+        };
+        const window = try readableWindow(&primary, owner.incarnation) orelse return error.CatalogGenerationChanged;
+        if (request.visibility) |v| {
+            if (!std.meta.eql(window.lineage, v.lineage)) return error.CatalogGenerationChanged;
+            if (v.contribute) self.retained_capture = .{
+                .generation = try @import("native_query_cut_contract.zig").Capture.generationId(request.id),
+                .window = window,
+            };
+        }
     }
 
     fn requireDirectInstant(self: *DB, txn: *docstore_mod.DocStore.Txn) !void {
-        try requirePinnedInstant(txn, self.statementBinding().domain());
+        _ = try readableWindow(txn, self.statementBinding().domain());
     }
 
-    fn requirePinnedInstant(txn: *docstore_mod.DocStore.Txn, domain: ?[16]u8) !void {
-        const window = try apply_receipts.visibility.pinnedWindow(txn, domain) orelse return;
+    fn readableWindow(txn: *docstore_mod.DocStore.Txn, domain: ?[16]u8) !?@import("../statement_timeline.zig").Window {
+        const window = try apply_receipts.visibility.pinnedWindow(txn, domain) orelse return null;
         if (try window.interval(domain.?) == null) return error.IndexRebuilding;
+        return window;
     }
 
     // Executors without a primary pin cannot prove which logical rows

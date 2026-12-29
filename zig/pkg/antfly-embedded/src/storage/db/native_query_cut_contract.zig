@@ -113,6 +113,25 @@ fn bindValue(a: std.mem.Allocator, value: *std.json.Value, group_id: u64) !bool 
     if (value.object.getPtr("query_request")) |query| return bindValue(a, query, group_id);
     return false;
 }
+/// Only the creating coordinator needs contributions. A later page may
+/// route the entire verified cover through a single replacement owner.
+pub const Visibility = struct {
+    lineage: [16]u8,
+    contribute: bool = false,
+};
+
+pub const Capture = struct {
+    generation: [32]u8,
+    window: @import("../statement_timeline.zig").Window,
+
+    pub fn generationId(id: []const u8) ![32]u8 {
+        try validateId(id);
+        var key: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&key, id);
+        return key;
+    }
+};
+
 pub const Request = struct {
     id: []const u8,
     table_id: u64,
@@ -129,11 +148,17 @@ pub const Request = struct {
     timeout_ms: ?u64 = null,
     cover: []const Range = &.{},
     recipe: ?Recipe = null,
-    // Keep existing non-standalone traffic byte compatible with older owners.
+    visibility: ?Visibility = null,
+
     pub fn jsonStringify(self: Request, jw: anytype) !void {
         try jw.beginObject();
         inline for (@typeInfo(Request).@"struct".field_names) |field| {
-            if (comptime !std.mem.eql(u8, field, "requires_pending")) {
+            if (comptime std.mem.eql(u8, field, "visibility")) {
+                if (self.visibility) |value| {
+                    try jw.objectField(field);
+                    try jw.write(value);
+                }
+            } else if (comptime !std.mem.eql(u8, field, "requires_pending")) {
                 try jw.objectField(field);
                 try jw.write(@field(self, field));
             } else if (self.requires_pending) {
@@ -157,6 +182,7 @@ pub const Request = struct {
             var selected = self;
             selected.id = range.generation_id orelse self.id;
             selected.origin = range.namespace;
+            if (selected.visibility) |*v| v.contribute = self.create and self.cover.len > 1;
             selected.cover = &.{};
             selected.recipe = null;
             return selected;
@@ -209,6 +235,10 @@ pub const Request = struct {
 
     pub fn validate(self: Request, now: u64) !void {
         if (self.id.len != 64 or self.table_id == 0) return error.InvalidQueryRequest;
+        if (self.visibility) |v| {
+            if (std.mem.allEqual(u8, &v.lineage, 0)) return error.InvalidQueryRequest;
+            if (v.contribute and (!self.create or self.origin == null or self.cover.len != 0)) return error.InvalidQueryRequest;
+        }
         if (self.cover.len != 0) {
             try validateCover(self.table_id, self.cover);
             if (self.origin != null or self.recipe == null) return error.CatalogGenerationChanged;

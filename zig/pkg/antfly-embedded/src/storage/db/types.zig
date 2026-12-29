@@ -4651,6 +4651,8 @@ pub const SearchResult = struct {
     /// Move bodies into the destination before retiring worker scratch.
     stored_data_allocator: ?Allocator = null,
     document_authority_version: u32 = 0,
+    /// Internal only. Consumed by the first-page coordinator before handoff.
+    retained_capture: ?@import("native_query_cut_contract.zig").Capture = null,
     alloc: Allocator,
     hits: []SearchHit,
     total_hits: u32,

@@ -52,6 +52,14 @@ fn recipe(table: anytype) Digest {
         hash.update(&length);
         hash.update(bytes);
     }
+    // Pre-cutover distributed capabilities never established a common
+    // logical instant. A new lineage must not accept those descriptors.
+    if (comptime @hasField(@TypeOf(table), "statement_timeline")) {
+        if (table.statement_timeline) |timeline| {
+            hash.update("antfly/native-query-timeline/v1");
+            hash.update(&timeline.lineage);
+        }
+    }
     if (textReadIndex(table)) |name| {
         hash.update("antfly/native-query-text-generation/v1");
         var encoded: [8]u8 = undefined;
@@ -85,6 +93,11 @@ test "schema validation publication retained query recipes bind exact primary te
     try std.testing.expectEqualStrings("title", decoded.value.full_text_read_index.?);
     const borrowed = .{ .schema_json = table.schema_json, .read_schema_json = "", .indexes_json = table.indexes_json };
     try std.testing.expectEqualSlices(u8, &legacy, &recipe(borrowed));
+    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat(1), 7, 1);
+    const first = recipe(table);
+    try std.testing.expect(!std.mem.eql(u8, &title, &first));
+    table.statement_timeline = try @TypeOf(table).StatementTimeline.derive(@splat(1), 7, 2);
+    try std.testing.expect(!std.mem.eql(u8, &first, &recipe(table)));
 }
 
 pub fn saveWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: []const Range, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
@@ -172,6 +185,33 @@ pub fn collectBounded(store: *stores.ArtifactStore, table: u64, store_identity: 
     return visitor.deleted;
 }
 
+/// A capability can only escape once the sealed owners prove one common
+/// instant. Results can arrive in any order. Bind each contribution to the
+/// specific immutable generation in the authenticated original cover.
+pub fn validateCapture(a: A, request: Request, results: []const local.storage_db_types.SearchResult) !void {
+    const expected = request.visibility orelse return;
+    if (!request.create or request.cover.len <= 1) return;
+    if (request.cover.len != results.len) return error.CatalogGenerationChanged;
+    const Capture = local.storage_db_native_query_cut_contract.Capture;
+    var pending: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    defer pending.deinit(a);
+    try pending.ensureTotalCapacity(a, @intCast(request.cover.len));
+    for (request.cover) |range| {
+        const id = range.generation_id orelse return error.CatalogGenerationChanged;
+        const key = Capture.generationId(id) catch return error.CatalogGenerationChanged;
+        if (pending.getOrPutAssumeCapacity(key).found_existing) return error.CatalogGenerationChanged;
+    }
+    var pins: local.storage_statement_read_fence.timeline.PinnedIntersection = .{ .lineage = expected.lineage };
+    for (results) |result| {
+        const proof = result.retained_capture orelse return error.CatalogGenerationChanged;
+        if (!pending.remove(proof.generation)) return error.CatalogGenerationChanged;
+        // The storage owner validated the original incarnation against the
+        // ordered apply receipt, independently of the current carrier.
+        pins.include(proof.window, proof.window.incarnation, true) catch return error.CatalogGenerationChanged;
+    }
+    if (pins.latest(0) == null) return error.CatalogGenerationChanged;
+}
+
 /// The caller must supply a linearizable catalog view. Clones all key bounds
 /// into the request arena; no borrowed metadata survives release of that view.
 pub fn captureCover(a: A, snapshot: @import("../metadata/api.zig").AdminSnapshot, table_name: []const u8, table_id: u64) ![]const Range {
@@ -200,7 +240,7 @@ test "external lake native split cover binds distinct physical generations for a
     const logical: [64]u8 = @splat('a');
     const left: [64]u8 = @splat('b');
     const right: [64]u8 = @splat('c');
-    const request: Request = .{ .id = &logical, .table_id = 7, .expires_ms = 9999, .create = true, .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" }, .cover = &.{
+    const request: Request = .{ .visibility = .{ .lineage = @splat(17) }, .id = &logical, .table_id = 7, .expires_ms = 9999, .create = true, .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" }, .cover = &.{
         .{ .group_id = 11, .namespace = namespace, .start_key = "", .end_key = "m", .generation_id = &left },
         .{ .group_id = 12, .namespace = namespace, .start_key = "m", .end_key = null, .generation_id = &right },
     } };
@@ -215,5 +255,39 @@ test "external lake native split cover binds distinct physical generations for a
     defer a.free(rebound);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, rebound, .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings(&right, parsed.value.object.get("query_request").?.object.get("_native_cut").?.object.get("id").?.string);
+    const bound = parsed.value.object.get("query_request").?.object.get("_native_cut").?;
+    var decoded = try std.json.parseFromValue(Request, a, bound, .{});
+    defer decoded.deinit();
+    try decoded.value.validate(1);
+    try std.testing.expectEqualStrings(&right, decoded.value.id);
+    try std.testing.expect(decoded.value.visibility.?.contribute);
+    var replay = request;
+    replay.create = false;
+    try std.testing.expect(!(try replay.forGroup(12)).visibility.?.contribute);
+
+    // A physical lease can be valid on both sides of a commit without the
+    // two leases ever describing the same logical statement.
+    const tl = local.storage_statement_read_fence.timeline;
+    const Capture = local.storage_db_native_query_cut_contract.Capture;
+    const blank: local.storage_db_types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    var results = [_]local.storage_db_types.SearchResult{ blank, blank };
+    try std.testing.expectError(error.CatalogGenerationChanged, validateCapture(a, request, &results));
+    const lineage = request.visibility.?.lineage;
+    results[0].retained_capture = .{
+        .generation = try Capture.generationId(&right),
+        .window = tl.Window.init(lineage, @splat(4), .{ .since = tl.Time.tick(3), .upper = tl.Time.tick(6) }, 8, 10),
+    };
+    results[1].retained_capture = .{
+        .generation = try Capture.generationId(&left),
+        .window = tl.Window.init(lineage, @splat(3), .{ .since = tl.Time.tick(1), .upper = tl.Time.tick(3) }, 11, 11),
+    };
+    try std.testing.expectError(error.CatalogGenerationChanged, validateCapture(a, request, &results));
+    results[1].retained_capture.?.window = tl.Window.init(lineage, @splat(3), .{ .since = tl.Time.tick(1), .upper = tl.Time.tick(4) }, 12, 12);
+    try validateCapture(a, request, &results);
+    try std.testing.expectError(error.CatalogGenerationChanged, validateCapture(a, request, results[0..1]));
+    results[1].retained_capture.?.window.lineage = @splat(99);
+    try std.testing.expectError(error.CatalogGenerationChanged, validateCapture(a, request, &results));
+    results[1] = results[0];
+    try std.testing.expectError(error.CatalogGenerationChanged, validateCapture(a, request, &results));
+    try validateCapture(a, replay, &.{});
 }
