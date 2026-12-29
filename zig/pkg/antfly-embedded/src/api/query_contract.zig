@@ -5811,7 +5811,7 @@ pub fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, a
     var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer scratch.deinit();
     const work = scratch.allocator();
-    var value = try parseStoredSourceScratch(work, raw);
+    var value = try parseStoredSourceScratch(work, raw, .{ .parse_numbers = !options.preserve_json_numbers });
     if (chunk_text and value == .object and !value.object.contains("text")) {
         if (@import("../chunking/chunk.zig").artifactText(value, "text")) |text| {
             try value.object.put(work, "text", .{ .string = text });
@@ -5831,6 +5831,29 @@ pub fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, a
         value = .{ .object = object };
     }
     return try document_query.projectLookupValue(alloc, value, options);
+}
+
+test "api query contract hierarchy metadata preserves exact number lexemes across projection paths" {
+    const a = std.testing.allocator;
+    const number = "1.00000000000000001";
+    const raw = "{\"n\":" ++ number ++ ",\"tags\":[0,1],\"_artifact_unit_fingerprint\":\"hidden\"}";
+    for ([_][]const []const u8{
+        &.{},
+        &.{"*"},
+        &.{"n"},
+        &.{ "n", "tags.1" },
+        &.{ "n", "-tags.0" },
+    }) |fields| {
+        var source = try projectHierarchyMemberSource(a, raw, null, .{
+            .fields = fields,
+            .preserve_json_numbers = true,
+        });
+        defer db_mod.types.deinitJsonValue(a, &source);
+        try std.testing.expect(!source.object.contains("_artifact_unit_fingerprint"));
+        const n = source.object.get("n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(n == .number_string);
+        try std.testing.expectEqualStrings(number, n.number_string);
+    }
 }
 
 test "api query contract projects raw text asset evidence without exposing unrequested fields" {
@@ -6226,8 +6249,8 @@ fn expectSortProfileDiagnosticsSerializationForTest() !void {
 
 // Borrow opaque UTF-8 or decode into short-lived scratch. The caller clones
 // only the fields it publishes before releasing the input and scratch.
-fn parseStoredSourceScratch(work: std.mem.Allocator, stored_data: []const u8) !std.json.Value {
-    var value = std.json.parseFromSliceLeaky(std.json.Value, work, stored_data, .{}) catch |err| switch (err) {
+fn parseStoredSourceScratch(work: std.mem.Allocator, stored_data: []const u8, options: std.json.ParseOptions) !std.json.Value {
+    var value = std.json.parseFromSliceLeaky(std.json.Value, work, stored_data, options) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .string = stored_data },
     };
@@ -6238,7 +6261,7 @@ fn parseStoredSourceScratch(work: std.mem.Allocator, stored_data: []const u8) !s
 fn parseStoredSourceValue(alloc: std.mem.Allocator, stored_data: []const u8) !std.json.Value {
     var scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer scratch.deinit();
-    return db_mod.types.cloneJsonValue(alloc, try parseStoredSourceScratch(scratch.allocator(), stored_data));
+    return db_mod.types.cloneJsonValue(alloc, try parseStoredSourceScratch(scratch.allocator(), stored_data, .{}));
 }
 
 fn parseInternalGroupedUnitRevisionEnvelopeValue(

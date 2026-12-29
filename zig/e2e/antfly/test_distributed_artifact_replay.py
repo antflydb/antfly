@@ -45,8 +45,8 @@ from test_artifacts import (
     _request_artifact_replay,
     _rotation_generator,
     _rotation_reader,
-    _table_artifact_path,
     _settled_pdf_manifest,
+    _table_artifact_path,
     _write_region_pdf,
 )
 from test_backup_restore import (

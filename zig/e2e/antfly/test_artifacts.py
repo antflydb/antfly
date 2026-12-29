@@ -3968,6 +3968,21 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "url": inline_jpeg,
         },
     }
+    if stateful_api.uses_stateful_raft:
+        # Registration can precede the shard's catalog refresh. Wait for
+        # the index and a quorum read, then issue the write only once.
+        assert wait_until(
+            lambda: ready_index_status(
+                stateful_api.get_index(table_name, DEFAULT_FULL_TEXT_INDEX),
+                until="complete",
+            ),
+            timeout_s=60,
+            interval_s=0.25,
+            retry_not_found=True,
+        )
+        read_committed_document(
+            stateful_api, f"/tables/{table_name}/documents/pdf-inline", 404
+        )
     batch = stateful_api.batch_write(
         table_name,
         inserts=docs,
@@ -6361,7 +6376,9 @@ def test_embedding_source_projection_is_independent_of_hit_fields(
             },
         )
         assert wait_until(
-            lambda: ready_index_status(api.get_index(table, index), until="complete"),
+            lambda name=index: ready_index_status(
+                api.get_index(table, name), until="complete"
+            ),
             timeout_s=30,
             retry_not_found=True,
         )
@@ -6372,9 +6389,9 @@ def test_embedding_source_projection_is_independent_of_hit_fields(
     )
     for index, sources in indexes.items():
         assert wait_until(
-            lambda: (
-                api.get_index(table, index)["status"].get("searchable_vectors")
-                == len(sources)
+            lambda name=index, expected=sources: (
+                api.get_index(table, name)["status"].get("searchable_vectors")
+                == len(expected)
             ),
             timeout_s=60,
         )
@@ -6418,7 +6435,8 @@ def _assert_artifact_chunk_vector_replacement(
     table_name = f"artifact_backed_chunk_embeddings_{time.time_ns()}"
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
-    if provider is not None:
+    ordered = provider is not None or stateful_api.uses_stateful_raft
+    if ordered:
         read_committed_document(
             stateful_api, f"/tables/{table_name}/documents/doc-a", 404
         )
@@ -6523,13 +6541,15 @@ def _assert_artifact_chunk_vector_replacement(
     assert index_detail["config"]["name"] == "document_vectors"
     assert index_detail["config"]["type"] == "embeddings"
 
-    if provider is not None:
-        # The hosted catalog exposes the definition before the empty index
+    if ordered:
+        # The catalog can expose the definition before the empty index
         # has finished mounting. Exercise replacement on a ready index and
         # send each full-index mutation exactly once.
         def ready_for_insert():
             nonlocal index_detail
             index_detail = stateful_api.get_index(table_name, "document_vectors")
+            if provider is None:
+                return ready_index_status(index_detail, until="complete")
             status = index_detail.get("status", {})
             return (
                 status.get("backfill_state") == "ready"
