@@ -707,6 +707,10 @@ pub const PlanCompute = struct {
     segment_submission: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
+    /// The forward's own calls take the parallel row kernels its frames
+    /// take (`Options.parallel_row_kernels` with `Options.frames`), so a
+    /// forward still being recorded runs the kernels its replays run.
+    forward_parallel_rows: bool = false,
     /// A command frame left open across a borrowed call (`carry_frames`):
     /// the next segment continues it.
     carried_frame: bool = false,
@@ -1147,6 +1151,17 @@ pub const PlanCompute = struct {
         // A backend that plans device allocations frames only forwards that
         // replay them: an unguided forward allocates cold.
         self.frames_ready = self.inner.vtable.regions.plan_segment.begin_forward == null;
+        // A recorded forward's frames run the parallel row kernels; its
+        // first, unrecorded forward runs its calls outside frames. Give
+        // those calls the same kernels: without them a Metal decode past
+        // 4,096 keys took the one-thread-per-head attention (3.5 s for one
+        // Gemma 4 assistant read over 18,285 rows) and other rows took the
+        // eager GEMV and norm kernels, so a first forward computed
+        // different bits from its replays.
+        if (self.options.parallel_row_kernels and self.options.frames and !self.forward_parallel_rows) {
+            self.forward_parallel_rows = true;
+            self.inner.decoderRuntimeSetParallelRowKernels(true);
+        }
         self.stats.forwards += 1;
         if (!self.temporaries_open) if (self.inner.vtable.regions.plan_segment.begin_temporaries) |begin_temporaries| {
             self.temporaries_open = begin_temporaries(self.inner.ptr);
@@ -1159,10 +1174,17 @@ pub const PlanCompute = struct {
     }
 
     /// Finish a forward: run what is pending and keep its call sequence.
+    fn endForwardParallelRows(self: *PlanCompute) void {
+        if (!self.forward_parallel_rows) return;
+        self.forward_parallel_rows = false;
+        self.inner.decoderRuntimeSetParallelRowKernels(false);
+    }
+
     pub fn end(self: *PlanCompute) !void {
         defer if (self.options.profile) {
             self.stats.forward_ns += monotonicNs() -| self.forward_start;
         };
+        defer self.endForwardParallelRows();
         self.flush_cause = "end";
         self.flush() catch |err| {
             self.endArenas(false);
@@ -1189,6 +1211,7 @@ pub const PlanCompute = struct {
 
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
+        defer self.endForwardParallelRows();
         if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);
         self.nodes.clearRetainingCapacity();
@@ -2128,7 +2151,7 @@ pub const PlanCompute = struct {
     fn endFrameScope(self: *PlanCompute) void {
         if (!self.frame_scope) return;
         self.frame_scope = false;
-        if (self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(false);
+        if (self.options.parallel_row_kernels and !self.forward_parallel_rows) self.inner.decoderRuntimeSetParallelRowKernels(false);
         self.inner.decoderRuntimeEndPlannedComputeScope();
     }
 
