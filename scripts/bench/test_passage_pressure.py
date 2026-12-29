@@ -144,6 +144,8 @@ class TestPressure(unittest.TestCase):
             ("schedule", "live"),
             ("limit_mib", 2048),
             ("guard_exact", True),
+            ("io_aware", True),
+            ("profile_exact", True),
             ("route", "hbc"),
             ("rate", 6000),
             ("sha256", "d" * 64),
@@ -178,6 +180,46 @@ class TestPressure(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.summary(changed, self.setup)
 
+    def test_route_cannot_change_between_storage_arms(self):
+        a, baseline = bench.settings_for([], False, True)
+        b, storage = bench.settings_for(["EXACT_LOCALITY"], False, True)
+        self.assertEqual([], a)
+        self.assertEqual(["ANTFLY_EXPERIMENT_EXACT_LOCALITY"], b)
+        self.assertEqual(baseline, {k: v for k, v in storage.items() if k not in b})
+        self.assertEqual("1", baseline["ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE"])
+        self.assertEqual("1", baseline["ANTFLY_EXPERIMENT_IO_AWARE_EXACT"])
+        with self.assertRaises(ValueError):
+            bench.settings_for([], True, True)
+
+    def test_count_cache_hits_and_suppressed_advice_before_crediting_treatment(self):
+        self.control["locality"]["indexed"] = {
+            "windows": 4,
+            "cache_hits": 0,
+            "hints_avoided": 0,
+            "backwards": 5,
+        }
+        data = copy.deepcopy(self.control)
+        data["flags"], _ = bench.settings_for(
+            ["EXACT_CACHE", "EXACT_LOCALITY", "COORDINATE_EXACT"], False, False
+        )
+        self.assertEqual(3, len(bench.treatment_evidence(self.control, data)))
+        data["locality"]["indexed"].update(cache_hits=1, hints_avoided=1, backwards=0)
+        self.assertEqual([], bench.treatment_evidence(self.control, data))
+
+    def test_float16_requires_both_projection_and_exact_completion(self):
+        data = copy.deepcopy(self.control)
+        data["flags"], env = bench.settings_for(["FLOAT16"], False, False)
+        self.assertEqual("float16", env["ANTFLY_HBC_VECTOR_BLOCK_ENCODING"])
+        work = data["work"]["indexed"]
+        work.update(
+            hbc_rerank_vector_projection_reads=8, hbc_rerank_vector_residual_reads=0
+        )
+        self.assertTrue(bench.treatment_evidence(self.control, data))
+        work["hbc_rerank_vector_residual_reads"] = 2
+        self.assertFalse(bench.treatment_evidence(self.control, data))
+        with self.assertRaises(ValueError):
+            bench.settings_for(["FLOAT16", "EXACT_CACHE"], False, False)
+
     def test_no_launch_without_verified_control(self):
         args = mock.Mock(
             rows=65536,
@@ -186,6 +228,7 @@ class TestPressure(unittest.TestCase):
             limit_mib=1024,
             enable=["RETAIN_POSTING_PAGES"],
             guard_exact=False,
+            io_aware=False,
             control=None,
             binary=Path(__file__),
         )
