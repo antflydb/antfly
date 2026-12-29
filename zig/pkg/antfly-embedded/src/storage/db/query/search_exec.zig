@@ -19838,6 +19838,10 @@ fn searchDenseInternalScoped(
         defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
         var route_costs = entry.index.denseRouteCostSnapshot();
+        if (entry.index.resource_manager) |manager| {
+            if (manager.io_aware_exact and entry.index.leann == null and !entry.leann_transient and entry.index.hasExternalVectorLoader())
+                @import("../../exact_io.zig").priceExternalMisses(&route_costs, effective_native_filter_candidate_count, hbc_effective_k);
+        }
         const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
         if (!exact_has_residual) route_costs.exact_residual_ns_per_candidate = 0;
         const hbc_cache_pressured = if (entry.index.resource_manager) |manager|

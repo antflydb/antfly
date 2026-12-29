@@ -185,6 +185,15 @@ pub const Cache = struct {
         return self.lookup(file, offset, within, out, false, null, null);
     }
 
+    // Advisory only. A subsequent demand read must still pin, compare the
+    // complete key and validate the payload. Do not advance probation here.
+    pub fn hasExact(self: *Cache, file: u64, offset: usize, len: usize) bool {
+        const slot = self.entry(file, offset);
+        if (!slot.tryPin()) return false;
+        defer slot.unpin();
+        return slot.bytes != null and slot.contains(file, offset, 0, len);
+    }
+
     pub fn copyExact(self: *Cache, file: u64, offset: usize, out: []u8) Lookup {
         return self.lookup(file, offset, 0, out, true, null, null);
     }

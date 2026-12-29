@@ -37868,8 +37868,12 @@ pub const IndexManager = struct {
                     projections[artifact_pos] = .{ .located = request.located, .value = value, .borrowed = request.borrowed };
                 }
             } else {
-                if (generation.opened.external_payloads != null and request_count > 1) {
-                    if (manager.resource_manager) |resources| if (resources.dense_physical_rerank_order) {
+                if (request_count > 1) {
+                    // Sort only after visibility and version resolution. The
+                    // result position and scratch slice travel with the read.
+                    if (manager.resource_manager) |resources| if (resources.exact_locality or
+                        (generation.opened.external_payloads != null and resources.dense_physical_rerank_order))
+                    {
                         generation.opened.orderExactReadsByLocation(exact_requests[0..request_count]);
                         resources.notePhysicallyOrderedReads(request_count);
                     };
