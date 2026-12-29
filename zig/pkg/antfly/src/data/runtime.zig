@@ -12276,16 +12276,18 @@ pub const DataServer = struct {
     };
     /// One bounded background slice per server. The control/Raft loops retain
     /// no owner leases and never wait on a remote source or model provider.
-    fn runGroupSourceRound(self: *DataServer) !void {
+    const MaintenanceRouting = @import("graph_cleanup_sweep.zig").Sweep.Round;
+
+    fn runGroupSourceRound(self: *DataServer, routing: *MaintenanceRouting) !void {
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.backgroundMonotonicNs() < self.group_source_retry_at_ns.load(.acquire)) return;
         if (self.group_source_running.swap(true, .acq_rel)) return;
         var scheduled = false;
         defer if (!scheduled) self.group_source_running.store(false, .release);
-        const deadline = self.group_source_sweep.roundDeadline(self.write_source.catalog.budget(null).nowNs()) orelse return;
+        const deadline = self.group_source_sweep.roundDeadline(routing, self.write_source.catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
-            const visit = (try self.group_source_sweep.next(self.alloc, self.write_source.catalog, deadline)) orelse {
+            const visit = (try self.group_source_sweep.next(routing, self.alloc, self.write_source.catalog, deadline)) orelse {
                 self.group_source_retry_at_ns.store(self.backgroundMonotonicNs() +| std.time.ns_per_s, .release);
                 return;
             };
@@ -12602,7 +12604,7 @@ pub const DataServer = struct {
     };
     // Dispatch only: waiting for an applied cleanup entry here would prevent
     // the control/Raft driver from advancing that very entry.
-    fn runGraphEndpointCleanupRound(self: *DataServer) !void {
+    fn runGraphEndpointCleanupRound(self: *DataServer, routing: *MaintenanceRouting) !void {
         if (self.data_raft == null and self.quepaxa_shards == null) return;
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
@@ -12611,9 +12613,9 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.graph_cleanup_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = self.graph_cleanup_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
+        const deadline = self.graph_cleanup_sweep.roundDeadline(routing, catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
-            const visit = (try self.graph_cleanup_sweep.next(self.alloc, catalog, deadline)) orelse {
+            const visit = (try self.graph_cleanup_sweep.next(routing, self.alloc, catalog, deadline)) orelse {
                 // An empty/completed pass is not a request to reopen the same
                 // idle owners at the control driver's millisecond cadence.
                 self.graph_cleanup_retry_at_ns.store(self.backgroundMonotonicNs() +| std.time.ns_per_s, .release);
@@ -15187,7 +15189,7 @@ pub const DataServer = struct {
     /// Leader-only context maintenance: one bounded job per round, for the
     /// next led group (reconcile, shadow backfill, topology, inbox, and
     /// outbox delivery run inside the owner and propose their effects).
-    fn runContextMaintenanceRound(self: *DataServer) !void {
+    fn runContextMaintenanceRound(self: *DataServer, routing: *MaintenanceRouting) !void {
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.context_host == null) return;
@@ -15195,7 +15197,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = self.context_maintenance_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
+        const deadline = self.context_maintenance_sweep.roundDeadline(routing, catalog.budget(null).nowNs()) orelse return;
         // Skip the per-group sweep while no table declares context sources
         // (checked against a cached catalog digest at most once a second),
         // but only after one full sweep without any: that sweep refreshes
@@ -15207,7 +15209,7 @@ pub const DataServer = struct {
             self.context_sweep_needed = true;
         }
         for (0..8) |_| {
-            const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
+            const visit = (try self.context_maintenance_sweep.next(routing, self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
                 self.context_idle_sweep = false;
                 return;
@@ -15336,7 +15338,7 @@ pub const DataServer = struct {
         return error.StorageReadTemporarilyUnavailable;
     }
 
-    fn runLeannReplicationRound(self: *DataServer) !void {
+    fn runLeannReplicationRound(self: *DataServer, routing: *MaintenanceRouting) !void {
         if (self.data_raft == null and self.quepaxa_shards == null) return;
         const runtime = self.backend_runtime orelse return;
         if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
@@ -15344,9 +15346,9 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.leann_replication_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = self.leann_replication_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
+        const deadline = self.leann_replication_sweep.roundDeadline(routing, catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
-            const visit = (try self.leann_replication_sweep.next(self.alloc, catalog, deadline)) orelse {
+            const visit = (try self.leann_replication_sweep.next(routing, self.alloc, catalog, deadline)) orelse {
                 // Use only local probes for idle QuePaxa shards and pace the
                 // scan once it has covered the complete catalog generation.
                 if (self.quepaxa_shards != null) self.leann_replication_sweep.retry_at_ns = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
@@ -22346,21 +22348,25 @@ pub const DataServer = struct {
         // Durable cleanup epochs survive transient allocation/queue failures;
         // the control loop is their allocation-free watchdog.
         self.write_source.maintainDroppedTableRecovery();
-        self.runGroupSourceRound() catch |err| {
-            std.log.warn("group source dispatch deferred err={s}", .{@errorName(err)});
-        };
-        self.runGraphEndpointCleanupRound() catch |err| {
-            std.log.warn("graph endpoint cleanup deferred err={s}", .{@errorName(err)});
-        };
-        self.runContextMaintenanceRound() catch |err| {
-            std.log.warn("context maintenance round deferred err={s}", .{@errorName(err)});
-        };
-        self.runSchemaRecoveryRound() catch |err| {
-            if (err != error.Canceled and err != error.Cancelled) std.log.warn("schema recovery scheduling deferred err={s}", .{@errorName(err)});
-        };
-        self.runLeannReplicationRound() catch |err| {
-            std.log.warn("leann replication deferred err={s}", .{@errorName(err)});
-        };
+        {
+            var routing: MaintenanceRouting = .{};
+            defer routing.deinit();
+            self.runGroupSourceRound(&routing) catch |err| {
+                std.log.warn("group source dispatch deferred err={s}", .{@errorName(err)});
+            };
+            self.runGraphEndpointCleanupRound(&routing) catch |err| {
+                std.log.warn("graph endpoint cleanup deferred err={s}", .{@errorName(err)});
+            };
+            self.runContextMaintenanceRound(&routing) catch |err| {
+                std.log.warn("context maintenance round deferred err={s}", .{@errorName(err)});
+            };
+            self.runSchemaRecoveryRound() catch |err| {
+                if (err != error.Canceled and err != error.Cancelled) std.log.warn("schema recovery scheduling deferred err={s}", .{@errorName(err)});
+            };
+            self.runLeannReplicationRound(&routing) catch |err| {
+                std.log.warn("leann replication deferred err={s}", .{@errorName(err)});
+            };
+        }
         self.requestChangefeedMaintenance() catch |err| {
             std.log.warn("changefeed maintenance dispatch deferred err={s}", .{@errorName(err)});
         };
@@ -81532,7 +81538,9 @@ fn implementationTests() type {
             var server: DataServer = undefined;
             server.data_raft = null;
             server.quepaxa_shards = null;
-            try server.runGraphEndpointCleanupRound();
+            var routing: DataServer.MaintenanceRouting = .{};
+            defer routing.deinit();
+            try server.runGraphEndpointCleanupRound(&routing);
             const version = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_generation_protocol_version;
             // Main's neutral cleanup semantics require the newer decoder even
             // when the generation-planned command shape itself predates it.
@@ -81545,7 +81553,9 @@ fn implementationTests() type {
             var server: DataServer = undefined;
             server.data_raft = null;
             server.quepaxa_shards = null;
-            try server.runLeannReplicationRound();
+            var routing: DataServer.MaintenanceRouting = .{};
+            defer routing.deinit();
+            try server.runLeannReplicationRound(&routing);
             const protocol = @import("../common/data_raft_protocol.zig");
             const version = protocol.batch_leann_record_protocol_version;
             // Main's published LEANN barrier cannot authorize the SQL controls
