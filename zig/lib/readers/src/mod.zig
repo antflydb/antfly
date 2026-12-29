@@ -37,23 +37,50 @@ fn responseCapabilityStale(response: httpx.Response) bool {
 fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
     if (status == 429) return error.InferenceUpstreamRateLimited;
     if (status == 409 and capability_stale) return error.InferenceCapabilitiesStale;
-    return if (status == 408 or status == 409 or status == 425 or status >= 500)
+    if (document_failure.isRequestTimeoutStatus(status)) return error.ReadRequestTimeout;
+    return if (status == 409 or status == 425 or status >= 500)
         error.ReadTransientFailure
     else
         error.ReadRequestFailed;
 }
 
-// A transport deadline carries no evidence of model execution. Owners
-// still check the inherited cancellation/deadline when the call unwinds.
-fn readTransportError(err: anyerror) anyerror {
-    return switch (err) {
-        error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded => error.ReadRequestTimeout,
-        else => err,
+const readTransportError = document_failure.readTransportError;
+
+test "remote read transport preserves unframed document deadlines without buffering proxy bodies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Peer = struct {
+        fn send(_: *anyopaque, _: document_stream.Header, _: []const u8, _: []const u8) !void {
+            return error.UnexpectedRequest;
+        }
     };
+    var dummy: u8 = 0;
+    var peer: document_stream.Remote = .{ .a = a, .io = io, .context = &dummy, .send_fn = Peer.send };
+    defer peer.deinit();
+    for ([_]u16{ 408, 504, 503, 524 }) |status| {
+        var owner = try document_stream.Owner.init(a, io, peer.view(), "request");
+        defer owner.deinit();
+        var response = httpx.Response.init(a, status);
+        defer response.deinit();
+        if (status == 524) {
+            try std.testing.expectError(error.ReadRequestTimeout, owner.startResponse(response));
+            try std.testing.expectEqual(0, owner.refusal_body.capacity);
+            continue;
+        }
+        try owner.startResponse(response);
+        const block: [document_failure.max_envelope_bytes]u8 = @splat(' ');
+        try owner.writeAll(&block);
+        const expected: anyerror = if (status == 503) error.InferenceTransportUnavailable else error.ReadRequestTimeout;
+        try std.testing.expectError(expected, owner.writeAll("x"));
+        try std.testing.expectEqual(block.len, owner.refusal_body.items.len);
+        try std.testing.expect(!owner.capacityRefused(null));
+    }
 }
+
 test "remote read transport preserves cancellation and classifies unknown deadlines" {
     try std.testing.expectEqual(error.Canceled, readTransportError(error.Canceled));
-    try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(error.Timeout));
+    inline for (.{ error.Timeout, error.ConnectionTimedOut, error.DeadlineExceeded }) |err|
+        try std.testing.expectEqual(error.ReadRequestTimeout, readTransportError(err));
     try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(std.testing.allocator, null, 408, false, ""));
 }
 
@@ -159,6 +186,7 @@ test "reader classifies retryable HTTP statuses" {
         \\{"error":"INFERENCE_TIMEOUT","phase":"executing","retryable":true}
     ));
     try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 504, false, "gateway"));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readAntflyHttpError(a, null, 524, false, "gateway"));
     try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
@@ -1391,7 +1419,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             defer if (minted_auth) |value| alloc.free(value);
             try self.appendAuthHeaders(alloc, &headers, &minted_auth, control);
             if (self.gateway_id) |id| try headers.append(alloc, .{ "cf-aig-gateway-id", id });
-            var resp = try self.http.post(url, .{
+            var resp = self.http.post(url, .{
                 .json = body,
                 .headers = headers.items,
                 .max_response_size = req.max_response_bytes,
@@ -1400,7 +1428,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .max_retries = 0,
                 .follow_redirects = false,
                 .cookies_enabled = false,
-            });
+            }) catch |err| return readTransportError(err);
             defer resp.deinit();
             if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
@@ -1442,7 +1470,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             var minted_auth: ?[]u8 = null;
             defer if (minted_auth) |value| alloc.free(value);
             try self.appendAuthHeaders(alloc, &headers, &minted_auth, control);
-            var resp = try self.http.post(url, .{
+            var resp = self.http.post(url, .{
                 .json = body,
                 .headers = headers.items,
                 .max_response_size = req.max_response_bytes,
@@ -1451,7 +1479,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .max_retries = 0,
                 .follow_redirects = false,
                 .cookies_enabled = false,
-            });
+            }) catch |err| return readTransportError(err);
             defer resp.deinit();
             if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
@@ -2436,7 +2464,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
         }
     };
     for ([_]Provider{ .cloudflare, .openai, .vertex }) |provider| {
-        for (0..5) |mode| {
+        for ([_]u16{ 200, 200, 200, 200, 429, 524, 504, 408 }, 0..) |status, mode| {
             const body: []const u8 = if (provider == .vertex) switch (mode) {
                 0 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Receipt \"},{\"text\":\"12.50\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2,\"totalTokenCount\":9}}",
                 1 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"MAX_TOKENS\"}]}",
@@ -2453,7 +2481,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 .method = .POST,
                 .path = path,
                 .assert_request = if (provider == .openai) ImageOnly.inspect else null,
-                .respond = .{ .status = if (mode == 4) 429 else 200, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
+                .respond = .{ .status = status, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
             }});
             defer server.deinit();
             var group = std.Io.Group.init;
@@ -2480,10 +2508,14 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 // Hitting max_tokens alone never establishes truncation.
                 try std.testing.expectEqual(@as(usize, 2), result.items[0].completion_tokens.?);
                 try std.testing.expectEqual(@as(i64, 9), result.usage.?.total_tokens);
-            } else if (mode == 4) {
+            } else if (status == 429) {
                 var delay: ?u64 = null;
                 try std.testing.expectError(error.InferenceUpstreamRateLimited, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
                 try std.testing.expectEqual(@as(?u64, 12_000), delay);
+            } else if (status != 200) {
+                var delay: ?u64 = null;
+                try std.testing.expectError(error.ReadRequestTimeout, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
+                try std.testing.expectEqual(@as(?u64, null), delay);
             } else {
                 const reader = try initReader(a, &client, cfg);
                 defer reader.deinit();

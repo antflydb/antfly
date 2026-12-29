@@ -641,6 +641,16 @@ func publicationTarget(action, name, job string) (string, string, error) {
 	return suffix, corpusTextIndex, nil
 }
 
+func publicationArguments(action, suffix, expected, execution string) []string {
+	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
+	// Only the dedicated preserved-v3 jobs compare against serving v1.
+	// Restore and legacy jobs retain their existing coverage requirement.
+	if suffix == "v3_preserved" && expected == corpusTextIndex && action != "restore" {
+		args = append(args, "--coverage", "available")
+	}
+	return args
+}
+
 func publicationJob() error {
 	action := os.Getenv("GREPSTEIN_JOB")
 	execution := os.Getenv("CLOUD_RUN_EXECUTION")
@@ -651,7 +661,7 @@ func publicationJob() error {
 	if err != nil {
 		return err
 	}
-	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
+	args := publicationArguments(action, suffix, expected, execution)
 	if err := migratePipeline(args, os.Stdout, true); err != nil {
 		var response *corpusHTTPError
 		if errors.As(err, &response) {
@@ -798,7 +808,7 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		}
 		if layer.unverified() || (embedded && prov["ocr_trigger_reasons"] == "unverified_text_layer") {
 			tasks := object(prov["tasks"])
-			if embedded && layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
+			if embedded && layer.corroboratable() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
 				prov["extraction_status"] == "completed_embedded_preferred" && prov["ocr_trigger_reasons"] == "unverified_text_layer" {
 				text, _ := src["text"].(string)
 				var evidence struct {
@@ -849,6 +859,41 @@ func checkInventoryReading(src map[string]any) {
 }
 
 // Traverse a small keyset page, never an unbounded corpus scan on the request path.
+// Rank only this bounded inventory window. Resume from the last source
+// key scanned, never the last card displayed. Keep source order within a tier.
+func reviewPriority(item map[string]any) int {
+	switch item["status"] {
+	case "missing", "publication_failed", "partial_inventory", "failed", "unknown":
+		return 0
+	}
+	if item["failed_ocr"] == true {
+		return 0
+	}
+	if item["partial"] == true || item["recovery_interruption"] != "" {
+		return 1
+	}
+	// Downgrade only an isolated, recognizable flag. Mixed warnings need
+	// the same attention as conflicts, lost table cells and missing regions.
+	var reason string
+	switch reasons := item["reasons"].(type) {
+	case []string:
+		if len(reasons) == 1 {
+			reason = reasons[0]
+		}
+	case []any:
+		if len(reasons) == 1 {
+			reason, _ = reasons[0].(string)
+		}
+	}
+	switch reason {
+	case "unverified_text_layer":
+		return 2
+	case "footer_only":
+		return 3
+	}
+	return 1
+}
+
 func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) (any, error) {
 	if after != "" && !validDocumentID(after) {
 		return nil, errOperation
@@ -961,9 +1006,10 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "failed_ocr": prov["extraction_status"] == "failed_ocr", "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
 		}
 	}
+	slices.SortStableFunc(items, func(a, b any) int { return reviewPriority(object(a)) - reviewPriority(object(b)) })
 	if len(docs) < 4 {
 		cursor = ""
 	}

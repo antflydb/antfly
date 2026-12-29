@@ -1467,41 +1467,42 @@ pub const Detail = enum(c_int) {
     stale_index_activation_target = 1335,
     runtime_status_publication_fenced = 1336,
     storage_kernel_owner_transition_required = 1337,
-    incompatible_timeline = 1338,
-    invalid_timeline_owner = 1339,
-    duplicate_timeline_baseline = 1340,
-    duplicate_timeline_vote = 1341,
-    invalid_timeline_position = 1342,
-    missing_timeline_baseline = 1343,
-    missing_timeline_clock = 1344,
-    missing_timeline_decision = 1345,
-    missing_timeline_vote = 1346,
-    stale_timeline_assignment = 1347,
-    stale_timeline_close = 1348,
-    timeline_decision_required = 1349,
-    timeline_sealed = 1350,
-    retained_read_sequence_mismatch = 1351,
-    invalid_timeline_baseline = 1352,
-    invalid_timeline_decision = 1353,
-    invalid_timeline_record = 1354,
-    unsupported_timeline_effect = 1355,
-    timeline_capacity_exceeded = 1356,
-    timeline_drain_required = 1357,
-    statement_floor_pending = 1358,
-    timeline_version_conflict = 1359,
-    timeline_artifact_epoch_changed = 1360,
-    timeline_artifact_scope_changed = 1361,
-    timeline_artifact_invalid_command = 1362,
-    invalid_table_transition_fence = 1363,
-    statement_placement_changed = 1364,
-    native_snapshot_required = 1365,
-    missing_statement_preparation = 1366,
-    missing_metadata_api = 1367,
-    missing_metadata_store = 1368,
-    invalid_sql_backend_response = 1369,
-    query_delivery_failed = 1370,
-    inference_request_too_large = 1371,
-    write_failed = 1372,
+    enrichment_in_use = 1338,
+    incompatible_timeline = 1339,
+    invalid_timeline_owner = 1340,
+    duplicate_timeline_baseline = 1341,
+    duplicate_timeline_vote = 1342,
+    invalid_timeline_position = 1343,
+    missing_timeline_baseline = 1344,
+    missing_timeline_clock = 1345,
+    missing_timeline_decision = 1346,
+    missing_timeline_vote = 1347,
+    stale_timeline_assignment = 1348,
+    stale_timeline_close = 1349,
+    timeline_decision_required = 1350,
+    timeline_sealed = 1351,
+    retained_read_sequence_mismatch = 1352,
+    invalid_timeline_baseline = 1353,
+    invalid_timeline_decision = 1354,
+    invalid_timeline_record = 1355,
+    unsupported_timeline_effect = 1356,
+    timeline_capacity_exceeded = 1357,
+    timeline_drain_required = 1358,
+    statement_floor_pending = 1359,
+    timeline_version_conflict = 1360,
+    timeline_artifact_epoch_changed = 1361,
+    timeline_artifact_scope_changed = 1362,
+    timeline_artifact_invalid_command = 1363,
+    invalid_table_transition_fence = 1364,
+    statement_placement_changed = 1365,
+    native_snapshot_required = 1366,
+    missing_statement_preparation = 1367,
+    missing_metadata_api = 1368,
+    missing_metadata_store = 1369,
+    invalid_sql_backend_response = 1370,
+    query_delivery_failed = 1371,
+    inference_request_too_large = 1372,
+    write_failed = 1373,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1586,6 +1587,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
+        error.EnrichmentInUse => status(.conflict, .enrichment_in_use),
         error.IndexAliasGraphConflict => status(.conflict, .index_alias_graph_conflict),
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
@@ -3184,6 +3186,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_precondition_required => "IndexAliasPreconditionRequired",
         .index_alias_precondition_failed => "IndexAliasPreconditionFailed",
         .index_referenced_by_alias => "IndexReferencedByAlias",
+        .enrichment_in_use => "EnrichmentInUse",
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
@@ -5414,6 +5417,17 @@ test "history RPC request and receipt errors retain stable boundary identities" 
         };
         try std.testing.expectEqual(@backingInt(expected), transported.code);
     }
+}
+
+test "a producer in use remains a definite conflict across runtime callbacks" {
+    const result = statusFromError(error.EnrichmentInUse);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1338), result.detail);
+    try std.testing.expectEqual(error.EnrichmentInUse, errorFromStatus(result));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = result.detail,
+    }));
 }
 
 test "index dependency conflicts preserve identity across owner callbacks" {

@@ -764,6 +764,9 @@ pub fn isLevel0SegmentId(seg_id: u64) bool {
 
 pub const SegmentEntry = struct {
     id: u64,
+    // Exclusive global document end in this snapshot's physical order.
+    // Shared readers, tombstones and document ordinals do not own this offset.
+    doc_end: u64 = 0,
     data: SegmentData,
     reader: SegmentView,
     // Range-backed readers compute diagnostics only when requested. Counting
@@ -1289,14 +1292,13 @@ const max_bm25_bound_tables_per_snapshot: usize = 4;
 const GraphOrdinalNavigation = struct {
     const Entry = struct { ordinal: u32, doc: u32 };
     entries: []Entry,
-    segment_ends: []u32 = &.{},
     refs: std.atomic.Value(usize) = .init(1),
     owner: *GraphPredicateCache,
     alloc: Allocator,
     reservation: resource_manager_mod.Reservation,
 
     fn ownedBytes(self: *const GraphOrdinalNavigation) usize {
-        return self.entries.len * @sizeOf(Entry) + self.segment_ends.len * @sizeOf(u32) + @sizeOf(GraphOrdinalNavigation);
+        return self.entries.len * @sizeOf(Entry) + @sizeOf(GraphOrdinalNavigation);
     }
 
     fn release(self: *@This()) void {
@@ -1306,7 +1308,6 @@ const GraphOrdinalNavigation = struct {
         const alloc = self.alloc;
         var reservation = self.reservation;
         alloc.free(self.entries);
-        alloc.free(self.segment_ends);
         alloc.destroy(self);
         _ = owner.resident_bytes.fetchSub(bytes, .acq_rel);
         reservation.release();
@@ -2596,17 +2597,29 @@ pub const IndexSnapshot = struct {
         return query_mod.countFilter(alloc, self, filter);
     }
 
+    threadlocal var test_segment_probes: ?*usize = null;
+
+    fn physicalDocCount(self: *const IndexSnapshot) u64 {
+        return if (self.segments.len == 0) 0 else self.segments[self.segments.len - 1].doc_end;
+    }
+
     /// Map a global doc ID back to the segment and local doc ID.
     pub fn resolveDocId(self: *const IndexSnapshot, global_id: u32) ?struct { seg_idx: usize, local_id: u32 } {
-        var offset: u32 = 0;
-        for (self.segments, 0..) |*seg, i| {
-            const count = seg.reader.doc_count;
-            if (global_id < offset + count) {
-                return .{ .seg_idx = i, .local_id = global_id - offset };
-            }
-            offset += count;
+        // Upper bound skips empty segments. The directory lives inline
+        // with the immutable inventory, without a cache lock or allocation.
+        var lo: usize = 0;
+        var hi = self.segments.len;
+        while (lo < hi) {
+            if (builtin.is_test) if (test_segment_probes) |n| {
+                n.* += 1;
+            };
+            const mid = lo + (hi - lo) / 2;
+            if (self.segments[mid].doc_end <= global_id) lo = mid + 1 else hi = mid;
         }
-        return null;
+        if (lo == self.segments.len) return null;
+        const segment = &self.segments[lo];
+        const base: u32 = @intCast(segment.doc_end - segment.reader.doc_count);
+        return .{ .seg_idx = lo, .local_id = global_id - base };
     }
 
     /// Get a stored document by global doc ID.
@@ -2712,9 +2725,8 @@ pub const IndexSnapshot = struct {
         if (cache.acquireOrdinalNavigation()) |navigation| return navigation;
         if (self.graph_ordinal_incomplete) return null;
         const manager = self.graph_predicates.manager.load(.acquire) orelse return null;
-        var total: u32 = 0;
-        for (self.segments) |segment| total = try std.math.add(u32, total, segment.reader.doc_count);
-        const bytes = @as(usize, total) * @sizeOf(GraphOrdinalNavigation.Entry) + self.segments.len * @sizeOf(u32) + @sizeOf(GraphOrdinalNavigation);
+        const total = std.math.cast(u32, self.physicalDocCount()) orelse return error.Overflow;
+        const bytes = @as(usize, total) * @sizeOf(GraphOrdinalNavigation.Entry) + @sizeOf(GraphOrdinalNavigation);
         if (bytes > 32 * 1024 * 1024 or !cache.ensureReclaimer(manager)) return null;
         if (manager.admissionDecision(.graph_predicate_cache, bytes).pressure != .normal) return null;
         if (!try self.hasDocOrdinalCoverage()) {
@@ -2731,8 +2743,6 @@ pub const IndexSnapshot = struct {
         const alloc = @import("antfly_platform").allocator.reclaimingScratch(self.alloc);
         const entries = alloc.alloc(GraphOrdinalNavigation.Entry, total) catch return null;
         defer if (owned) alloc.free(entries);
-        const segment_ends = alloc.alloc(u32, self.segments.len) catch return null;
-        defer if (owned) alloc.free(segment_ends);
         var offset: u32 = 0;
         for (self.segments, 0..) |segment, segment_index| {
             try control.check();
@@ -2749,7 +2759,6 @@ pub const IndexSnapshot = struct {
                 entries[doc] = .{ .ordinal = ordinal, .doc = doc };
             }
             offset += segment.reader.doc_count;
-            segment_ends[segment_index] = offset;
         }
         const Order = struct {
             fn less(_: void, a: GraphOrdinalNavigation.Entry, b: GraphOrdinalNavigation.Entry) bool {
@@ -2763,7 +2772,7 @@ pub const IndexSnapshot = struct {
         if (!cache.mutex.tryLock()) return null;
         defer cache.mutex.unlock();
         if (cache.ordinal_navigation != null) return null;
-        navigation.* = .{ .entries = entries, .segment_ends = segment_ends, .refs = .init(2), .owner = cache, .alloc = alloc, .reservation = reservation };
+        navigation.* = .{ .entries = entries, .refs = .init(2), .owner = cache, .alloc = alloc, .reservation = reservation };
         cache.ordinal_navigation = navigation;
         owned = false;
         return navigation;
@@ -2820,6 +2829,23 @@ pub const IndexSnapshot = struct {
             }
             try self.target.add(doc, ordinal);
         }
+
+        // Read keys and build candidates without the deletion lock. Subtract
+        // the whole segment's current mask at one cut, including on cache hits.
+        fn publishMembers(self: LiveGraphFrontier, local: *roaring.RoaringBitmap) !void {
+            if (local.isEmpty()) return;
+            {
+                try self.shared.lockDeletionSharedWithControl(self.control);
+                defer self.shared.unlockDeletionShared();
+                if (self.shared.deleted) |*mask| local.andNotWith(mask);
+            }
+            if (local.isEmpty()) return;
+            try self.control.check();
+            if (self.offset == 0) return self.target.bitmap.orWith(local);
+            var shifted = try local.addOffset(self.offset);
+            defer shifted.deinit();
+            try self.target.bitmap.orWith(&shifted);
+        }
     };
 
     fn seekGraphSegmentFrontier(
@@ -2858,15 +2884,9 @@ pub const IndexSnapshot = struct {
             while (low < navigation.entries.len and navigation.entries[low].ordinal == key.*) : (low += 1) {
                 try control.check();
                 const doc = navigation.entries[low].doc;
-                var first: usize = 0;
-                var end = navigation.segment_ends.len;
-                while (first < end) {
-                    const middle = first + (end - first) / 2;
-                    if (navigation.segment_ends[middle] <= doc) first = middle + 1 else end = middle;
-                }
-                if (first >= self.segments.len) return error.InvalidSegment;
-                const base = if (first == 0) 0 else navigation.segment_ends[first - 1];
-                const segment = &self.segments[first];
+                const resolved = self.resolveDocId(doc) orelse return error.InvalidSegment;
+                const base = doc - resolved.local_id;
+                const segment = &self.segments[resolved.seg_idx];
                 const live = LiveGraphFrontier{ .target = docs, .shared = segment.shared, .offset = base, .control = control };
                 try live.add(doc, key.*);
             }
@@ -2907,10 +2927,52 @@ pub const IndexSnapshot = struct {
         return try self.collectKeyDocNumsAlloc(alloc, frontier, control, true, null);
     }
 
+    const KeyMembership = struct {
+        keys: std.StringHashMapUnmanaged(void),
+        result_alloc: Allocator,
+    };
+
+    /// Document filters need membership only. A single parent can match
+    /// millions of members, so never materialize a doc-to-ordinal hash table.
+    /// Only the resulting bitmap lives beyond the lookup.
+    pub fn storedKeyMembershipAlloc(
+        self: *const IndexSnapshot,
+        result_alloc: Allocator,
+        scratch: Allocator,
+        keys: std.StringHashMapUnmanaged(void),
+        control: query_mod.ExecutionControl,
+        match_parent: bool,
+    ) !roaring.RoaringBitmap {
+        const input = KeyMembership{ .keys = keys, .result_alloc = result_alloc };
+        var docs = try self.collectKeyDocNumsAlloc(scratch, input, control, match_parent, null);
+        defer docs.ordinals.deinit(docs.alloc);
+        return docs.bitmap;
+    }
+
+    // Historical text segments may carry physical primary or relational
+    // keys. Hash them with their public ID so document filters can find
+    // either form in the same directory. Graph and sort joins still
+    // compare the exact projected bytes, including the storage kind.
+    fn storedRowId(alloc: Allocator, key: []const u8) !?[]const u8 {
+        const keys = @import("storage/internal_keys.zig");
+        if (!keys.isInternalUserKey(key)) return null;
+        const kind = key[key.len - 1];
+        if (kind != keys.primary_kind and kind != keys.relational_row_kind) return null;
+        if (!keys.isStoredDocumentRowKey(key)) return null;
+        const body = key[1 .. key.len - 3];
+        return try keys.decodeBodyView(body) orelse try keys.decodeBodyAlloc(alloc, body);
+    }
+
+    fn storedProjectionHash(alloc: Allocator, key: []const u8) !u64 {
+        return std.hash.Wyhash.hash(0, try storedRowId(alloc, key) orelse key);
+    }
+
     fn storedProjectionKey(alloc: Allocator, key: []const u8, match_parent: bool) ![]const u8 {
         const internal_keys = @import("storage/internal_keys.zig");
         if (match_parent and (internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isAssetArtifactKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key))) {
-            return (try internal_keys.decodeDocumentComponentAlloc(alloc, key)) orelse error.InvalidSegment;
+            const end = internal_keys.findComponentTerminator(key, 1) orelse return error.InvalidSegment;
+            const body = key[1..end];
+            return try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyAlloc(alloc, body);
         }
         return key;
     }
@@ -3064,7 +3126,7 @@ pub const IndexSnapshot = struct {
             scratch.reset();
             const key = (try segment.reader.storedIdScoped(scratch.allocator(), doc)) orelse continue;
             const projected = try storedProjectionKey(scratch.allocator(), key, match_parent);
-            entries[used] = .{ .hash = std.hash.Wyhash.hash(0, projected), .doc = doc };
+            entries[used] = .{ .hash = try storedProjectionHash(scratch.allocator(), projected), .doc = doc };
             used += 1;
         }
         // Unused slots sort last. Keep the exact allocation extent for release.
@@ -3082,9 +3144,14 @@ pub const IndexSnapshot = struct {
         return directory;
     }
 
-    fn collectKeyDocNumsAlloc(self: *const IndexSnapshot, alloc: Allocator, frontier: std.AutoHashMapUnmanaged(u32, []const u8), control: query_mod.ExecutionControl, match_parent: bool, sort_projection: ?*SortOrdinalBatchProjection) !GraphFrontierDocs {
-        const prefer_directory = sort_projection != null;
-        var docs = GraphFrontierDocs.init(alloc);
+    fn collectKeyDocNumsAlloc(self: *const IndexSnapshot, alloc: Allocator, input: anytype, control: query_mod.ExecutionControl, match_parent: bool, sort_projection: ?*SortOrdinalBatchProjection) !GraphFrontierDocs {
+        // Graph/sort lookups retain the caller's ordinal for each key.
+        // Membership already owns a deduplicated key set for both directory
+        // probes and scan fallback. No secondary maps in that specialization.
+        const membership = @TypeOf(input) == KeyMembership;
+        const frontier = if (membership) input.keys else input;
+        const prefer_directory = !membership and sort_projection != null;
+        var docs = GraphFrontierDocs.init(if (membership) input.result_alloc else alloc);
         errdefer docs.deinit();
         if (frontier.count() == 0) return docs;
         var newest_by_key: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -3109,7 +3176,7 @@ pub const IndexSnapshot = struct {
                 .control = control,
                 .newest_by_key = if (prefer_directory) &newest_by_key else null,
             };
-            if (sort_projection) |projection| {
+            if (!membership) if (sort_projection) |projection| {
                 if (!projection.spill_disabled) {
                     if (projection.key_ranges[index]) |range| {
                         if (sorted_keys == null) sorted_keys = try SortOrdinalBatchProjection.sortWantedKeys(alloc, frontier);
@@ -3120,7 +3187,9 @@ pub const IndexSnapshot = struct {
                         }
                     }
                 }
-            }
+            };
+            var local = roaring.RoaringBitmap.init(alloc);
+            defer local.deinit();
             if (prefer_directory or frontier.count() *| 8 < segment.reader.doc_count) {
                 const cached = self.storedKeyDirectory(lease.entry, &scratch, match_parent, control, sort_projection) catch |err| switch (err) {
                     error.QueryCandidateBudgetExceeded => null,
@@ -3131,8 +3200,9 @@ pub const IndexSnapshot = struct {
                     var wanted = frontier.iterator();
                     while (wanted.next()) |entry| {
                         try control.check();
-                        const key = entry.value_ptr.*;
-                        const hash = std.hash.Wyhash.hash(0, key);
+                        const key = if (membership) entry.key_ptr.* else entry.value_ptr.*;
+                        scratch.reset();
+                        const hash = try storedProjectionHash(scratch.allocator(), key);
                         var low: usize = 0;
                         var high = directory.entries.len;
                         while (low < high) {
@@ -3145,20 +3215,26 @@ pub const IndexSnapshot = struct {
                             scratch.reset();
                             const stored = (try lease.entry.reader.storedIdScoped(scratch.allocator(), candidate.doc)) orelse continue;
                             const projected = try storedProjectionKey(scratch.allocator(), stored, match_parent);
-                            if (std.mem.eql(u8, key, projected)) try live.add(offset + candidate.doc, entry.key_ptr.*);
+                            if (!std.mem.eql(u8, key, projected)) {
+                                if (!membership) continue;
+                                const id = try storedRowId(scratch.allocator(), stored) orelse continue;
+                                if (!std.mem.eql(u8, key, id)) continue;
+                            }
+                            if (membership) try local.add(candidate.doc) else try live.add(offset + candidate.doc, entry.key_ptr.*);
                         }
                     }
+                    if (membership) try live.publishMembers(&local);
                     continue;
                 }
             }
-            if (keys.count() == 0) {
+            if (!membership and keys.count() == 0) {
                 var wanted = frontier.iterator();
                 while (wanted.next()) |entry| {
                     try control.check();
                     try keys.put(alloc, entry.value_ptr.*, entry.key_ptr.*);
                 }
             }
-            if (sort_projection) |projection| {
+            if (!membership) if (sort_projection) |projection| {
                 if (!projection.spill_disabled and segment.reader.doc_count > projection.remaining_scan_rows) {
                     if (projection.buildKeySpill(alloc, self, lease.entry, offset, control)) |range| {
                         projection.key_ranges[index] = range;
@@ -3173,11 +3249,11 @@ pub const IndexSnapshot = struct {
                     }
                 }
                 if (!projection.spill_disabled) try projection.chargeScan(segment.reader.doc_count);
-            }
+            };
             for (0..segment.reader.doc_count) |i| {
                 if (i % 256 == 0) try control.check();
                 const doc: u32 = @intCast(i);
-                {
+                if (!membership) {
                     try lease.entry.shared.lockDeletionSharedWithControl(control);
                     defer lease.entry.shared.unlockDeletionShared();
                     if (lease.entry.shared.deleted) |deleted| if (deleted.contains(doc)) continue;
@@ -3185,8 +3261,15 @@ pub const IndexSnapshot = struct {
                 scratch.reset();
                 const key = (try lease.entry.reader.storedIdScoped(scratch.allocator(), doc)) orelse continue;
                 const projected = try storedProjectionKey(scratch.allocator(), key, match_parent);
-                if (keys.get(projected)) |slot| try live.add(offset + doc, slot);
+                if (membership) {
+                    if (!frontier.contains(projected)) {
+                        const id = try storedRowId(scratch.allocator(), key) orelse continue;
+                        if (!frontier.contains(id)) continue;
+                    }
+                    try local.add(doc);
+                } else if (keys.get(projected)) |slot| try live.add(offset + doc, slot);
             }
+            if (membership) try live.publishMembers(&local);
         }
         var newest = newest_by_key.iterator();
         while (newest.next()) |match| try docs.add(match.value_ptr.*, match.key_ptr.*);
@@ -4024,9 +4107,7 @@ pub const IndexSnapshot = struct {
     /// compact statistics without making every delete rewrite scoring data.
     pub fn scoringDocCount(self: *const IndexSnapshot) u32 {
         if (self.collection_doc_count) |count| return count;
-        var total: u32 = 0;
-        for (self.segments) |*seg| total +|= seg.reader.doc_count;
-        return total;
+        return @intCast(@min(self.physicalDocCount(), std.math.maxInt(u32)));
     }
 
     pub fn checkScoringReadContext(self: *const IndexSnapshot) !void {
@@ -4453,6 +4534,18 @@ pub const IndexWriter = struct {
         }
     }
 
+    /// Newly composed inventories can reuse a prefix already numbered in
+    /// exactly this order. Reorders and replacements start afresh. Use a
+    /// wider end so the last representable global ID has a valid successor.
+    fn numberSegments(segments: []SegmentEntry, prefix: usize) []SegmentEntry {
+        var end: u64 = if (prefix == 0) 0 else segments[prefix - 1].doc_end;
+        for (segments[prefix..]) |*segment| {
+            end += segment.reader.doc_count;
+            segment.doc_end = end;
+        }
+        return segments;
+    }
+
     /// Publish a new snapshot. Must be the only way `current` is replaced.
     fn publishSnapshot(self: *IndexWriter, new_snap: *IndexSnapshot) void {
         self.lockMappedResidencyMutex();
@@ -4586,7 +4679,7 @@ pub const IndexWriter = struct {
         }
         const empty = try IndexWriter.init(self.alloc);
         const snapshot_ref = empty.current;
-        snapshot_ref.segments = segments;
+        snapshot_ref.segments = numberSegments(segments, old.segments.len);
         snapshot_ref.global_total_field_len = totals;
         snapshot_ref.epoch = self.next_epoch;
         self.next_epoch += 1;
@@ -4659,7 +4752,7 @@ pub const IndexWriter = struct {
         errdefer totals.deinit(self.alloc);
         const empty = try IndexWriter.init(self.alloc);
         const snapshot_ref = empty.current;
-        snapshot_ref.segments = ordered;
+        snapshot_ref.segments = numberSegments(ordered, 0);
         snapshot_ref.global_total_field_len = totals;
         snapshot_ref.epoch = self.next_epoch;
         self.next_epoch += 1;
@@ -5024,7 +5117,7 @@ pub const IndexWriter = struct {
             .alloc = self.alloc,
             .ref_count = 1, // writer holds one ref
             .epoch = self.next_epoch,
-            .segments = new_segments,
+            .segments = numberSegments(new_segments, if (retired.len == 0) carried_count else 0),
             .global_total_field_len = global_field_lens,
             .term_doc_freq_cache_mu = .unlocked,
             .term_doc_freq_cache = .empty,
@@ -5174,7 +5267,7 @@ pub const IndexWriter = struct {
             .alloc = self.alloc,
             .ref_count = 1,
             .epoch = self.next_epoch,
-            .segments = new_segments,
+            .segments = numberSegments(new_segments, old.segments.len),
             .global_total_field_len = global_field_lens,
             .term_doc_freq_cache_mu = .unlocked,
             .term_doc_freq_cache = .empty,
@@ -5444,7 +5537,7 @@ pub const IndexWriter = struct {
             .ref_count = 1,
             // Unlocked, `publishIfCurrent` stamps it under the lock.
             .epoch = if (locked) self.next_epoch else 0,
-            .segments = new_segments,
+            .segments = numberSegments(new_segments, if (ret_idx == 0) keep_count else 0),
             .global_total_field_len = global_field_lens,
             .term_doc_freq_cache_mu = .unlocked,
             .term_doc_freq_cache = .empty,
@@ -7006,6 +7099,64 @@ test "deleteById across multiple segments" {
         const results = try writer.snapshot().search(alloc, "body", &.{"x"}, 10);
         defer alloc.free(results.hits);
         try std.testing.expectEqual(@as(usize, 1), results.hits.len);
+    }
+}
+
+test "count candidate scan resolves global IDs in bounded probes across snapshot changes" {
+    const a = std.testing.allocator;
+    var empty_writer = segment_mod.SegmentWriter.init(a);
+    defer empty_writer.deinit();
+    const empty = try empty_writer.build();
+    defer a.free(empty);
+    const one = try buildTestSegmentWithIds(a, &.{
+        .{ .id = "one", .terms = &.{.{ .term = "word", .freq = 1, .norm = 10 }} },
+    });
+    defer a.free(one);
+    const two = try buildTestSegmentWithIds(a, &.{
+        .{ .id = "two", .terms = &.{.{ .term = "word", .freq = 1, .norm = 10 }} },
+        .{ .id = "three", .terms = &.{.{ .term = "word", .freq = 1, .norm = 10 }} },
+    });
+    defer a.free(two);
+    var writer = try IndexWriter.init(a);
+    defer writer.deinit();
+    var order: [33]u64 = undefined;
+    for (0..order.len) |i| {
+        const id: u64 = @intCast(i + 1);
+        order[order.len - 1 - i] = id;
+        try writer.addSegmentWithId(id, if (i % 8 == 0) empty else if (i % 3 == 0) one else two);
+    }
+    const baseline = writer.acquireSnapshot();
+    defer baseline.release();
+    try writer.orderImmutableSegments(&order);
+    const reordered = writer.acquireSnapshot();
+    defer reordered.release();
+    try writer.removeSegments(&.{ 1, 4, 5 });
+
+    var composed = try IndexWriter.init(a);
+    defer composed.deinit();
+    try composed.shareImmutableSegments(&.{.{ .snapshot = reordered, .ordinal = 1, .target_id = 100 }});
+    try composed.shareImmutableSegments(&.{
+        .{ .snapshot = baseline, .ordinal = 0, .target_id = 101 },
+        .{ .snapshot = baseline, .ordinal = 3, .target_id = 102 },
+    });
+
+    for ([_]*IndexSnapshot{ baseline, reordered, writer.snapshot(), composed.snapshot() }) |snap| {
+        var probes: usize = 0;
+        IndexSnapshot.test_segment_probes = &probes;
+        defer IndexSnapshot.test_segment_probes = null;
+        var global: u32 = 0;
+        for (snap.segments, 0..) |*seg, i| {
+            for (0..seg.reader.doc_count) |local| {
+                const doc = snap.resolveDocId(global) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(i, doc.seg_idx);
+                try std.testing.expectEqual(local, doc.local_id);
+                global += 1;
+            }
+        }
+        try std.testing.expect(snap.resolveDocId(global) == null);
+        try std.testing.expectEqual(global, snap.scoringDocCount());
+        // At most six probes per lookup, including the first missing ID.
+        try std.testing.expect(probes <= 6 * (global + 1));
     }
 }
 

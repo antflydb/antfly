@@ -260,6 +260,16 @@ pub fn scanPrefixKeysPage(
     cur.setUpperBound(upper);
     defer cur.setUpperBound(null);
 
+    return scanPrefixKeysCursorPage(alloc, &cur, prefix, limit);
+}
+
+fn scanPrefixKeysCursorPage(
+    alloc: std.mem.Allocator,
+    cur: *backend_erased.Cursor,
+    prefix: []const u8,
+    limit: usize,
+) !PrefixKeyPage {
+    cur.setKeysOnly();
     var results = std.ArrayListUnmanaged([]u8).empty;
     errdefer {
         for (results.items) |key| alloc.free(key);
@@ -272,15 +282,42 @@ pub fn scanPrefixKeysPage(
             .keys = try results.toOwnedSlice(alloc),
             .has_more = true,
         };
-        const key = try alloc.dupe(u8, kv.key);
-        errdefer alloc.free(key);
-        try results.append(alloc, key);
+        try results.ensureUnusedCapacity(alloc, 1);
+        results.appendAssumeCapacity(try alloc.dupe(u8, kv.key));
         entry = try cur.next();
     }
     return .{
         .keys = try results.toOwnedSlice(alloc),
         .has_more = false,
     };
+}
+
+test "paged prefix key scan releases copied keys once on cursor failure" {
+    const a = std.testing.allocator;
+    var db = @import("mem_backend.zig").Backend.init(a, .{});
+    defer db.close();
+    var store = try db.runtimeStore(a, .{});
+    defer store.deinit();
+    {
+        var writer = try store.beginWrite();
+        errdefer writer.abort();
+        try writer.put("doc1", "one");
+        try writer.commit();
+    }
+    var read = try store.beginRead();
+    defer read.abort();
+    var cur = try read.openCursor();
+    defer cur.close();
+    const original = cur.vtable;
+    defer cur.vtable = original;
+    var failing = original.*;
+    failing.next = struct {
+        fn advance(_: *anyopaque) anyerror!?backend_erased.Entry {
+            return error.TestReadFailure;
+        }
+    }.advance;
+    cur.vtable = &failing;
+    try std.testing.expectError(error.TestReadFailure, scanPrefixKeysCursorPage(a, &cur, "doc", 2));
 }
 
 /// Copy only keys and fail before caller memory can grow beyond `limit`.

@@ -23,6 +23,26 @@ const Digest = [32]u8;
 pub const prefix = "native2:";
 const Request = @typeInfo(@FieldType(local.storage_db_types.SearchRequest, "native_query_cut")).optional.child;
 const Range = @typeInfo(@FieldType(Request, "cover")).pointer.child;
+/// Full cuts keep their existing format. A primary-only member cursor must
+/// fail closed on older coordinators, which would otherwise request all indexes.
+pub const Selection = enum(u16) {
+    all = 3,
+    published_members = 4,
+
+    pub fn forQuery(req: *const local.storage_db_types.SearchRequest, row_filter: ?[]const u8) Selection {
+        const children = req.hierarchy_children orelse return .all;
+        // An unfiltered source-key probe and ordered member iteration use the
+        // same primary snapshot. Predicate plans and literal accelerators may
+        // need projections, so retain their existing complete cut.
+        if (children.artifact_name == null or children.literal_hint != null or req.return_mode != .member or
+            row_filter != null or req.authorization_filter_query_json.len != 0 or req.filter_query_json.len != 0 or
+            req.exclusion_query_json.len != 0 or req.filter_text != null or req.exclusion_text != null or
+            req.resolved_doc_filter != null or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or
+            req.exclude_doc_ids.len != 0) return .all;
+        return .published_members;
+    }
+};
+
 pub const Descriptor = struct { version: u16, expires_ms: u64, table_id: u64, desired: Digest, id: []const u8, cover: []const Range };
 /// A generation belongs to its durable location, independently of rotating
 /// credentials or the process that happens to serve its next page.
@@ -101,6 +121,10 @@ test "schema validation publication retained query recipes bind exact primary te
 }
 
 pub fn saveWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: []const Range, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
+    return saveSelectedWithCover(a, store, identity, io, table, now, retention_ms, cover, .all, cancellation);
+}
+pub fn saveSelectedWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: []const Range, selection: Selection, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
+    if (selection != .all and cover.len == 0) return error.InvalidQueryRequest;
     if (cover.len == 0) return error.CatalogGenerationChanged;
     if (retention_ms == 0 or retention_ms > @import("lake_retained_cut.zig").max_ttl_ms) return error.InvalidQueryRequest;
     // Expired capabilities are collected by the maintenance owner. Capture
@@ -125,7 +149,7 @@ pub fn saveWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: s
         range.generation_id = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         initialized += 1;
     }
-    const descriptor: Descriptor = .{ .expires_ms = now +| retention_ms, .table_id = table.table_id, .desired = recipe(table), .id = &id, .version = 3, .cover = physical_cover };
+    const descriptor: Descriptor = .{ .expires_ms = now +| retention_ms, .table_id = table.table_id, .desired = recipe(table), .id = &id, .version = @backingInt(selection), .cover = physical_cover };
     const bytes = try std.json.Stringify.valueAlloc(a, descriptor, .{});
     defer a.free(bytes);
     if (bytes.len > 4 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
@@ -152,7 +176,7 @@ pub fn load(a: A, store: *stores.ArtifactStore, identity: Digest, token: []const
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
-    if (descriptor.version != 3 or descriptor.cover.len == 0 or descriptor.expires_ms != scope.fencingToken() or descriptor.expires_ms > now +| @import("lake_retained_cut.zig").max_ttl_ms or descriptor.table_id != table.table_id or !std.mem.eql(u8, &descriptor.desired, &recipe(table)) or descriptor.id.len != 64) return error.CatalogGenerationChanged;
+    if ((descriptor.version != @backingInt(Selection.all) and descriptor.version != @backingInt(Selection.published_members)) or descriptor.cover.len == 0 or descriptor.expires_ms != scope.fencingToken() or descriptor.expires_ms > now +| @import("lake_retained_cut.zig").max_ttl_ms or descriptor.table_id != table.table_id or !std.mem.eql(u8, &descriptor.desired, &recipe(table)) or descriptor.id.len != 64) return error.CatalogGenerationChanged;
     for (descriptor.cover) |range| if (range.generation_id == null) return error.CatalogGenerationChanged;
     const request: Request = .{ .id = descriptor.id, .table_id = descriptor.table_id, .expires_ms = descriptor.expires_ms, .cover = descriptor.cover, .recipe = .{ .full_text_read_index = textReadIndex(table), .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = table.indexes_json } };
     try request.validate(now);

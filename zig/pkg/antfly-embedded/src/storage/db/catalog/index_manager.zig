@@ -1763,6 +1763,7 @@ pub const IndexManager = struct {
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
+    cached_default_text_members: std.atomic.Value(bool) = .init(false),
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
@@ -14632,7 +14633,7 @@ pub const IndexManager = struct {
         self.clearStatusOnlyIndexConfigs();
         self.clearFailedIndexLoads();
         self.clearIndexLoadStates();
-        self.storeGeneratedEnrichmentTargetCache(false);
+        self.storeGeneratedEnrichmentTargetCache(.{});
     }
 
     pub fn loadDeferredBackfill(self: *IndexManager, store: anytype) !void {
@@ -15155,7 +15156,7 @@ pub const IndexManager = struct {
         errdefer self.truncateEnrichments(enrichment_checkpoint);
         const enrichments_changed = try self.ensureShorthandEnrichments(cfg);
         for (self.enrichments.items) |entry| try self.validateNeighborDependencyGraph(entry);
-        const has_generated_targets = if (enrichments_changed) try self.computeGeneratedEnrichmentTargetCache() else false;
+        const has_generated_targets = if (enrichments_changed) try self.computeGeneratedEnrichmentTargetCache() else GeneratedTargets{};
         var validated = try parseGraphConfig(self.alloc, cfg.config_json);
         defer validated.deinit(self.alloc);
         for (validated.artifact_sources) |source| {
@@ -15587,7 +15588,7 @@ pub const IndexManager = struct {
         errdefer if (!enrichment_catalog_committed) self.truncateEnrichments(enrichment_checkpoint);
 
         const enrichments_changed = try self.ensureShorthandEnrichments(stored_cfg);
-        const has_generated_after_enrichments = if (enrichments_changed) try self.computeGeneratedEnrichmentTargetCache() else false;
+        const has_generated_after_enrichments = if (enrichments_changed) try self.computeGeneratedEnrichmentTargetCache() else GeneratedTargets{};
         var admission_committed = false;
         errdefer if (!admission_committed and enrichment_catalog_committed) self.storeGeneratedEnrichmentTargetCache(has_generated_after_enrichments);
         if (prepared) |entry| {
@@ -15627,7 +15628,7 @@ pub const IndexManager = struct {
         for (self.enrichments.items) |entry| try self.validateNeighborDependencyGraph(entry);
         // Replacement computes this against retained producers in the
         // catalog transaction. Only a fresh admission needs to do so here.
-        const has_generated_enrichment_targets = if (replaces == null) try self.computeGeneratedEnrichmentTargetCache() else false;
+        const has_generated_enrichment_targets = if (replaces == null) try self.computeGeneratedEnrichmentTargetCache() else GeneratedTargets{};
         if (enrichments_changed) {
             try self.persistEnrichmentCatalog(store);
             enrichment_catalog_committed = true;
@@ -15726,7 +15727,7 @@ pub const IndexManager = struct {
         const has_generated_after_enrichments = if (enrichments_changed)
             try self.computeGeneratedEnrichmentTargetCache()
         else
-            false;
+            GeneratedTargets{};
 
         for (stored_configs) |cfg| {
             try self.provisionConfiguredIndexDirDurable(cfg);
@@ -17882,8 +17883,11 @@ pub const IndexManager = struct {
         errdefer if (status) |removal| removal.cancel(self);
         const slot = try self.prepareReplacementSlot(cfg, status != null);
         const replacement_generates = try self.openedIndexGenerates(replacement);
-        const generated_targets = replacement_generates or
-            try self.computeGeneratedEnrichmentTargetCacheExcluding(cfg.name, null);
+        // Replacing an index preserves the committed producer catalog.
+        const generated_targets = GeneratedTargets{
+            .generated = replacement_generates or try self.hasGeneratedTargetExcluding(cfg.name, null),
+            .default_text_members = self.cached_default_text_members.load(.acquire),
+        };
 
         try self.writeActiveIndexRootPointer(target_path, replacement_relative_path);
         const retired = self.installReplacementAssumeCapacity(slot, replacement);
@@ -18071,7 +18075,7 @@ pub const IndexManager = struct {
 
         var prepared = try self.prepareFailedIndexLoad(cfg.*, failure_reason, repair_id);
         defer prepared.deinit(self);
-        const generated_targets = try self.computeGeneratedEnrichmentTargetCacheExcluding(name, null);
+        const generated_targets = try self.hasGeneratedTargetExcluding(name, null);
         if (previous_pointer) |value| {
             try self.writeActiveIndexRootPointer(target_path, value);
         } else {
@@ -18381,11 +18385,51 @@ pub const IndexManager = struct {
         name: []const u8,
     };
 
-    fn computeGeneratedEnrichmentTargetCache(self: *const IndexManager) !bool {
+    fn plansDefaultTextChunk(self: *const IndexManager, alloc: Allocator, cfg: *const enrichment_catalog.EnrichmentConfig) !bool {
+        return cfg.kind == .chunk and try cfg.declaresDefaultText(alloc) and try self.plansDocumentChunk(cfg);
+    }
+
+    fn hasDefaultTextChunk(self: *const IndexManager, excluded: ?ExcludedEnrichment) !bool {
+        for (self.enrichments.items) |*cfg| {
+            if (excluded) |skip| {
+                if (skip.kind == .chunk and std.mem.eql(u8, cfg.name, skip.name)) continue;
+            }
+            if (try self.plansDefaultTextChunk(self.alloc, cfg)) return true;
+        }
+        return false;
+    }
+
+    const GeneratedTargets = struct {
+        generated: bool = false,
+        default_text_members: bool = false,
+    };
+
+    fn computeGeneratedEnrichmentTargetCache(self: *const IndexManager) !GeneratedTargets {
         return try self.computeGeneratedEnrichmentTargetCacheExcluding(null, null);
     }
 
     fn computeGeneratedEnrichmentTargetCacheExcluding(
+        self: *const IndexManager,
+        excluded_index_name: ?[]const u8,
+        excluded_enrichment: ?ExcludedEnrichment,
+    ) !GeneratedTargets {
+        // Resolve inline chunker JSON before committing the catalog. Query
+        // planning and hit shaping only read the published routing decision.
+        // Unit-backed and asset members also need grouping even when no
+        // document-level chunk work is scheduled for this index.
+        const members = for (self.enrichments.items) |*cfg| {
+            if (excluded_enrichment) |skip| {
+                if (cfg.kind == skip.kind and std.mem.eql(u8, cfg.name, skip.name)) continue;
+            }
+            if (cfg.kind != .embedding and try cfg.declaresDefaultText(self.alloc)) break true;
+        } else false;
+        return .{
+            .generated = try self.hasGeneratedTargetExcluding(excluded_index_name, excluded_enrichment),
+            .default_text_members = members,
+        };
+    }
+
+    fn hasGeneratedTargetExcluding(
         self: *const IndexManager,
         excluded_index_name: ?[]const u8,
         excluded_enrichment: ?ExcludedEnrichment,
@@ -18423,9 +18467,10 @@ pub const IndexManager = struct {
                 }
             },
             TextIndex => {
+                if (!textEntryHasExplicitArtifactSources(entry)) return self.hasDefaultTextChunk(excluded);
                 if (entry.chunk_name) |name| {
                     const chunk = self.getEnrichmentExcluding(.chunk, name, excluded) orelse return false;
-                    if (chunk.source_artifact_name.len == 0 or self.assetGroupRoot(chunk.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk.source_artifact_name)) return true;
+                    if (try self.plansDocumentChunk(chunk)) return true;
                 }
                 for (entry.source_artifact_names) |name| {
                     if (self.getEnrichmentExcluding(.chunk, name, excluded) != null or
@@ -18452,7 +18497,7 @@ pub const IndexManager = struct {
         self.storeGeneratedEnrichmentTargetCache(try self.computeGeneratedEnrichmentTargetCache());
     }
 
-    fn storeGeneratedEnrichmentTargetCache(self: *IndexManager, value: bool) void {
+    fn storeGeneratedEnrichmentTargetCache(self: *IndexManager, value: GeneratedTargets) void {
         const grouped = for (self.enrichments.items) |entry| {
             if (entry.group_source_json.len > 0) break true;
         } else false;
@@ -18474,7 +18519,8 @@ pub const IndexManager = struct {
             if (context == .generated) break;
         }
         self.cached_own_context.store(context, .release);
-        self.cached_has_generated_enrichment_targets.store(value, .release);
+        self.cached_default_text_members.store(value.default_text_members, .release);
+        self.cached_has_generated_enrichment_targets.store(value.generated, .release);
     }
 
     /// Whether writes must run producer preparation to apply enrichment
@@ -19040,6 +19086,20 @@ pub const IndexManager = struct {
             for (sources) |source| alloc.free(source);
             alloc.free(sources);
         }
+        // Default indexes expose aggregate coverage, without named public
+        // sources. Scope backfill to the opted-in chunkers and their inputs.
+        if (sources.len == 0) {
+            const cfg = self.get(name) orelse return &.{};
+            if (cfg.kind == .full_text) {
+                var chunks: std.ArrayList([]const u8) = .empty;
+                defer chunks.deinit(alloc);
+                for (self.enrichments.items) |*producer| {
+                    if (!try self.plansDefaultTextChunk(alloc, producer)) continue;
+                    try chunks.append(alloc, producer.name);
+                }
+                return self.artifactProducerNamesForArtifactsAlloc(alloc, chunks.items);
+            }
+        }
         return self.artifactProducerNamesForArtifactsAlloc(alloc, sources);
     }
 
@@ -19210,14 +19270,14 @@ pub const IndexManager = struct {
         for (self.text_indexes.items) |entry| {
             if (entry.chunk_name) |chunk_name| {
                 if (self.getEnrichment(.chunk, chunk_name)) |chunk_cfg| {
-                    if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) {
+                    if (try self.plansDocumentChunk(chunk_cfg)) {
                         try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
                     }
                 }
             }
             for (entry.source_artifact_names) |artifact_name| {
                 const chunk_cfg = self.getEnrichment(.chunk, artifact_name) orelse continue;
-                if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
+                if (!try self.plansDocumentChunk(chunk_cfg)) continue;
                 try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, false, true);
             }
         }
@@ -19225,7 +19285,7 @@ pub const IndexManager = struct {
         for (self.graph_indexes.items) |entry| {
             for (entry.artifact_sources) |source| {
                 const chunk_cfg = self.getEnrichment(.chunk, source.artifact_name) orelse continue;
-                if (chunk_cfg.source_artifact_name.len > 0 and self.assetGroupRoot(chunk_cfg.source_artifact_name).len == 0 and !self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name)) continue;
+                if (!try self.plansDocumentChunk(chunk_cfg)) continue;
                 try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, true);
             }
         }
@@ -19291,7 +19351,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.expected_dims > 0 and embedding_cfg.expected_dims != entry.dims) continue;
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
-                        if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
+                        if (try self.plansDocumentChunk(chunk_cfg))
                             try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedDenseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
@@ -19397,7 +19457,7 @@ pub const IndexManager = struct {
                     if (embedding_cfg.expected_dims != 0) continue;
                     if (embedding_cfg.source_artifact_name.len > 0) {
                         const chunk_cfg = self.getEnrichment(.chunk, embedding_cfg.source_artifact_name) orelse return error.InvalidIndexConfig;
-                        if (chunk_cfg.source_artifact_name.len == 0 or self.assetGroupRoot(chunk_cfg.source_artifact_name).len > 0 or self.assetSourceHasTextProjection(chunk_cfg.source_artifact_name))
+                        if (try self.plansDocumentChunk(chunk_cfg))
                             try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, chunk_cfg, true, false);
                         if (!hasGeneratedSparseEmbeddingRequest(requests.items, doc_key, embedding_cfg.source_field, embedding_cfg.source_template, chunk_cfg.name, embedding_name)) {
                             try appendOwnedGeneratedRequest(alloc, &requests, .{
@@ -19434,6 +19494,18 @@ pub const IndexManager = struct {
                     }
                 }
             }
+        }
+
+        // A default text index can be a chunker's only consumer. Add each
+        // producer once after the named routes so their owner and storage
+        // requirements survive. The routing pass fans out to all defaults.
+        for (self.text_indexes.items) |*entry| {
+            if (textEntryHasExplicitArtifactSources(entry)) continue;
+            for (self.enrichments.items) |*cfg| {
+                if (!try self.plansDefaultTextChunk(alloc, cfg)) continue;
+                try appendGeneratedChunkRequest(alloc, &requests, entry.config.name, doc_key, cfg, false, true);
+            }
+            break;
         }
 
         // Resolve every mutable catalog lookup into the owned request. The
@@ -21168,6 +21240,11 @@ pub const IndexManager = struct {
                 if (std.mem.eql(u8, configured, chunk_name)) return true;
             }
             if (containsOwnedString(entry.source_artifact_names, chunk_name)) return true;
+            if (!textEntryHasExplicitArtifactSources(&entry)) {
+                const chunk = self.getEnrichment(.chunk, chunk_name) orelse continue;
+                // Retain data when a dependency check cannot allocate.
+                if (chunk.declaresDefaultText(self.alloc) catch true) return true;
+            }
         }
         for (self.dense_indexes.items) |entry| {
             if (std.mem.eql(u8, entry.config.name, exclude_index_name)) continue;
@@ -21390,6 +21467,10 @@ pub const IndexManager = struct {
                 defer text_cfg.deinit(self.alloc);
                 if (text_cfg.source_artifact_name) |configured| {
                     if (std.mem.eql(u8, configured, chunk_name)) return true;
+                }
+                if (text_cfg.source_artifact_name == null and text_cfg.source_artifact_names.len == 0) {
+                    const chunk = self.getEnrichment(.chunk, chunk_name) orelse return false;
+                    return chunk.declaresDefaultText(self.alloc);
                 }
                 return containsOwnedString(text_cfg.source_artifact_names, chunk_name);
             },
@@ -21797,7 +21878,7 @@ pub const IndexManager = struct {
         return textIndexShouldRetireDeletedDoc(self, entry, key) catch true;
     }
 
-    pub fn textIndexIsChunkBacked(self: *const IndexManager, alloc: Allocator, name: ?[]const u8) !bool {
+    pub fn textIndexIsChunkBacked(self: *const IndexManager, _: Allocator, name: ?[]const u8) !bool {
         const entry = if (name) |index_name| blk: {
             for (self.text_indexes.items) |*text_entry| {
                 if (std.mem.eql(u8, text_entry.config.name, index_name)) break :blk text_entry;
@@ -21808,12 +21889,7 @@ pub const IndexManager = struct {
         else
             null;
         const resolved = entry orelse return false;
-        if (textEntryHasExplicitArtifactSources(resolved)) return true;
-
-        for (self.enrichments.items) |cfg| {
-            if (cfg.kind != .embedding and try cfg.routesDefaultText(alloc)) return true;
-        }
-        return false;
+        return textEntryHasExplicitArtifactSources(resolved) or self.cached_default_text_members.load(.acquire);
     }
 
     fn assetGroupRoot(self: *const IndexManager, name: []const u8) []const u8 {
@@ -21832,11 +21908,18 @@ pub const IndexManager = struct {
         return producer.type == .document_extraction;
     }
 
-    fn assetSourceHasTextProjection(self: *const IndexManager, name: []const u8) bool {
+    /// Extraction children are planned per unit by the extraction owner.
+    /// Primary, grouped and scalar asset inputs have one request per row.
+    fn plansDocumentChunk(self: *const IndexManager, chunk: *const enrichment_catalog.EnrichmentConfig) !bool {
+        const name = chunk.source_artifact_name;
+        if (name.len == 0 or self.assetGroupRoot(name).len > 0) return true;
         const privacy = @import("../../../privacy/document.zig");
         if (privacy.isProtectedArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return true;
         const config = self.getEnrichment(.asset, name) orelse return false;
-        var producer = asset_producer_mod.parseProducerConfig(self.alloc, config.producer_json) catch return false;
+        var producer = asset_producer_mod.parseProducerConfig(self.alloc, config.producer_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
         defer producer.deinit(self.alloc);
         return asset_producer_mod.supportsScalarTextProjection(producer.type, config.content_type);
     }
@@ -23801,7 +23884,7 @@ pub const IndexManager = struct {
         if (include_non_vector) {
             var include_default_full_text = false;
             for (self.enrichments.items) |enrichment| {
-                if (dependent_artifacts.contains(enrichment.name) and enrichment.full_text_index) {
+                if (dependent_artifacts.contains(enrichment.name) and try enrichment.declaresDefaultText(alloc)) {
                     include_default_full_text = true;
                     break;
                 }
@@ -27529,6 +27612,8 @@ pub const IndexManager = struct {
             .full_text => {
                 const text_cfg = try parseTextConfig(self.alloc, cfg.config_json);
                 defer text_cfg.deinit(self.alloc);
+                if (text_cfg.source_artifact_name == null and text_cfg.source_artifact_names.len == 0)
+                    return self.hasDefaultTextChunk(null);
                 if (text_cfg.source_artifact_name) |name| {
                     if (self.artifactSourceHasGeneratedEnrichment(name)) return true;
                 }
@@ -29468,6 +29553,7 @@ pub const IndexManager = struct {
             self.retired_resolvers.appendAssumeCapacity(try resolver_catalog.ResolverConfig.clone(self.alloc, cfg));
         }
 
+        const generated_targets = try self.computeGeneratedEnrichmentTargetCache();
         const enrichment_data = try enrichment_catalog.serializeCatalog(self.alloc, self.enrichments.items);
         defer self.alloc.free(enrichment_data);
         const resolver_data = try self.serializeResolverDefinitionsForMutation(self.alloc);
@@ -29488,7 +29574,7 @@ pub const IndexManager = struct {
         try txn.commit();
         self.publishCatalogReaderStamp(reader_version);
         self.invalidateWritePlanSnapshot();
-        self.storeGeneratedEnrichmentTargetCache(try self.computeGeneratedEnrichmentTargetCache());
+        self.storeGeneratedEnrichmentTargetCache(generated_targets);
     }
 
     const CatalogReaderStamp = struct { reader: u32, format: u32, projection_dictionary: bool };
@@ -41201,27 +41287,7 @@ pub const IndexManager = struct {
 
     fn keyInRangeOr(self: *const IndexManager, key: []const u8, comptime malformed: bool) bool {
         if (!internal_keys.isInternalUserKey(key)) return self.byte_range.contains(key);
-        const end = internal_keys.findComponentTerminator(key, 1) orelse return malformed;
-        const body = key[1..end];
-        const Compare = struct {
-            fn order(encoded: []const u8, bound: []const u8) ?std.math.Order {
-                var i: usize = 0;
-                var j: usize = 0;
-                while (i < encoded.len and j < bound.len) : (j += 1) {
-                    const b = encoded[i];
-                    if (b == 0) {
-                        if (i + 1 >= encoded.len or encoded[i + 1] != 0xff) return null;
-                        i += 2;
-                    } else i += 1;
-                    if (b != bound[j]) return if (b < bound[j]) .lt else .gt;
-                }
-                if (i == encoded.len and j == bound.len) return .eq;
-                return if (i == encoded.len) .lt else .gt;
-            }
-        };
-        if (self.byte_range.start.len != 0 and (Compare.order(body, self.byte_range.start) orelse return malformed) == .lt) return false;
-        if (self.byte_range.end.len != 0 and (Compare.order(body, self.byte_range.end) orelse return malformed) != .lt) return false;
-        return true;
+        return internal_keys.documentComponentInRange(key, self.byte_range.start, self.byte_range.end) orelse malformed;
     }
 
     fn findTextIndexEntry(self: *IndexManager, name: []const u8) ?*TextIndex {
@@ -49680,7 +49746,7 @@ test "generated target cache detects sparse and graph artifact consumers indepen
             .config_json = "{\"field\":\"embedding\",\"sources\":[{\"artifact\":\"sparse_terms_v1\"}]}",
         }});
         try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
-        try std.testing.expect(!try manager.computeGeneratedEnrichmentTargetCacheExcluding("sparse_union", null));
+        try std.testing.expect(!try manager.hasGeneratedTargetExcluding("sparse_union", null));
     }
 
     {
@@ -49705,7 +49771,7 @@ test "generated target cache detects sparse and graph artifact consumers indepen
             .config_json = "{\"sources\":[{\"artifact\":\"graph_chunks\",\"format\":\"extraction_relation\"}]}",
         }});
         try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
-        try std.testing.expect(!try manager.computeGeneratedEnrichmentTargetCacheExcluding("relations_graph", null));
+        try std.testing.expect(!try manager.hasGeneratedTargetExcluding("relations_graph", null));
     }
 }
 
@@ -49761,7 +49827,8 @@ test "multi-source consumers participate in generation routing and preserve sour
     for ([_]enrichment_catalog.EnrichmentConfig{
         .{ .name = "text_chunks", .kind = .chunk, .source_field = "body", .chunk_size = 64 },
         .{ .name = "graph_chunks", .kind = .chunk, .source_field = "relations", .chunk_size = 64 },
-        .{ .name = "unrelated_chunks", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .full_text_index = true },
+        .{ .name = "unrelated_chunks", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .chunker_json = "{\"provider\":\"antfly\",\"full_text_index\":{},\"text\":{\"target_tokens\":32,\"overlap_tokens\":0}}" },
+        .{ .name = "unused_legacy", .kind = .chunk, .source_field = "notes", .chunk_size = 64, .chunker_json = "{" },
     }) |cfg| try std.testing.expect(try manager.ensureChunkEnrichment(cfg));
     try std.testing.expect(try manager.ensureEmbeddingEnrichment(.{
         .name = "sparse_terms_v1",
@@ -49794,8 +49861,12 @@ test "multi-source consumers participate in generation routing and preserve sour
     });
 
     try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
-    try std.testing.expect(try manager.computeGeneratedEnrichmentTargetCacheExcluding("sparse_union", null));
-    try std.testing.expect(try manager.computeGeneratedEnrichmentTargetCacheExcluding("relations_graph", null));
+    try std.testing.expect(try manager.hasGeneratedTargetExcluding("sparse_union", null));
+    try std.testing.expect(try manager.hasGeneratedTargetExcluding("relations_graph", null));
+
+    // Routing the same query through grouping, visibility and paging must
+    // never parse (or allocate for) inline chunker JSON on the read path.
+    try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
 
     const generated = try manager.planGeneratedEnrichments(
         alloc,
@@ -49805,7 +49876,8 @@ test "multi-source consumers participate in generation routing and preserve sour
         &.{},
     );
     defer enrichment_types.deinitGeneratedRequests(alloc, generated);
-    try std.testing.expectEqual(@as(usize, 3), generated.len);
+    try std.testing.expectEqual(@as(usize, 4), generated.len);
+    try std.testing.expect(hasGeneratedChunkRequest(generated, "doc:routed", "notes", "", "unrelated_chunks"));
     try std.testing.expect(hasGeneratedSparseEmbeddingRequest(generated, "doc:routed", "title", "", "", "sparse_terms_v1"));
     try std.testing.expect(hasGeneratedChunkRequest(generated, "doc:routed", "body", "", "text_chunks"));
     try std.testing.expect(hasGeneratedChunkRequest(generated, "doc:routed", "relations", "", "graph_chunks"));
@@ -49825,6 +49897,21 @@ test "multi-source consumers participate in generation routing and preserve sour
     try std.testing.expect(graph_request != null);
     try std.testing.expect(!graph_request.?.full_text_index);
     try std.testing.expect(graph_request.?.persist_artifact);
+
+    try std.testing.expect(manager.chunkArtifactsReferencedElsewhere("producer", "unrelated_chunks"));
+    try std.testing.expect(!manager.chunkArtifactsReferencedElsewhere("default_text", "unrelated_chunks"));
+    try std.testing.expect(try manager.statusOnlyConfigReferencesChunkArtifact(.{
+        .name = "default_text",
+        .kind = .full_text,
+        .config_json = "{}",
+    }, "unrelated_chunks"));
+    const implicit_consumers = try manager.indexesDependingOnArtifact(alloc, "unrelated_chunks");
+    defer {
+        for (implicit_consumers) |name| alloc.free(name);
+        alloc.free(implicit_consumers);
+    }
+    try std.testing.expectEqual(1, implicit_consumers.len);
+    try std.testing.expectEqualStrings("default_text", implicit_consumers[0]);
 
     const unrelated_targets = try manager.textIndexesForChunk(alloc, "unrelated_chunks", true);
     defer {
@@ -49846,6 +49933,27 @@ test "multi-source consumers participate in generation routing and preserve sour
         .kind = .graph,
         .config_json = "{\"sources\":[{\"artifact\":\"graph_chunks\",\"format\":\"extraction_relation\"}]}",
     }, "graph_chunks"));
+
+    // Candidate routing is computed before opening the write. If opening
+    // fails, both the producer and its old routing must remain visible.
+    {
+        var runtime = try initRuntimeStore(alloc, &store);
+        defer runtime.deinit();
+        var failing = runtime.store;
+        var vtable = failing.vtable.*;
+        vtable.begin_write = struct {
+            fn fail(_: Allocator, _: *anyopaque) anyerror!backend_erased.WriteTxn {
+                return error.OutOfMemory;
+            }
+        }.fail;
+        failing.vtable = &vtable;
+        try std.testing.expectError(error.OutOfMemory, manager.removeEnrichment(&failing, .chunk, "unrelated_chunks"));
+        try std.testing.expect(manager.getEnrichment(.chunk, "unrelated_chunks") != null);
+        try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+    }
+    try std.testing.expect(try manager.removeEnrichment(&store, .chunk, "unrelated_chunks"));
+    try std.testing.expect(!try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "default_text"));
+    try std.testing.expect(try manager.textIndexIsChunkBacked(std.testing.failing_allocator, "selected_text"));
 }
 
 test "asset registration validates document extraction OCR config" {

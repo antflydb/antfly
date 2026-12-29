@@ -453,6 +453,13 @@ and discard the old cursor. Keep the query and effective ordering unchanged.
 `read_requirements.after_write` sets minimum freshness; it does not identify or
 replace a retained snapshot.
 
+On a text index that mixes documents and generated members, a document key
+can have the same `af1:` spelling as an artifact ID. When you request individual
+members, the document's `_sort` tuple then ends in an extra `true` after the
+ID. The document sorts first when all fields tie. The artifact's tuple ends
+at the ID. Pass the entire tuple back unchanged, even if the other hit is
+absent from your page.
+
 Cursor values preserve JSON scalar types: strings stay strings, numbers stay numbers, booleans stay booleans. Nulls, arrays, objects, and non-finite numbers are rejected because they cannot form replayable typed cursor tuples.
 
 Use cursors for large or changing result sets. Offset pagination suits shallow UI pages, but it makes the engine count past skipped results and shifts when documents change between requests.

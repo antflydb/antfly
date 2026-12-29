@@ -179,6 +179,7 @@ pub const GlobalReplayKind = enum(u8) {
     table_storage = 0x40,
     shared_pdf_consumer = 0x42,
     shared_pdf_attempt = 0x43,
+    ocr_recovery = 0x5e,
     refused_extraction = 0x5d,
     context_dependency = 0x5e,
     // Recovery scans this entire prefix to detect a missing visibility head.
@@ -2191,6 +2192,28 @@ pub fn decodeStoredDocumentRowKeyScratch(
 ) !?[]const u8 {
     const row = storedDocumentRowKey(key) orelse return null;
     return (try decodeBodyView(row.body)) orelse try decodeBodyIntoList(scratch, alloc, row.body);
+}
+
+/// Compare the escaped owner of a physical row with raw half-open bounds.
+/// Finding the terminator validates the entire component, including escapes
+/// after the first mismatching byte. Callers choose how to handle malformed keys.
+pub fn documentComponentInRange(key: []const u8, start: []const u8, end: []const u8) ?bool {
+    if (!isInternalUserKey(key)) return null;
+    const stop = findComponentTerminator(key, 1) orelse return null;
+    const body = key[1..stop];
+    if (start.len != 0 and compareComponentBody(body, start) == .lt) return false;
+    return end.len == 0 or compareComponentBody(body, end) == .lt;
+}
+
+fn compareComponentBody(body: []const u8, bound: []const u8) std.math.Order {
+    var i: usize = 0;
+    for (bound) |b| {
+        if (i == body.len) return .lt;
+        const byte = body[i];
+        if (byte != b) return std.math.order(byte, b);
+        i += if (byte == 0) @as(usize, 2) else 1;
+    }
+    return if (i == body.len) .eq else .gt;
 }
 
 pub fn decodeDocumentComponentAlloc(alloc: Allocator, key: []const u8) !?[]u8 {

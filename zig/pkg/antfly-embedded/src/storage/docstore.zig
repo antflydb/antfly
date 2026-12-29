@@ -1109,10 +1109,18 @@ pub const DocStore = struct {
             return try self.get(key);
         }
 
+        /// Like getManySortedPhysical, retain row and vector references without
+        /// fetching their bodies. Closing the scope keeps the snapshot pinned.
+        pub fn openPhysicalReadScope(self: *Txn, alloc: Allocator) !backend_erased.ReadScope {
+            if (self.read) |*read| return read.openReadScope(alloc);
+            if (self.write) |*write| return write.openReadScope(alloc);
+            return error.ReadOnly;
+        }
+
         /// Block-scoped values from this exact snapshot. Close scopes before
         /// aborting the transaction (which also owns the portable-import fence).
         pub fn openReadScope(self: *Txn, alloc: Allocator) !backend_erased.ReadScope {
-            var physical = if (self.read) |*read| try read.openReadScope(alloc) else if (self.write) |*write| try write.openReadScope(alloc) else return error.ReadOnly;
+            var physical = try self.openPhysicalReadScope(alloc);
             errdefer physical.close();
             return if (self.heapActive()) try row_heap_scope.wrap(alloc, physical) else physical;
         }
