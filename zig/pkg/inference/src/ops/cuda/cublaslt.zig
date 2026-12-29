@@ -271,7 +271,7 @@ const CandidateSubmission = enum {
 // recording; its captured frames then only look them up, and plans a
 // capture used stay pinned. Every distinct row count (a recognizer's
 // windows) is a plan, so the default holds a long request's.
-const default_tensor_core_plans = 1024;
+pub const default_tensor_core_plans = 1024;
 const maximum_tensor_core_plans = 4096;
 
 const maximum_attention_plans = 64;

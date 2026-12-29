@@ -46340,7 +46340,7 @@ test "LightOnOCR3 CUDA bounded GEMM plan cache replaces saturated plans without 
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     const blas = if (compute.cublaslt) |*b| b else return error.CublasLtUnavailable;
-    try std.testing.expectEqual(@as(usize, 256), blas.plan_cache_capacity);
+    try std.testing.expectEqual(@as(usize, cublaslt_mod.default_tensor_core_plans), blas.plan_cache_capacity);
     try std.testing.expectError(error.CublasLtUnsupported, blas.setPlanCacheCapacity(0));
     try std.testing.expectError(error.CublasLtUnsupported, blas.setPlanCacheCapacity(4097));
     try blas.setPlanCacheCapacity(4);
