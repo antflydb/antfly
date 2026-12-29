@@ -42039,7 +42039,7 @@ pub const DB = struct {
     /// proposal (including participant PREPARE), never ordered delivery: the
     /// catalog command itself must remain able to overtake new user writes.
     pub fn requireVectorIngressAuthority(self: *DB) !void {
-        const exec = &self.local_execution;
+        const exec = self.local_execution;
         const manager = self.core.index_manager;
         if (exec.artifact_publication_dispatcher == null or !manager.hasGeneratedEnrichmentTargets()) return;
         const generation = manager.writePlanGeneration();
