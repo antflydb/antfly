@@ -171,7 +171,6 @@ pub const CudaTensor = struct {
     block_scaled_interleaved: bool = false,
     uploaded_index_bounds: ?@import("../index_metadata.zig").Bounds = null,
     strict_resident_training: bool = false,
-    gliner25_encoder_projection: bool = false,
     resident_indices: ?[]i32 = null,
     owns_resident_indices: bool = true,
     resident_parent: ?*CudaTensor = null,
@@ -1379,7 +1378,6 @@ pub const RuntimeStats = struct {
     gliner25_pointer_fp32_attention_calls: usize = 0,
     gliner25_fused_fp32_bias_calls: usize = 0,
     gliner25_compact_boundary_attention_calls: usize = 0,
-    gliner25_fast_f32_calls: usize = 0,
     deberta_stream_f16_attention_calls: usize = 0,
     deberta_stream_f16_attention_fallbacks: usize = 0,
     deberta_stream_f16_staging_calls: usize = 0,
@@ -7828,7 +7826,6 @@ pub const CudaCompute = struct {
             blas.deinit();
             self.cublaslt = null;
         }
-        self.gliner.gliner25_fast_f32.deinit(&self.ctx);
         self.kernels.unload(&self.ctx);
         // Resident views and graph executables are gone. Keep host ownership
         // through that boundary, then transfer any uncertain drain/free.
@@ -9837,7 +9834,6 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
         try self.resident_weights.put(self.allocator, owned_key, .{
-            .gliner25_encoder_projection = tensor.shape.len == 2 and std.mem.startsWith(u8, owned_key, "encoder.layer.") and std.mem.endsWith(u8, owned_key, ".weight"),
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -9879,7 +9875,6 @@ pub const CudaCompute = struct {
         }
         try synchronizeAndDrainDeferredDeviceFrees(self);
         try self.resident_weights.put(self.allocator, owned_key, .{
-            .gliner25_encoder_projection = tensor.shape.len == 2 and std.mem.startsWith(u8, owned_key, "encoder.layer.") and std.mem.endsWith(u8, owned_key, ".weight"),
             .buffer = device,
             .dtype = .f32,
             .shape = shape,
@@ -26888,26 +26883,6 @@ test "GLiNER Decide CUDA Q8 execution mirror is a borrowed dense view" {
     try std.testing.expect(boundaryMixedWeight(&compute, &weight) == null);
 }
 
-fn tryGliner25FastF32Linear(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, bias: ?*const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
-    // Check the immutable encoder tag first: unrelated callers may use a
-    // partial compute fixture and must not touch this optional state.
-    if (!weight.gliner25_encoder_projection or weight.dtype != .f32 or weight.quant_type != null or
-        input.buffer.ptr % 16 != 0 or weight.buffer.ptr % 16 != 0 or (if (bias) |b| b.buffer.ptr % 16 != 0 else false)) return false;
-    const fast = @import("families/gliner/gliner25_fast_f32.zig");
-    if (!self.gliner.gliner25_fast_f32_enabled or self.gliner.gliner25_fast_f32_unavailable or self.resident_training_cache or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        !fast.deviceSupported(self.ctx.info.compute_major, self.ctx.info.compute_minor) or fast.plan(rows, in_dim, out_dim) == null) return false;
-    self.gliner.gliner25_fast_f32.init(&self.ctx) catch {
-        self.gliner.gliner25_fast_f32_unavailable = true;
-        return false;
-    };
-    try self.gliner.gliner25_fast_f32.run(&self.ctx, device, input.buffer, weight.buffer, if (bias) |b| b.buffer else null, rows, in_dim, out_dim);
-    self.stats.gliner25_fast_f32_calls += 1;
-    self.stats.launch_linear += 1;
-    self.dispatch_stats.note(self.allocator, if (bias != null) .linear else .linear_no_bias, .f32, .dense_cuda, if (bias != null) .bias else .none, .none, rows, in_dim, out_dim, 0);
-    return true;
-}
-
 fn validateProjectionOperands(input: *const CudaTensor, weight: *const CudaTensor, bias: ?*const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !void {
     try ensureF32(input);
     try ensureF32F16Bf16OrQuantized(weight);
@@ -27020,8 +26995,6 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
         if (cudaLazyProfileEnabled()) std.log.err("cuda_invalid_shape: op=linear bias_elems={d} out_dim={d}", .{ bias_tensor.elem_count, out_dim });
         return error.InvalidShape;
     }
-
-    if (try tryGliner25FastF32Linear(self, device, input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim)) return;
 
     // Encoder GGUFs commonly use Q4_0 weights together with learned biases.
     // Reuse the proven generated/no-bias Q4_0 dispatch and apply the bias in
@@ -27801,7 +27774,6 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
     else
         null;
     defer if (prefill_profile_scope) |*scope| scope.end();
-    if (!primitive_training and try tryGliner25FastF32Linear(self, device, input_tensor, weight_tensor, null, rows, in_dim, out_dim)) return;
     if (isF16Weight(weight_tensor) and reducedRowPairProjection(self)) {
         errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         try runReducedProjection(self, device, input_tensor, weight_tensor, null, rows, in_dim, out_dim, .identity);

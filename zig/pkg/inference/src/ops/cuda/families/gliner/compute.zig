@@ -53,9 +53,6 @@ const uploadTempU32Pair = cuda_compute.uploadTempU32Pair;
 
 /// GLiNER state carried by `CudaCompute.gliner`.
 pub const State = struct {
-    gliner25_fast_f32_enabled: bool = false,
-    gliner25_fast_f32_unavailable: bool = false,
-    gliner25_fast_f32: @import("gliner25_fast_f32.zig").Module = .{},
     encoder_attention: bool = false,
     mixed_attention: bool = false,
     boundary_inference: bool = false,

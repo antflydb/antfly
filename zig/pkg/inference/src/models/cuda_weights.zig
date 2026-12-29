@@ -1072,12 +1072,6 @@ pub fn prepareWithOptions(
     if (memorilla_bf16_matrices) std.log.info("memorilla_research_precision: bf16 layer matrices (not a qualified identity) path={s}", .{model_path});
     if (memorilla_bf16_matrices) cuda_compute.memorilla_research_bf16_mirror = true;
     cuda_compute.qualified_decide_fp32 = decide_fp32;
-    // Source-pinned accurate Tensor Core projections. Explicit FP32 remains
-    // a diagnostic control; training and unsupported hardware keep that route.
-    cuda_compute.gliner.gliner25_fast_f32_enabled = gliner_precision == .auto and required_profile_override == null and
-        @import("../models/gliner25_fast_f32_policy.zig").identityEligible(host_weights_owner.boundary_identity, host_weights_owner.decision_identity) and
-        @import("../ops/cuda/families/gliner/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FAST_F32");
     cuda_compute.qualified_decide_q8 = if (host_weights_owner.decision_identity) |identity|
         gliner_decide_qualification.qualifiedVariant(identity) == .decide_deberta_q8
     else

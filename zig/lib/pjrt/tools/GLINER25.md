@@ -7,10 +7,6 @@ are retained in one report, with compact provenance in
 [gliner25-l4.json](gliner25-l4.json). Models, raw vectors, HLO, executables and
 measurement timelines belong in ignored `evidence/` directories.
 
-Base's and Decide's automatic CUDA routes retain FP32 weights/state and use
-compensated Tensor Core projections; the native serving policy is documented in
-the [model guide](../../../pkg/inference/models/gliner2/GLINER25.md#accurate-cuda-tensor-core-projections).
-
 The PJRT worker executes trusted local HLO artifacts; it is separate from the
 HTTP server's XLA backend. Python exports graphs and feeds parameters, while
 measured PJRT inference runs through the Zig C API. All parameters remain

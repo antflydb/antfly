@@ -172,14 +172,6 @@ pub fn create(ctx: Context) Suite {
     tests.root_module.addImport("antfly_reader_config", ctx.graph.reader_config_mod);
     tests.root_module.addImport("inference_internal", tests.root_module);
     if (ctx.backend.enable_cuda) {
-        const fast_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fast_f32.zig"), .target = ctx.target, .optimize = ctx.optimize });
-        var fast_imports = tests.root_module.import_table.iterator();
-        while (fast_imports.next()) |entry| fast_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
-        fast_root.link_libc = true;
-        const fast_tests = b.addTest(.{ .root_module = fast_root, .filters = &.{"GLiNER fast FP32"} });
-        const fast_run = ctx.addRunArtifact(fast_tests);
-        fast_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
-        ctx.step("test-gliner25-fast-f32", "Require CUDA and validate accurate Tensor Core projections").dependOn(&fast_run.step);
         const attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fp32_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var imports = tests.root_module.import_table.iterator();
         while (imports.next()) |entry| attention_root.addImport(entry.key_ptr.*, entry.value_ptr.*);

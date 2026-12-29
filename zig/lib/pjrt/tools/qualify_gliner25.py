@@ -239,12 +239,6 @@ def run(args):
                 case["id"] for case in manifest["cases"]
             ]:
                 raise ValueError("Qualification workload coverage differs")
-            if (
-                arm == "native"
-                and args.native_precision == "auto"
-                and report["cuda"].get("gliner25_fast_f32_calls", 0) == 0
-            ):
-                raise ValueError("Accurate Tensor Core dispatch was not exercised")
             checks = []
             for actual, fixture in zip(report["cases"], manifest["cases"], strict=True):
                 if (
