@@ -20594,6 +20594,21 @@ pub extern fn antfly_metal_decode_runtime_argmax_into(
     out_handle: ?*anyopaque,
     out_offset: usize,
 ) c_int;
+/// One row through a prepared Q6_K linear slot as scores only a greedy
+/// argmax may read (the head screen's -INFINITY rows); -20 when the slot is
+/// not Q6_K.
+pub extern fn antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    linear_slot: usize,
+    in_dim: usize,
+    out_dim: usize,
+    suppress_token_ids: ?[*]const i32,
+    suppress_count: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_configure_vision_row_norm(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_configure_vision_mpp_projections(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;

@@ -8269,12 +8269,14 @@ fn decoderBlockImpl(
                 break :blk .{ .q = qkv.first, .k = qkv.second, .v = qkv.third };
             }
         }
-        // CUDA can stage the shared activation once for the three native
-        // no-bias Q/K/V projections. Qwen3-VL has the same projection
-        // contract as Gemma here, so keep it on the existing BF16/Q4-aware
-        // triple route instead of converting the activation three times.
-        const use_cuda_qkv = config.family == .gemma or config.family == .qwen3_vl;
-        if ((cb.kind() == .cuda or cb.kind() == .graph) and use_cuda_qkv and !shares_kv and !config.layerOmitsVProj(layer) and q_projection_dim == q_dim) {
+        // A backend with a fused Q/K/V entry (CUDA stages the shared
+        // activation once; Metal projects one row through the three slots in
+        // one kernel) takes the three no-bias projections together. Qwen3-VL
+        // has the same projection contract as Gemma here, so keep it on the
+        // existing BF16/Q4-aware triple route instead of converting the
+        // activation three times.
+        const use_fused_qkv = config.family == .gemma or config.family == .qwen3_vl;
+        if ((cb.kind() == .cuda or cb.kind() == .graph or cb.vtable.linearNoBiasQkv != null) and use_fused_qkv and !shares_kv and !config.layerOmitsVProj(layer) and q_projection_dim == q_dim) {
             const q_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer}) catch return error.NameTooLong;
             const q_w = try getModelWeight(cb, config, q_name);
             defer freeTensorWithCleanup(cb, q_w, raw_overrides.cleanup);
@@ -13481,6 +13483,22 @@ fn feedForwardWithCleanup(
                     .up_weight = up_w,
                     .down_weight = down_w,
                     .rows = total,
+                    .hidden_size = hidden_size,
+                    .intermediate_size = inter_size,
+                    .activation = decoderRuntimeActivationKind(config.activation),
+                })) |fused| return fused;
+            }
+            // One row: a backend with a fused gated FFN for the weights'
+            // format (Metal's Q4_0 gate/up + activation kernel into the down
+            // projection) runs the block; it declines every other format.
+            // CUDA's single-row FFN keeps its qualified pair route.
+            if (total == 1 and cb.kind() != .cuda) {
+                if (try cb.gatedFfnNoBias(&.{
+                    .input = input,
+                    .gate_weight = gate_w,
+                    .up_weight = up_w,
+                    .down_weight = down_w,
+                    .rows = 1,
                     .hidden_size = hidden_size,
                     .intermediate_size = inter_size,
                     .activation = decoderRuntimeActivationKind(config.activation),

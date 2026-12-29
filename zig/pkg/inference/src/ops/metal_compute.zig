@@ -26775,6 +26775,47 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         );
     }
 
+    /// Q/K/V projections of one activation through the weights' linear
+    /// slots (the slots `linearNoBias` and `linearNoBiasPair` project them
+    /// with) as the slot region's fused triple. Declines where the region
+    /// has no fused triple for the slots' format and shape; the caller then
+    /// projects them apart.
+    fn linearNoBiasQkvOp(
+        ctx: *anyopaque,
+        input: CT,
+        q_weight: CT,
+        k_weight: CT,
+        v_weight: CT,
+        rows: usize,
+        in_dim: usize,
+        q_out_dim: usize,
+        kv_out_dim: usize,
+    ) anyerror!?ops.LinearNoBiasTripleResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const input_buf = toBuf(input);
+        if (bufHasAnyQuantizedStorage(input_buf)) return null;
+        const input_metal = if (input_buf.metal_tensor) |*tensor| tensor else return null;
+        if (!deviceTensorMatchesLinearRows(input_metal, rows, in_dim)) return null;
+        var q_bias_view: Buf = undefined;
+        var q_bias_shape: [1]i64 = undefined;
+        const q_bias = try self.borrowedZeroBiasBuf(&q_bias_view, &q_bias_shape, q_out_dim);
+        var kv_bias_view: Buf = undefined;
+        var kv_bias_shape: [1]i64 = undefined;
+        const kv_bias = try self.borrowedZeroBiasBuf(&kv_bias_view, &kv_bias_shape, kv_out_dim);
+        const q_slot = (try self.ensureDynamicLinearSlot(q_weight, q_bias, in_dim, q_out_dim)) orelse return null;
+        const k_slot = (try self.ensureDynamicLinearSlot(k_weight, kv_bias, in_dim, kv_out_dim)) orelse return null;
+        const v_slot = (try self.ensureDynamicLinearSlot(v_weight, kv_bias, in_dim, kv_out_dim)) orelse return null;
+        return decoderRuntimeApplyLinearQkvOp(ctx, &.{
+            .q_slot = q_slot,
+            .k_slot = k_slot,
+            .v_slot = v_slot,
+            .input = input,
+            .in_dim = in_dim,
+            .q_out_dim = q_out_dim,
+            .kv_out_dim = kv_out_dim,
+        });
+    }
+
     fn linearNoBiasPairOp(
         ctx: *anyopaque,
         input: CT,
@@ -34649,14 +34690,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const lighton_prefill = self.lightonocr3_projections and request.rows >= 128 and request.rows <= 1024 and
             request.hidden_size == 2560 and request.intermediate_size == 9216 and request.activation == .silu and
             metal_runtime.lightOnPrefillFfnEnabled(self.provider_impl);
-        if (!lighton and !lighton_prefill and (self.data.a4b_inference == null or
-            request.rows != 1 or
-            !residentExpertsFeatureEnabled(
-                self,
-                "shared_ffn_fusion",
-            )))
-        {
-            return null;
+        // One row takes the fused Q4_0 gate/up + activation kernel for any
+        // decoder whose three weights are Q4_0 (`tryDeviceQuantizedGatedFfn`
+        // declines the rest); the runtime's pair-activation policy decides
+        // whether the kernel is on.
+        if (!lighton and !lighton_prefill) {
+            if (request.rows != 1) return null;
+            for ([_]CT{ request.gate_weight, request.up_weight, request.down_weight }) |weight| {
+                const buf = toBuf(weight);
+                const storage = buf.quantized_storage orelse buf.runtime_quantized_storage orelse return null;
+                if (!storage.tensor_type.eql(.{ .known = .Q4_0 })) return null;
+            }
         }
         const input_buf = toBuf(request.input);
         if (bufHasAnyQuantizedStorage(input_buf)) return null;
@@ -41867,6 +41911,53 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    /// A greedy head, `argmax(linear(x, w))` for one row through the Q6_K
+    /// weight's linear slot (the slot `linearNoBias` projects it with), as
+    /// the runtime's head-screen policy scores it: rows a Q4_0 proxy and its
+    /// error bound prove cannot win are never scored exactly. Declines for
+    /// any other weight format or shape; the caller keeps its linear and
+    /// argmax, which choose the same token.
+    fn linearNoBiasArgmaxLastRowSuppressTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (rows != 1 or in_dim == 0 or out_dim == 0) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const weight_buf = toBuf(weight);
+        if ((weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) == null) return null;
+        const x = denseDeviceF32(input) orelse return null;
+        if (!deviceTensorMatchesLinearRows(&x, rows, in_dim)) return null;
+        var zero_bias_view: Buf = undefined;
+        var zero_bias_shape: [1]i64 = undefined;
+        const zero_bias = try self.borrowedZeroBiasBuf(&zero_bias_view, &zero_bias_shape, out_dim);
+        const slot = (try self.ensureDynamicLinearSlot(weight, zero_bias, in_dim, out_dim)) orelse return null;
+        if (self.provider_impl.raw_linear_slot_kinds[slot] != .quantized) return null;
+        if (metal_runtime.ensureQuantizedRuntimeLinearSlotPrepared(self.provider_impl, slot, in_dim, out_dim) != .q6_k) return null;
+        const shape = [_]i32{ 1, std.math.cast(i32, out_dim) orelse return null };
+        var scores = try MetalTensor.deviceAllocate(runtime, out_dim * @sizeOf(f32), .private, &shape);
+        const rc = metal_runtime.antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
+            runtime,
+            x.deviceHandle(),
+            x.deviceByteOffset(),
+            slot,
+            in_dim,
+            out_dim,
+            if (suppress_token_ids.len == 0) null else suppress_token_ids.ptr,
+            suppress_token_ids.len,
+            scores.deviceHandle(),
+            scores.deviceByteOffset(),
+        );
+        if (rc != 0) {
+            self.retireTemporaryWorkspaceValue(&scores);
+            return null;
+        }
+        const scores_ct = try self.ctFromOwnedMetalTensor(scores);
+        defer self.computeBackend().free(scores_ct);
+        return argmaxTokenTensorOp(ctx, scores_ct, out_dim, suppress_token_ids);
+    }
+
+    fn linearNoBiasArgmaxLastRowTensorOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        return linearNoBiasArgmaxLastRowSuppressTensorOp(ctx, input, weight, rows, in_dim, out_dim, &.{});
+    }
+
     fn argmaxLastRowSuppressTensorOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
         if (rows == 0 or dim == 0) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -43394,6 +43485,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.argmaxRowsSuppress = argmaxRowsSuppressOp;
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
         vt.argmaxTokenTensor = argmaxTokenTensorOp;
+        vt.linearNoBiasArgmaxLastRowTensor = linearNoBiasArgmaxLastRowTensorOp;
+        vt.linearNoBiasArgmaxLastRowSuppressTensor = linearNoBiasArgmaxLastRowSuppressTensorOp;
         vt.clusterScreenedArgmaxTensor = clusterScreenedArgmaxTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
         vt.zeroTensor = zeroTensorOp;
@@ -43614,6 +43707,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.argmaxRowsSuppress = decoderRuntimeArgmaxRowsSuppressOp;
         vt.regions.speculative.verifyCommit = gemma4MtpVerifyCommitOp;
         vt.linearNoBiasPair = linearNoBiasPairOp;
+        vt.linearNoBiasQkv = linearNoBiasQkvOp;
         vt.mulMatId = mulMatIdOp;
         vt.moeLinearNoBias = mulMatIdOp;
         vt.moeLinearNoBiasPair = moeLinearNoBiasPairOp;
