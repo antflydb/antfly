@@ -4074,6 +4074,26 @@ const SubgroupScoreSink = struct {
 // query on its worker thread. No vector data or document keys are logged.
 pub threadlocal var refinement_trace_ordinal: ?usize = null;
 
+/// Scoped by the generated passage benchmark. These knobs change an ANN
+/// decision, so never expose them through a serving configuration.
+pub const PassageRerankProbe = struct {
+    adaptive: bool = false,
+    four_bit_scale: f32 = 1,
+    refined: u64 = 0,
+    reordered: u64 = 0,
+    checked: u64 = 0,
+    outside: u64 = 0,
+};
+pub threadlocal var passage_rerank_probe: ?*PassageRerankProbe = null;
+
+fn passageRefinedBound(bits: u32, bound: f32) f32 {
+    if (builtin.is_test and bits == 4) if (passage_rerank_probe) |probe| {
+        probe.refined += 1;
+        return bound * probe.four_bit_scale;
+    };
+    return bound;
+}
+
 // Test-only sidecar for a frozen HBC fixture. The callback must validate
 // membership order and both generations before returning a selected row.
 pub const TestOrdinalPlane = if (builtin.is_test) struct {
@@ -4168,7 +4188,7 @@ const ExRefine = struct {
         }
         const e = self.est.?.estimate(self.set, index);
         distance.* = e.distance;
-        bound.* = e.bound;
+        bound.* = passageRefinedBound(self.set.ex_bits, e.bound);
         self.refined += 1;
         if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
             std.debug.print("passage_refine ordinal={d} posting={d} row={d}\n", .{ ordinal, self.trace_leaf, index });
@@ -4429,7 +4449,7 @@ fn scoreNativeLeafScan(
                         if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                             const e = est.estimate(set, row);
                             d = e.distance;
-                            b = e.bound;
+                            b = passageRefinedBound(set.ex_bits, e.bound);
                             out.refined += 1;
                         }
                     }
@@ -5689,11 +5709,27 @@ fn rerankResultsWithCachePolicy(
             // so the boundary proof can still stop before loading a long tail.
             const max_external_rerank_batch = externalRerankBatchSize(self.config.dims, rerank_positions.len);
             try scratch.ensureVectorDecodeCapacity(self.alloc, max_external_rerank_batch);
+            const adapt = builtin.is_test and passage_rerank_probe != null and passage_rerank_probe.?.adaptive and score_count != 0;
+            if (adapt) {
+                // Collect likely witnesses first, then test the most competitive
+                // lower bounds. Restore physical loader order within each batch.
+                passage_rerank_probe.?.reordered += rerank_positions.len;
+                std.mem.sort(usize, rerank_positions, ranked_items, lowerBoundFirst);
+            }
             var offset: usize = 0;
             while (offset < rerank_positions.len) {
                 try search_types.checkCancelled(req);
-                const batch_end = @min(offset + max_external_rerank_batch, rerank_positions.len);
+                const remaining = rerank_positions.len - offset;
+                const batch_end = offset + if (adapt)
+                    adaptiveBatchSize(max_external_rerank_batch, score_count, offset, remaining)
+                else
+                    @min(max_external_rerank_batch, remaining);
                 const batch_positions = rerank_positions[offset..batch_end];
+                if (adapt) std.mem.sort(usize, batch_positions, ranked_items, struct {
+                    fn less(items: []const search_results.ApproxSearchResult, a: usize, b: usize) bool {
+                        return items[a].vector_id < items[b].vector_id;
+                    }
+                }.less);
                 const batch_distances = exact_distances[0..batch_positions.len];
                 const score_start = now_fn_u64();
                 const handled = if (!use_search_cache and comptime @hasDecl(Index, "scoreExternalRerankVectorsSortedWithScratchUncached"))
@@ -5754,6 +5790,12 @@ fn rerankResultsWithCachePolicy(
                     if (slot % 64 == 0) try search_types.checkCancelled(req);
                     const item = &ranked_items[index];
                     const dist = batch_distances[slot];
+                    if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                        if (std.math.isFinite(dist) and item.error_bound > 0 and !item.bounded_projection) {
+                            probe.checked += 1;
+                            probe.outside += @intFromBool(@abs(dist - item.distance) > item.error_bound);
+                        }
+                    };
                     rerank_selection.flags[index] = false;
                     if (!std.math.isFinite(dist)) {
                         if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
@@ -5928,6 +5970,29 @@ test "public rerank completes estimated prefix members and newly promoted hits" 
 
 const external_rerank_locality_target_bytes: usize = 2 * 1024 * 1024;
 const external_rerank_large_set_batch: usize = 128;
+
+fn lowerBoundFirst(items: []const search_results.ApproxSearchResult, a: usize, b: usize) bool {
+    const lhs = items[a].distance - items[a].error_bound;
+    const rhs = items[b].distance - items[b].error_bound;
+    if (std.math.isNan(lhs) != std.math.isNan(rhs)) return std.math.isNan(lhs);
+    if (lhs < rhs) return true;
+    if (rhs < lhs) return false;
+    return items[a].vector_id < items[b].vector_id;
+}
+
+fn adaptiveBatchSize(cap: usize, k: usize, scored: usize, remaining: usize) usize {
+    // Get a page of witnesses before testing the boundary. Check more
+    // often near the tail while retaining both hard limits.
+    const target = if (scored < k) k - scored else std.math.clamp(remaining / 4, 16, 64);
+    return @min(cap, target, remaining);
+}
+
+test "adaptive external batches respect witness, byte and tail limits" {
+    try std.testing.expectEqual(@as(usize, 100), adaptiveBatchSize(128, 100, 0, 300));
+    try std.testing.expectEqual(@as(usize, 32), adaptiveBatchSize(32, 100, 32, 400));
+    try std.testing.expectEqual(@as(usize, 50), adaptiveBatchSize(128, 100, 100, 200));
+    try std.testing.expectEqual(@as(usize, 5), adaptiveBatchSize(128, 100, 295, 5));
+}
 
 fn externalRerankBatchSize(dims: usize, candidate_count: usize) usize {
     if (candidate_count == 0) return 0;
