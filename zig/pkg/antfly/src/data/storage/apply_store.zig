@@ -1312,7 +1312,7 @@ pub const ApplyStore = struct {
         var txn = try group_store.store.beginReadTxn();
         defer txn.abort();
         if (try shard_state_store.statementDrainTxn(&txn, group_id) != null) return error.TopologyChanged;
-        return shard_state_store.snapshotProtocolVersion(&txn, self.alloc, group_id);
+        return shard_state_store.snapshotProtocolVersion(&txn, group_id);
     }
 
     /// Control-lane point read of an exact durable normal entry. Missing retained
@@ -2830,7 +2830,7 @@ pub const ApplyStore = struct {
 
         var txn = try group_store.store.beginReadTxn();
         errdefer txn.abort();
-        const protocol_version = try shard_state_store.snapshotProtocolVersion(&txn, self.alloc, group_id);
+        const protocol_version = try shard_state_store.snapshotProtocolVersion(&txn, group_id);
         const requires_native = protocol_version >= @import("../../common/data_raft_protocol.zig").batch_native_snapshot_protocol_version;
 
         const prepared = try std.heap.page_allocator.create(PreparedSnapshot);
@@ -3705,7 +3705,7 @@ pub const ApplyStore = struct {
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
                     if (statement_control.isDrain(entry.data)) {
-                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor });
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_version });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         const owner = prefix orelse return error.MissingTimelineBaseline;
                         const control = try statement_control.decodeDrain(alloc, owner.group, entry.data);
@@ -3718,7 +3718,7 @@ pub const ApplyStore = struct {
                         // A handoff is a hard boundary, including during leader
                         // catch-up. Its predecessor must already be durable.
                         if (!statement_control.isInstall(entry.data) and decoded.len != 1) return error.InvalidTimelinePosition;
-                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor });
+                        try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_version });
                         if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
                         if (row_outcome != null) return error.InvalidResolvedRowProjection;
                         const owner = prefix orelse return error.MissingTimelineBaseline;
@@ -3729,11 +3729,6 @@ pub const ApplyStore = struct {
                             // Require native reconciliation even for an empty
                             // donor before treating the enlarged image as raw.
                             if (cut.plan.kind == .merge and cut.plan.destination == owner.group) invalidate_projection = true;
-                            if (cut.plan.prior.usesQuePaxa() or cut.plan.next.usesQuePaxa()) {
-                                const floor = @import("../../common/data_raft_protocol.zig").statement_version;
-                                if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
-                                    try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
-                            }
                         } else {
                             // Raft seals CREATE at the exact install slot. A mounted
                             // voter must already hold its ordered work-prefix seal.
@@ -5906,7 +5901,8 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         try std.testing.expectEqualDeep(metadata.operations, fold.operations[1..]);
         // A follower can apply the floor and the install in a single
         // Ready. A later floor must never authorize an earlier control.
-        const floor = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor;
+        const versions = @import("../../common/data_raft_protocol.zig");
+        const floor = versions.statement_version;
         const wire_floor = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
         defer alloc.free(wire_floor);
         const upgrade = @TypeOf(first){ .term = 1, .index = 29, .entry_type = .normal, .data = @constCast(wire_floor) };
@@ -5919,6 +5915,13 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         var staged: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
         var removed: std.ArrayListUnmanaged([]u8) = .empty;
         try std.testing.expectError(error.UnsupportedBatchProtocolVersion, shard_state_store.appendOperationEffects(&empty, a, 91, &.{ upgraded.operations[1], upgraded.operations[0] }, &staged, &removed));
+        for ([_]u16{ versions.batch_split_destination_protocol_version, versions.batch_protocol_version, versions.raft_portable_native_snapshot_protocol_version }) |earlier| {
+            var inactive: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+            try std.testing.expectError(error.UnsupportedBatchProtocolVersion, shard_state_store.appendOperationEffects(&empty, a, 91, &.{
+                .{ .set_raft_batch_protocol = earlier },
+                upgraded.operations[1],
+            }, &inactive, &removed));
+        }
         try shard_state_store.stageOrderedStatementDrain(&empty, a, 91, upgraded.drain.?, &staged);
         try shard_state_store.stageOrderedStatementRoute(&empty, a, 91, &upgraded.install.?.record, &staged);
         try shard_state_store.appendOperationEffects(&empty, a, 91, upgraded.operations, &staged, &removed);

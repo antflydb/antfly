@@ -364,6 +364,11 @@ pub const HttpServer = struct {
         }
     }
 
+    /// Use one capability check for the local voter and its peer response.
+    pub fn batchDecoder(self: *const HttpServer) u16 {
+        return if (self.cfg.raft_directory_transfer and self.snapshot_store != null and self.snapshot_store.?.supportsChunkedTransfer() and self.snapshot_store.?.maxChunkBytes(self.cfg.max_request_bytes) > 0) data_raft_protocol.raft_portable_native_snapshot_protocol_version else data_raft_protocol.batch_protocol_version;
+    }
+
     pub fn handle(self: *HttpServer, req: common.HttpRequest) !common.HttpResponse {
         if (std.mem.eql(u8, req.uri, managed_cohort.open_path) or std.mem.eql(u8, req.uri, managed_cohort.batch_path) or
             std.mem.eql(u8, req.uri, managed_cohort.checkpoint_path) or
@@ -427,7 +432,7 @@ pub const HttpServer = struct {
                     self.alloc,
                     "{{\"data_raft_batch_protocol_version\":{d},\"statement_v1\":{},\"artifact_effect_protocol\":{d},\"snapshot_transfer_protocol_version\":{d},\"snapshot_transfer_route_version\":{d},\"snapshot_max_chunk_bytes\":{d}}}",
                     .{
-                        if (self.cfg.raft_directory_transfer and self.snapshot_store != null and self.snapshot_store.?.supportsChunkedTransfer() and self.snapshot_store.?.maxChunkBytes(self.cfg.max_request_bytes) > 0) data_raft_protocol.raft_portable_native_snapshot_protocol_version else data_raft_protocol.batch_protocol_version,
+                        self.batchDecoder(),
                         data_raft_protocol.statement_version,
                         data_raft_protocol.artifact_effect_protocol,
                         if (self.snapshot_store) |store|

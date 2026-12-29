@@ -83,16 +83,7 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
-// Independent of numeric batch versions, which differ across release lines.
-// Enable only when this binary can install, replay and restore the format.
-// This profile fences unwrapped Raft entries after installation. Establish
-// the complete batch language for this profile before draining, including
-// transaction prepare, document revisions, resolution and bulk retirement.
-// Freeze the floor with the profile across future batch codec upgrades.
-pub const statement_v1_batch_floor: u16 = batch_split_destination_protocol_version;
-// Drain and install bytes are durable and must survive a process upgrade.
-// The negotiated profile additionally covers ordered freeze, release,
-// retained seal snapshots and decoding the split predecessor term.
+
 /// Only classify here. Strict decoding and authorization belong to the
 /// data owner. A route change cannot be projected ahead of prior rows.
 pub fn isStatementInstall(bytes: []const u8) bool {
@@ -105,8 +96,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 
 // One exact discriminator for ordered installation, handoff and mounted
 // work. Both engines advertise this independently of generic batch support.
-// Reserve 127..133 permanently for partial pre-release implementations.
-pub const statement_version: u16 = 134;
+// This marker covers the complete ordered language including schema and
+// index changes. Reserve 127..134 for partial pre-release implementations.
+// It grants no permission to transfer a protected checkpoint.
+pub const statement_version: u16 = 135;
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -225,6 +218,12 @@ pub fn isMountedStatementFloor(version: u16) bool {
 
 pub fn validBatchBarrier(version: u16) bool {
     return (version != 0 and version <= raft_portable_native_snapshot_protocol_version) or isMountedStatementFloor(version);
+}
+
+/// A durable statement group can produce a directory checkpoint under
+/// separate live transfer admission. This never certifies a peer decoder.
+pub fn isRaftDirectoryMarker(version: u16) bool {
+    return supportsRaftPortableSnapshotFloor(version) or isMountedStatementFloor(version);
 }
 
 pub fn supportsPortableSnapshotFloor(version: u16) bool {
@@ -464,7 +463,7 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     try testing.expect(!validBatchBarrier(maximum_decodable_batch_protocol_version + 1));
     try testing.expect(validBatchBarrier(statement_version));
     try testing.expect(!supportsPortableSnapshotFloor(statement_version));
-    for ([_]u16{ 127, 128, 129, 130, 131, 132, 133 }) |obsolete| {
+    for ([_]u16{ 127, 128, 129, 130, 131, 132, 133, 134 }) |obsolete| {
         try testing.expect(!validBatchBarrier(obsolete));
         try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
     }

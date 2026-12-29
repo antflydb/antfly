@@ -11735,9 +11735,9 @@ pub const MetadataHttpService = struct {
     }
 
     pub const StatementInstaller = struct {
-        barrier_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, u64) anyerror!?TimelineActivation.OwnerProof = null,
-        copy_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, u64) anyerror!?TimelineActivation.Split.CopyProof = null,
-        inspect_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, u64, bool) anyerror!?TimelineActivation.OwnerProof = null,
+        barrier_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, StatementBudget) anyerror!?TimelineActivation.OwnerProof = null,
+        copy_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, StatementBudget) anyerror!?TimelineActivation.Split.CopyProof = null,
+        inspect_local: ?*const fn (*anyopaque, u64, u64, []const u8, u64, [32]u8, StatementBudget, bool) anyerror!?TimelineActivation.OwnerProof = null,
         ptr: *anyopaque,
         /// The destination must check the digest against a linearizable
         /// metadata read before installing or reusing a range baseline.
@@ -11853,7 +11853,7 @@ pub const MetadataHttpService = struct {
     pub const ParentInstaller = struct {
         ptr: *anyopaque,
         node: u64,
-        deliver: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!@import("../api/distributed_txn.zig").ParentReply,
+        deliver: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, StatementBudget, bool) anyerror!@import("../api/distributed_txn.zig").ParentReply,
     };
 
     // Split repair is background work. Its original budget includes one
@@ -12002,7 +12002,7 @@ pub const MetadataHttpService = struct {
                 if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
                 const attempt = statementAttempt(request, statementBudget(request).nowNs() +| delivery.limit);
                 const reply = (if (parents != null and candidate.node_id == parents.?.node)
-                    parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, (StatementBudget{}).deadlineFrom(attempt).?, retire)
+                    parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, attempt, retire)
                 else
                     rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, attempt, retire)) catch |err| {
                     if (err == error.OutOfMemory) return err;
@@ -12470,15 +12470,14 @@ pub const MetadataHttpService = struct {
                         } else continue;
                         try self.checkpoint();
                         const attempt = statementAttempt(self.request, statementBudget(self.request).nowNs() +| (if (copying) 2 else 1) * std.time.ns_per_s);
-                        const until = (StatementBudget{}).deadlineFrom(attempt).?;
                         const rpc = @import("../api/distributed_txn.zig");
                         const local_proof = if (copying) blk: {
                             const inspect = self.installer.copy_local orelse break :blk null;
-                            break :blk try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
+                            break :blk try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, attempt);
                         } else if (probe != null) blk: {
                             const barrier = self.installer.barrier_local orelse break :blk null;
-                            break :blk try barrier(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until);
-                        } else if (self.installer.inspect_local) |inspect| try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, until, drain) else null;
+                            break :blk try barrier(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, attempt);
+                        } else if (self.installer.inspect_local) |inspect| try inspect(self.installer.ptr, candidate.node_id, group_id, name, table_id, challenge, attempt, drain) else null;
                         if (local_proof == null and (candidate.api_url.len == 0 or attempt.nowNs() >= attempt.deadline_ns.?)) continue;
                         const result = local_proof orelse (if (copying)
                             rpc.fetchStatementCopy(&client, candidate.api_url, group_id, name, table_id, challenge, attempt)
@@ -24169,12 +24168,12 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
             attempts: usize = 0,
 
             active: [32]u8 = @splat(0),
-            fn barrier(ptr: *anyopaque, node: u64, group_id: u64, name: []const u8, table_id: u64, nonce: [32]u8, until: u64) !?activation.OwnerProof {
+            fn barrier(ptr: *anyopaque, node: u64, group_id: u64, name: []const u8, table_id: u64, nonce: [32]u8, until: MetadataHttpService.StatementBudget) !?activation.OwnerProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 return inspect(ptr, node, group_id, name, table_id, activation.splitBarrierChallenge(nonce, self.active), until, true);
             }
 
-            fn inspect(ptr: *anyopaque, node: u64, group_id: u64, _: []const u8, table_id: u64, challenge: [32]u8, _: u64, drain: bool) !?activation.OwnerProof {
+            fn inspect(ptr: *anyopaque, node: u64, group_id: u64, _: []const u8, table_id: u64, challenge: [32]u8, _: MetadataHttpService.StatementBudget, drain: bool) !?activation.OwnerProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 if (node != 1 or group_id != 100 or table_id != 99) return error.InvalidTimelineOwner;
                 if (drain and std.mem.allEqual(u8, &self.active, 0)) return error.UnexpectedEnrollmentRound;

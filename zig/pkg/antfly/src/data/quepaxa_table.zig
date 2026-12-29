@@ -2529,13 +2529,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // new command may be proposed against a hidden predecessor.
                 if (!child and !self.publicServing()) return error.InvalidTimelineOwner;
                 const active = try store.raftBatchProtocolVersionForRequest(group);
-                // A hidden destination has only the bootstrap protocol.
-                // Probe the complete roster before the successor atomically
-                // raises its durable decoder floor with the new route.
-                const required = if (plan.kind == .split and group == plan.destination) protocol.batch_split_destination_protocol_version else protocol.statement_version;
-                if (active < required or !validActivatedWriteProtocol(active)) return error.UnsupportedRaftBatchProtocolVersion;
-                if (active < protocol.statement_version)
-                    try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
+                // Both parents and the private daughter proved the same
+                // durable decoder before the copy could be signed.
+                if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
                 const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
                 _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
             }

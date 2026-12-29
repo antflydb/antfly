@@ -247,9 +247,9 @@ pub fn currentRaftBatchProtocolVersion(
     return version;
 }
 
-pub fn snapshotProtocolVersion(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !u16 {
-    const key = try groupRaftBatchProtocolKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
+pub fn snapshotProtocolVersion(txn: *docstore.DocStore.Txn, group_id: u64) !u16 {
+    var buf: [96]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, protocol_key_format, .{group_id});
     const raw = txn.get(key) catch |err| switch (err) {
         error.NotFound => return 0,
         else => return err,
@@ -260,8 +260,8 @@ pub fn snapshotProtocolVersion(txn: *docstore.DocStore.Txn, alloc: std.mem.Alloc
     return version;
 }
 
-pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !bool {
-    return try snapshotProtocolVersion(txn, alloc, group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
+pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, group_id: u64) !bool {
+    return try snapshotProtocolVersion(txn, group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
 }
 
 pub fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
@@ -551,7 +551,7 @@ pub fn observeBatchAdmission(store: *docstore.DocStore, alloc: std.mem.Allocator
     var probe = try store.beginProbeTxn();
     defer probe.abort();
     var observation: @import("../../storage/data_raft_projection_wire.zig").BatchAdmission = .{
-        .protocol_version = try snapshotProtocolVersion(&probe, alloc, group_id),
+        .protocol_version = try snapshotProtocolVersion(&probe, group_id),
     };
     if (try currentSplitStateTxn(&probe, alloc, group_id)) |state| {
         freeSplitState(alloc, state);
@@ -749,7 +749,7 @@ pub fn writeSnapshotTxn(
     cancelled: ?*const std.atomic.Value(bool),
 ) !void {
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-    if (try snapshotRequiresNativePrimary(txn, alloc, group_id)) return error.NativeSnapshotRequired;
+    if (try snapshotRequiresNativePrimary(txn, group_id)) return error.NativeSnapshotRequired;
     const byte_range = try currentRangeTxn(txn, alloc, group_id);
     defer range_state.freeRange(alloc, byte_range);
     try writer.writeAll(group_snapshot_magic);
@@ -1399,7 +1399,7 @@ fn validateGroupStateSnapshotEntryBounds(
         previous_control_order = control_order;
         switch (kind) {
             .statement_drain => {
-                if (protocol_version < data_raft_protocol.statement_v1_batch_floor)
+                if (!data_raft_protocol.isMountedStatementFloor(protocol_version))
                     return error.InvalidGroupStateSnapshot;
                 statement_drain = try decodeStatementDrain(control.value);
             },
@@ -1640,7 +1640,7 @@ pub fn statementDrainTxn(txn: *docstore.DocStore.Txn, group: u64) !?[32]u8 {
 // of signer replacement. Keep it even after the native baseline is live.
 pub fn stageStatementDrain(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64, digest: [32]u8, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
     if (group == 0 or std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineOwner;
-    if (try currentRaftBatchProtocolVersion(store, alloc, group) < data_raft_protocol.statement_v1_batch_floor)
+    if (!data_raft_protocol.isMountedStatementFloor(try currentRaftBatchProtocolVersion(store, alloc, group)))
         return error.NativeSnapshotRequired;
     return stageOrderedStatementDrain(store, alloc, group, digest, writes);
 }
@@ -1699,7 +1699,7 @@ pub fn requireRetainedStatementDrain(store: *docstore.DocStore, group: u64, inco
 /// A repeat must describe the identical binding. Topology changes require
 /// their own ordered transfer, never a blind overwrite.
 pub fn stageStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, route: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
-    if (try currentRaftBatchProtocolVersion(store, alloc, group_id) < data_raft_protocol.statement_v1_batch_floor)
+    if (!data_raft_protocol.isMountedStatementFloor(try currentRaftBatchProtocolVersion(store, alloc, group_id)))
         return error.NativeSnapshotRequired;
     return stageOrderedStatementRoute(store, alloc, group_id, route, writes);
 }
@@ -2137,21 +2137,23 @@ pub fn requireRetainedStatementRoute(store: *docstore.DocStore, group: u64, inco
 }
 
 pub fn statementRouteBytes(store: *docstore.DocStore, alloc: std.mem.Allocator, group: u64) ![]u8 {
-    var buf: [160]u8 = undefined;
-    const key = try std.fmt.bufPrint(&buf, route_key_format, .{group});
-    return store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => error.MissingTimelineBaseline,
-        else => err,
-    };
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    return alloc.dupe(u8, (try statementRouteValue(&txn, group)) orelse return error.MissingTimelineBaseline);
 }
 
 pub fn statementRouteValue(txn: *docstore.DocStore.Txn, group_id: u64) !?[]const u8 {
     var buf: [160]u8 = undefined;
     const key = try std.fmt.bufPrint(&buf, route_key_format, .{group_id});
-    return txn.getLeased(key) catch |err| switch (err) {
+    const route = txn.getLeased(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
+    // A cold owner must establish the ordered language in the same cut as
+    // the route. A split checkpoint alone contains no such authority.
+    if (!data_raft_protocol.isMountedStatementFloor(try snapshotProtocolVersion(txn, group_id)))
+        return error.NativeSnapshotRequired;
+    return route;
 }
 
 pub fn statementRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?std.json.Parsed(statement_route.Record) {
@@ -4981,8 +4983,10 @@ fn groupRangeKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_range:{d}", .{group_id});
 }
 
+const protocol_key_format = "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}";
+
 pub fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
-    return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id});
+    return try std.fmt.allocPrint(alloc, protocol_key_format, .{group_id});
 }
 
 fn groupSplitStateKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
@@ -6021,7 +6025,7 @@ test "shard state snapshot v4 requires native authority and projects only verifi
     try source.put(protocol_key, &protocol);
     var txn = try source.beginReadTxn();
     defer txn.abort();
-    try std.testing.expect(try snapshotRequiresNativePrimary(&txn, alloc, 91));
+    try std.testing.expect(try snapshotRequiresNativePrimary(&txn, 91));
     try std.testing.expectError(error.NativeSnapshotRequired, buildSnapshotTxn(&txn, alloc, 91));
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
@@ -6196,7 +6200,14 @@ test "shard state snapshot recovers the installed statement route after owner re
         // the drain fences later unwrapped protocol barriers.
         try std.testing.expectError(error.NativeSnapshotRequired, stageStatementDrain(&source, a, 91, route.logical_digest, &writes));
         try std.testing.expectEqual(0, writes.items.len);
-        std.mem.writeInt(u16, &protocol, data_raft_protocol.statement_v1_batch_floor, .little);
+        for ([_]u16{ data_raft_protocol.batch_split_destination_protocol_version, data_raft_protocol.batch_protocol_version, data_raft_protocol.raft_portable_native_snapshot_protocol_version }) |earlier| {
+            std.mem.writeInt(u16, &protocol, earlier, .little);
+            try source.put(protocol_key, &protocol);
+            try std.testing.expectError(error.NativeSnapshotRequired, stageStatementDrain(&source, a, 91, route.logical_digest, &writes));
+            try std.testing.expectError(error.NativeSnapshotRequired, stageStatementRoute(&source, a, 91, &route, &writes));
+            try std.testing.expectEqual(0, writes.items.len);
+        }
+        std.mem.writeInt(u16, &protocol, data_raft_protocol.statement_version, .little);
         try source.put(protocol_key, &protocol);
         try std.testing.expectError(error.InvalidTimelineOwner, stageStatementRoute(&source, a, 91, &route, &writes));
         try stageStatementDrain(&source, a, 91, route.logical_digest, &writes);
@@ -6251,6 +6262,25 @@ test "shard state snapshot recovers the installed statement route after owner re
     var target = try docstore.DocStore.open(std.testing.allocator, target_path_z.ptr, .{});
     defer target.close();
     const stream = try GroupStateSnapshotStream.init(snapshot);
+    // A raw split checkpoint or a protected snapshot capability cannot
+    // authorize an installed statement route, even with a valid drain.
+    {
+        const bytes = try a.dupe(u8, snapshot);
+        defer a.free(bytes);
+        const stale = try GroupStateSnapshotStream.init(bytes);
+        const protocol_key = try groupRaftBatchProtocolKeyAlloc(a, 91);
+        defer a.free(protocol_key);
+        var controls = stale.controls();
+        while (try controls.next()) |control| {
+            if (!std.mem.eql(u8, control.key, protocol_key)) continue;
+            const offset = @intFromPtr(control.value.ptr) - @intFromPtr(bytes.ptr);
+            for ([_]u16{ data_raft_protocol.batch_split_destination_protocol_version, data_raft_protocol.batch_protocol_version, data_raft_protocol.raft_portable_native_snapshot_protocol_version }) |earlier| {
+                std.mem.writeInt(u16, bytes[offset..][0..2], earlier, .little);
+                try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupStateSnapshotStream(a, 91, stale));
+            }
+            break;
+        } else return error.MissingBatchProtocol;
+    }
     try std.testing.expectError(error.InvalidTimelinePosition, snapshotStatementRoute(a, 91, stream, 29));
     const incoming = try snapshotStatementRoute(a, 91, stream, 30);
     try requireRetainedStatementDrain(&source, 91, try snapshotStatementDrain(91, stream));

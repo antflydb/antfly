@@ -5637,9 +5637,6 @@ const DataRaftProtocolActivationEntry = struct {
 };
 
 const DataRaftBatchProtocolPreflight = struct {
-    // This attempt only. Never persist positive decoder evidence in
-    // the numeric batch activation cache.
-    peers_statement_v1: bool = false,
     conf_state_fingerprint: u64 = 0,
     activatable_version: u16 = 0,
     /// Unknown capability is retryable, not confirmed decoder incompatibility.
@@ -5647,8 +5644,8 @@ const DataRaftBatchProtocolPreflight = struct {
 
     fn admitsStatementInstall(self: @This(), current_fingerprint: u64) bool {
         const protocol = @import("../common/data_raft_protocol.zig");
-        return linked_storage and self.peers_statement_v1 and
-            self.activatable_version >= protocol.statement_v1_batch_floor and current_fingerprint == self.conf_state_fingerprint;
+        return linked_storage and protocol.isMountedStatementFloor(self.activatable_version) and
+            self.failure == .none and current_fingerprint == self.conf_state_fingerprint;
     }
 
     fn admissionFailure(self: @This(), minimum: u16, probed: u16) error{ UnsupportedRaftBatchProtocolVersion, Unavailable } {
@@ -5665,6 +5662,9 @@ const DataRaftProtocolPeer = struct {
 };
 
 const DataRaftProtocolProbePlan = struct {
+    // Local and remote voters must agree on the transport as well as the
+    // ordered command language. Neither numeric version implies the other.
+    statement_carrier: u16 = @import("../common/data_raft_protocol.zig").batch_protocol_version,
     conf_state_fingerprint: u64 = 0,
     routes_complete: bool = false,
     peers: []const DataRaftProtocolPeer = &.{},
@@ -26581,7 +26581,7 @@ pub const DataServer = struct {
                 // differ. Carry only the remaining duration across clocks.
                 const remaining = context.deadline_ns.? -| platform_time.monotonicNs();
                 if (remaining == 0) return error.ReadUnavailable;
-                try self.admitDirectoryCompaction(a, activation, raft, transfer.group, self.dataRaftMonotonicNs() +| remaining, null);
+                try self.admitDirectoryCompaction(a, activation, raft, transfer.group, durable_version, self.dataRaftMonotonicNs() +| remaining, null);
                 // A retained checkpoint may still serve a recovering learner
                 // when a new compaction cannot run. Its donor, however, must
                 // still own the exact group, term and placement we selected.
@@ -26948,10 +26948,7 @@ pub const DataServer = struct {
     // Check every peer before reserving a table, and again when installing
     // under the actual configuration. Never perform RPCs under the Raft mutex.
     fn preflightStatementInstall(self: *DataServer, alloc: std.mem.Allocator, group: u64, budget: StatementBudget) !DataRaftBatchProtocolPreflight {
-        return self.preflightStatementFloor(alloc, group, budget, @import("../common/data_raft_protocol.zig").statement_v1_batch_floor);
-    }
-
-    fn preflightStatementFloor(self: *DataServer, alloc: std.mem.Allocator, group: u64, budget: StatementBudget, floor: u16) !DataRaftBatchProtocolPreflight {
+        const floor = @import("../common/data_raft_protocol.zig").statement_version;
         var plan = plan: {
             if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
@@ -27012,13 +27009,18 @@ pub const DataServer = struct {
     }
 
     fn raiseStatementFloor(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, preflight: DataRaftBatchProtocolPreflight, budget: StatementBudget) !?u64 {
-        const required = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
+        const required = @import("../common/data_raft_protocol.zig").statement_version;
         const activation = try self.dataRaftProtocolActivationEntry(group);
         defer activation.release(self.alloc);
         if (!activation.activation_mutex.tryLock()) return error.StorageBusy;
         defer activation.activation_mutex.unlock();
-        if (try self.durableDataRaftBatchProtocolVersion(group) >= required) return null;
+        const durable = try self.durableDataRaftBatchProtocolVersion(group);
+        if (durable == required) {
+            activation.observeDurable(durable);
+            return null;
+        }
         const wire = try data_raft_batch.encodeProtocolBarrier(a, table, required);
+        defer a.free(wire);
         const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
         const apply = self.data_raft_apply orelse return error.NotLeader;
         var accepted: ?u64 = null;
@@ -27042,7 +27044,8 @@ pub const DataServer = struct {
         };
         defer apply.cancelRegisteredApplyOutcome(token);
         try self.finishStatementApply(apply, token, budget);
-        if (try self.durableDataRaftBatchProtocolVersion(group) < required) return error.NativeSnapshotRequired;
+        if (try self.durableDataRaftBatchProtocolVersion(group) != required) return error.NativeSnapshotRequired;
+        activation.observeDurable(required);
         return accepted;
     }
 
@@ -27187,7 +27190,7 @@ pub const DataServer = struct {
                 const close = try @import("statement_entry.zig").encode(a, target, .{ .close = point.closed }, null);
                 const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = close, .previous = previous, .kind = .close };
                 challenge = ActivationControl.splitBarrierChallenge(digest, record.value.logical_digest);
-                try self.applyStatementBarrier(a, group, before, apply, challenge, permit, budget);
+                try self.applyStatementBarrier(a, group, before, apply, challenge, permit, budget, preflight);
                 ready = try verifier.splitReady(timeline.lineage, record.value.bounds, binding);
             }
         } else |err| {
@@ -27313,11 +27316,10 @@ pub const DataServer = struct {
             }
             stage = "floor";
             const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor)
-                return error.NativeSnapshotRequired;
+            const floor = try store.raftBatchProtocolVersionForRequest(group);
             stage = "placement";
             const placement = try self.statementPlacement(group, before, caller) orelse return error.InvalidTimelineOwner;
-            break :cut .{ .before = before, .store = store, .placement = placement };
+            break :cut .{ .before = before, .store = store, .placement = placement, .floor = floor, .preflight = preflight, .apply = apply };
         } else null;
         stage = "catalog";
         var snapshot = (try self.status_source.linearizableSnapshot(request)) orelse return error.MetadataSnapshotUnavailable;
@@ -27348,15 +27350,30 @@ pub const DataServer = struct {
             stage = "mounted copy";
             return host.inspectSplitCopy(a, group, row, nonce, verifier, signer, request);
         }
-        const cut = raft_cut orelse return error.InvalidTimelineOwner;
+        var cut = raft_cut orelse return error.InvalidTimelineOwner;
+        const protocol = @import("../common/data_raft_protocol.zig");
         var primary: u128 = undefined;
         const sequence = if (child) child_copy: {
             stage = "import";
             const imported = try verifier.importedCopy(row);
+            // The private checkpoint is still reversible. Only the matching
+            // authoritative split can promote it, before either parent seals.
+            if (!protocol.isMountedStatementFloor(cut.floor)) {
+                if (cut.floor < protocol.batch_split_destination_protocol_version) return error.NativeSnapshotRequired;
+                stage = "promote";
+                const slot = try self.raiseStatementFloor(a, group, table, cut.before, cut.preflight, caller);
+                const after = try self.captureStatementProof(group, caller);
+                if (!sameStatementFloorOwner(cut.before, slot, after) or
+                    try self.readTransactionBarrierControlled(group, caller, null) != cut.apply)
+                    return error.ReadUnavailable;
+                if (!std.meta.eql(imported, try verifier.importedCopy(row))) return error.SplitBootstrapIncomplete;
+                cut.before = after;
+            }
             primary = imported.binding.root;
             break :child_copy imported.sequence;
         } else source_copy: {
             stage = "source";
+            if (!protocol.isMountedStatementFloor(cut.floor)) return error.NativeSnapshotRequired;
             const binding = try verifier.statementBinding();
             if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = contract.source_identity.shard_id, .range_id = contract.source_identity.range_id }))
                 return error.InvalidTimelineOwner;
@@ -27385,28 +27402,28 @@ pub const DataServer = struct {
             return try server.installLocalStatementSplit(term, table, id, group, decision, request);
         }
 
-        fn inspectBarrier(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) !?ActivationControl.OwnerProof {
+        fn inspectBarrier(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, attempt: StatementBudget) !?ActivationControl.OwnerProof {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
-            return inspectStatementBarrier(ptr, server.alloc, group, table, table_id, nonce, .init(deadline)) catch |err| switch (err) {
+            return inspectStatementBarrier(ptr, server.alloc, group, table, table_id, nonce, attempt) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
         }
 
-        fn inspectCopy(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) !?ActivationControl.Split.CopyProof {
+        fn inspectCopy(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, attempt: StatementBudget) !?ActivationControl.Split.CopyProof {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
-            return inspectStatementCopy(ptr, server.alloc, group, table, table_id, nonce, .init(deadline)) catch |err| switch (err) {
+            return inspectStatementCopy(ptr, server.alloc, group, table, table_id, nonce, attempt) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
         }
 
-        fn inspect(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, challenge: [32]u8, deadline: u64, drain: bool) !?ActivationControl.OwnerProof {
+        fn inspect(ptr: *anyopaque, node: u64, group: u64, table: []const u8, table_id: u64, challenge: [32]u8, attempt: StatementBudget, drain: bool) !?ActivationControl.OwnerProof {
             const server: *DataServer = @ptrCast(@alignCast(ptr));
             if (server.store_registration == null or server.store_registration.?.node_id != node) return null;
-            return inspectStatementOwner(ptr, server.alloc, group, table, table_id, challenge, .init(deadline), drain) catch |err| switch (err) {
+            return inspectStatementOwner(ptr, server.alloc, group, table, table_id, challenge, attempt, drain) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
@@ -27541,7 +27558,7 @@ pub const DataServer = struct {
         // starts without one, even though all voters speak the current
         // protocol. Recapture the apply proof after its ordered barrier.
         var observed: ?DataRaftBatchProtocolPreflight = null;
-        if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor) {
+        if (!@import("../common/data_raft_protocol.zig").isMountedStatementFloor(try store.raftBatchProtocolVersionForRequest(group))) {
             const selected = try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner;
             if (!std.meta.eql(selected, range.placement)) return error.InvalidTimelineOwner;
             const preflight = try self.preflightStatementInstall(alloc, group, budget);
@@ -27765,9 +27782,7 @@ pub const DataServer = struct {
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
             phase = .proposal;
-            const protocol = @import("../common/data_raft_protocol.zig");
-            const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.statement_version else protocol.statement_v1_batch_floor;
-            const preflight = try self.preflightStatementFloor(a, group, budget, floor);
+            const preflight = try self.preflightStatementInstall(a, group, budget);
             const bytes = try installation.preflight(a, store, verifier, target, mounted, before.term, before.applied_index);
             const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = previous.target };
             const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
@@ -27806,9 +27821,9 @@ pub const DataServer = struct {
         return receipt;
     }
 
-    fn applyStatementBarrier(self: *DataServer, a: std.mem.Allocator, group: u64, before: antfly.raft.ReadSafetyBarrier.FrozenProof, apply: *RaftTableApplyStateMachine, challenge: [32]u8, permit: SplitPermit, budget: StatementBudget) !void {
+    fn applyStatementBarrier(self: *DataServer, a: std.mem.Allocator, group: u64, before: antfly.raft.ReadSafetyBarrier.FrozenProof, apply: *RaftTableApplyStateMachine, challenge: [32]u8, permit: SplitPermit, budget: StatementBudget, observed: ?DataRaftBatchProtocolPreflight) !void {
         const bytes = permit.bytes;
-        const preflight = try self.preflightStatementInstall(a, group, budget);
+        const preflight = observed orelse try self.preflightStatementInstall(a, group, budget);
         const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
         const token = proposed: {
             if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
@@ -27973,7 +27988,7 @@ pub const DataServer = struct {
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const bytes = try prepareStatementSourceStep(a, store, owner, desc, target, record.value.bounds, budget, before.term, before.applied_index, grant, step, boundary, sequence, null);
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = digest, .kind = .source };
-        try self.applyStatementBarrier(a, group, before, apply, grant.record, permit, budget);
+        try self.applyStatementBarrier(a, group, before, apply, grant.record, permit, budget, null);
     }
 
     const ParentReply = @import("../api/distributed_txn.zig").ParentReply;
@@ -28211,7 +28226,7 @@ pub const DataServer = struct {
                 .bytes = bytes,
                 .previous = digest,
                 .kind = .merge_copy,
-            }, try statementRequestBudget(request));
+            }, try statementRequestBudget(request), null);
             return error.StatementMergeAdvanced;
         }
         const already_sealed = sealing and point.seal != null;
@@ -28235,7 +28250,7 @@ pub const DataServer = struct {
             break :blk encoded;
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
         const challenge = if (sealing) plan.?.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
-        if (!already_sealed) try self.applyStatementBarrier(a, group, before, apply, challenge, permit, try statementRequestBudget(request));
+        if (!already_sealed) try self.applyStatementBarrier(a, group, before, apply, challenge, permit, try statementRequestBudget(request), null);
         if (retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination)
             return error.StatementMergeAdvanced;
         if (sealing) {
@@ -28338,7 +28353,7 @@ pub const DataServer = struct {
         if (apply.statement_permit != null or apply.statement_server != self or
             apply.kernel_owner_source == null or apply.topology_apply_store == null) return error.ReadUnavailable;
         const protocol = @import("../common/data_raft_protocol.zig");
-        if (try apply.topology_apply_store.?.raftBatchProtocolVersionForRequest(group) < protocol.statement_v1_batch_floor)
+        if (!protocol.isMountedStatementFloor(try apply.topology_apply_store.?.raftBatchProtocolVersionForRequest(group)))
             return error.NativeSnapshotRequired;
         if (proof.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
         const control = @import("statement_route.zig");
@@ -36070,8 +36085,6 @@ pub const DataServer = struct {
         // The destination will serve transactions as soon as the split is
         // published. Activate the same decoder floor on its own Raft history
         // before acknowledging completion, while all members can attest it.
-        if (req.split_checkpoint) |checkpoint| if (checkpoint.kind == .destination_complete)
-            return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
         // A validated restore destination can become the public SQL route.
         // Commit its transaction decoder floor while every voter is available
         // so labelled BEGIN commands can run on a cold majority after cutover.
@@ -36082,8 +36095,8 @@ pub const DataServer = struct {
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
         // Establish the hidden group's durable floor with the first
-        // replicated destination checkpoint. Copy inspection is read-only
-        // and cannot install a missing floor on behalf of a future owner.
+        // replicated destination checkpoint. A native daughter promotes
+        // that private copy before signing its successor proof.
         if (req.split_checkpoint) |checkpoint| {
             if (checkpoint.kind == .destination_begin or checkpoint.kind == .destination_complete)
                 return @import("../common/data_raft_protocol.zig").batch_split_destination_protocol_version;
@@ -36719,7 +36732,11 @@ pub const DataServer = struct {
             peers.deinit(alloc);
             break :blk &.{};
         } else try peers.toOwnedSlice(alloc);
+        const server = raft.host.http_host.server;
+        const decoder = server.batchDecoder();
         return .{
+            .statement_carrier = if (server.cfg.raft_directory_transfer and
+                !@import("../common/data_raft_protocol.zig").supportsRaftPortableSnapshotFloor(decoder)) 0 else decoder,
             .conf_state_fingerprint = dataRaftConfStateFingerprint(conf_state),
             .routes_complete = routes_complete,
             .peers = owned_peers,
@@ -36793,7 +36810,7 @@ pub const DataServer = struct {
 
     /// Probe outside the Raft lock. The usual decoder barrier survives a
     /// restart, but permission to compact is tied to this live roster.
-    fn admitDirectoryCompaction(self: *DataServer, a: std.mem.Allocator, activation: *DataRaftProtocolActivationEntry, raft: *antfly.raft.ManagedHttpHostService, group_id: u64, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
+    fn admitDirectoryCompaction(self: *DataServer, a: std.mem.Allocator, activation: *DataRaftProtocolActivationEntry, raft: *antfly.raft.ManagedHttpHostService, group_id: u64, marker: u16, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
         const server = raft.host.http_host.server;
         const store = server.snapshot_store orelse return;
         if (!store.supportsChunkedTransfer() or store.maxChunkBytes(server.cfg.max_request_bytes) == 0) return;
@@ -36832,9 +36849,10 @@ pub const DataServer = struct {
         };
         defer conf.deinit(a);
         defer plan.deinit(a);
-        const required = @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version;
-        const preflight = self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, cancellation);
-        if (preflight.activatable_version < required) {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!protocol.isRaftDirectoryMarker(marker)) return error.SnapshotTransferProtocolUpgradeRequired;
+        const preflight = self.dataRaftBatchProtocolPreflight(a, plan, marker, deadline, cancellation);
+        if (preflight.activatable_version != marker) {
             if (conf.learners.len == 1) std.log.debug("learner checkpoint protocol probe deferred group_id={} routes_complete={} failure={any}", .{ group_id, plan.routes_complete, preflight.failure });
             return;
         }
@@ -36884,15 +36902,18 @@ pub const DataServer = struct {
             required_version
         else
             data_raft_batch.activation_barrier_protocol_version;
-        var compatible = true;
+        if (mounted and plan.statement_carrier != protocol.batch_protocol_version and
+            !protocol.supportsRaftPortableSnapshotFloor(plan.statement_carrier))
+            return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
         for (plan.peers) |peer| {
             const capabilities = self.probeDataRaftCapabilities(alloc, peer.node_id, peer.raft_url, deadline_ns, cancellation);
-            compatible = compatible and capabilities.statement_v1 == @import("../common/data_raft_protocol.zig").statement_version;
             const version = capabilities.data_raft_batch_protocol_version;
             // The directory transfer capability is distinct from statement and successor probes.
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
-            if (mounted and !compatible and version != 0) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
+            if (mounted and version != 0 and (version != plan.statement_carrier or
+                !protocol.isMountedStatementFloor(capabilities.statement_v1)))
+                return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
             common = @min(common, version);
         }
@@ -36901,7 +36922,6 @@ pub const DataServer = struct {
         const rows = @import("../common/data_raft_protocol.zig").batch_context_row_evidence_protocol_version;
         return .{
             .conf_state_fingerprint = plan.conf_state_fingerprint,
-            .peers_statement_v1 = compatible,
             .activatable_version = if (common >= rows) @max(common, required_version) else required_version,
         };
     }
@@ -37916,7 +37936,7 @@ pub const DataServer = struct {
         const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation };
         const deadline = fence.admission_deadline_ns.?;
         const group = fence.route.group_id;
-        const floor = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
+        const floor = @import("../common/data_raft_protocol.zig").statement_version;
         const required = if (stamped) @max(floor, ordered.requiredProtocol()) else ordered.requiredProtocol();
         // Create cache ownership atomically with the hosted-group check, so
         // retirement cannot clean the group just before a stale insertion.
@@ -38744,7 +38764,10 @@ pub const DataServer = struct {
                 // portable native snapshots until the barrier has committed.
                 if (raft.host.http_host.server.cfg.raft_directory_transfer)
                     required_protocol_version = @max(required_protocol_version, protocol.raft_portable_native_snapshot_protocol_version);
-                const probe_version = self.contextRegistrationTarget(req, required_protocol_version, active, probe_after, now);
+                // Once installed, route ownership and the applied marker are the
+                // authority. A sealed group can never append a raw codec barrier.
+                const native = proposal_fence != null and proposal_fence.?.statement_timeline != null;
+                const probe_version = if (native) protocol.statement_version else self.contextRegistrationTarget(req, required_protocol_version, active, probe_after, now);
                 if (activation_entry.protocol_version.load(.acquire) >= probe_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
@@ -38787,6 +38810,8 @@ pub const DataServer = struct {
                     activation_entry.observeDurable(durable_version);
                     if (durable_version >= probe_version) {
                         protocol_preflight.activatable_version = durable_version;
+                    } else if (native) {
+                        return error.NativeSnapshotRequired;
                     } else if (artifact_preflight) |checked| {
                         protocol_preflight = checked;
                     } else {
@@ -38829,10 +38854,9 @@ pub const DataServer = struct {
                 }
                 // A proposed barrier can still be lost on a term change. Only
                 // admit compaction once the local projection has applied it.
-                if (self.raft_directory_transfer != null and
-                    (protocol.supportsRaftPortableSnapshotFloor(activation_entry.protocol_version.load(.acquire)) or
-                        protocol.isMountedStatementFloor(activation_entry.protocol_version.load(.acquire))))
-                    try self.admitDirectoryCompaction(alloc, activation_entry, raft, group_id, deadline_ns, route.cancellation);
+                const durable_marker = activation_entry.protocol_version.load(.acquire);
+                if (self.raft_directory_transfer != null and protocol.isRaftDirectoryMarker(durable_marker))
+                    try self.admitDirectoryCompaction(alloc, activation_entry, raft, group_id, durable_marker, deadline_ns, route.cancellation);
                 // Inference runs only on the preflighted leader, outside the
                 // Raft proposal lock. Receiver-owned source/catalog fences are
                 // rechecked atomically at ordered apply on every replica.
@@ -39131,8 +39155,7 @@ pub const DataServer = struct {
                 const physical = self.dataRaftRealtimeNs();
                 // Staging transforms the request before the per-peer
                 // protocol check. Use the actual pinned packet's floor here.
-                const stage_floor = @max(protocol.statement_v1_batch_floor, try preparedSeedProtocol(req));
-                const rows = try raftBatchRequestForActiveProtocol(req, stage_floor, physical);
+                const rows = try raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
                 const target: statement_commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
                 break :prepare try statement_commands.StagedPrepare.init(alloc, target, input.before, input.probe, .{ .physical = physical, .lineage = fence.statement_timeline.?.lineage }, rows, input.participant orelse return error.ReadUnavailable);
             };
@@ -39218,7 +39241,9 @@ pub const DataServer = struct {
                             protocol_activation_entry.?.protocol_version.load(.acquire),
                             protocol_activation_entry.?.pendingForLeader(status.hard.current_term),
                         );
-                        if (active_protocol_version < required_protocol_version and
+                        if (stamped != null and !protocol.isMountedStatementFloor(protocol_activation_entry.?.protocol_version.load(.acquire)))
+                            return error.NativeSnapshotRequired;
+                        if (stamped == null and active_protocol_version < required_protocol_version and
                             protocol_preflight.activatable_version >= required_protocol_version and
                             protocol_preflight.conf_state_fingerprint == dataRaftConfStateFingerprint(status.conf_state))
                         {
@@ -39255,8 +39280,7 @@ pub const DataServer = struct {
                         }
                         // Directory transfer has its own membership-bound probe in admitDirectoryCompaction.
                         if (raft.host.http_host.server.cfg.raft_directory_transfer and
-                            !protocol.supportsRaftPortableSnapshotFloor(active_protocol_version) and
-                            !protocol.isMountedStatementFloor(active_protocol_version))
+                            !protocol.isRaftDirectoryMarker(active_protocol_version))
                             return protocol_preflight.admissionFailure(protocol.raft_portable_native_snapshot_protocol_version, required_protocol_version);
                         if (active_protocol_version < minimum_protocol_version) {
                             if (protocol.contextArtifactProtocolVersion(req) != null) return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
@@ -81179,7 +81203,7 @@ fn consumerTests() type {
             fake.mixed = true;
             const mixed = try server.probeArtifactReaders(a, plan, 37, 30, deadline, null);
             try std.testing.expectEqual(protocol.batch_protocol_version, mixed.activatable_version);
-            try std.testing.expect(!mixed.peers_statement_v1);
+            try std.testing.expect(!mixed.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, protocol.raft_portable_native_snapshot_protocol_version, 30, deadline, null));
         }
 
@@ -81237,7 +81261,6 @@ fn consumerTests() type {
             fake.versions[1] = cleanup;
             const upgraded = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
             try std.testing.expectEqual(cleanup, upgraded.activatable_version);
-            try std.testing.expect(!upgraded.peers_statement_v1);
             try std.testing.expect(!upgraded.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expectEqualSlices(usize, &.{ 2, 2, 1 }, &fake.probes);
             const proposal = try DataServer.raftBatchRequestForActiveProtocol(request, upgraded.activatable_version, 999);
@@ -81249,25 +81272,23 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), server.dataRaftBatchProtocolPreflight(alloc, incomplete, required, deadline, null).activatable_version);
             fake.decoders[2] = Fake.profile;
             const partial = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
-            try std.testing.expect(partial.peers_statement_v1);
             try std.testing.expect(!partial.admitsStatementInstall(plan.conf_state_fingerprint));
-            const floor = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
-            fake.versions = @splat(floor);
+            const floor = Fake.profile;
+            const batch = @import("../common/data_raft_protocol.zig").batch_protocol_version;
+            fake.versions = @splat(batch);
             fake.versions[2] -= 1;
             const lagging = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(!lagging.admitsStatementInstall(plan.conf_state_fingerprint));
-            fake.versions[2] = floor;
+            fake.versions[2] = batch;
             // Neither an obsolete statement decoder nor an unknown future
             // protocol can authorize this binary's ordered handoff.
             for ([_]u16{ 6, 7, 20, 21, Fake.profile - 1, Fake.profile + 1 }) |incompatible| {
                 fake.decoders[2] = incompatible;
                 const mismatch = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
-                try std.testing.expect(!mismatch.peers_statement_v1);
                 try std.testing.expect(!mismatch.admitsStatementInstall(plan.conf_state_fingerprint));
             }
             fake.decoders[2] = Fake.profile;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
-            try std.testing.expect(ready.peers_statement_v1);
             try std.testing.expectEqual(linked_storage, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
             {
@@ -81284,6 +81305,17 @@ fn consumerTests() type {
                 const checkpoint = protocol.raft_portable_native_snapshot_protocol_version;
                 fake.versions = @splat(checkpoint);
                 try std.testing.expectEqual(checkpoint, server.dataRaftBatchProtocolPreflight(alloc, plan, checkpoint, deadline, null).activatable_version);
+                var protected = plan;
+                protected.statement_carrier = checkpoint;
+                try std.testing.expectEqual(mounted, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
+                for ([_]u16{ protocol.batch_protocol_version, protocol.quepaxa_portable_native_snapshot_protocol_version, mounted }) |other| {
+                    fake.versions[2] = other;
+                    try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                }
+                fake.versions = @splat(checkpoint);
+                protected.statement_carrier = 0;
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
                 for ([_]u16{ protocol.quepaxa_generation_successor_decoder_version, mounted, mounted + 1 }) |other| {
                     fake.versions[2] = other;
                     try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, checkpoint, deadline, null).activatable_version);
@@ -81296,7 +81328,6 @@ fn consumerTests() type {
             var backup_plan = plan;
             backup_plan.conf_state_fingerprint = DataServer.dataRaftConfStateFingerprint(.{ .voters = &voters });
             const before = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
-            try std.testing.expect(before.peers_statement_v1);
             voters[3] = 5;
             backup_plan.conf_state_fingerprint = DataServer.dataRaftConfStateFingerprint(.{ .voters = &voters });
             try std.testing.expect(before.conf_state_fingerprint != backup_plan.conf_state_fingerprint);
@@ -81304,12 +81335,10 @@ fn consumerTests() type {
             backup_plan.peers = &.{ plan.peers[0], plan.peers[1], .{ .node_id = 5, .raft_url = "http://peer-5" } };
             fake.decoders[2] = 12;
             const prior_profile = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
-            try std.testing.expectEqual(floor, prior_profile.activatable_version);
-            try std.testing.expect(!prior_profile.peers_statement_v1);
+            try std.testing.expectEqual(@as(u16, 0), prior_profile.activatable_version);
             try std.testing.expect(!prior_profile.admitsStatementInstall(backup_plan.conf_state_fingerprint));
             fake.decoders[2] = Fake.profile;
             const reprobed = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
-            try std.testing.expect(reprobed.peers_statement_v1);
             try std.testing.expectEqual(linked_storage, reprobed.admitsStatementInstall(backup_plan.conf_state_fingerprint));
             server.metadata_http_service = null;
             try std.testing.expectError(if (linked_storage) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementSuccessor(&server, alloc, 21, "docs", 1, @splat(0), .init(0)));
@@ -81391,7 +81420,7 @@ fn consumerTests() type {
             }, ready, @splat(5), "stale", deadline, &accepted));
             try std.testing.expect(accepted == null);
             fake.decoders[0] = Fake.profile + 1;
-            try std.testing.expect(!server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null).peers_statement_v1);
+            try std.testing.expect(!server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null).admitsStatementInstall(plan.conf_state_fingerprint));
         }
 
         test "raft proposal materializes a default batch timestamp exactly once" {

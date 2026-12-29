@@ -10836,7 +10836,7 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
         if (!std.mem.eql(u8, documents.start, request.range_start.slice()) or
             !std.mem.eql(u8, documents.end, request.range_end.slice())) return error.SnapshotRangeMismatch;
         const protocol = try state.batchProtocolVersion(request.group_id);
-        if (protocol < @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version)
+        if (!@import("../common/data_raft_protocol.zig").isRaftDirectoryMarker(protocol))
             return error.UnsupportedSnapshotFormat;
         const native = @import("../raft/storage/native_snapshot.zig");
         const identity = try native.identity(state.native_primary orelse return error.NativeSnapshotRequired);
@@ -11091,10 +11091,14 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
     if (prepared.portable_backend == .raft and capture.managed_source == null)
         return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);
     const protocol = @import("../common/data_raft_protocol.zig");
-    const required = if (prepared.portable_backend == .raft) protocol.raft_portable_native_snapshot_protocol_version else protocol.quepaxa_portable_native_snapshot_protocol_version;
+    const marker = prepared.prepared.group_protocol_version;
+    const eligible = if (prepared.portable_backend == .raft)
+        protocol.isRaftDirectoryMarker(marker)
+    else
+        protocol.isMountedStatementFloor(marker) or protocol.supportsPortableSnapshotFloor(marker);
     if (prepared.portable_backend != null and capture.managed_source != null and
         (capture.release_lease == null or prepared.prepared.owner.snapshot_authority == null or
-            prepared.prepared.group_protocol_version < required))
+            !eligible))
         return storageOwnerStatusFromError(error.UnsupportedSnapshotFormat);
     const Adapter = struct {
         pub fn measurePortable(ptr: *anyopaque) anyerror!u64 {
