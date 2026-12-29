@@ -94,6 +94,15 @@ const arch_families = std.EnumArray(ArchType, built.Family).init(.{
     .layoutlmv3 = .layoutlmv3,
 });
 
+/// Whether this build includes `tag`'s payload. A function that reads a
+/// payload through a `*ArchConfig` must return early when this is false:
+/// Zig 0.17 lowers a pointer access of a `noreturn` union payload to an
+/// unconditional trap at the access, even behind a runtime tag check, so the
+/// tag check alone does not protect a pruned development build.
+pub fn hasPayload(comptime tag: ArchType) bool {
+    return comptime @FieldType(ArchConfig, @tagName(tag)) != noreturn;
+}
+
 /// Builds `ArchConfig.tag`, or fails when this build excludes the family.
 fn arch(comptime tag: ArchType, value: anytype) error{ArchitectureNotBuilt}!ArchConfig {
     if (comptime @FieldType(ArchConfig, @tagName(tag)) == noreturn) return built.notBuilt(comptime arch_families.get(tag));
@@ -1160,6 +1169,7 @@ test "context generation keeps GGUF EOS defaults with a minimal model sidecar" {
 
 pub fn applyQualifiedGlinerSpecialtyExecutionPolicy(arch_config: *ArchConfig, profile: gliner_specialty.Profile) !void {
     if (profile != .pii) return;
+    if (comptime !hasPayload(.gliner)) return error.UnsupportedGlinerSpecialtyArtifact;
     if (arch_config.* != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
 }

@@ -962,6 +962,7 @@ pub fn maybeInferGptAttentionLayoutFromStore(
     all_names: [][]const u8,
     arch_config: *ArchConfig,
 ) !void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     var cfg = switch (arch_config.*) {
         .gpt => |value| value,
         else => return,
@@ -1407,6 +1408,7 @@ fn normalizeGgufMoeExpertWeight(layer: usize, suffix: []const u8, prefix: []cons
 }
 
 fn refineArchConfigFromWeights(arch_config: *ArchConfig, weights: *const std.StringHashMapUnmanaged(LoadedWeight)) void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     switch (arch_config.*) {
         .gpt => |*cfg| refineGptConfigFromWeights(cfg, weights),
         else => {},

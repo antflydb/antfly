@@ -255,6 +255,7 @@ fn refineArchConfigFromStore(
     all_names: [][]const u8,
     arch_config: *ArchConfig,
 ) !void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     switch (arch_config.*) {
         .gpt => |*cfg| try refineGptConfigFromStore(allocator, store, all_names, cfg),
         else => {},
@@ -1573,6 +1574,7 @@ fn disablePrefetchWorkerDebug() bool {
 /// `language_model.*`, without the `model.` root of the conditional
 /// generation wrapper its config's model type implies.
 fn unwrapBareLanguageModelPrefix(arch_config: *ArchConfig, names: []const []const u8) void {
+    if (comptime !model_definition.hasPayload(.gpt)) return;
     if (arch_config.* != .gpt or !std.mem.eql(u8, arch_config.gpt.weight_prefix, "model.language_model")) return;
     var wrapped = false;
     var bare = false;
@@ -1596,6 +1598,7 @@ pub const glide_decoder_prepared_bytes: usize = 256 * 1024 * 1024;
 pub fn applyGlinerDecideMetalExecutionPolicy(arch_config: *ArchConfig, backend: BackendType, identity: ?gliner_decide_qualification.Identity) !void {
     if (backend != .metal) return;
     _ = gliner_decide_qualification.metalExecutionPolicy(identity orelse return) orelse return;
+    if (comptime !model_definition.hasPayload(.gliner)) return error.UnsupportedGlinerDecisionArtifact;
     if (arch_config.* != .gliner) return error.UnsupportedGlinerDecisionArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
     arch_config.gliner.metal_decide_execution_policy = true;
