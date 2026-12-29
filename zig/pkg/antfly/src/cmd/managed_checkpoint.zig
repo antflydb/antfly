@@ -34,7 +34,7 @@ const usage =
     \\Owner sends one local action with ANTFLY_API_KEY. Verify state before retrying.
     \\
     \\Local actions are enroll, preview, pause, resume and refresh.
-    \\Remote actions are start, confirm_slot, collect, publish, verify and retry.
+    \\Remote actions are start, confirm_slot, collect, publish, verify, retry and supersede.
     \\Remote actions require --url and ANTFLY_API_KEY. HTTPS requires hybrid TLS.
     \\ANTFLY_TLS_CA_FILE may name an absolute CA bundle.
     \\
@@ -46,6 +46,9 @@ const usage =
     \\changes. Confirm each installed file and approval with confirm_slot.
     \\Preview, retry and verify also accept {"binding": ..., "generation": N}.
     \\Use retry for a pending command. Verify only observes a committed archive.
+    \\After an election, supersede a pinned collect or publish with the new
+    \\leader's current and ballot at the exact journal generation. Confirm all
+    \\installed slots again, collect the new ballot and obtain fresh approvals.
     \\A successful publication or verification does not authorize key retirement.
     \\Keep the journal directory and its reported key dependency in recovery inventory.
     \\Quiesce the operator, run preview and pass --checkpoint-journal <directory>
@@ -65,11 +68,12 @@ const Action = enum {
     @"resume",
     refresh,
     retry,
+    supersede,
 
     fn remote(self: Action) bool {
         return switch (self) {
             .enroll, .preview, .pause, .@"resume", .refresh => false,
-            .start, .confirm_slot, .collect, .publish, .verify, .retry => true,
+            .start, .confirm_slot, .collect, .publish, .verify, .retry, .supersede => true,
         };
     }
 
@@ -127,7 +131,7 @@ const Input = struct {
             (self.binding != null and !action.acceptsBinding()) or
             (self.generation == null) != (action == .enroll) or self.generation == 0 or
             (self.source_manifest != null) != (action == .start) or
-            (self.ballot != null) != (action == .collect)) return error.InvalidArguments;
+            (self.ballot != null) != (action == .collect or action == .supersede)) return error.InvalidArguments;
         if (self.source_manifest) |bytes| {
             if (bytes.len == 0 or bytes.len > change.max_manifest) return error.InvalidCheckpointActivation;
         }
@@ -287,6 +291,12 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
             .install, .approve, .verify => return error.InvalidCheckpointActivation,
         }
     }
+    if (action == .supersede) {
+        if (before.pending_command == null or (before.phase != .collect and before.phase != .publish))
+            return error.IncompleteCheckpointActivation;
+        if (input.generation.? != before.generation) return error.CheckpointActivationChanged;
+        return store.supersede(source, a, context, before, controller orelse return error.InvalidArguments, input.ballot.?);
+    }
     if (before.pending_command != null) return error.MetadataMutationOutcomeUnknown;
     if (action == .verify) {
         if (before.phase != .verify) return error.IncompleteCheckpointActivation;
@@ -302,7 +312,7 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
         .confirm_slot => .confirm_slot,
         .collect => .{ .collect = input.ballot.? },
         .publish => .publish,
-        .enroll, .preview, .retry, .verify => unreachable,
+        .enroll, .preview, .retry, .verify, .supersede => unreachable,
     };
     if (!action.remote()) return active.advanceAt(source, a, context, store.journal(), before, step);
     var turn = try store.begin(source, a, context, active);
@@ -347,11 +357,14 @@ test "managed checkpoint activation operator accepts only typed administrative a
     try t.expectError(error.InvalidArguments, Options.parse("verify", &missing));
     var valid: Args = .{ .values = &remote };
     try t.expectEqual(.confirm_slot, (try Options.parse("confirm_slot", &valid)).action);
+    var election: Args = .{ .values = &remote };
+    try t.expectEqual(.supersede, (try Options.parse("supersede", &election)).action);
     var cold: Input = .{ .binding = .{ .ref = .{ .data_group = 37, .operation = @splat(3) }, .voters = 3 }, .generation = 1 };
     try cold.validate(.preview);
     try cold.validate(.retry);
     try cold.validate(.verify);
     try t.expectError(error.InvalidArguments, cold.validate(.publish));
+    try t.expectError(error.InvalidArguments, cold.validate(.supersede));
     cold.source_manifest = "unexpected";
     try t.expectError(error.InvalidArguments, cold.validate(.retry));
     cold.source_manifest = null;
@@ -401,6 +414,99 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectEqualStrings("verified stopped checkpoint journal", std.mem.trimEnd(u8, result.stdout, "\r\n"));
     }
 
+    const Election = enum { collect, publish, published };
+
+    fn exerciseElection(a: A, base: anytype, commit: @import("../metadata/managed_successor_archive.zig").Commit, keys: local.common_directory_key.Managed, path: []const u8, election: Election) !void {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const context: Context = .{ .setting_admin = true };
+        var owner: plan.testing.Owner(@TypeOf(base)) = .{
+            .a = arena.allocator(),
+            .base = base,
+            .current = commit.current,
+            .revision = commit.published.revision,
+        };
+        const controller = try plan.Controller.init(a, commit.current);
+        const prior: change.Ballot = .{ .decision = commit.decision, .converted_manifest = commit.converted_manifest };
+        const pinned = blk: {
+            const store = try journal.Store.open(a, context, path, keys, &controller, .create);
+            defer store.close();
+            const log = store.journal();
+            _ = try controller.advance(&owner, a, context, log, .{ .start = commit.source_manifest });
+            for (commit.installations) |*candidate|
+                _ = try controller.advance(&owner, a, context, log, .{ .install = candidate });
+            if (election != .collect) {
+                _ = try controller.advance(&owner, a, context, log, .{ .collect = prior });
+                for (commit.approvals) |*proof|
+                    _ = try controller.advance(&owner, a, context, log, .{ .approve = proof });
+            }
+            const step: plan.Step = if (election == .collect) .{ .collect = prior } else .publish;
+            owner.before_apply = error.CheckpointActivationChanged;
+            try t.expectError(error.CheckpointActivationChanged, controller.advance(&owner, a, context, log, step));
+            try t.expect((try controller.preview(log)).pending_command == null);
+            owner.before_apply = if (election == .published) null else error.CheckpointLeaderUnavailable;
+            if (election == .published) owner.lose = 2;
+            try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, log, step));
+            owner.before_apply = null;
+            break :blk try controller.preview(log);
+        };
+        const digest = pinned.pending_command.?;
+        var out: Report = .{};
+        defer out.deinit(a);
+        var input: Input = .{ .current = commit.current, .generation = pinned.generation, .ballot = prior };
+        const calls = owner.calls;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        const elected = try successor.plan(a, commit.current, commit.current.voters[1].node, commit.decision.cut.leader_term + 1);
+        input.ballot.?.decision = elected;
+        input.generation = pinned.generation - 1;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(calls, owner.calls);
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        if (election == .published) {
+            // The old publication won the metadata race. Only its exact
+            // archive may answer. The new ballot cannot consume the pin.
+            try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+            try t.expectEqual(digest, out.next.?.pending_command.?);
+            try invoke(a, &owner, keys, path, .retry, .{ .generation = out.generation, .binding = controller.binding() }, &out);
+            try t.expectEqual(commit.published, out.confirmed.?.published.?);
+            try t.expectEqual(1, owner.publications);
+            return;
+        }
+        // The new ballot won, but its acknowledgments and subsequent
+        // observations were lost or stale. Keep the original outbox.
+        owner.lose = 2;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .retry, .{ .generation = out.generation, .binding = controller.binding() }, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        owner.collection_reply = .wrong_digest;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        owner.collection_reply = .stale_revision;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        owner.collection_reply = .valid;
+        input.generation = out.generation;
+        try invoke(a, &owner, keys, path, .supersede, input, &out);
+        try t.expect(out.next.?.phase == .install and out.next.?.slot.? == 1);
+        try t.expect(out.next.?.pending_command == null and out.confirmed.?.published == null);
+        try t.expectEqual(elected, out.confirmed.?.decision.?);
+        const resumed = try journal.Store.reopen(a, context, path, keys, controller.binding(), out.generation.?);
+        defer resumed.close();
+        const resumed_log = resumed.journal();
+        for (commit.installations) |*candidate| {
+            const slot = try controller.advance(&owner, a, context, resumed_log, .confirm_slot);
+            try t.expectEqual(candidate.recipient(), slot.confirmed.?.receipt.?.recipient);
+        }
+        _ = try controller.advance(&owner, a, context, resumed_log, .{ .collect = input.ballot.? });
+        try t.expectError(error.SignatureVerificationFailed, controller.advance(&owner, a, context, resumed_log, .{ .approve = &commit.approvals[0] }));
+        try t.expect((try controller.preview(resumed_log)).phase == .approve);
+        try t.expectEqual(0, owner.publications);
+    }
+
     pub fn exercise(a: A, base: anytype, commit: @import("../metadata/managed_successor_archive.zig").Commit) !void {
         const client = @import("../metadata/managed_checkpoint_client.zig");
         var tmp = t.tmpDir(.{});
@@ -422,6 +528,10 @@ pub const testing = if (@import("builtin").is_test) struct {
             .provider = before.provider(),
             .required_wal_cipher = .aes256_gcm,
         };
+        for (std.enums.values(Election)) |election| {
+            const directory = try std.fs.path.join(scratch, &.{ root, @tagName(election) });
+            try exerciseElection(a, base, commit, keys, directory, election);
+        }
         const context: Context = .{ .setting_admin = true };
         var owner: plan.testing.Owner(@TypeOf(base)) = .{
             .a = scratch,

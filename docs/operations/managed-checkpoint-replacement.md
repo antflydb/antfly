@@ -192,6 +192,17 @@ Inspect the authenticated cursor and save its generation before continuing.
 - If `next.pending_command` is present, use remote `retry` with the same
   binding and generation. It replays the recorded command. Avoid starting
   another reservation or changing candidate files.
+- If a pending `collect` or `publish` cannot complete after an election,
+  wait for the full successor roster to report a stable higher term. Obtain
+  `current` and `ballot` from the new leader's `ballot` action. Save both
+  with the exact journal `generation` and pass that input to remote
+  `supersede`. The membership and converted checkpoint must be unchanged.
+  The operator keeps the original pending command until it reads back the
+  replacement ballot from the same metadata reservation. If publication
+  already won, use `retry` to recover its archive. After an uncertain reply,
+  run `preview` again and use the latest generation. A successful
+  `supersede` returns to `install`. Confirm every installed slot again,
+  collect the new ballot and obtain fresh voter approvals.
 - Use local `pause` and `resume` at a confirmed boundary. Pausing keeps the
   reservation and the committed prefix intact.
 - If a voter restarts or the leader changes during collection, obtain the

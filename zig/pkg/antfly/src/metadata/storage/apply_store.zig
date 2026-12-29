@@ -7291,7 +7291,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         }
         const collect: checkpoint_change.Command = .{ .collect = .{ .ref = reservation, .ballot = .{ .decision = decision, .converted_manifest = converted } } };
         const before_ballot = owner.index;
-        try t.expectError(error.ReadUnavailable, client.submit(&owner, a, context, &collect));
+        try t.expectError(error.CheckpointLeaderUnavailable, client.submit(&owner, a, context, &collect));
         try t.expectEqual(before_ballot, owner.index);
         try owner.append(.{ .upsert_store = reports[2] });
         _ = try client.submit(&owner, a, context, &collect);
@@ -7317,7 +7317,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
                     const address: checkpoint_change.Address = .{ .data = data, .part = .approval, .slot = slot };
                     try t.expect(try address.read(&read, group) == null);
                 }
-                try t.expectError(error.ReadUnavailable, client.submit(&owner, a, context, &vote));
+                try t.expectError(error.CheckpointLeaderUnavailable, client.submit(&owner, a, context, &vote));
                 try t.expectEqual(before_vote + 2, owner.index);
                 try owner.append(.{ .upsert_store = reports[2] });
             }
@@ -7334,7 +7334,7 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         follower.group_statuses[0].local_leader = false;
         try owner.append(.{ .upsert_store = follower });
         const before_leader = owner.index;
-        try t.expectError(error.ReadUnavailable, client.submit(&owner, a, context, &publish));
+        try t.expectError(error.CheckpointLeaderUnavailable, client.submit(&owner, a, context, &publish));
         try t.expectEqual(before_leader, owner.index);
         try t.expectEqualSlices(u8, &try floor.encode(), try store.store.get(a, floor_key));
         try owner.append(.{ .upsert_store = reports[0] });
@@ -7352,6 +7352,43 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
             const raw_publish = try std.json.Stringify.valueAlloc(a, publish, .{});
             try t.expectError(error.ReadUnavailable, store.managedCheckpointChangeTxn(&fork, group, raw_publish, .preflight));
             try t.expectError(error.StaleManagedCheckpointChange, store.managedCheckpointChangeTxn(&fork, group, raw_publish, .commit));
+            try t.expectEqualSlices(u8, &try floor.encode(), try fork.get(floor_key));
+
+            // All voters now agree on the new term, but a missing leader
+            // is still transient. Only a stable cut rejects a fresh ballot.
+            for (reports[0..2]) |report| {
+                var waiting = report;
+                waiting.group_statuses = try a.dupe(metadata.GroupStatusReport, report.group_statuses);
+                waiting.group_statuses[0].raft_term += 1;
+                waiting.group_statuses[0].local_leader = false;
+                _ = try store.updateListingStoreTxn(&fork, group, waiting.store_id, waiting);
+            }
+            try t.expectError(error.ReadUnavailable, store.managedCheckpointChangeTxn(&fork, group, raw_publish, .preflight));
+            newer.group_statuses[0].local_leader = true;
+            _ = try store.updateListingStoreTxn(&fork, group, newer.store_id, newer);
+            try t.expectError(error.CheckpointActivationChanged, store.managedCheckpointChangeTxn(&fork, group, raw_publish, .preflight));
+            const raw_collect = try std.json.Stringify.valueAlloc(a, collect, .{});
+            try t.expectError(error.CheckpointActivationChanged, store.managedCheckpointChangeTxn(&fork, group, raw_collect, .preflight));
+
+            // Commit a higher ballot. Even if all old reports reappear,
+            // delayed proposals cannot revive the prior ballot or votes.
+            const elected = try successor.plan(a, current, newer.node_id, decision.cut.leader_term + 1);
+            var refreshed = collect;
+            refreshed.collect.ballot.decision = elected;
+            const replacement = try std.json.Stringify.valueAlloc(a, refreshed, .{});
+            _ = try store.managedCheckpointChangeTxn(&fork, group, replacement, .commit);
+            for (reports, 1..) |report, slot| {
+                const address: checkpoint_change.Address = .{ .data = data, .part = .approval, .slot = slot };
+                try t.expect(try address.read(&fork, group) == null);
+                _ = try store.updateListingStoreTxn(&fork, group, report.store_id, report);
+            }
+            try t.expectError(error.StaleManagedCheckpointChange, store.managedCheckpointChangeTxn(&fork, group, raw_collect, .commit));
+            try t.expectError(error.StaleManagedCheckpointChange, store.managedCheckpointChangeTxn(&fork, group, raw_publish, .commit));
+            const readback = try std.json.Stringify.valueAlloc(a, checkpoint_change.Command{ .inspect = .{ .ref = reservation, .collected = true } }, .{});
+            const confirmed = try store.managedCheckpointChangeTxn(&fork, group, readback, .preflight);
+            try t.expect(confirmed.observed);
+            try t.expectEqual(elected, confirmed.decision.?);
+            try t.expectEqual(checkpoint_change.Progress.commandDigest(replacement), confirmed.collected_sha256.?);
             try t.expectEqualSlices(u8, &try floor.encode(), try fork.get(floor_key));
         }
 
@@ -34620,11 +34657,18 @@ pub const ApplyStore = struct {
             const status = report.group_statuses[0];
             if (!status.local_voter or !status.voter_set_known or status.voter_count != nodes.len or
                 !std.meta.eql(roster, status.voter_set_fingerprint) or status.joint_consensus or status.transition_pending or
-                status.raft_applied_index < decision.target.converted.cut.index or status.raft_term != cut.leader_term)
+                status.raft_applied_index < decision.target.converted.cut.index or status.raft_term < cut.leader_term or
+                (leader.term != 0 and status.raft_term != leader.term))
                 return error.ReadUnavailable;
             leader.observe(status.raft_term, if (status.local_leader) id.node_id else null);
         }
-        if (try leader.requireLeader() != cut.leader) return error.CheckpointActivationChanged;
+        // Reject a fresh submission only when the full roster has reported
+        // the same stable term and leader. A partial election, including a
+        // lone higher-term follower, is still unavailable. This refusal is
+        // never evidence that an earlier ambiguous publication lost.
+        if (leader.conflicting_leaders) return error.ReadUnavailable;
+        const node = try leader.requireLeader();
+        if (leader.term != cut.leader_term or node != cut.leader) return error.CheckpointActivationChanged;
     }
 
     fn requireCheckpointInstallationTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, pending: managed_birth.Pending, previous: managed_cohort.Cohort, pins: []const successor_files.Wrapping, candidate: *const successor_files.Installation) !void {
