@@ -27866,8 +27866,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.frame_parallel_row_kernels or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) return null;
         if (!metal_runtime.qkvHeadsGeometrySupported(r.heads, r.kv_heads, r.head_dim, r.rope_dim)) return null;
-        if (!metal_runtime.antflyQkvHeadsAvailable(self.provider_impl)) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        // The kernel encodes into a frame. A call outside one (a plan's
+        // first, eager ask) runs in a frame of its own, so the answer is the
+        // same in and out of frames and the plan's guide holds.
+        const cb = self.computeBackend();
+        const own_frame = !metal_runtime.hasActiveFrame(runtime);
+        if (own_frame and !(try cb.decoderRuntimeBeginFrame())) return null;
+        var own_frame_open = own_frame;
+        defer if (own_frame_open) cb.decoderRuntimeCancelFrame() catch {};
+        if (!metal_runtime.antflyQkvHeadsAvailable(self.provider_impl)) return null;
         const q = denseDeviceF32(r.q) orelse return null;
         const k = denseDeviceF32(r.k) orelse return null;
         const v = denseDeviceF32(r.v) orelse return null;
@@ -27907,7 +27915,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .v_eps = r.eps,
             .qk_eps = r.eps,
         })) orelse return null;
-        return try self.takeTensorResults(ops.LinearNoBiasTripleResult, .{ .first = result.q, .second = result.k, .third = result.v });
+        const triple = try self.takeTensorResults(ops.LinearNoBiasTripleResult, .{ .first = result.q, .second = result.k, .third = result.v });
+        if (own_frame) {
+            own_frame_open = false;
+            cb.decoderRuntimeSubmitAndWaitFrame() catch |err| {
+                cb.free(triple.first);
+                cb.free(triple.second);
+                cb.free(triple.third);
+                return err;
+            };
+        }
+        return triple;
     }
 
     fn ropePerItemOp(
