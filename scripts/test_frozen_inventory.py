@@ -1430,6 +1430,105 @@ def test_mounted_decoder_enrollment_follows_source_scope(tmp_path, narrow, state
             verify()
 
 
+def _mount_on_other_device(monkeypatch, root):
+    from recovery import snapshots
+
+    generation = snapshots.file_generation
+    mounted = {generation(p.lstat())[:2] for p in (root, *root.rglob("*"))}
+
+    def other_device(info):
+        token = generation(info)
+        return (token[0] + 1, *token[1:]) if token[:2] in mounted else token
+
+    monkeypatch.setattr(snapshots, "file_generation", other_device)
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("kind", ["staged", "frozen", "image"])
+def test_mounted_table_discovers_retained_siblings_after_audit(
+    tmp_path, monkeypatch, narrow, kind
+):
+    from recovery.retained_inventory import table_sibling_snapshot
+    from recovery.snapshots import (
+        MountedGenerations,
+        check_mounts,
+        verify_mounted_files,
+    )
+
+    group = tmp_path / "group-5"
+    table = group / "table-db"
+    table.mkdir(parents=True)
+    key = table / "directory.key"
+    key.write_bytes(b"successor")
+    envelopes = {key: hashlib.sha256(key.read_bytes()).hexdigest()}
+    initial, _ = table_sibling_snapshot(table)
+    owners = {table if narrow else group: "active"}
+    verified = MountedGenerations()
+    verify_mounted_files(owners, set(), envelopes, generations=verified)
+
+    frozen = group / ("table-db.frozen-import-" + "ab" * 32)
+    if kind == "image":
+        copy = group / (frozen.name + ".generation-images") / ("cd" * 32)
+        copy.mkdir(parents=True)
+        (copy / "manifest.bin").write_bytes(b"sealed")
+        (copy / "generation-image.json").touch()
+    else:
+        copy = frozen if kind == "frozen" else group / "table-db.restore-stage-a-1"
+        (copy / "change_journal").mkdir(parents=True)
+        (copy / "change_journal/directory.key").write_bytes(b"journal")
+        if kind == "frozen":
+            frozen.with_name(frozen.name + ".enrolled").touch()
+    (copy / "directory.key").write_bytes(b"predecessor")
+    assert table_sibling_snapshot(table)[0] != initial
+    with pytest.raises(ValueError, match="changed during verification"):
+        verified.check()
+    # A new mounted walk must also notice a copy already present at its start.
+    with pytest.raises(
+        ValueError, match="unlisted mounted directory key|incomplete mounted enrollment"
+    ):
+        verify_mounted_files(owners, set(), envelopes)
+
+    if narrow:
+        # Each approved root keeps its own scope, even when the root is a
+        # single sealed image below an otherwise unlisted image directory.
+        def scope(name, root):
+            policy = dict(directory_envelope_roots=[str(root)], repository_roots=[])
+            return name, policy, ()
+
+        owners = check_mounts(
+            [scope("active", table), scope("retained", copy)], {"retained"}
+        )
+        for path in copy.rglob("directory.key"):
+            envelopes[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        _mount_on_other_device(monkeypatch, copy)
+        receipt = verify_mounted_files(owners, {"retained"}, envelopes)
+        assert receipt["verified_local_envelopes"] == 1
+        assert receipt["verified_envelopes"] == len(envelopes) - 1
+        (copy / "directory.key").write_bytes(b"changed")
+        with pytest.raises(ValueError, match="mounted file differs from audit"):
+            verify_mounted_files(owners, {"retained"}, envelopes)
+
+
+def test_mounted_narrow_siblings_share_the_scan_budget(tmp_path):
+    from recovery.snapshots import verify_mounted_files
+
+    table = tmp_path / "group-2/table-db"
+    table.mkdir(parents=True)
+    key = table / "directory.key"
+    key.write_bytes(b"primary")
+    args = {table: "active"}, set(), {key: hashlib.sha256(b"primary").hexdigest()}
+    # Independently inventoried voter WALs stay outside the narrow table cut.
+    (table.parent / "wal").mkdir()
+    (table.parent / "wal/directory.key").touch()
+    (table.parent / "table-db.antfly-generation.lock").touch()
+    with pytest.raises(ValueError, match="scan limit exceeded"):
+        verify_mounted_files(*args, max_entries=3)
+    assert verify_mounted_files(*args, max_entries=4)["checked_entries"] == 4
+    (table.parent / ("table-db.frozen-import-" + "ab" * 32 + ".enrolled")).touch()
+    with pytest.raises(ValueError, match="incomplete mounted enrollment"):
+        verify_mounted_files(*args)
+
+
 def test_narrow_table_parent_listing_is_not_part_of_the_mounted_volume(
     tmp_path, monkeypatch
 ):
@@ -1439,14 +1538,7 @@ def test_narrow_table_parent_listing_is_not_part_of_the_mounted_volume(
     table.mkdir(parents=True)
     key = table / "directory.key"
     key.write_bytes(b"primary")
-    generation = snapshots.file_generation
-    mounted = {generation(path.lstat())[:2] for path in (table, key)}
-
-    def other_device(info):
-        token = generation(info)
-        return (token[0] + 1, *token[1:]) if token[:2] in mounted else token
-
-    monkeypatch.setattr(snapshots, "file_generation", other_device)
+    _mount_on_other_device(monkeypatch, table)
     receipt = snapshots.verify_mounted_files(
         {table: "restore"}, {"restore"}, {key: hashlib.sha256(b"primary").hexdigest()}
     )
