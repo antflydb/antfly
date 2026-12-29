@@ -6006,9 +6006,10 @@ test "gpt generation estimate covers a sliding ring larger than global growth" {
         16,
         .split_swa_ring,
     );
-    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: 17 known
-    // tokens are two pages, four with the slack, of 2 x 512 rows.
-    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 64 * 4_096), estimate.kv_bytes);
+    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: the known
+    // tokens plus generationMaxInflightTokens' 34-row margin (two verify spans
+    // in flight) take 72 rows of 2 x 512 with the slack.
+    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 72 * 4_096), estimate.kv_bytes);
 }
 
 test "a routed-expert Gemma request at its context limit is charged a layer at a time" {
