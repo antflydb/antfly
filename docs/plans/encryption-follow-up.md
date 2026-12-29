@@ -10,8 +10,8 @@ the builds it names.
 Use `-Dlocal-inference=false -Dstrip=true -j1` for encryption builds.
 Run focused correctness checks in Debug and measure performance in ReleaseFast.
 
-- [ ] Record the packaged CLI, shared library and managed recovery driver
-  results. Check live spool mount loss, offline rekey and voter replacement.
+- [x] Record the [packaged CLI, shared library and recovery driver results](#results-on-the-2289-merge).
+  Check live spool mount loss, offline rekey and voter replacement.
 - [ ] Verify the restore deadline and admitted-job receipt against the
   packaged CLI. Check encrypted snapshot transfer and interrupted publication
   on both consensus backends.
@@ -20,6 +20,43 @@ Run focused correctness checks in Debug and measure performance in ReleaseFast.
   for each result.
 - [ ] Keep hosted GCP recovery and deployed hybrid TLS evidence separate
   from local drills. Keep AWS qualification offline.
+
+### Results on the #2289 merge
+
+On December 29 UTC, the Zig 0.17.0 macOS arm64 build of the merged
+sources passed 159 steps, including 39 frozen-plan and 64 artifact
+HTTP tests. The package used the stripped Debug settings above. The
+export check found 177 public functions and no internal exports.
+The table gives the SHA-256 prefix of each installed file. Copies used
+for the local tests matched the installed files after the build.
+
+| File | SHA-256 prefix |
+| --- | --- |
+| `antfly` | `1d5404a680d7` |
+| `libantfly.dylib` | `614ea6117a7b` |
+| `managed-raft-recovery-tests` | `30c0bdb1bb9b` |
+
+- The driver passed all 11 replacement-control and two controlled-replica
+  tests. The [mixed-index rejoin tests](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py)
+  passed on encrypted APFS with Raft and QuePaxa in 77 seconds total.
+  For each backend the fixture left a torn journal index and a complete
+  index awaiting rename. It checked repair on writer reopen, rotated all
+  three voters one at a time and verified the cold copies.
+- PostgreSQL 18.7 passed the [live QuePaxa spool detach](../../zig/e2e/antfly/test_pgwire_replication.py)
+  in 86 seconds. The listener reported that the spool was unavailable,
+  emitted no replication data and preserved the slot across remount.
+  Protected provisioning and rewrap, offline copy and rekey, and temporary
+  index ownership passed in a separate 81-second run. Three further
+  `pg_recvlogical` cases resumed after cold mount loss, voter replacement
+  and a range merge in 78, 109 and 220 seconds respectively.
+- Nine [CLI restore cases](../../zig/e2e/antfly/test_cli.py) checked
+  destination policy and signed manifest identity. Three more passed
+  with an exhausted deadline, a bounded pause and a late terminal
+  response. Each retained the initial job receipt without resubmission.
+  These twelve cases cover the checkpoint code before the detached
+  follower and Lite promotion changes in PR #2300.
+
+## Earlier qualification
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
 original baseline at `2fd5922bae`. PR #2274 merged `dac7355183` at
@@ -108,8 +145,12 @@ behavior.
   for stale inference archives and misplaced definitions. Full
   inference-enabled builds still require both inference archives.
 - The [artifact full-text scale job](https://github.com/antflydb/antfly/actions/runs/52376973779/job/162007518992)
-  was cancelled during its build. The scale test checks three shards, at least 1,000,001
-  indexed chunks and at least 750,000 chunks on the busiest shard.
+  was cancelled during its build. On December 29 the
+  [same test](../../zig/e2e/antfly/test_artifacts.py) passed on macOS
+  arm64 in 1,406 seconds with `ANTFLY_ARTIFACT_FULL_TEXT_SCALE=1` and
+  the stripped Debug CLI `b36da18c7666` described below. The test
+  required three shards, at least 1,000,001 indexed chunks and at least
+  750,000 on the busiest shard. The original CI job remains cancelled.
 
 ### December 29 UTC default text, replication and snapshot installation
 
@@ -129,6 +170,12 @@ and both controlled replica cases.
   answer cases checked JSON and streaming delivery during withdrawal.
   The suites now require 45 Raft and 50 QuePaxa cases. These were four
   selected runs. The offline transport suite passed 1,323 tests.
+- On encrypted APFS, all three `encrypted-managed-sql` cases passed
+  in 1,069 seconds. Both shared and separate roles exercised OpenPGP
+  import, cold reopen and decryption revocation. The sparse join used
+  256 additional rows with 60 KiB payloads. Its receipt verified
+  leader failover, withdrawal of decrypt access, continued access to
+  public data and spill cleanup. This was a Debug correctness run.
 - PostgreSQL 18.7 verified protected spool provisioning, rewrap, offline
   copy and rekey. QuePaxa resumed logical replication after a cold mount
   loss, a voter replacement and a range merge. A live detach refused
