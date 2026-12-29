@@ -106,3 +106,4 @@ pub const q6_q8_head = @import("q6_q8_head.zig");
 pub const native_sampling = @import("native_sampling.zig");
 pub const cluster_screened_argmax = @import("cluster_screened_argmax.zig");
 pub const attention_inputs_partial_mrope = @import("attention_inputs_partial_mrope.zig");
+pub const encoder_block_bf16 = @import("encoder_block_bf16.zig");

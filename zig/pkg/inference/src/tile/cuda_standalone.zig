@@ -38,8 +38,8 @@ pub const Profile = struct {
     }
 };
 pub const attention: Profile = .{ .family = "attention_inputs", .file = "attention_inputs_partial_mrope_f32.ptx", .entry = "antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256", .producer = "attention_inputs_partial_mrope_f32.cu", .target = 75 };
-pub const encoder: Profile = .{ .family = "encoder_block", .file = "encoder_block_phases_bf16.ptx", .entry = "lighton_bf16_vision_norm", .producer = "encoder_block_phases_bf16.cu", .exports = &.{ encoder_entries.norm, encoder_entries.add, encoder_entries.gelu, encoder_entries.qkv_rope }, .target = 80 };
-pub const encoder_entries = .{ .norm = "lighton_bf16_vision_norm", .add = "lighton_bf16_vision_add", .gelu = "lighton_bf16_vision_gelu", .qkv_rope = "lighton_bf16_vision_qkv_rope" };
+pub const encoder: Profile = .{ .family = "encoder_block", .file = "encoder_block_phases_bf16.ptx", .entry = "antfly_layer_norm_welford_vec4_bf16", .producer = "encoder_block_phases_bf16.cu", .exports = &.{ encoder_entries.norm, encoder_entries.add, encoder_entries.gelu, encoder_entries.qkv_rope }, .target = 80 };
+pub const encoder_entries = .{ .norm = "antfly_layer_norm_welford_vec4_bf16", .add = "antfly_add_bf16", .gelu = "antfly_gelu_tanh_bf16", .qkv_rope = "antfly_bf16_qkv_rope_two_axis_bf16" };
 
 fn projection(comptime is_gelu: bool, comptime hidden: u32, comptime bf16: bool) Profile {
     const wide = hidden * 4;

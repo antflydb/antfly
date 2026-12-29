@@ -47,6 +47,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/transducer_step.cu", .data = gpu.license_header ++ "// Generated from zig/lib/tile/src/transducer_step.zig.\n#include <math.h>\n" ++ @import("antfly_tile").transducer_step.render(.cuda) },
     .{ .path = "src/ops/cuda/prototypes/head_norm_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").head_norm.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/attention_inputs_partial_mrope_f32.cu", .data = gpu.license_header ++ @import("antfly_tile").attention_inputs_partial_mrope.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/encoder_block_phases_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").encoder_block_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/block_decoder_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_decoder_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/bf16_rows_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").bf16_rows_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/causal_depthwise4_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_conv.cuda_source },
