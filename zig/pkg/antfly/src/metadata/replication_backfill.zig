@@ -10307,7 +10307,7 @@ test "metadata http service live snapshot and later streaming insert through inj
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: Allocator, _: u64, _: table_router_api.RouteBudget) !?[]u8 {
             return null;
         }
     };

@@ -21319,6 +21319,14 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn sqlMaintenanceGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        // A data gateway's kernel serves only its own replica roots. The
+        // hosted source dispatches on the captured node and store, then
+        // calls the local-only entry point at the receiver.
+        if (fence.route.execution == .native_local) {
+            if (self.routed_maintenance_source) |routed|
+                return routed.sqlMaintenanceGroupRouted(alloc, fence, group_id, table_name, body, cancellation);
+        }
         return sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation);
     }
 
@@ -23684,9 +23692,8 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
-                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
-                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
-                    tables[0].source_producer == .ordinary)
+                .transaction_protocol = if (live_catalog and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null)
                     .{ .ptr = self, .probe = transactionProtocolReady }
                 else
                     null,
@@ -23762,8 +23769,7 @@ pub const ProvisionedTableWriteSource = struct {
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null) catch |err| {
-            if (err == error.CommitDecisionUnknown)
-                public_table_http.setLastAmbiguousBatchTxnId(distributed_txn.encodeTxnIdHex(txn_id));
+            observeBatchDecisionFailure(context, txn_id, err);
             return err;
         };
     }
@@ -27708,7 +27714,11 @@ pub const HostedProvisionedTableWriteSource = struct {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try cancellation.check();
         if (fence.route.group_id != group_id) return error.TopologyChanged;
-        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
+        const router = self.router.withBudget(.{
+            .clock = .{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io },
+            .cancellation = cancellation,
+        });
+        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
         defer target.deinit(alloc);
         return switch (target) {
             .local => sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation),
@@ -28406,7 +28416,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context);
+        return commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context) catch |err| {
+            observeBatchDecisionFailure(context, txn_id, err);
+            return err;
+        };
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
@@ -30216,6 +30229,12 @@ fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
 const nextTxnTimestamp = @import("antfly_local_sources").api_local_table_writes.nextTxnTimestamp;
 
 const nextTxnId = @import("antfly_local_sources").api_local_table_writes.nextTxnId;
+
+fn observeBatchDecisionFailure(context: @import("antfly_local_sources").api_operation.RequestContext, txn_id: db_mod.types.TxnId, err: anyerror) void {
+    const failure = context.batch_failure orelse return;
+    if (err == error.CommitDecisionUnknown or err == error.AbortDecisionNotDurable)
+        failure.transaction_id = distributed_txn.encodeTxnIdHex(txn_id);
+}
 
 fn commitStatelessBatchWithRetries(
     source: anytype,
@@ -35363,16 +35382,16 @@ const HostedStructuralReconcileTestRouter = struct {
         return if (self.active_group_id == group_id) .active else .absent;
     }
 
-    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
         return if (localStatus(ptr, group_id) == .active) 1 else null;
     }
 
-    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
         if (node_id != 1) return .absent;
         return localStatus(ptr, group_id);
     }
 
-    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
         return null;
     }
 };
@@ -36640,6 +36659,18 @@ fn consumerTests() type {
             try std.testing.expectEqual(std.time.ns_per_ms, statelessBatchRetryDelayNs(0));
             try std.testing.expectEqual(2 * std.time.ns_per_ms, statelessBatchRetryDelayNs(1));
             try std.testing.expectEqual(@as(u8, 3), stateless_batch_max_attempts);
+
+            const operation = @import("antfly_local_sources").api_operation;
+            var first: operation.BatchFailure = .{};
+            var second: operation.BatchFailure = .{};
+            const id: db_mod.types.TxnId = @splat(0xac);
+            observeBatchDecisionFailure(.{ .batch_failure = &first }, id, error.CommitDecisionUnknown);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.PreDispatchDecisionAdmissionUnavailable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
+            try std.testing.expect(second.transaction_id == null);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.AbortDecisionNotDurable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(@splat(0x17)), second.transaction_id.?);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
         }
 
         test "shared stateless batch retries borrow IO and preserve unknown outcomes" {
@@ -41527,16 +41558,16 @@ fn consumerTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -43048,15 +43079,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try allocator.dupe(u8, "http://data-node");
                 }
@@ -43286,15 +43317,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try inner_alloc.dupe(u8, "http://data-node.test");
                 }
@@ -65967,16 +65998,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -66189,17 +66220,17 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     if (scenario == .parked_documents) return 2;
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     if (scenario == .parked_documents) return if (node_id == 2) .active else .absent;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (scenario == .parked_documents and node_id == 2) return try alloc_inner.dupe(u8, "http://remote");
                     return null;
                 }
@@ -66531,16 +66562,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };

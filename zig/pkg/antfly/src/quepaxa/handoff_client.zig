@@ -250,11 +250,50 @@ pub fn Client(comptime Log: type) type {
         }
 
         pub fn downloadVoterSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64) !bool {
+            return self.downloadVoterSnapshotWith(a, io, file, index, null);
+        }
+
+        fn downloadVoterSnapshotWith(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, progress: ?SnapshotResume) !bool {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
-            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk, null) catch |err| switch (err) {
+            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk, progress) catch |err| switch (err) {
                 error.HandoffSnapshotUnsupported => false,
                 else => return err,
             };
+        }
+
+        /// The receiver owns the replica root and runs a single repair. Keep
+        /// one private spool across failed attempts, never in a selectable
+        /// generation. An alternate donor must serve the same authenticated
+        /// image to continue at a nonzero offset.
+        pub fn stageVoterSnapshot(
+            self: *const Self,
+            a: std.mem.Allocator,
+            io: std.Io,
+            root: std.Io.Dir,
+            generation: std.Io.Dir,
+            name: []const u8,
+            enrollment: [32]u8,
+            index: u64,
+            prefix: [32]u8,
+        ) !void {
+            try self.context.ensureActive();
+            const partial = "quepaxa-voter-snapshot.partial";
+            var scope: [32]u8 = undefined;
+            var cut: [8]u8 = undefined;
+            std.mem.writeInt(u64, &cut, index, .little);
+            std.crypto.hash.Blake3.hash(&("QuePaxa voter snapshot".* ++ enrollment ++ cut ++ prefix), &scope, .{});
+            const progress: SnapshotResume = .{ .dir = root, .name = partial ++ ".progress", .scope = scope };
+            {
+                const file = try snapshot_files.create(io, root, partial, .preserve);
+                defer file.close(io);
+                if (!try self.downloadVoterSnapshotWith(a, io, file, index, progress)) return error.ApplicationSnapshotUnavailable;
+                try file.sync(io);
+            }
+            try self.context.ensureActive();
+            // This only stages bytes. The host authenticates the whole image
+            // against the recovered history before syncing the WAL selector.
+            try std.Io.Dir.renamePreserve(root, partial, generation, name, io);
+            try progress.clear(io);
         }
 
         pub fn resumeLearnerSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, plan: [32]u8, progress: SnapshotResume) !bool {
@@ -346,6 +385,7 @@ pub fn Client(comptime Log: type) type {
                     resuming = false;
                     continue;
                 }
+                const resumed = resuming;
                 resuming = false;
                 const piece = received.message.handoff_snapshot_piece;
                 if (probe_limit != null) {
@@ -366,6 +406,9 @@ pub fn Client(comptime Log: type) type {
                     total = piece.total;
                 } else if (total != piece.total) return error.InvalidApplicationSnapshot;
                 try file.writePositionalAll(io, piece.bytes, chunk.offset);
+                if (kind == .voter_snapshot_chunk and resumed) {
+                    std.log.info("QuePaxa voter snapshot resumed group_id={d} index={d} offset={d} total={d} donor={d}", .{ self.group, terminal, chunk.offset, total, self.donor });
+                }
                 chunk.offset += piece.bytes.len;
                 if (progress) |spool_state| {
                     if (chunk.offset == total or chunk.offset - durable >= SnapshotResume.interval) {

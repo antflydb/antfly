@@ -51,7 +51,7 @@ pub fn ensure(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentity
     const captured = context.sql_relation_owner orelse return error.SqlTemporaryRelationNotOwned;
     if (!captured.eql(owner)) return error.SqlTemporaryRelationNotOwned;
     const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-    try @import("../session/command_producer.zig").markTemporaryOwner(store, owner, context.sql_command_fence.?.*, database, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
+    try @import("../session/command_producer.zig").markTemporaryOwner(store, owner, context.sql_command_fence.?.*, database, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context);
     var buffer: [72]u8 = undefined;
     const name = try owner.namespace(&buffer);
     // This operation is independently idempotent and row-free. A failed table

@@ -1293,8 +1293,8 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
     monkeypatch.setattr(indexes, "_verify_index_file", probe)
     args = (binary, primary, parent["owner"], ring, "profiles")
 
-    def active():
-        return indexes.verify_active_leann(*args, replicated=replicated)
+    def active(*, poll=False):
+        return indexes.verify_active_leann(*args, replicated=replicated, poll=poll)
 
     def inventory(rows):
         indexes.verify_leann_inventory(
@@ -1388,18 +1388,42 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
         reports[path][field] = bad
         with pytest.raises(ValueError):
             active()
+        with pytest.raises(ValueError):
+            active(poll=True)
         reports[path][field] = previous
 
-    def change_graph(*args):
-        result = probe(*args)
-        if result["kind"] == "leann_graph":
-            graph.write_bytes(graph.read_bytes() + b"graph replacement")
-            raise ValueError("changed before reading")
-        return result
+    def replace_graph(*args):
+        report = probe(*args)
+        if report["kind"] == "leann_graph":
+            staged = graph.with_suffix(".new")
+            staged.write_bytes(b"republished")
+            staged.replace(graph)
+            if fail_before_digest:
+                raise ValueError("recovery file changed before reading")
+        return report
 
-    monkeypatch.setattr(indexes, "_verify_index_file", change_graph)
-    assert active() is None
-    with pytest.raises(ValueError, match="missing live LEANN graph"):
+    # Refuse a stale receipt even if it authenticated successfully. Only
+    # a new check from the canonical pointer may endorse the new graph.
+    for fail_before_digest in (False, True):
+        monkeypatch.setattr(indexes, "_verify_index_file", replace_graph)
+        with pytest.raises(ValueError, match="changed"):
+            active()
+        assert active(poll=True) is None
+        monkeypatch.setattr(indexes, "_verify_index_file", probe)
+        probed.clear()
+        assert active(poll=True) == graph
+        assert probed == [pointer, manifest, graph]
+
+    def overwrite_graph(*args):
+        report = probe(*args)
+        if report["kind"] == "leann_graph":
+            graph.write_bytes(b"modified in place")
+        return report
+
+    monkeypatch.setattr(indexes, "_verify_index_file", overwrite_graph)
+    with pytest.raises(ValueError, match="changed during verification"):
+        active(poll=True)
+    with pytest.raises(ValueError, match="changed during verification"):
         indexes.verify_leann_files(*args, replicated=replicated)
     monkeypatch.setattr(indexes, "_verify_index_file", probe)
     assert active() == graph
@@ -1412,7 +1436,21 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
 
     monkeypatch.setattr(indexes, "_verify_index_file", change_selection)
     with pytest.raises(ValueError, match="changed during verification"):
-        active()
+        active(poll=True)
+
+    # A graph replacement cannot hide a change of verifier or authority.
+    fail_before_digest = False
+    for control in (binary, ring, primary / "directory.key", manifest, pointer):
+
+        def replace_both(*args, control=control):
+            result = replace_graph(*args)
+            if result["kind"] == "leann_graph":
+                control.write_bytes(control.read_bytes() + b"!")
+            return result
+
+        monkeypatch.setattr(indexes, "_verify_index_file", replace_both)
+        with pytest.raises(ValueError, match="changed during verification"):
+            active(poll=True)
 
 
 @pytest.mark.parametrize("replicated", [False, True])

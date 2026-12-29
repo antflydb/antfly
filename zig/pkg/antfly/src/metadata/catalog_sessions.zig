@@ -81,12 +81,12 @@ pub const Owned = struct {
         };
     }
 
-    fn read(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Erased.ReadTxn {
+    fn read(raw: *anyopaque, a: std.mem.Allocator, context: Context, keys: []const []const u8) !Erased.ReadTxn {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const selected = try self.journal(context);
-        return Adapter.Store.readControlled(selected, a, context) catch |err| {
+        return Adapter.Store.readControlled(selected, a, context, keys) catch |err| {
             if (!self.redirect(selected, context, err)) return err;
-            return Adapter.Store.readControlled(&self.routed.adapter_store, a, context);
+            return Adapter.Store.readControlled(&self.routed.adapter_store, a, context, keys);
         };
     }
 
@@ -222,6 +222,9 @@ test "hosted SQL issuer routes fresh transactions after handoff without delegati
         try std.testing.expectEqual(owner.store.write_gate, routed.write_gate);
         try std.testing.expectError(error.DeadlineExceeded, owner.durable.beginRoutingWrite(&owner.store, .{ .deadline_ns = 1 }));
         try routed.put("receipt", "committed");
+        // Pending lease hints share the journal with ordinary command state.
+        try routed.put("\x00sql-command-producer-work-v1/" ++ @as([32]u8, @splat(1)), "");
+        try routed.put("\x00sql-command-producer-work-v1/" ++ @as([32]u8, @splat(2)), "");
         try std.testing.expectError(error.SessionWriteOutcomeUnknown, routed.commit());
     }
     for ([_]?u64{ null, null, 3 }, 0..) |generation, index| {
@@ -233,6 +236,20 @@ test "hosted SQL issuer routes fresh transactions after handoff without delegati
         var txn = try owner.durable.beginRoutingRead(&owner.store, .{});
         defer txn.abort();
         try std.testing.expectEqualStrings("committed", try txn.get("receipt"));
+        const commands = @import("../api/sql/session/command_producer.zig");
+        if (generation == null) try std.testing.expectError(error.NotLeader, commands.scanWork(&owner.durable, a, null, 2));
+        try std.testing.expectError(error.DeadlineExceeded, commands.scanUpkeep(&owner.durable, a, null, 1, .{ .deadline_ns = 1 }));
+        if (generation == null) try std.testing.expectError(error.NotLeader, commands.scanUpkeep(&owner.durable, a, null, 1, scheduled));
+        const first = try commands.scanUpkeep(&owner.durable, a, null, 1, .{});
+        defer a.free(first.ids);
+        try std.testing.expectEqual(@as(usize, 1), first.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(1)), first.ids[0]);
+        try std.testing.expectEqual(first.ids[0], first.next_after.?);
+        const rest = try commands.scanUpkeep(&owner.durable, a, first.next_after, 2, .{});
+        defer a.free(rest.ids);
+        try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
+        try std.testing.expect(rest.next_after == null);
     }
     try std.testing.expectError(error.NotLeader, owner.durable.beginRoutingWrite(&owner.store, scheduled));
     // Return to the issuer again, this time between matching the entire

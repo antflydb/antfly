@@ -2841,6 +2841,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_unit_default_filters = [_][]const u8{
         "context host caches catalog declarations",
         "context host cancels scoped planning",
+        "context host pins graph and artifact controls",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",
@@ -7987,6 +7988,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = system_catalog_standalone_test_mod,
         .filters = &.{"system catalog"},
     });
+    // The broad catalog filters also select testInitialFkHiddenPlacement.
+    // Debug retains the catalog, cold owners and hybrid receipts in one
+    // frame, exceeding the default 16 MiB main stack on macOS.
+    if (optimize == .debug) {
+        for ([_]*std.Build.Step.Compile{
+            initial_fk_admission_tests,
+            hidden_quepaxa_placement_tests,
+            system_catalog_tests,
+            relation_namespace_tests,
+            system_catalog_store_tests,
+            system_catalog_api_tests,
+            system_catalog_transport_tests,
+            api_http_runtime_tests,
+            system_catalog_standalone_tests,
+        }) |runner| runner.stack_size = 32 * 1024 * 1024;
+    }
     const memory_standalone_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = system_catalog_standalone_test_mod, .filters = &.{"native memory ownership"} });
     memory_metadata_step.dependOn(&b.addRunArtifact(memory_standalone_tests).step);
     const prepared_catalog_standalone_tests = b.addTest(.{
@@ -9737,6 +9754,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db replay skips a missing dense artifact after its source document was deleted",
             "db dense checksum failure on reopen preserves primary reads and journal debt",
             "db replay blocks and preserves corrupt dense embedding artifacts",
+            "db dense shadow activation",
+            "db catch-up defers artifact dense target advance without durable counter",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

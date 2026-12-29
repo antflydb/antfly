@@ -67,9 +67,10 @@ pub const StatusDetail = error_abi.Detail;
 // Version 61 imports the session mount's executor independently of the backend.
 // Version 62 binds context statement membership to the source and row image.
 // Version 63 binds a statement audience to the whole page, including empty results.
-// Version 64 transports statement owner, participant and delivery errors by stable status.
+// Version 64 carries the caller budget through leader, health and endpoint resolution.
 // Version 65 carries the caller’s delivery authorization and checked result consumers.
-pub const abi_version: u32 = 65;
+// Version 66 transports stable owner and participant errors and coordinated cursor counts.
+pub const abi_version: u32 = 66;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

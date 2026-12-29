@@ -382,9 +382,8 @@ pub const TableReadSource = struct {
     /// Retained statement snapshots carry durable native range observations.
     /// Callback availability alone does not certify serializable reads.
     supports_sql_range_guards: bool = false,
-    /// Set only by authenticated group-local ingress. When present, dispatch
-    /// must use a routed callback; silently falling back would reintroduce an
-    /// admin-snapshot identity race.
+    /// A group-local receiver must validate this fence before opening storage.
+    /// Only the coordinator may select a different replica for a captured read.
     route_fence: ?metadata_api.CatalogRouteFence = null,
 
     pub const VTable = struct {
@@ -982,11 +981,15 @@ pub const TableReadSource = struct {
         opts: db_types.LookupOptions,
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
+        const fenced = try self.lookupOptions(alloc, table_name, key, opts);
+        return try BoundaryAbi.call("lookup", self.boundary_dispatch, self.vtable.lookup, .{ self.ptr, alloc, table_name, key, fenced, consistency });
+    }
+
+    fn lookupOptions(self: TableReadSource, alloc: std.mem.Allocator, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions) !db_types.LookupOptions {
         if (opts.credential_filter_json.len != 0 and !self.supports_credential_filtered_lookup) return error.UnsupportedCredentialFilter;
         var fenced = opts;
         if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
-
-        return try BoundaryAbi.call("lookup", self.boundary_dispatch, self.vtable.lookup, .{ self.ptr, alloc, table_name, key, fenced, consistency });
+        return fenced;
     }
 
     pub fn scan(
@@ -1383,6 +1386,59 @@ pub const TableReadSource = struct {
         return try BoundaryAbi.call("preflight_query_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency, max_work });
     }
 
+    /// A fanout already selected its ranges. Resolve the serving replica
+    /// under that cut, even when the control key is empty on every shard.
+    pub fn lookupCapturedGroup(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        captured: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        key: []const u8,
+        opts: db_types.LookupOptions,
+        consistency: read_gate.ReadConsistency,
+    ) !?LookupResponse {
+        try captured.validate();
+        try captured.admission_cancellation.check();
+        var request = opts;
+        if (captured.admission_deadline_ns) |limit| {
+            // The caller and the catalog can use different monotonic clocks.
+            // A retry or a default lookup option cannot extend the capture.
+            if (request.execution_deadline_ns) |deadline| {
+                const clock = routing.RouteBudget.fromRequest(request).clock;
+                const translated = clock.deadlineFrom(.{ .deadline_ns = limit, .io = captured.admission_deadline_io }).?;
+                request.execution_deadline_ns = @min(deadline, translated);
+            } else {
+                request.execution_deadline_ns = limit;
+                request.execution_io = captured.admission_deadline_io;
+            }
+        }
+        const pair: routing.AdmissionCancellation = .{
+            .request = request.cancellation orelse .none,
+            .admission = captured.admission_cancellation,
+        };
+        if (pair.admission.ptr != null) request.cancellation = pair.token();
+        const group = captured.route.group_id;
+        if (self.route_fence) |ingress| {
+            if (ingress.metadata_group_id != captured.metadata_group_id or
+                !std.meta.eql(ingress.metadata_incarnation, captured.metadata_incarnation) or
+                ingress.table_id != captured.table_id or ingress.topology_epoch != captured.topology_epoch or
+                !std.meta.eql(ingress.route, captured.route)) return error.TopologyChanged;
+            return self.lookupGroupLocal(alloc, group, table_name, key, request, consistency);
+        }
+        var fence = captured;
+        fence.admission_deadline_ns = request.execution_deadline_ns;
+        fence.admission_deadline_io = request.execution_io;
+        fence.admission_cancellation = request.cancellation orelse .none;
+        var local = self;
+        if (local.vtable.lookup_group_local_routed != null) {
+            // Use the same authenticated path as other private controls.
+            // The serving replica receives a local read, never a route request.
+            local.route_fence = fence;
+            request.route_captured_group = true;
+        }
+        return local.lookupGroupLocal(alloc, group, table_name, key, request, consistency);
+    }
+
     pub fn lookupGroupLocal(
         self: TableReadSource,
         alloc: std.mem.Allocator,
@@ -1392,9 +1448,7 @@ pub const TableReadSource = struct {
         opts: db_types.LookupOptions,
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
-        if (opts.credential_filter_json.len != 0 and !self.supports_credential_filtered_lookup) return error.UnsupportedCredentialFilter;
-        var fenced_opts = opts;
-        if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced_opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
+        const fenced_opts = try self.lookupOptions(alloc, table_name, key, opts);
         if (self.route_fence) |fence| {
             const routed = self.vtable.lookup_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
             return try BoundaryAbi.call("lookup_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, key, fenced_opts, consistency });

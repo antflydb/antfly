@@ -36,35 +36,7 @@ pub const RoutingBudget = @import("antfly_local_sources").api_routing_budget.Rou
 /// Borrowed for a synchronous routing operation. Admission can carry a
 /// renewable lease independent of the caller's cancellation signal. Never
 /// copy a token referring to this pair into a stored route or pending job.
-pub const AdmissionCancellation = struct {
-    const Token = @FieldType(RoutingBudget, "cancellation");
-    request: Token,
-    admission: Token,
-
-    pub fn token(self: *const @This()) Token {
-        if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
-        if (self.request.ptr == null) return self.admission;
-        return .{
-            .ptr = self,
-            .check_fn = check,
-            .is_cancelled_fn = if (self.request.is_cancelled_fn != null or self.admission.is_cancelled_fn != null) cancelled else null,
-        };
-    }
-
-    fn check(ptr: *const anyopaque) !void {
-        const pair: *const @This() = @ptrCast(@alignCast(ptr));
-        try pair.request.check();
-        try pair.admission.check();
-    }
-
-    fn cancelled(ptr: *const anyopaque) bool {
-        const pair: *const @This() = @ptrCast(@alignCast(ptr));
-        // Another task may poll this while a renewable admission lease is
-        // in use. Only check() can perform the fallible lease checkpoint.
-        return (pair.request.is_cancelled_fn != null and pair.request.isCancelled()) or
-            (pair.admission.is_cancelled_fn != null and pair.admission.isCancelled());
-    }
-};
+pub const AdmissionCancellation = @import("antfly_local_sources").api_routing_budget.AdmissionCancellation;
 
 test "retained read client search cohort bounds fallback identity snapshots through pinned routing" {
     const Fixture = struct {
@@ -108,7 +80,7 @@ test "retained read client search cohort keeps request and admission cancellatio
         }
     };
     var state = Check{};
-    const lease: AdmissionCancellation.Token = .{ .ptr = &state, .check_fn = Check.renew };
+    const lease: @FieldType(RoutingBudget, "cancellation") = .{ .ptr = &state, .check_fn = Check.renew };
     const same = AdmissionCancellation{ .request = lease, .admission = lease };
     try same.token().check();
     try std.testing.expectEqual(1, state.count);

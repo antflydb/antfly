@@ -381,16 +381,26 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
     dependent = "context_dependent"
     base = cluster.data_api_urls[0]
     with requests.Session() as session, requests.Session() as recovered_session:
-        for table in (source, dependent):
+        # Exercise a document outside the first range. A control routed
+        # by its empty key instead of the document would land there.
+        for table, shards in ((source, 1), (dependent, 1 if cold else 3)):
             _create_cluster_table_when_admitted(
-                cluster, session, table, {"num_shards": 1}
+                cluster, session, table, {"num_shards": shards}
             )
-            assert wait_until(
-                lambda table=table: cluster.fully_replicated_topology(
-                    table, shard_count=1
+            topology = wait_until(
+                lambda table=table, shards=shards: cluster.fully_replicated_topology(
+                    table, shard_count=shards
                 ),
                 timeout_s=90,
-            ), cluster.debug_logs()
+            )
+            assert topology is not None, cluster.debug_logs()
+            if shards > 1:
+                assert any(
+                    row["table_id"] == topology[0]
+                    and "" < row["start_key"] <= "person"
+                    and (row["end_key"] is None or "person" < row["end_key"])
+                    for row in cluster.last_metadata_snapshots[0]["ranges"]
+                )
         registered = session.put(
             f"{base}/tables/{dependent}/artifacts/brief/enrichment",
             json=_enrichment(
@@ -529,7 +539,9 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             return response.json()
 
         fingerprints = set()
-        for voter in survivors:
+        # A metadata gateway has no local shard. Its dependency controls
+        # must reach the same range as the document even after a cold cut.
+        for voter in [*survivors, cluster.metadata_public_urls[1]]:
             current = wait_until(
                 lambda voter=voter: current_dependencies(voter), timeout_s=60
             )
@@ -555,18 +567,19 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 (item["name"], item["tracking"]) for item in current["sources"]
             ] == [("orgs", "live")]
         assert len(fingerprints) == 1, fingerprints
-        impact = session.post(
-            f"{base}/tables/{source}/dependencies/impact",
-            json={"key": "org", "limit": 50},
-            timeout=30,
-        )
-        impact.raise_for_status()
-        assert any(
-            row.get("table") == dependent
-            and row["key"] == "person"
-            and row["artifact"] == "brief"
-            for row in impact.json()["dependents"]
-        )
+        for origin in (base, cluster.metadata_public_urls[1]):
+            impact = session.post(
+                f"{origin}/tables/{source}/dependencies/impact",
+                json={"key": "org", "limit": 50},
+                timeout=30,
+            )
+            impact.raise_for_status()
+            assert any(
+                row.get("table") == dependent
+                and row["key"] == "person"
+                and row["artifact"] == "brief"
+                for row in impact.json()["dependents"]
+            ), (origin, impact.text)
         removed = session.delete(f"{artifacts}/brief/enrichment", timeout=30)
         removed.raise_for_status()
         assert wait_until(lambda: "brief" not in listed(), timeout_s=30)

@@ -869,8 +869,8 @@ def _leann_selected(primary, name, filename, control):
     return selected / filename
 
 
-def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
-    """Authenticate the serving graph without freezing unrelated live files."""
+def verify_active_leann(binary, primary, owner, ring, name, *, replicated, poll=False):
+    """Authenticate one serving graph. A live poll can discard a superseded probe."""
     filename = "leann.replica" if replicated else "leann.store"
     pins = [*pin_file(binary), *pin_file(ring)]
 
@@ -890,13 +890,24 @@ def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
         return None
     if path.parent == primary / "indexes" / name:
         pins.append((path.with_name(ROOT_POINTER), None))
-    # The serving graph can be republished while the native verifier runs.
-    # An observed replacement supplies no evidence. Only the live readiness
-    # poll can try a fresh generation. Keep the executable, keyring,
-    # envelope and selected generation strictly pinned throughout.
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError(f"invalid LEANN member: {path}")
-    graph_pins = pin_file(path)
+    # A live index sync atomically replaces its graph. The native receipt and
+    # the independent digest must refer to the same inode. Never retry a
+    # change to the verifier, key material, or authenticated selection.
+    controls = tuple(pins)
+    pin(path)
+    observed = pins[-1][1]
+
+    def republished():
+        if not poll:
+            return False
+        current = path.lstat()
+        return (
+            stat.S_ISREG(current.st_mode)
+            and current.st_dev == observed[0]
+            and current.st_ino != observed[1]
+            and current_generations(controls)
+        )
+
     try:
         _leann_probe(
             binary,
@@ -909,12 +920,14 @@ def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
             LEANN_FILES[filename],
         )
     except (FileNotFoundError, ValueError, subprocess.CalledProcessError):
-        if current_generations(pins) and not current_generations(graph_pins):
+        if republished():
             return None
         raise
     if not current_generations(pins):
+        if republished():
+            return None
         raise ValueError("active LEANN generation changed during verification")
-    return path if current_generations(graph_pins) else None
+    return path
 
 
 def verify_leann_inventory(

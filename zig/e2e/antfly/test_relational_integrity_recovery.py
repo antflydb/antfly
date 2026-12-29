@@ -2097,7 +2097,38 @@ def _exercise_foreign_key_drain(cluster, *, expect_refusal=False):
 def test_initial_fk_is_enforced_through_a_new_partition(
     three_by_three_backup_cluster,
 ):
-    cluster = three_by_three_backup_cluster
+    _exercise_fk_partition(three_by_three_backup_cluster)
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("native_parent", [True, False], ids=["native", "replicated"])
+def test_unlogged_partition_enforces_initial_foreign_keys(
+    three_by_three_backup_cluster, native_parent
+):
+    _exercise_fk_partition(
+        three_by_three_backup_cluster, native_parent=native_parent, native_child=True
+    )
+
+
+@pytest.mark.parametrize("owner_link_fault", ["partition_child_receipt"], indirect=True)
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("native_parent", [True, False], ids=["native", "replicated"])
+def test_unlogged_partition_recovers_inflight_child(
+    owner_link_fault, three_by_three_backup_cluster, native_parent
+):
+    _exercise_fk_partition(
+        three_by_three_backup_cluster,
+        native_parent=native_parent,
+        native_child=True,
+        interrupt=owner_link_fault,
+    )
+
+
+def _exercise_fk_partition(
+    cluster, *, native_parent=False, native_child=False, interrupt=None
+):
     target, parent, child = (
         "partition_fk_target",
         "partition_fk_parent",
@@ -2106,6 +2137,16 @@ def test_initial_fk_is_enforced_through_a_new_partition(
     base = cluster.data_api_urls[0]
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        if native_child:
+            assert wait_until(
+                lambda: backups._native_relation_boot(
+                    cluster, session, cluster.data_node_ids[0]
+                ),
+                timeout_s=40,
+            ), cluster.debug_logs()
+
+        table_ids = {}
 
         def sql(statement):
             return session.post(
@@ -2119,6 +2160,18 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 response.text if response is not None else None,
                 cluster.debug_logs(),
             )
+            if native_child:
+                table_ids[name] = int(response.json()["ddl_receipt"]["table_id"])
+            if interrupt is not None and name == child:
+                # The DDL is already admitted. Keep the provisioned image on
+                # the data store while replacing the entire catalog process set.
+                try:
+                    assert wait_until(
+                        lambda: interrupt.held(table_ids[child]), timeout_s=60
+                    ), cluster.debug_logs()
+                    cluster.restart_cold_majority(metadata=True)
+                finally:
+                    interrupt.heal()
             # The declaration has been accepted. Only poll its visibility,
             # including when a single GET times out during owner startup.
             deadline = time.monotonic() + 90
@@ -2146,23 +2199,41 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 cluster.debug_logs(),
             )
 
-        create(f"CREATE TABLE {target} (id bigint PRIMARY KEY)", target)
+        parent_ddl = "CREATE UNLOGGED TABLE" if native_parent else "CREATE TABLE"
+        child_ddl = "CREATE UNLOGGED TABLE" if native_child else "CREATE TABLE"
+        create(f"{parent_ddl} {target} (id bigint PRIMARY KEY)", target)
         assert backups._wait_for_constraints_enforced(session, base, target), (
             cluster.debug_logs()
         )
         create(
-            f"CREATE TABLE {parent} (id bigint REFERENCES {target} (id), "
+            f"{parent_ddl} {parent} (id bigint REFERENCES {target} (id), "
             "created_at timestamptz, PRIMARY KEY (id, created_at)) PARTITION BY RANGE (created_at)",
             parent,
         )
+        if interrupt is not None:
+            interrupt.hold_next_child(table_ids.values())
         create(
-            f"CREATE TABLE {child} PARTITION OF {parent} "
+            f"{child_ddl} {child} PARTITION OF {parent} "
             "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
             child,
         )
         assert backups._wait_for_constraints_enforced(session, base, child), (
             cluster.debug_logs()
         )
+        if native_child:
+            # SQL names can differ from physical catalog keys. Verify each
+            # generation through the identity returned at DDL admission.
+            records = {
+                int(table["table_id"]): table
+                for table in cluster.metadata_snapshot(1 if interrupt else 0)["tables"]
+            }
+            for name, table_id in table_ids.items():
+                descriptor = records[table_id].get("sql_persistence")
+                if name == child or native_parent:
+                    assert descriptor and descriptor["kind"] == "unlogged", name
+                else:
+                    assert descriptor is None, name
+
         for statement in (
             f"INSERT INTO {target} VALUES (17)",
             f"INSERT INTO {target} VALUES (18)",
@@ -2176,7 +2247,10 @@ def test_initial_fk_is_enforced_through_a_new_partition(
             )
 
         cluster.restart_cold_majority(metadata=True)
-        cluster.restart_cold_majority(metadata=False)
+        # A catalog restart must keep the active native image. Unlogged
+        # rows have a different durability contract on data-owner loss.
+        if not native_child:
+            cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[1]
         # Resolve the recovered constraint through its qualified catalog
         # address before exercising the same table via unqualified SQL.

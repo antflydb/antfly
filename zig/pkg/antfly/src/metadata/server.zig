@@ -1151,9 +1151,9 @@ fn metadataSessionLocalNodeId(ptr: *anyopaque) u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     return svc.raft.host.http_host.host.cfg.local_node_id;
 }
-fn metadataSessionNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+fn metadataSessionNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: api_table_router.RouteBudget) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return hosted_catalog.issuerEndpoint(alloc, node_id, svc.reallocation_protocol_peers, null, metadataDataBearingStoreGroupRouter(svc));
+    return hosted_catalog.issuerEndpoint(alloc, node_id, svc.reallocation_protocol_peers, null, metadataDataBearingStoreGroupRouter(svc).withBudget(budget));
 }
 fn metadataStoreRouterLocalNodeId(ptr: *anyopaque) u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
@@ -1165,9 +1165,9 @@ fn metadataStoreRouterLocalStatus(_: *anyopaque, _: u64) raft_host.HostedReplica
     return .absent;
 }
 
-fn metadataStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_host.HostedReplicaStatus {
+fn metadataStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc) catch return .absent;
+    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc, budget) catch return .absent;
     defer snapshot.deinit(svc, svc.alloc);
     const store = storeForNode(snapshot.stores, node_id) orelse return .absent;
     if (!store.live or !std.mem.eql(u8, store.health_class, "healthy")) return .absent;
@@ -1175,9 +1175,9 @@ fn metadataStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) r
     return .active;
 }
 
-fn metadataDataBearingStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_host.HostedReplicaStatus {
+fn metadataDataBearingStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc) catch return .absent;
+    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc, budget) catch return .absent;
     defer snapshot.deinit(svc, svc.alloc);
     const store = storeForNode(snapshot.stores, node_id) orelse return .absent;
     if (!store.live or !std.mem.eql(u8, store.health_class, "healthy")) return .absent;
@@ -1186,18 +1186,18 @@ fn metadataDataBearingStoreRouterNodeStatus(ptr: *anyopaque, node_id: u64, group
     return .active;
 }
 
-fn metadataDataBearingStoreRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+fn metadataDataBearingStoreRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64, budget: api_table_router.RouteBudget) ?u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc) catch return null;
+    var snapshot = loadMetadataRoutingSnapshot(svc, svc.alloc, budget) catch return null;
     defer snapshot.deinit(svc, svc.alloc);
     const candidate = bestDataBearingStoreCandidate(snapshot.stores, snapshot.placements, group_id) orelse return null;
     if (!candidate.local_leader) return null;
     return candidate.node_id;
 }
 
-fn metadataDataBearingStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: api_table_router.RouteBudget) ![]u64 {
+fn metadataDataBearingStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: api_table_router.RouteBudget) ![]u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc);
+    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc, budget);
     defer snapshot.deinit(svc, svc.alloc);
 
     var candidates = std.ArrayListUnmanaged(DataBearingStoreCandidate).empty;
@@ -1225,7 +1225,7 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
     // remote ordering: the comparator prefers a leader and otherwise returns
     // the strongest healthy data-bearing replica.
     _ = policy;
-    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc);
+    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc, budget);
     defer snapshot.deinit(svc, svc.alloc);
     try budget.check();
     const local_node_id = svc.raft.host.http_host.host.cfg.local_node_id;
@@ -1370,9 +1370,9 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
     return routes;
 }
 
-fn metadataStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: api_table_router.RouteBudget) ![]u64 {
+fn metadataStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: api_table_router.RouteBudget) ![]u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    const placements = try svc.listProjectedPlacementIntents(svc.alloc);
+    const placements = try svc.listProjectedPlacementIntentsWithBudget(svc.alloc, budget.routing());
     defer svc.freeProjectedPlacementIntents(svc.alloc, placements);
     var node_ids = std.ArrayListUnmanaged(u64).empty;
     errdefer node_ids.deinit(alloc);
@@ -1383,14 +1383,14 @@ fn metadataStoreRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, gr
     return try node_ids.toOwnedSlice(alloc);
 }
 
-fn metadataStoreRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+fn metadataStoreRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: api_table_router.RouteBudget) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return svc.projectedStoreEndpoint(alloc, node_id);
+    return svc.projectedStoreEndpointWithBudget(alloc, node_id, budget.routing());
 }
 
-fn metadataStoreRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
+fn metadataStoreRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, node_id: u64, budget: api_table_router.RouteBudget) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc);
+    var snapshot = try loadMetadataRoutingSnapshot(svc, svc.alloc, budget);
     defer snapshot.deinit(svc, svc.alloc);
     if (!nodeHasReadableGroupPlacement(snapshot.placements, group_id, node_id)) return null;
     const store = storeForNode(snapshot.stores, node_id) orelse return null;
@@ -1409,14 +1409,15 @@ const MetadataRoutingSnapshot = struct {
     }
 };
 
-fn loadMetadataRoutingSnapshot(svc: *service.MetadataHttpService, alloc: std.mem.Allocator) !MetadataRoutingSnapshot {
+fn loadMetadataRoutingSnapshot(svc: *service.MetadataHttpService, alloc: std.mem.Allocator, budget: api_table_router.RouteBudget) !MetadataRoutingSnapshot {
     var snapshot = MetadataRoutingSnapshot{
         .stores = &.{},
         .placements = &.{},
     };
     errdefer snapshot.deinit(svc, alloc);
-    snapshot.stores = try svc.listProjectedStores(alloc);
-    snapshot.placements = try svc.listProjectedPlacementIntents(alloc);
+    snapshot.stores = try svc.listProjectedStoresWithBudget(alloc, budget.routing());
+    snapshot.placements = try svc.listProjectedPlacementIntentsWithBudget(alloc, budget.routing());
+    try budget.check();
     return snapshot;
 }
 

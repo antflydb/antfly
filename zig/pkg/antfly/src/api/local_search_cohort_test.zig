@@ -1512,7 +1512,7 @@ const WirePeer = struct {
         const routes = try a.alloc(routing.GroupRoute, 2);
         errdefer a.free(routes);
         routes[0] = .local;
-        routes[1] = .{ .remote = .{ .node_id = 2, .base_uri = (try endpoint(ptr, a, 2)).? } };
+        routes[1] = .{ .remote = .{ .node_id = 2, .base_uri = (try endpoint(ptr, a, 2, budget)).? } };
         return routes;
     }
     fn localNode(_: *anyopaque) u64 {
@@ -1521,14 +1521,14 @@ const WirePeer = struct {
     fn status(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
         return .active;
     }
-    fn leader(_: *anyopaque, group: u64) ?u64 {
+    fn leader(_: *anyopaque, group: u64, _: routing.RouteBudget) ?u64 {
         return switch (group) {
             21 => 1,
             34 => 2,
             else => unreachable,
         };
     }
-    fn endpoint(_: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+    fn endpoint(_: *anyopaque, a: std.mem.Allocator, node: u64, _: routing.RouteBudget) !?[]u8 {
         try std.testing.expectEqual(2, node);
         return try a.dupe(u8, "http://peer");
     }

@@ -87,13 +87,18 @@ const GroupState = struct {
 const FutexWake = struct {
     ptr: *const u32,
     remaining: u32,
-    sequence: u64,
+    id: ids.StableId,
     eligible_through: u64,
+
+    fn transitionId(self: FutexWake, waiter: ids.StableId) ids.StableId {
+        return ids.derive("vopr-io.futex-wake", waiter, self.id);
+    }
 };
 
 const FutexIdentity = struct {
     ptr: *const u32,
     id: ids.StableId,
+    next_wake_sequence: u64 = 1,
 };
 
 const ExternalWake = struct {
@@ -744,14 +749,20 @@ pub const Kernel = struct {
 
     pub fn futexWake(self: *Kernel, ptr: *const u32, max_waiters: u32) !void {
         if (max_waiters == 0 or !self.hasFutexWaiter(ptr)) return;
-        _ = try self.ensureFutexIdentity(ptr);
-        const sequence = try self.allocateSequence();
+        // A parked waiter already established the contention epoch. Number
+        // wakes within that epoch so unrelated spawns and wakes cannot rename
+        // a ready transition during replay. Address reuse starts a new epoch.
+        const epoch = for (self.futex_identities.items) |*identity| {
+            if (identity.ptr == ptr) break identity;
+        } else unreachable;
+        if (epoch.next_wake_sequence == std.math.maxInt(u64)) return error.VoprIoSequenceExhausted;
         try self.futex_wakes.append(self.allocator, .{
             .ptr = ptr,
             .remaining = max_waiters,
-            .sequence = sequence,
+            .id = ids.derive("vopr-io.futex-signal", epoch.id, epoch.next_wake_sequence),
             .eligible_through = self.next_wait_sequence - 1,
         });
+        epoch.next_wake_sequence += 1;
     }
 
     /// Park the current fiber on a simulator-owned logical resource. The
@@ -857,7 +868,7 @@ pub const Kernel = struct {
                 if (task.status != .waiting_futex or task.futex_ptr != wake.ptr or
                     task.futex_wait_sequence > wake.eligible_through) continue;
                 try list.append(allocator, .{
-                    .id = ids.derive("vopr-io.futex-wake", task.id, wake.sequence),
+                    .id = wake.transitionId(task.id),
                     .name = "vopr-io.futex_wake",
                     .kind = .scheduler,
                     .actor_id = task.id,
@@ -898,7 +909,7 @@ pub const Kernel = struct {
             for (self.tasks.items) |task| {
                 if (task.status != .waiting_futex or task.futex_ptr != wake.ptr or
                     task.futex_wait_sequence > wake.eligible_through or
-                    ids.derive("vopr-io.futex-wake", task.id, wake.sequence) != transition_id) continue;
+                    wake.transitionId(task.id) != transition_id) continue;
                 task.makeRunnable();
                 const task_id = task.id;
                 wake.remaining -= 1;
@@ -1322,14 +1333,9 @@ test "task stack unwinding terminates before entering the scheduler stack" {
         noinline fn capture(self: *@This()) void {
             var addresses: [128]usize = undefined;
             const trace = std.debug.captureCurrentStackTrace(.{}, &addresses);
-            // Zig returns an empty trace when tracing is disabled, the
-            // default for stripped builds. Exercise allocation before and
-            // after yielding the fiber in that configuration too.
-            if (std.options.allow_stack_tracing) {
-                std.debug.assert(trace.return_addresses.len > 0);
-            } else {
-                std.debug.assert(trace.return_addresses.len == 0);
-            }
+            // Stripped builds disable stack tracing and the standard library
+            // returns an empty trace. Still exercise both sides of the yield.
+            std.debug.assert((trace.return_addresses.len != 0) == std.options.allow_stack_tracing);
             std.debug.assert(trace.return_addresses.len < addresses.len);
             std.debug.assert(trace.skipped == .none);
             // SafeAllocator captures allocation/free traces too; keep that
@@ -1341,10 +1347,13 @@ test "task stack unwinding terminates before entering the scheduler stack" {
 
         fn start(context: *const anyopaque, _: *anyopaque) void {
             const args: *const Args = @ptrCast(@alignCast(context));
-            args.probe.capture();
             const task = args.kernel.currentTask().?;
+            const base = @intFromPtr(task.stack.ptr);
+            std.debug.assert(@frameAddress() -% base < task.stack.len);
+            args.probe.capture();
             task.status = .runnable;
             args.kernel.yieldCurrent(task);
+            std.debug.assert(@frameAddress() -% base < task.stack.len);
             args.probe.capture();
         }
     };
@@ -1562,6 +1571,58 @@ test "task kernel parks future await and exposes each resume" {
         _ = (try kernel.executeReady(enabled.items.items[0].id)).?;
     }
     try std.testing.expectEqualSlices(u8, &.{ 1, 3, 2, 4 }, shared.order[0..shared.len]);
+}
+
+test "futex wake replay identities survive unrelated task creation and distinguish repeated waits" {
+    const Wait = struct {
+        kernel: *Kernel,
+        word: *u32,
+
+        fn run(context: *const anyopaque, _: *anyopaque) void {
+            const args: *const @This() = @ptrCast(@alignCast(context));
+            for (0..2) |_| {
+                args.kernel.futexWait(args.word, 0, .{ .clock = .awake, .deadline_ns = 100 }, false) catch unreachable;
+            }
+        }
+
+        fn trace(spawn_sibling: bool) ![3]ids.StableId {
+            var kernel = try Kernel.init(std.testing.allocator, .{});
+            defer kernel.deinit();
+            var word: u32 = 0;
+            const args = @This(){ .kernel = &kernel, .word = &word };
+            const waiter = try kernel.createTask(0, .@"1", std.mem.asBytes(&args), .of(@This()), run, null);
+            _ = (try kernel.executeReady(waiter.transitionId())).?;
+            if (spawn_sibling) {
+                // A maintenance pass can enqueue a sibling while this wait
+                // is parked. The sibling never touches the waiting task.
+                _ = try kernel.createTask(0, .@"1", std.mem.asBytes(&args), .of(@This()), run, null);
+            }
+            var ready: transition.List = .{};
+            defer ready.deinit(std.testing.allocator);
+            var wake_ids: [3]ids.StableId = undefined;
+            var count: usize = 0;
+            for ([_]usize{ 2, 1 }) |signals| {
+                const start = count;
+                for (0..signals) |_| try kernel.futexWake(&word, 1);
+                ready.items.clearRetainingCapacity();
+                try kernel.enumerateReady(&ready, std.testing.allocator);
+                for (ready.items.items) |event| {
+                    if (event.actor_id != waiter.id) continue;
+                    try std.testing.expectEqualStrings("vopr-io.futex_wake", event.name);
+                    try std.testing.expect(count < wake_ids.len);
+                    for (wake_ids[0..count]) |id| try std.testing.expect(id != event.id);
+                    wake_ids[count] = event.id;
+                    count += 1;
+                }
+                try std.testing.expectEqual(start + signals, count);
+                _ = (try kernel.executeReady(wake_ids[start])).?;
+                _ = (try kernel.executeReady(waiter.transitionId())).?;
+            }
+            try std.testing.expectEqual(.finished, waiter.status);
+            return wake_ids;
+        }
+    };
+    try std.testing.expectEqualDeep(try Wait.trace(false), try Wait.trace(true));
 }
 
 test "futex wake cannot be stolen by a waiter that parks later" {

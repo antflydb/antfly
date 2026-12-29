@@ -22,7 +22,7 @@ const topology = @import("antfly_local_sources").common_topology_records;
 /// proposal is not a read retry and must retain its ordinary outcome handling.
 pub fn isDeferredRead(err: anyerror) bool {
     return switch (err) {
-        error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.ResourceBudgetExceeded => true,
+        error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.ResourceBudgetExceeded => true,
         else => false,
     };
 }
@@ -45,6 +45,8 @@ const implementation_tests = if (@hasDecl(@import("antfly_source_root"), "consum
             .{ .table_id = 7, .group_id = 12, .start_key = "m" },
             .{ .table_id = 8, .group_id = 13, .start_key = "" },
         };
+        var round: Sweep.Round = .{};
+        defer round.deinit();
         var sweep: Sweep = .{};
         defer sweep.deinit();
         for ([_]bool{ false, true }) |active| {
@@ -57,7 +59,7 @@ const implementation_tests = if (@hasDecl(@import("antfly_source_root"), "consum
                 .ranges = &ranges,
             }, .{});
             var jobs: usize = 0;
-            while (try sweep.next(alloc, catalog.emptyCatalogSource(), null)) |visit| {
+            while (try sweep.next(&round, alloc, catalog.emptyCatalogSource(), null)) |visit| {
                 try std.testing.expectEqual(0, visit.table.?.indexes_json.len);
                 const eligible = visit.leannTable() != null;
                 try std.testing.expectEqual(active or visit.range.table_id == 8, eligible);
@@ -76,7 +78,7 @@ comptime {
 }
 
 fn checkDeferredReads() !void {
-    for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.ResourceBudgetExceeded }) |err| try std.testing.expect(isDeferredRead(err));
+    for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.ResourceBudgetExceeded }) |err| try std.testing.expect(isDeferredRead(err));
     for ([_]anyerror{ error.InvalidCatalogRecord, error.OutOfMemory, error.MetadataMutationOutcomeUnknown, error.InvalidReplicatedBatch }) |err| try std.testing.expect(!isDeferredRead(err));
 }
 
@@ -87,9 +89,24 @@ pub const Sweep = struct {
     cursor: usize = 0,
     retry_at_ns: u64 = 0,
 
-    /// A timed-out capture exhausted this worker's catalog budget. Let
-    /// foreground work acquire the catalog before another maintenance round.
-    pub fn roundDeadline(self: *const Sweep, now_ns: u64) ?u64 {
+    /// The four maintenance workers on one server discover work from the
+    /// same eventual catalog. Share its first acquisition in this control
+    /// round only. Each sweep keeps its own position and retained reference.
+    /// This view never grants write authority.
+    pub const Round = struct {
+        generation: ?*catalog.RoutingGeneration = null,
+        retry_at_ns: u64 = 0,
+
+        pub fn deinit(self: *Round) void {
+            if (self.generation) |generation| generation.release();
+            self.* = .{};
+        }
+    };
+
+    pub fn roundDeadline(self: *Sweep, round: *const Round, now_ns: u64) ?u64 {
+        // A failed discovery should yield to foreground work. A worker
+        // already visiting a retained generation can still make progress.
+        if (self.generation == null) self.retry_at_ns = @max(self.retry_at_ns, round.retry_at_ns);
         if (now_ns < self.retry_at_ns) return null;
         return now_ns +| 100 * std.time.ns_per_ms;
     }
@@ -151,12 +168,19 @@ pub const Sweep = struct {
 
     /// Returned strings are borrowed until the next call that ends the sweep.
     /// Null marks its end; the following call captures the current topology.
-    pub fn next(self: *Sweep, alloc: std.mem.Allocator, source: catalog.CatalogSource, deadline: ?u64) !?Visit {
+    pub fn next(self: *Sweep, round: *Round, alloc: std.mem.Allocator, source: catalog.CatalogSource, deadline: ?u64) !?Visit {
         if (self.generation == null) {
-            self.generation = capture(alloc, source, deadline) catch |err| {
-                if (err == error.CatalogRoutingSnapshotTimeout) self.retry_at_ns = source.budget(null).nowNs() +| std.time.ns_per_s;
-                return err;
-            };
+            if (round.generation == null) {
+                round.generation = capture(alloc, source, deadline) catch |err| {
+                    if (isDeferredRead(err)) {
+                        round.retry_at_ns = source.budget(null).nowNs() +| std.time.ns_per_s;
+                        self.retry_at_ns = round.retry_at_ns;
+                    }
+                    return err;
+                };
+            }
+            self.generation = round.generation;
+            self.generation.?.retain();
         }
         const indexed = &self.generation.?.indexed;
         const snapshot = indexed.snapshot.value;
@@ -188,12 +212,12 @@ fn checkRoutingSweep() !void {
     const Provider = struct {
         current: *catalog.RoutingGeneration,
         captures: usize = 0,
-        fail_capture: bool = false,
+        fail_capture: ?anyerror = null,
         fn acquire(ptr: *anyopaque, _: catalog.RoutingBudget, authoritative: bool) !*catalog.RoutingGeneration {
             try std.testing.expect(!authoritative);
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.fail_capture) return error.CatalogRoutingSnapshotTimeout;
             self.captures += 1;
+            if (self.fail_capture) |err| return err;
             self.current.retain();
             return self.current;
         }
@@ -206,14 +230,18 @@ fn checkRoutingSweep() !void {
     };
     var provider = Provider{ .current = initial };
     const source = catalog.CatalogSource{ .ptr = &provider, .vtable = &.{ .admin_snapshot = Provider.admin, .free_admin_snapshot = Provider.freeAdmin, .acquire_routing_generation = Provider.acquire } };
+    var round: Sweep.Round = .{};
+    defer round.deinit();
     var sweep = Sweep{};
     defer sweep.deinit();
+    var sibling = Sweep{};
+    defer sibling.deinit();
     var seen = try alloc.alloc(bool, ranges.len);
     defer alloc.free(seen);
     @memset(seen, false);
     var count: usize = 0;
     try std.testing.expect(!sweep.nextBelongsTo(7));
-    while (try sweep.next(alloc, source, null)) |visit| {
+    while (try sweep.next(&round, alloc, source, null)) |visit| {
         try std.testing.expect(sweep.containsTable(7));
         try std.testing.expectEqual(count + 1 < ranges.len, sweep.nextBelongsTo(7));
         try std.testing.expect(!sweep.nextBelongsTo(8));
@@ -223,12 +251,20 @@ fn checkRoutingSweep() !void {
         seen[index] = true;
         count += 1;
         // Topology replacement halfway through must not reset or skip work.
-        if (count == 5000) provider.current = replacement;
+        if (count == 5000) {
+            provider.current = replacement;
+            const first = (try sibling.next(&round, alloc, source, null)).?;
+            try std.testing.expectEqualStrings("facts", first.table.?.name);
+            try std.testing.expectEqual(@as(usize, 1), sibling.cursor);
+        }
         try std.testing.expectEqual(@as(usize, 1), provider.captures);
     }
+    round.deinit();
     try std.testing.expectEqual(ranges.len, count);
-    try std.testing.expectEqual(@as(usize, 1), initial.refs.load(.acquire));
-    const next = (try sweep.next(alloc, source, null)).?;
+    // A later round can use a newer view while the slow sweep still owns
+    // the old one. Losing the new read never cancels the retained pass.
+    try std.testing.expectEqual(@as(usize, 2), initial.refs.load(.acquire));
+    const next = (try sweep.next(&round, alloc, source, null)).?;
     try std.testing.expectEqual(@as(u64, 20_000), next.range.group_id);
     try std.testing.expectEqualStrings("new", next.table.?.name);
     try std.testing.expect(!sweep.containsTable(7));
@@ -239,16 +275,36 @@ fn checkRoutingSweep() !void {
     try std.testing.expect(sweep.finishIfExhausted());
     try std.testing.expect(!sweep.finishIfExhausted());
     try std.testing.expect(!sweep.containsTable(9));
-    try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
-    provider.current = initial;
-    _ = (try sweep.next(alloc, source, null)).?;
-    try std.testing.expect(!sweep.finishIfExhausted());
-    // Shutdown while a sweep is retained must release its final reference.
+    // The new round still owns the shared generation. A sibling remains
+    // on the old generation while this sweep and its round shut down.
+    try std.testing.expectEqual(@as(usize, 2), replacement.refs.load(.acquire));
     sweep.deinit();
-    try std.testing.expectEqual(@as(usize, 1), initial.refs.load(.acquire));
+    round.deinit();
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
-    provider.fail_capture = true;
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, sweep.next(alloc, source, null));
-    try std.testing.expect(sweep.roundDeadline(sweep.retry_at_ns - 1) == null);
-    try std.testing.expect(sweep.roundDeadline(sweep.retry_at_ns) != null);
+    try std.testing.expectEqual(@as(usize, 2), initial.refs.load(.acquire));
+    provider.fail_capture = error.CatalogRoutingSnapshotTimeout;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, sweep.next(&round, alloc, source, null));
+    try std.testing.expect(sweep.roundDeadline(&round, sweep.retry_at_ns - 1) == null);
+    try std.testing.expect(sweep.roundDeadline(&round, sweep.retry_at_ns) != null);
+    var blocked: Sweep = .{};
+    defer blocked.deinit();
+    const before_retry = sweep.retry_at_ns - 1;
+    try std.testing.expect(blocked.roundDeadline(&round, before_retry) == null);
+    try std.testing.expectEqual(sweep.retry_at_ns, blocked.retry_at_ns);
+    try std.testing.expect(sibling.roundDeadline(&round, before_retry) != null);
+    const retained = (try sibling.next(&round, alloc, source, null)).?;
+    try std.testing.expectEqualStrings("facts", retained.table.?.name);
+    try std.testing.expectEqual(@as(usize, 3), provider.captures);
+    sibling.deinit();
+    try std.testing.expectEqual(@as(usize, 1), initial.refs.load(.acquire));
+
+    round.deinit();
+    provider.fail_capture = error.InvalidCatalogRecord;
+    try std.testing.expectError(error.InvalidCatalogRecord, sibling.next(&round, alloc, source, null));
+    try std.testing.expectEqual(@as(u64, 0), round.retry_at_ns);
+    provider.fail_capture = null;
+    try std.testing.expect(blocked.roundDeadline(&round, before_retry) == null);
+    try std.testing.expect(blocked.roundDeadline(&round, before_retry + 1) != null);
+    const refreshed = (try blocked.next(&round, alloc, source, null)).?;
+    try std.testing.expectEqualStrings("new", refreshed.table.?.name);
 }

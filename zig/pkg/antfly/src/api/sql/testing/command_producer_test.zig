@@ -49,6 +49,7 @@ const Native = struct {
     before: bool = false,
     after: bool = false,
     calls: usize = 0,
+    rejected_controls: u8 = 0,
     outcome_reads: usize = 0,
     scope_reads: usize = 0,
     scope_error_once: ?anyerror = null,
@@ -60,6 +61,7 @@ const Native = struct {
     failure: ?enum { admit, prepare, commit, handoff, ack, cancel } = null,
     fail_before: bool = false,
     block_ack: bool = false,
+    expire_recovery_read: bool = false,
     block_cancel: bool = false,
     cancel_on_block: ?*std.atomic.Value(bool) = null,
     original_admissions: usize = 0,
@@ -136,6 +138,10 @@ const Native = struct {
                 self.calls += 1;
                 self.previous = self.last;
                 self.last = try authority.commandDigest(alloc, request);
+                if (self.rejected_controls > 0 and (request.operation == .begin or request.operation == .finish)) {
+                    self.rejected_controls -= 1;
+                    return error.MetadataMutationNotApplied;
+                }
                 if (self.before) {
                     self.before = false;
                     return error.MetadataMutationOutcomeUnknown;
@@ -262,7 +268,7 @@ test "SQL command producer native cold recovery never replays SQL and retires bo
                 defer owned.deinit();
                 try native.submit(owned.value, .{ .bind = .{ .command = ticket.command, .transaction = id(90) } });
                 for (0..3) |resource| try native.submit(owned.value, .{ .effect = .{ .command = ticket.command, .effect = .{ .backend = owned.value.registration.lease.backend, .sequence = resource + 1, .nonce = id(200 + resource), .action = .{ .acquire = .{ .resource = try authority.locks.advisoryResource(@splat(0x11), 1, .{ .single = @intCast(resource) }), .mode = .{ .advisory = .exclusive }, .scope = .session } } } } });
-                try producer.requestRecovery(&source, "alice", owned.value);
+                try producer.requestRecovery(&source, "alice", owned.value, .{});
                 try native.step(&source, instance, 2); // persist fence before delivery
                 try std.testing.expectEqual(.fencing, try phase(&source));
             } else if (pass == 1) {
@@ -574,7 +580,7 @@ test "SQL command producer native orphaned connections retire through native fen
         try txn.delete(&try @import("../session/connection_record.zig").key(&connection));
         try txn.commit();
     }
-    try producer.requestRecovery(&source, "alice", executing.value);
+    try producer.requestRecovery(&source, "alice", executing.value, .{});
     for (0..32) |_| {
         var current = (try producer.load(&source, a, connection)) orelse break;
         defer current.deinit();
@@ -613,7 +619,7 @@ test "SQL command producer native closure survives a delayed renewal after its o
     var pending = (try producer.load(&source, a, connection)).?;
     defer pending.deinit();
     const renewal = pending.value.pending.?;
-    try producer.requestRecovery(&source, "alice", pending.value);
+    try producer.requestRecovery(&source, "alice", pending.value, .{});
     try native.step(&source, instance, 999);
     try std.testing.expectEqual(.fencing, try phase(&source));
     // The old renewal RPC arrives after closure replaced its source outbox.
@@ -657,7 +663,7 @@ test "SQL command producer native retired sources preserve independent connectio
         {
             var executing = (try producer.load(&source, a, connection)).?;
             defer executing.deinit();
-            try producer.requestRecovery(&source, "alice", executing.value);
+            try producer.requestRecovery(&source, "alice", executing.value, .{});
         }
         try native.until(&source, .retired, 2);
         var restored = try connections.loadReconciled(&source, &registry, a, connection, "alice", 0, 2);
@@ -684,6 +690,10 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
         fn catalog(raw: *anyopaque, alloc: A, context: local.api_operation.RequestContext, input: Call) anyerror![]u8 {
             const native: *Native = @ptrCast(@alignCast(raw));
             if (input == .sql_prepared_read) {
+                if (native.expire_recovery_read) {
+                    native.expire_recovery_read = false;
+                    return error.DeadlineExceeded;
+                }
                 return native.metadata.sqlPreparedRead(alloc, group, input.sql_prepared_read, context);
             }
             if (input == .sql_lock_read and native.route_legacy_scope_reads) {
@@ -736,6 +746,8 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
             var txn_id: [16]u8 = undefined;
             var operation_id: ?[16]u8 = null;
             for (0..3) |phase_index| {
+                var stage: enum { open, commit, observe, reenroll, acknowledge, advance, recover, verify, delayed } = .open;
+                errdefer std.debug.print("scoped COMMIT replicated={} fault={any} before={} boot={} stage={s}\n", .{ replicated, fault, before, phase_index, @tagName(stage) });
                 var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
                 defer metadata.deinit();
                 var durable = transactions.DurableSessionStore.init(a, &metadata.store);
@@ -779,6 +791,7 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                     native.fail_before = before;
                     var user: ?@import("../../http_server.zig").AuthenticatedIdentity = null;
                     var owner: @import("../session/session.zig").Coordinator = .{ .server = &server, .identity = &user, .context = .{ .sql_command_fence = &fence, .cancellation = .fromAtomic(&canceled) } };
+                    stage = .commit;
                     const result = try @import("../session/session.zig").Coordinator.commit(&owner, .{ .principal = "alice", .database = "default", .namespace = "public" }, try fixtureMutation(&server.txn_sessions, txn_id));
                     try std.testing.expectEqualDeep(txn_id, result.reconciliation_id);
                     try std.testing.expect(result.outcome == .committed or result.outcome == .aborted or result.outcome == .unknown or (native.block_ack and result.outcome == .committed_pending));
@@ -807,8 +820,10 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                     var region = std.heap.ArenaAllocator.init(a);
                     defer region.deinit();
                     var owner: coordinator.Registry = .{ .server = &server, .context = .{}, .database_id = 1 };
+                    stage = .observe;
                     var cut = try owner.snapshot(region.allocator(), .{ .operation = operation_id.? });
                     if (phase_index == 1 and fault == .ack and before) {
+                        stage = .reenroll;
                         native.serial = 50000;
                         try std.testing.expectEqual(@as(usize, 1), cut.receipts.len);
                         try std.testing.expectEqual(.committed, cut.receipts[0].status);
@@ -847,6 +862,7 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                         // An old receiver can still serve the plain read, but
                         // absence without a supersession proof must retain the receipt.
                         native.reject_retired_connection = true;
+                        stage = .acknowledge;
                         const legacy_reads = native.scope_reads;
                         try std.testing.expectError(error.InvalidSqlBackendResponse, owner.acknowledgeReceipt(region.allocator(), seal.value.identity));
                         try std.testing.expectEqual(legacy_reads + 2, native.scope_reads);
@@ -870,22 +886,67 @@ test "SQL command producer native scoped COMMIT survives every metadata delivery
                         const record = cut.records[0];
                         _ = try owner.authority().advance(&owner, region.allocator(), record, .{ .abort = try @import("../../distributed_txn.zig").commitVersion(record.identity.begin_timestamp) });
                     }
+                    // Mirror a bounded maintenance pass. An expired authority
+                    // read cannot decide an outcome. Reclaim the exact seal
+                    // with fresh terminal flags on the next pass, including
+                    // after a native ACK that outlived its local receipt.
+                    const interrupt = phase_index == 1 and fault == .ack and before;
+                    var interrupted = false;
                     for (0..8) |_| {
                         var cursor: ?[16]u8 = null;
+                        stage = .advance;
                         coordinator.advanceWork(&server, &cursor) catch |err| switch (err) {
                             error.MetadataMutationOutcomeUnknown => {},
+                            error.DeadlineExceeded => continue,
                             else => return err,
                         };
-                        coordinator.recoverSession(&server, txn_id, bytes.external_preparation.?, bytes.external_preparation_prepared, bytes.terminal_abort, bytes.terminal_commit != null) catch |err| switch (err) {
-                            error.MetadataMutationOutcomeUnknown => {},
+                        stage = .recover;
+                        const execution = server.txn_sessions.tryAcquireCommitExecution(txn_id) orelse return error.ConcurrentRecovery;
+                        defer execution.release();
+                        var claimed = (try server.txn_sessions.claimPendingRecovery(a, txn_id, server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs())) orelse break;
+                        defer claimed.deinit(a);
+                        try std.testing.expect(claimed == .external_preparation);
+                        const item = claimed.external_preparation;
+                        try std.testing.expectEqualDeep(txn_id, item.txn_id);
+                        try std.testing.expectEqualSlices(u8, bytes.external_preparation.?, item.seal);
+                        if (interrupt and !interrupted) {
+                            native.expire_recovery_read = true;
+                            try std.testing.expectError(error.DeadlineExceeded, coordinator.recoverSession(&server, item.txn_id, item.seal, item.prepared, item.aborted, item.committed));
+                            try std.testing.expect(!native.expire_recovery_read);
+                            var pending = (try durable.load(txn_id)).?;
+                            defer pending.deinit(a);
+                            try std.testing.expect(!pending.external_receipt_acknowledged);
+                            try std.testing.expectEqualSlices(u8, item.seal, pending.external_preparation.?);
+                            interrupted = true;
+                            continue;
+                        }
+                        coordinator.recoverSession(&server, item.txn_id, item.seal, item.prepared, item.aborted, item.committed) catch |err| switch (err) {
+                            error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded => {},
                             else => return err,
                         };
                     }
+                    stage = .verify;
+                    try std.testing.expectEqual(interrupt, interrupted);
                     var terminal = (try durable.load(txn_id)).?;
                     defer terminal.deinit(a);
                     try std.testing.expect(terminal.terminal_abort or terminal.terminal_commit != null);
                     try std.testing.expect(terminal.external_receipt_acknowledged);
                     try std.testing.expect(terminal.execution_plan == null);
+                    // A second worker may still deliver a claim captured
+                    // before settlement. Exercise that delay separately from
+                    // the normal, freshly claimed maintenance passes.
+                    stage = .delayed;
+                    coordinator.recoverSession(&server, txn_id, bytes.external_preparation.?, bytes.external_preparation_prepared, bytes.terminal_abort, bytes.terminal_commit != null) catch |err| switch (err) {
+                        error.MetadataMutationOutcomeUnknown => {},
+                        else => return err,
+                    };
+                    var replayed = (try durable.load(txn_id)).?;
+                    defer replayed.deinit(a);
+                    try std.testing.expect(replayed.external_receipt_acknowledged);
+                    try std.testing.expect(replayed.execution_plan == null);
+                    try std.testing.expectEqual(terminal.terminal_abort, replayed.terminal_abort);
+                    try std.testing.expectEqualDeep(terminal.terminal_commit, replayed.terminal_commit);
+                    try std.testing.expectEqualSlices(u8, bytes.external_preparation.?, replayed.external_preparation.?);
                     cut = try owner.snapshot(region.allocator(), .{ .operation = operation_id.? });
                     try std.testing.expectEqual(@as(usize, 0), cut.records.len);
                     try std.testing.expectEqual(@as(usize, 0), cut.receipts.len);
@@ -1594,6 +1655,71 @@ fn coldSavepointControl(metadata: *storage.RaftApplyStore, source: *transactions
     return error.SavepointControlDidNotConverge;
 }
 
+test "SQL command producer native savepoint follows the current journal across a catalog handoff" {
+    const Erased = local.storage_backend_erased;
+    const Route = struct {
+        current: *Erased.Store,
+        writes: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, _: local.api_operation.RequestContext, _: []const []const u8) !Erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.current.beginRead();
+        }
+        fn write(raw: *anyopaque, _: A, context: local.api_operation.RequestContext, _: []const []const u8) !Erased.WriteTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), context.deadline_ns);
+            self.writes += 1;
+            if (self.writes == 1) return error.SessionLeaseLost;
+            return self.current.beginWrite();
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/routed-savepoint", .{tmp.sub_path});
+    defer a.free(path);
+    var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+    defer metadata.deinit();
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var previous = try backend.runtimeStore(a, .{ .name = "former" });
+    defer previous.deinit();
+    var current = try backend.runtimeStore(a, .{ .name = "successor" });
+    defer current.deinit();
+    var source = transactions.DurableSessionStore.initRuntime(a, &current);
+    defer source.deinitVolatilePayloads();
+    var registry = transactions.SessionRegistry.init(&source);
+    defer registry.deinit(a);
+    var native: Native = .{ .metadata = &metadata };
+    try setup(&metadata, &source, false, &native);
+    try native.until(&source, .idle, 2);
+    const ticket = try begin(&native, &source, 20);
+    const fence = try execute(&source, ticket);
+    const txn = try attachedTransaction(&native, &source, &registry, fence);
+    var plan = try savepointPlan(&native, &source, txn);
+    defer plan.deinit();
+
+    // The connection still belongs to this gateway. Only the routed store
+    // holds its transaction, command and lease after the catalog moves.
+    var route: Route = .{ .current = &current };
+    source.backend = .{ .runtime = &previous };
+    source.routing_access = .{ .ptr = &route, .vtable = &.{ .read = Route.read, .write = Route.write } };
+    try std.testing.expectError(error.DeadlineExceeded, registry.changeSqlSavepoint(a, txn, "expired", .create, plan.value, .{ .deadline_ns = 1 }));
+    try std.testing.expectEqual(@as(usize, 0), route.writes);
+    // Losing the first read cut before opening a writer permits another
+    // comparison with exactly the same plan and caller deadline.
+    const point = (try registry.changeSqlSavepoint(a, txn, "resumed", .create, plan.value, .{ .deadline_ns = std.math.maxInt(u64) })) orelse return error.TestExpectedSession;
+    try std.testing.expectEqual(@as(u64, 1), point.savepoint_id);
+    try std.testing.expectEqual(@as(usize, 2), route.writes);
+    var reopened = transactions.DurableSessionStore.initRuntime(a, &current);
+    defer reopened.deinitVolatilePayloads();
+    var saved = (try reopened.load(txn)) orelse return error.TestExpectedSession;
+    defer saved.deinit(a);
+    try std.testing.expect(saved.savepoints.contains(point.savepoint_id));
+    var stale = transactions.DurableSessionStore.initRuntime(a, &previous);
+    defer stale.deinitVolatilePayloads();
+    try std.testing.expect(try stale.load(txn) == null);
+}
+
 test "SQL command producer native savepoint publication atomically rewinds SQL and reparents locks through cold lost control replies" {
     const advisory = @import("../session/advisory_execution.zig");
     const Datum = local.sql_scalar.Datum;
@@ -1635,7 +1761,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         for (1..3) |ordinal| {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            const point = (try registry.changeSqlSavepoint(a, txn, if (ordinal == 1) "outer" else "inner", .create, plan.value)).?;
+            const point = (try registry.changeSqlSavepoint(a, txn, if (ordinal == 1) "outer" else "inner", .create, plan.value, .{})).?;
             try std.testing.expectEqual(@as(u64, @intCast(ordinal)), point.savepoint_id);
             var lock = try advisory.Machine.init(advisoryFrame(&source, fence), .pg_advisory_xact_lock, &.{Datum.json(.{ .integer = @intCast(ordinal) })}, .{ .id = txn, .subtransaction = point.savepoint_id }, native.nonce());
             _ = try finishMachine(&native, &lock);
@@ -1650,7 +1776,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
             source.fail_savepoint_publication_for_test = failure;
-            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value));
+            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{}));
             source.fail_savepoint_publication_for_test = null;
             var state = (try registry.getSqlState(a, txn)).?;
             defer state.deinit(a);
@@ -1671,8 +1797,8 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            _ = (try registry.changeSqlSavepoint(a, txn, "inner", .release, plan.value)).?;
-            try std.testing.expectError(error.SqlConnectionChanged, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value));
+            _ = (try registry.changeSqlSavepoint(a, txn, "inner", .release, plan.value, .{})).?;
+            try std.testing.expectError(error.SqlConnectionChanged, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{}));
         }
         // SQL release is durable before native reparenting begins. No public
         // legacy path may mutate savepoints through this in-flight owner.
@@ -1716,7 +1842,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            _ = (try registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value)).?;
+            _ = (try registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{})).?;
         }
         // Before any native cleanup, the actual persisted SQL state is already
         // rewound, while every old native grant is still held conservatively.
@@ -1866,6 +1992,10 @@ const IngressRuntime = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.cancelled) return error.Canceled;
     }
+    fn isCancelled(raw: *const anyopaque) bool {
+        const self: *const @This() = @ptrCast(@alignCast(raw));
+        return self.cancelled;
+    }
     fn pause(raw: *anyopaque, _: u32) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.pauses += 1;
@@ -1878,21 +2008,46 @@ const IngressRuntime = struct {
 
 test "SQL command producer native lost BEGIN and FINISH replies recover without replay or a second TAKE" {
     const records = @import("../../../metadata/transaction_session_record.zig");
+    const Trace = struct {
+        begin: ?u64 = null,
+        ready: ?u64 = null,
+        take: ?u64 = null,
+        finish: ?u64 = null,
+        cancel_on_take: ?*IngressRuntime = null,
+    };
     const Host = struct {
         physical: *local.storage_backend_erased.Store,
-        fault: enum { none, before_apply, after_apply, read_unavailable } = .none,
+        fault: enum { none, before_apply, after_apply, lost_probe, read_unavailable } = .none,
         proposals: usize = 0,
         reads_blocked: bool = false,
+        lose_probe: bool = false,
+        lose_cleanup_authority: bool = false,
+        cleanup_deadline: ?u64 = null,
+        trace: ?*Trace = null,
+        monitor: ?*transactions.DurableSessionStore = null,
+        drop_controls: []const producer.Phase = &.{},
+        lose_take: ?*transactions.DurableSessionStore = null,
 
-        fn read(ptr: *anyopaque, _: A, _: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
+        fn read(ptr: *anyopaque, _: A, context: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.lose_probe) {
+                self.lose_probe = false;
+                if (self.lose_cleanup_authority) self.cleanup_deadline = context.deadline_ns;
+                return error.ReadUnavailable;
+            }
             if (self.reads_blocked) return error.ReadUnavailable;
             return self.physical.beginRead();
         }
-        fn term(_: *anyopaque, _: local.api_operation.RequestContext) !?u64 {
+        fn term(ptr: *anyopaque, context: local.api_operation.RequestContext) !?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cleanup_deadline) |expected| try std.testing.expectEqual(@as(?u64, expected), context.deadline_ns);
+            if (self.lose_cleanup_authority) {
+                self.lose_cleanup_authority = false;
+                return error.MetadataSnapshotUnavailable;
+            }
             return 1;
         }
-        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: local.api_operation.RequestContext) !bool {
+        fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, context: local.api_operation.RequestContext) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.proposals += 1;
             const fault = self.fault;
@@ -1907,6 +2062,39 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
                 break :blk matched;
             };
             self.reads_blocked = fault == .read_unavailable;
+            self.lose_probe = fault == .lost_probe;
+            if (applied) if (self.trace) |trace| {
+                if (context.sql_completion_submission) |witness| witness.* = true;
+                switch (try phase(self.monitor.?)) {
+                    .beginning => trace.begin = context.deadline_ns,
+                    .ready => trace.ready = context.deadline_ns,
+                    .executing => {
+                        trace.take = context.deadline_ns;
+                        if (trace.cancel_on_take) |runtime| runtime.cancelled = true;
+                    },
+                    .finishing => trace.finish = context.deadline_ns,
+                    else => return error.UnexpectedControl,
+                }
+            };
+            if (applied and self.drop_controls.len != 0) {
+                const current = phase(self.monitor.?) catch |err| switch (err) {
+                    // The logical connection is created before its command source.
+                    error.MissingCommandProducer => return applied,
+                    else => return err,
+                };
+                if (current == self.drop_controls[0]) {
+                    self.drop_controls = self.drop_controls[1..];
+                    return error.TestLostReply;
+                }
+            }
+            if (self.lose_take) |store| {
+                if (applied and try phase(store) == .executing) {
+                    self.lose_take = null;
+                    self.lose_probe = true;
+                    self.lose_cleanup_authority = true;
+                    return error.TestLostReply;
+                }
+            }
             if (fault != .none) return error.TestLostReply;
             return applied;
         }
@@ -1929,9 +2117,16 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     var logical = replicated.runtime(a);
     defer logical.deinit();
     var source = transactions.DurableSessionStore.initRuntime(a, &logical);
+    source.routing_access = .{ .ptr = &replicated, .vtable = &.{ .read = @TypeOf(replicated).readControlled, .write = @TypeOf(replicated).writeControlled } };
+    // Startup has to register the native scope, then observe IDLE. Both
+    // acknowledgements may disappear before ReadyForQuery.
+    host.monitor = &source;
+    host.drop_controls = &.{ .registering, .idle };
     var native: Native = .{ .metadata = &metadata };
     try setup(&metadata, &source, false, &native);
     try native.until(&source, .idle, 2);
+    try std.testing.expectEqual(@as(usize, 0), host.drop_controls.len);
+    try std.testing.expectEqual(@as(usize, 1), native.calls);
     var hooks: IngressRuntime = .{ .native = &native };
     const owner: @import("../session/command_execution.zig").Controller = .{
         .store = &source,
@@ -1952,7 +2147,11 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     try std.testing.expectEqual(.idle, try phase(&source));
 
     host.fault = .after_apply;
+    host.drop_controls = &.{.ready};
     var loan = try owner.take(a, @splat(42));
+    try std.testing.expectEqual(@as(usize, 0), host.drop_controls.len);
+    // The lost READY response still requires exactly one separate TAKE.
+    try std.testing.expectEqual(idle_count + 4, host.proposals);
     try std.testing.expectEqual(.executing, try phase(&source));
     try std.testing.expectEqual(@as(u64, 1), loan.ticket.command.sequence);
     const executing_count = host.proposals;
@@ -1961,7 +2160,9 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     try loan.finish(a);
     try std.testing.expectEqual(executing_count + 1, host.proposals);
     try std.testing.expectEqual(.finishing, try phase(&source));
+    host.drop_controls = &.{.idle};
     try native.until(&source, .idle, 2);
+    try std.testing.expectEqual(@as(usize, 0), host.drop_controls.len);
 
     var second = try owner.take(a, @splat(43));
     const before_loss = host.proposals;
@@ -1972,6 +2173,115 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
 
+    // Lose the TAKE acknowledgement inside foreground admission. No loan
+    // escaped, so only the exact attempt may hand the command to FINISH.
+    host.lose_take = &source;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, owner.take(a, @splat(44)));
+    try std.testing.expect(host.lose_take == null);
+    try std.testing.expect(!host.lose_probe);
+    try std.testing.expect(host.cleanup_deadline != null);
+    try std.testing.expect(!host.lose_cleanup_authority);
+    host.cleanup_deadline = null;
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    var successor = try owner.take(a, @splat(44));
+    try std.testing.expectEqual(@as(u64, 4), successor.ticket.command.sequence);
+    try std.testing.expectError(error.SqlConnectionBusy, owner.take(a, @splat(44)));
+    try std.testing.expectEqual(.executing, try phase(&source));
+    // A missing FINISH can be resubmitted against this exact EXECUTING
+    // predecessor. Its command and TAKE must never run again.
+    const before_finish = host.proposals;
+    host.fault = .before_apply;
+    try successor.finish(a);
+    try std.testing.expectEqual(before_finish + 2, host.proposals);
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    try native.until(&source, .idle, 2);
+
+    // Two dispatchers can read the same READY ticket. Only the winner
+    // can surrender the permit, even with the original body and owner.
+    {
+        const shared = try begin(&native, &source, 46);
+        var ready = (try producer.load(&source, a, connection)).?;
+        defer ready.deinit();
+        const winner = id(48);
+        const loser = id(49);
+        _ = try producer.takeForDelivery(&source, "alice", ready.value, instance, shared, winner, 2, .{});
+        try std.testing.expectError(error.SqlConnectionBusy, producer.takeForDelivery(&source, "alice", ready.value, instance, shared, loser, 2, .{}));
+        var started = (try producer.load(&source, a, connection)).?;
+        defer started.deinit();
+        try std.testing.expectError(error.SqlConnectionBusy, producer.finish(&source, "alice", started.value, instance, shared.forExecution(loser), 0, loser));
+        try std.testing.expectEqual(.executing, try phase(&source));
+        try producer.finish(&source, "alice", started.value, instance, shared.forExecution(winner), 0, winner);
+        try native.until(&source, .idle, 2);
+    }
+
+    // A lost BEGIN reply plus a failed receipt read cannot strand the
+    // reservation. The next command must skip this exact body.
+    host.fault = .lost_probe;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, owner.take(a, @splat(51)));
+    {
+        var skipped = (try producer.load(&source, a, connection)).?;
+        defer skipped.deinit();
+        try std.testing.expectEqual(.beginning, skipped.value.phase);
+        try std.testing.expect(skipped.value.body_skipped);
+    }
+    var later = try owner.take(a, @splat(51));
+    try std.testing.expectEqual(@as(u64, 7), later.ticket.command.sequence);
+    try later.finish(a);
+    try native.until(&source, .idle, 2);
+
+    // A definite refusal can be retried once by rereading the outbox. A
+    // second refusal must surface without replacing the durable request.
+    native.rejected_controls = 1;
+    const attempts = native.calls;
+    var admitted = try owner.take(a, @splat(52));
+    try std.testing.expectEqual(attempts + 2, native.calls);
+    try std.testing.expectEqual(native.previous, native.last);
+    try admitted.finish(a);
+    try native.until(&source, .idle, 2);
+    native.rejected_controls = 2;
+    const before_refusal = native.calls;
+    try std.testing.expectError(error.MetadataMutationNotApplied, owner.take(a, @splat(53)));
+    try std.testing.expectEqual(before_refusal + 2, native.calls);
+    try std.testing.expectEqual(native.previous, native.last);
+    var recovered = try owner.take(a, @splat(54));
+    try recovered.finish(a);
+    try native.until(&source, .idle, 2);
+
+    // All admission writes borrow the client deadline, never the SQL
+    // submission witness. Cleanup must also work after cancellation.
+    var submitted_sql = false;
+    var context: local.api_operation.RequestContext = .{
+        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 60 * std.time.ns_per_s,
+        .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled },
+        .sql_completion_submission = &submitted_sql,
+    };
+    var timed = owner;
+    timed.request_context = &context;
+    timed.port.journal_context = &context;
+    for ([_]bool{ false, true }) |cancel_during_take| {
+        var trace: Trace = .{ .cancel_on_take = if (cancel_during_take) &hooks else null };
+        host.trace = &trace;
+        if (cancel_during_take) {
+            // The compare succeeded but the loan has not escaped. The
+            // dispatcher must surrender the permit without issuing it.
+            try std.testing.expectError(error.Canceled, timed.take(a, @splat(55)));
+        } else {
+            var active = try timed.take(a, @splat(55));
+            hooks.cancelled = true;
+            try active.finish(a);
+        }
+        host.trace = null;
+        try std.testing.expectError(error.Canceled, context.ensureActive());
+        try std.testing.expectEqual(context.deadline_ns, trace.begin);
+        try std.testing.expectEqual(context.deadline_ns, trace.ready);
+        try std.testing.expectEqual(context.deadline_ns, trace.take);
+        try std.testing.expect(trace.finish != null and trace.finish.? < context.deadline_ns.?);
+        try std.testing.expect(!submitted_sql);
+        try std.testing.expectEqual(.finishing, try phase(&source));
+        hooks.cancelled = false;
+        try native.until(&source, .idle, 2);
+    }
+
     // Observing EXECUTING can never prove that this caller holds a permit.
     const ticket = try begin(&native, &source, 50);
     const before_take = host.proposals;
@@ -1980,6 +2290,14 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     try std.testing.expectEqual(.executing, try phase(&source));
     try std.testing.expectError(error.SqlConnectionBusy, execute(&source, ticket));
     try std.testing.expectEqual(before_take + 1, host.proposals);
+    // A foreground retirement of the unresolved permit shares its
+    // journal deadline and must never set the statement witness.
+    host.cleanup_deadline = context.deadline_ns;
+    try timed.retire(a);
+    var retiring = (try producer.load(&source, a, connection)).?;
+    defer retiring.deinit();
+    try std.testing.expect(retiring.value.recovery);
+    try std.testing.expect(!submitted_sql);
 }
 
 test "SQL command producer native idle renewal during admission grants exactly one command" {
@@ -2325,7 +2643,11 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         try setup(&metadata, &source, standalone, &native);
         try native.until(&source, .idle, 2);
         var hooks: IngressRuntime = .{ .native = &native };
-        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call }, .runtime = hooks.runtime() };
+        // Ingress cancels both the executor and its durable session reads.
+        var context: local.api_operation.RequestContext = .{
+            .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled },
+        };
+        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call }, .runtime = hooks.runtime(), .request_context = &context };
         var first = try owner.take(a, @splat(8));
         var held = try advisory.Machine.init(advisoryFrame(&source, first.fence), .pg_advisory_lock, &.{local.sql_scalar.Datum.json(.{ .integer = 42 })}, null, native.nonce());
         _ = try finishMachine(&native, &held);
@@ -2335,6 +2657,7 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         native.before = !after;
         native.after = after;
         try std.testing.expectError(error.Canceled, owner.take(a, @splat(9)));
+        try std.testing.expectError(error.Canceled, context.ensureActive());
         {
             var skipped = (try producer.load(&source, a, connection)).?;
             defer skipped.deinit();
@@ -2393,7 +2716,7 @@ test "SQL command producer native idle renewal during observation preserves one 
                 },
                 .completed, .before_read => try producer.maintain(self.store, a, prior.value, instance, 25000, self.native.nonce(), self.native.port(), .idle),
                 .unproven => try self.native.submit(prior.value, .{ .renew = .{ .expected_expiry = 60002, .expires_at_ms = 85000, .observed_at_ms = 25000 } }),
-                .recovery => try producer.requestRecovery(self.store, "alice", prior.value),
+                .recovery => try producer.requestRecovery(self.store, "alice", prior.value, .{}),
             }
         }
 
@@ -3530,7 +3853,7 @@ test "SQL command producer native atomically publish failure rollback and resume
             defer plan.deinit();
             plan.value.failure = true;
             source.fail_savepoint_publication_for_test = failure;
-            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, admitted, plan.value));
+            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, admitted, plan.value, .{}));
             source.fail_savepoint_publication_for_test = null;
             var persisted = (try source.loadInto(a, txn)).?;
             defer persisted.deinit(a);
@@ -3552,8 +3875,8 @@ test "SQL command producer native atomically publish failure rollback and resume
             try std.testing.expect(control == .plan and control.plan.failure);
             var stale = admitted;
             stale.tenure = 123;
-            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan));
-            try registry.failSqlWithControl(a, admitted, control.plan);
+            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan, .{}));
+            try registry.failSqlWithControl(a, admitted, control.plan, .{});
         }
         // An observation failure and a lost control reply leave the SQL
         // shell failed. Only its original executing ticket can rejoin.
@@ -3669,14 +3992,15 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     const owner = try lifetimes.ownerFromConnection(logical.value, instance, 9);
     const previous_calls = native.calls;
     source.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, producer.markTemporaryOwner(&source, owner, fence, "main", 2));
+    try std.testing.expectError(error.DeadlineExceeded, producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{ .deadline_ns = 1 }));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{}));
     source.fail_writes_for_test = false;
     {
         var unchanged = (try producer.load(&source, a, connection)).?;
         defer unchanged.deinit();
         try std.testing.expect(unchanged.value.temporary_owner == null);
     }
-    try producer.markTemporaryOwner(&source, owner, fence, "main", 2);
+    try producer.markTemporaryOwner(&source, owner, fence, "main", 2, .{});
     var revision: u64 = undefined;
     {
         var marked = (try producer.load(&source, a, connection)).?;
@@ -3721,11 +4045,11 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     const third = try begin(&native, &source, 700);
     const close_fence = try execute(&source, third);
     const successor = try lifetimes.ownerFromConnection(refreshed.value, instance, 9);
-    try producer.markTemporaryOwner(&source, successor, close_fence, "main", 2);
+    try producer.markTemporaryOwner(&source, successor, close_fence, "main", 2, .{});
     {
         var current = (try producer.load(&source, a, connection)).?;
         defer current.deinit();
-        try producer.requestRecovery(&source, "alice", current.value);
+        try producer.requestRecovery(&source, "alice", current.value, .{});
     }
     cleanup.complete = false;
     try native.until(&source, .retired, 2);
@@ -3845,6 +4169,36 @@ test "SQL command producer native shutdown drains only current issuer and retain
             try std.testing.expectEqual(producer.Phase.idle, foreign.value.phase);
         }
         server.sql_connection_admission.instance = instance;
+        // A writer can hold the command journal between the local work
+        // scan and the retirement compare. The shutdown budget must also
+        // apply inside that wait. Always release the lock before joining a
+        // broken implementation so a regression cannot hang the suite.
+        {
+            const Drain = struct {
+                server: *Server,
+                done: std.Io.Event = .unset,
+                fn run(self: *@This()) !void {
+                    defer self.done.set(std.testing.io);
+                    try self.server.drainSqlConnections(Deadline.afterMilliseconds(30));
+                }
+            };
+            var drain: Drain = .{ .server = &server };
+            const lock = durable.mutationMutex();
+            try std.testing.expect(lock.tryLock());
+            var task = std.testing.io.concurrent(Drain.run, .{&drain}) catch |err| {
+                lock.unlock();
+                return err;
+            };
+            const completed = drain.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            lock.unlock();
+            const result = task.await(std.testing.io);
+            try completed;
+            try std.testing.expectError(error.SqlRelationRecoveryIncomplete, result);
+            var blocked = (try producer.load(&durable, a, connection)).?;
+            defer blocked.deinit();
+            try std.testing.expect(!blocked.value.recovery);
+            try std.testing.expectEqual(producer.Phase.idle, blocked.value.phase);
+        }
         forward.reject = true;
         try std.testing.expectError(error.SqlRelationRecoveryIncomplete, server.drainSqlConnections(Deadline.afterMilliseconds(20)));
         {

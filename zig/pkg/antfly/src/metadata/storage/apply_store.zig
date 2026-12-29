@@ -4409,6 +4409,7 @@ test "system catalog relation namespace transaction page intents preserve replic
         try T.apply(&owner, batch[2..]);
         try T.apply(&peer, &batch);
         for ([_]*ApplyStore{ &owner, &peer }) |store| {
+            try std.testing.expect(std.meta.eql(second.after, try T.state(store)));
             try T.apply(store, &batch);
             try std.testing.expect(std.meta.eql(second.after, try T.state(store)));
             var read = try store.store.beginReadTxn();
@@ -4521,6 +4522,7 @@ test "system catalog relation namespace transaction page intents preserve replic
         defer a.free(gc_future);
         try T.control(&owner, .{ .garbage = retired });
         try T.apply(&peer, &.{ .{ .term = 1, .index = 16, .data = gc }, .{ .term = 1, .index = 17, .data = gc }, .{ .term = 1, .index = 18, .data = gc_future }, .{ .term = 1, .index = 19, .data = neighbor } });
+        try std.testing.expectEqual(@as(u64, 19), try peer.durableAppliedIndex(group));
         // GC also observes the ordered prefix. Only the single-step
         // owner still needs the continuation. Replaying it must be inert.
         {
@@ -4540,6 +4542,7 @@ test "system catalog relation namespace transaction page intents preserve replic
         }
         try T.control(&owner, .{ .garbage = continuation });
         try T.apply(&peer, &.{ .{ .term = 1, .index = 20, .data = gc_future }, .{ .term = 1, .index = 21, .data = gc_future }, .{ .term = 1, .index = 22, .data = neighbor } });
+        try std.testing.expectEqual(@as(u64, 22), try peer.durableAppliedIndex(group));
         for ([_]*ApplyStore{ &owner, &peer }) |store| {
             var read = try store.store.beginReadTxn();
             defer read.abort();
@@ -6800,6 +6803,7 @@ const CheckpointCatalogDispatch = if (builtin.is_test) struct {
     locked: bool = false,
     before_proposal: ?metadata.StoreRecord = null,
     lose_reply: bool = false,
+    application_compares: usize = 0,
 
     pub fn projectedStore(self: *Self) ?*ApplyStore {
         return self.store;
@@ -6836,6 +6840,16 @@ const CheckpointCatalogDispatch = if (builtin.is_test) struct {
         if (applied.failure) |err| return err;
         try std.testing.expectEqual(index, try self.store.durableAppliedIndex(self.metadata_group_id));
         self.index = index;
+    }
+
+    pub fn proposeComparedAtApply(self: *Self, comparison: @import("../catalog_session.zig").ApplyCompare, submitted: ?*bool) !u64 {
+        const command = comparison.command();
+        var arena = std.heap.ArenaAllocator.init(self.store.alloc);
+        defer arena.deinit();
+        try std.testing.expect(try checkpoint_change.decode(arena.allocator(), command.apply_managed_checkpoint_successor) == .publish);
+        self.application_compares += 1;
+        if (submitted) |sent| sent.* = true;
+        return self.proposeTransitionCommandWithReceipt(command);
     }
 
     pub fn proposeTransitionCommandWithReceipt(self: *Self, command: TransitionCommand) !u64 {
@@ -7394,17 +7408,23 @@ fn exerciseManagedCheckpointArchive(mode: enum { replay, dispatch }) !void {
         missing.group_statuses = &.{};
         missing.runtime_statuses = &.{};
         owner.before_proposal = missing;
+        try t.expectEqual(0, owner.application_compares);
         const before_race = owner.index;
         try t.expectError(error.MetadataMutationOutcomeUnknown, client.submit(&owner, a, context, &publish));
+        try t.expectEqual(1, owner.application_compares);
         try t.expectEqual(before_race + 2, owner.index);
         try t.expectEqualSlices(u8, &try floor.encode(), try store.store.get(a, floor_key));
         try t.expectError(error.NotFound, store.store.get(a, try installations[2].offer.plan.key(&buf)));
         try t.expectError(error.ReadUnavailable, store.managedTablePointRouteJson(a, group, lookup));
         try owner.append(.{ .upsert_store = reports[2] });
         owner.lose_reply = true;
+        // A new report at the same stable leader and term can precede
+        // publication. The archive must use the actual decision index.
+        owner.before_proposal = reports[2];
         const before_publish = owner.index;
         const receipt = try client.submit(&owner, a, context, &publish);
-        try t.expectEqual(before_publish + 1, owner.index);
+        try t.expectEqual(2, owner.application_compares);
+        try t.expectEqual(before_publish + 2, owner.index);
         try t.expectEqual(owner.index, receipt.published.?.revision);
         try t.expectEqual(decision.cut.cohort, receipt.published.?.cohort);
         try t.expect(!owner.lose_reply);
@@ -118812,6 +118832,12 @@ fn runManagedHiddenTableRecovery() !void {
     read_request.expected = left.range;
     try std.testing.expectError(error.CatalogGenerationChanged, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
     read_request.expected = point_route.range;
+    // An obsolete routing hint must not waste the next voter's budget on
+    // another catalog read. Fail that read if the follower tries to issue it.
+    point_catalog.fence_after = 0;
+    try std.testing.expectError(error.NotLeader, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[1], source, a, read_request, .{}));
+    try std.testing.expectEqual(@as(?u8, 0), point_catalog.fence_after);
+    point_catalog.fence_after = null;
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
         defer progress.cancel(io);
@@ -118833,6 +118859,10 @@ fn runManagedHiddenTableRecovery() !void {
     const write_key = std.fmt.bytesToHex("transport-row", .lower);
     var write_input: point_ops.WriteRequest = .{ .lookup = .{ .target = point.target, .key_hex = &write_key }, .expected = point_route.range, .grant = author, .row = null };
     const write_row: row_log.Row = .{ .key = "transport-row", .json = "{\"visits\":9}", .private = private_value };
+    point_catalog.fence_after = 0;
+    try std.testing.expectError(error.NotLeader, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[1], source, a, write_input, write_row, .{}));
+    try std.testing.expectEqual(@as(?u8, 0), point_catalog.fence_after);
+    point_catalog.fence_after = null;
     var rejected_index: ?u64 = null;
     try std.testing.expectError(error.ManagedRowOutsideRange, mounted_ranges[0].proposePointRows(point_route, author, &.{
         write_row, .{ .key = "7", .json = null },

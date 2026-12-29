@@ -41,6 +41,7 @@ var backup_pin_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate 
 var restore_owner_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var online_merge_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 var txn_prepare_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+var checkpoint_operator_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const http_server_mod = @import("http_server.zig");
 const operation_contract = @import("antfly_local_sources").api_operation;
 const probe_operations = @import("probe_operations.zig");
@@ -679,7 +680,7 @@ fn witnessDDLError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         error.ForeignKeyPartialSupportIndexRequired, error.RelationalIndexNotReady => jsonErrorResponse(ctx, 409, "foreign-key support changed or is still building; refresh the schema and retry"),
         error.ForeignKeyTargetNotUnique, error.ForeignKeyTypeMismatch, error.ForeignKeyParentTableNotFound => jsonErrorResponse(ctx, 400, "foreign key requires an existing parent with a matching ordered unique key and compatible scalar column types"),
         error.TableGenerationChanged, error.SchemaVersionChanged, error.TableTransitionActive, error.ConstraintRetirementInProgress => jsonErrorResponse(ctx, 409, "parent schema changed or has active maintenance; refresh and retry"),
-        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => jsonErrorResponse(ctx, 503, "foreign-key support metadata is unavailable; retry"),
+        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => jsonErrorResponse(ctx, 503, public_table_http.schema_authority_unavailable_message),
         error.SettingAuthorityUnavailable => jsonErrorResponse(ctx, 503, "metadata setting authority is not configured; contact an operator before retrying foreign-key publication"),
         error.InvalidSchemaUpdateRequest, error.InvalidCreateTableRequest => jsonErrorResponse(ctx, 400, "invalid relational schema definition"),
         error.UnsupportedRestoreSource => jsonErrorResponse(ctx, 409, "online schema rewrite requires row-derived indexes and completed source maintenance; independently authored artifacts are unsupported"),
@@ -5348,7 +5349,11 @@ pub const AntflyApiHandler = struct {
         const parsed = std.json.parseFromSlice(data_locks.FailedRootProof, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid SQL failed root proof request");
         defer parsed.deinit();
-        const proven = data_locks.proveLocalFailedRoot(self.api_server, ctx.allocator, parsed.value) catch |err| return switch (err) {
+        var context = operationContext(ctx, null).platformDeadline() catch return textResponse(ctx, 408, "SQL failed root proof deadline expired");
+        const deadline = platform_time.monotonicNs() +| data_locks.failed_root_timeout_ms * std.time.ns_per_ms;
+        context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
+        context.deadline_io = null;
+        const proven = data_locks.proveLocalFailedRoot(self.api_server, ctx.allocator, context, parsed.value) catch |err| return switch (err) {
             error.InvalidLockOwner, error.InvalidLockEffect => textResponse(ctx, 400, "invalid SQL failed root proof request"),
             else => textResponse(ctx, 503, "SQL failed root proof unavailable"),
         };
@@ -5368,7 +5373,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid shard work discovery request");
         defer parsed.deinit();
         const port = self.api_server.cfg.shard_work_routing orelse return textResponse(ctx, 405, "shard work discovery unavailable");
-        const token = port.resolve(port.ptr, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        const token = port.resolve(group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "shard work discovery canceled"),
             error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "shard work discovery timed out"),
             else => textResponse(ctx, 503, "shard work owner unavailable"),
@@ -5408,7 +5413,7 @@ pub const AntflyApiHandler = struct {
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid split receipt request");
         if (parsed.value.group() != group) return textResponse(ctx, 400, "split receipt group mismatch");
         const port = self.api_server.cfg.split_cutover_receipt orelse return textResponse(ctx, 405, "split receipts unavailable");
-        const result = port.capture(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        const result = port.capture(ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.PrefixChanged,
             error.TopologyChanged,
             error.SplitSourceProjectionNotReady,
@@ -5433,7 +5438,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid split import");
         defer parsed.deinit();
         const port = self.api_server.cfg.split_import orelse return textResponse(ctx, 405, "split import unavailable");
-        port.apply(port.ptr, ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
+        port.apply(ctx.allocator, group, parsed.value, operationContext(ctx, null)) catch |err| return switch (err) {
             error.InvalidBatchRequest => textResponse(ctx, 400, "invalid split import"),
             error.TopologyChanged,
             error.IdentityNamespaceMismatch,
@@ -5758,7 +5763,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         if (parsed.value.group_id == 0 or parsed.value.node_id == 0) return textResponse(ctx, 400, "invalid Raft placement identity");
-        var bytes = reader.read_fn(reader.ptr, ctx.allocator, parsed.value) catch |err| switch (err) {
+        var bytes = reader.read(ctx.allocator, parsed.value) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.PlacementIdentityMismatch, error.PlacementNotVoter, error.MembershipEntryUnavailable, error.UnknownGroup => return textResponse(ctx, 409, @errorName(err)),
             else => return textResponse(ctx, 503, "Raft placement unavailable"),
@@ -10443,6 +10448,7 @@ pub const AntflyApiHandler = struct {
             defer self.done.set(self.completion_io);
             defer self.preparation.release();
             self.runChecked() catch |err| {
+                sql_execution.diagnoseCatalogConflictTrace(err, @errorReturnTrace());
                 self.failure = err;
             };
             if (!self.adapter.reports_existing_commit or self.adapter.context.sql_completion == null) return;
@@ -11299,7 +11305,7 @@ pub const AntflyApiHandler = struct {
 
     fn createLocalSQLConnection(registry: *transactions_api.SessionRegistry, store: *transactions_api.DurableSessionStore, connection: @import("sql/session/connection_record.zig").Record, now_ms: u64, control: operation_contract.RequestContext) !void {
         try control.ensureActive();
-        try @import("sql/session/connections.zig").create(store, registry, connection, now_ms);
+        try @import("sql/session/connections.zig").createControlled(store, registry, connection, now_ms, control);
     }
 
     pub fn closeSQLConnection(self: *AntflyApiHandler, ctx: *httpx.Context, connection_id_raw: []const u8) !httpx.Response {
@@ -11347,7 +11353,7 @@ pub const AntflyApiHandler = struct {
         }
         try control.ensureActive();
         const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-        _ = try @import("sql/session/connections.zig").mutate(store, .{ .close = connection_id }, principal, server.localSessionNodeId(), now_ms);
+        _ = try @import("sql/session/connections.zig").mutateControlled(store, .{ .close = connection_id }, principal, server.localSessionNodeId(), now_ms, control);
     }
 
     pub fn pollSQLNotifications(self: *AntflyApiHandler, ctx: *httpx.Context, connection_id_raw: []const u8) !httpx.Response {
@@ -12884,6 +12890,8 @@ pub const AntflyApiHandler = struct {
         var dispatched = false;
         const result = control.submitOperator(self.api_server.source, ctx.allocator, context, body, &dispatched) catch |err| {
             const code = system_catalog.httpStatus(err);
+            if (code >= 500 and checkpoint_operator_diagnostic_gate.admit(platform_time.monotonicNs()))
+                std.log.warn("managed checkpoint operator deferred err={s}", .{@errorName(err)});
             if (!dispatched or code == 400 or code == 403 or code == 409)
                 try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, code, @errorName(err));
@@ -24701,7 +24709,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
             fn status(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
                 return .active;
             }
-            fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+            fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
                 return null;
             }
         };
@@ -28534,7 +28542,10 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
         .delete = Fixture.delete,
         .delete_many = Fixture.deleteMany,
     }));
-    api_server.restore_dispatch_paused.store(true, .release);
+    // A paused owner may not even admit a rewrite. Hold only the
+    // dispatcher's nonblocking execution gate while testing admission.
+    try std.testing.expect(api_server.restore_dispatch_mutex.tryLock());
+    defer api_server.restore_dispatch_mutex.unlock();
     var server: HttpxE2eServer = undefined;
     try server.init(alloc, &api_server);
     defer server.deinit();
@@ -28547,6 +28558,16 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
     const url = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/docs/schema?rewrite=true", .{base});
     defer alloc.free(url);
     const headers = [_][2][]const u8{ .{ "content-type", "application/merge-patch+json" }, .{ "if-match", "\"schema-1\"" }, .{ "idempotency-key", "rewrite-accepted" } };
+    {
+        api_server.restore_dispatch_paused.store(true, .release);
+        defer api_server.restore_dispatch_paused.store(false, .release);
+        var paused = try requestWithRetry(&client, io.io(), .PATCH, url, patch, &headers, 20);
+        defer paused.deinit();
+        try std.testing.expectEqual(@as(u16, 503), paused.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, paused.body.?, public_table_http.schema_authority_unavailable_message) != null);
+        try std.testing.expectEqual(@as(u32, 0), fixture.creates.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), fixture.admissions.load(.monotonic));
+    }
     var accepted = try requestWithRetry(&client, io.io(), .PATCH, url, patch, &headers, 20);
     defer accepted.deinit();
     if (accepted.status.code != 202) std.debug.print("schema rewrite admission response: {s}\n", .{accepted.body orelse ""});
@@ -33057,7 +33078,7 @@ test "SQL pgwire native HTTP connection capacity proves no execution and failed 
         fn node(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             return try alloc.dupe(u8, "http://owner");
         }
         fn execute(_: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
@@ -33317,7 +33338,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             return try alloc.dupe(u8, "http://owner");
         }
         fn execute(raw: *anyopaque, _: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
@@ -33456,7 +33477,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn nodeUri(_: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        fn nodeUri(_: *anyopaque, a: std.mem.Allocator, node: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 7), node);
             return try a.dupe(u8, "http://owner");
         }
@@ -33734,10 +33755,10 @@ test "subscription receipt RPC binds internal service, group and deadline before
         fn localStatus(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn leader(_: *anyopaque, group: u64) ?u64 {
+        fn leader(_: *anyopaque, group: u64, _: @import("table_router.zig").RouteBudget) ?u64 {
             return if (group == 9) 2 else null;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             if (node != 2) return null;
             return try alloc.dupe(u8, "http://remote");
         }

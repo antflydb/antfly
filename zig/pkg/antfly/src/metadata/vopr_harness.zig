@@ -7974,19 +7974,19 @@ fn PublicApiRouter(comptime N: usize) type {
             return self.node.status(group_id);
         }
 
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: api_table_router.RouteBudget) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const leader_index = currentGroupLeaderIndex(self.cluster, group_id) orelse return null;
             return self.cluster.cluster.configs[leader_index].host.http.host.local_node_id;
         }
 
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_host.HostedReplicaStatus {
+        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: api_table_router.RouteBudget) raft_host.HostedReplicaStatus {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
             return self.cluster.node(@intCast(node_id - 1)).status(group_id);
         }
 
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: api_table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (node_id == 0 or node_id > self.api_base_uris.len) return null;
             return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);

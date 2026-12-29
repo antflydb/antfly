@@ -427,44 +427,8 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
     return error.CatalogRouteFenceRequired;
 }
 
-const WorkProbe = struct {
-    const interval_ns = 250 * std.time.ns_per_ms;
-    const grace_ns = 2 * std.time.ns_per_s;
-    // Transaction recovery scans every five seconds. Allow for
-    // scheduler jitter and a delayed scan between owner probes.
-    const max_gap_ns = 15 * std.time.ns_per_s;
-
-    owner: WorkToken,
-    checked_ns: i128,
-    unavailable_since_ns: ?i128,
-};
-
-const RemoteWorkProbe = struct {
-    mutex: std.Io.Mutex = .init,
-    sample: ?WorkProbe = null,
-    last_control_ns: ?i128 = null,
-    // A scheduling hint only. The worker still needs a fresh quorum proof.
-    local_owner: std.atomic.Value(bool) = .init(false),
-
-    // Called from a native storage callback. A remote holder or an in-flight
-    // probe can only defer scheduling. Never wait for a peer, consult the
-    // projection, or authorize a publication here.
-    fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
-        if (!self.mutex.tryLock()) return true;
-        defer self.mutex.unlock(io);
-        if (self.local_owner.load(.acquire)) return false;
-        if (self.sample) |last| {
-            if (now_ns -| last.checked_ns < WorkProbe.interval_ns) return true;
-        }
-        // Reserve the discovery turn here. Waiting until the first worker
-        // completes its read lets a cold follower fill the maintenance queue.
-        if (self.last_control_ns) |last| {
-            if (now_ns -| last < WorkProbe.interval_ns) return true;
-        }
-        self.last_control_ns = now_ns;
-        return false;
-    }
-};
+const WorkProbe = @import("quepaxa_work_probe.zig").WorkProbe;
+const RemoteWorkProbe = @import("quepaxa_work_probe.zig").RemoteWorkProbe;
 
 /// Local application dispatch for one storage node in one metadata incarnation.
 /// Keep the application mount, its peer and its sink alive until unmount returns.
@@ -1201,6 +1165,16 @@ pub const TableHost = struct {
         return self.deferredWorkLocked(group, std.Io.Clock.now(.awake, self.io).nanoseconds);
     }
 
+    /// Retryable document obligations may run with a previously captured
+    /// token. This hint cannot replace that token or clear its fence.
+    pub fn deferAuthoredDocumentControl(self: *TableHost, group: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock(self.io);
+        const slot = self.groups.get(group) orelse return false;
+        const entry = slot.entry orelse return false;
+        return entry.work.remote_probe.deferAuthoredControl(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+    }
+
     fn deferredWorkLocked(self: *TableHost, group: u64, control_ns: ?i128) !DeferredWork {
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
@@ -1347,7 +1321,15 @@ pub const TableHost = struct {
         if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, .{ .token = token, .receipt = receipt, .mount_generation = entry.generation }, null, null);
+        const artifact_control = req.dag_source_fence == null and ownedControlNamespace(req) != null;
+        entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, .{ .token = token, .receipt = receipt, .mount_generation = entry.generation }, null, null) catch |err| {
+            // Apply backpressure only to retryable control scheduling.
+            // Preserve the exact error and observed position for the caller.
+            if (err == error.TopologyChanged and artifact_control)
+                entry.work.remote_probe.topologyBlocked(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+            return err;
+        };
+        if (artifact_control) entry.work.remote_probe.controlApplied(self.io);
     }
 
     pub fn batchIndexOwner(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, mount_generation: u64, root_generation: u64) !void {
@@ -6539,44 +6521,6 @@ const RowBatch = struct {
     }
 };
 
-test "QuePaxa slot admission distinguishes remote probes from eligible artifact controls" {
-    const io = std.testing.io;
-    var probe: RemoteWorkProbe = .{};
-    try std.testing.expect(!probe.deferControl(io, 0));
-    try std.testing.expect(probe.deferControl(io, 1));
-    try std.testing.expect(probe.deferControl(io, WorkProbe.interval_ns - 1));
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    probe.local_owner.store(true, .release);
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    probe = .{};
-    const owner: WorkToken = .{
-        .group = 17,
-        .application = 42,
-        .incarnation = @splat(1),
-        .configuration = 2,
-        .node = 4,
-        .generation = 7,
-        .decision = 1,
-    };
-    probe.sample = .{ .owner = owner, .checked_ns = 10, .unavailable_since_ns = null };
-    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns - 1));
-    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    // A failed liveness probe still waits for the next attempt. The normal
-    // worker remains responsible for the grace period and quorum takeover.
-    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    probe.sample.?.unavailable_since_ns = 10;
-    try std.testing.expect(probe.deferControl(io, 10));
-    try std.testing.expect(!probe.deferControl(io, 10 + 2 * WorkProbe.interval_ns));
-    {
-        try probe.mutex.lock(io);
-        defer probe.mutex.unlock(io);
-        try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    }
-    var reopened: RemoteWorkProbe = .{};
-    try std.testing.expect(!reopened.deferControl(io, 10));
-}
-
 test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
     const io = std.testing.io;
     const first: QueuedRows = .{
@@ -7021,13 +6965,20 @@ test "QuePaxa backup decoder admission retries only unavailable observations bef
     const Fixture = struct {
         const Support = enum { unavailable, supported, incompatible };
         probes: usize = 0,
+        initial_probes: usize = 1,
+        blocked: bool = false,
         first: Support = .unavailable,
         subsequent: Support = .supported,
 
         fn decoderSupport(self: *@This(), required: u16) !Support {
             try std.testing.expectEqual(@as(u16, 71), required);
             self.probes += 1;
-            return if (self.probes == 1) self.first else self.subsequent;
+            if (self.blocked) {
+                var stalled: std.Io.Event = .unset;
+                try stalled.wait(std.testing.io);
+                unreachable;
+            }
+            return if (self.probes <= self.initial_probes) self.first else self.subsequent;
         }
 
         fn cancel(_: *const anyopaque) !void {
@@ -7039,16 +6990,29 @@ test "QuePaxa backup decoder admission retries only unavailable observations bef
         .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
         .cancellation = .{},
     };
-    var opening: Fixture = .{};
+    // A quorum can accept the first rows while the third voter is still
+    // opening. Five fast negative liveness probes are not a version refusal.
+    var opening: Fixture = .{ .initial_probes = 5 };
     try wait.requireRecoveryDecoders(&opening, 71, .backup);
-    try std.testing.expectEqual(@as(usize, 2), opening.probes);
+    try std.testing.expectEqual(@as(usize, 6), opening.probes);
+    var short = wait;
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
     var missing: Fixture = .{ .subsequent = .unavailable };
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&missing, 71, .backup));
-    try std.testing.expectEqual(@as(usize, 5), missing.probes);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&missing, 71, .backup));
+    try std.testing.expect(missing.probes > 0);
+    _ = try short.nextWait(); // the caller retains time to unwind
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
+    var stalled: Fixture = .{ .blocked = true };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&stalled, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 1), stalled.probes);
+    _ = try short.nextWait();
     inline for (.{ .backup, .restore }) |purpose| {
         var older: Fixture = .{ .first = .incompatible };
         try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&older, 71, purpose));
         try std.testing.expectEqual(@as(usize, 1), older.probes);
+        var late_refusal: Fixture = .{ .subsequent = .incompatible };
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&late_refusal, 71, purpose));
+        try std.testing.expectEqual(@as(usize, 2), late_refusal.probes);
     }
     var canceled: Fixture = .{};
     wait.cancellation = .{ .ptr = &canceled, .check_fn = Fixture.cancel };
@@ -7189,18 +7153,32 @@ const ConsensusWait = struct {
     /// Require fresh evidence from every voter in the same attempt. Only
     /// the read-only probe can repeat, never the activation or the freeze.
     fn requireRecoveryDecoders(self: ConsensusWait, peer: anytype, required: u16, purpose: enum { backup, restore }) !void {
+        var probes = self;
+        if (purpose == .backup) {
+            // The first freeze holds a repository reservation. Give a newly
+            // placed voter time to open its route, even if it refuses each
+            // probe immediately. Cap the entire discovery (including a slow
+            // RPC) and leave at least half the remaining time for unwinding.
+            const now = self.clock.nowNs();
+            const remaining = self.clock.deadline_ns.? -| now;
+            probes.clock.deadline_ns = now +| @min(remaining / 2, 2 * std.time.ns_per_s);
+        }
         var delay_ms: u64 = 10;
         while (true) {
-            _ = try self.nextWait();
-            switch (try self.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required })) {
+            const observation = probes.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required }) catch |err| {
+                if (purpose != .backup or err != error.CatalogRoutingSnapshotTimeout or
+                    probes.clock.nowNs() < probes.clock.deadline_ns.?) return err;
+                // Only the private discovery budget expired. Preserve the
+                // caller's cancellation or routing timeout if it also fired.
+                _ = try self.nextWait();
+                return error.ApplicationDecoderUnavailable;
+            };
+            switch (observation) {
                 .supported => return,
                 .incompatible => return error.ApplicationDecoderUnavailable,
                 .unavailable => {},
             }
-            // A backup already holds the repository reservation. Leave time
-            // to release it if the roster really is missing a member.
-            if (purpose == .backup and delay_ms >= 100) return error.ApplicationDecoderUnavailable;
-            if (self.clock.deadline_ns.? -| self.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
+            if (probes.clock.deadline_ns.? -| probes.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
                 return error.ApplicationDecoderUnavailable;
             try self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
             delay_ms = @min(100, delay_ms * 2);

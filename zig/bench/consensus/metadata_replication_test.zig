@@ -192,6 +192,50 @@ const managed_read_requests = [_]antfly.metadata.quepaxa_catalog_http.TestDriver
     .{ .managed_table_readiness = .{ .table_id = 42, .policy_id = @splat(1) } },
 };
 
+test "QuePaxa HTTP store reports yield to catalog admission and recheck their original cut" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const adapter = antfly.metadata.quepaxa_catalog_http;
+    const Group = catalog.Group(fixture.Group);
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(41, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/report-admission", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Group.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+
+    const stale = try mounted.readCut();
+    _ = try mounted.claimWork(0);
+    const current = try mounted.readCut();
+    try std.testing.expect(current.index > stale.index);
+    // Admission must finish before the prefix check. No report bytes
+    // should be encoded or proposed at this unavailable position.
+    const update: antfly.metadata.TransitionCommand = .{ .apply_store_report_update = "" };
+    const io = mounted.peer.io;
+    {
+        try mounted.catalog_mutation_mutex.lock(io);
+        defer mounted.catalog_mutation_mutex.unlock(io);
+        const request: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = antfly.platform_time.monotonicNs() + 100 * std.time.ns_per_ms,
+        };
+        try std.testing.expectError(error.DeadlineExceeded, adapter.runCatalogRequest(catalog.ReadCut, &mounted, request, Group.commitStoreReportAfter, .{ &mounted, stale, update }));
+    }
+    {
+        // Other reports can still proceed concurrently, but a waiter
+        // cannot relabel its old report with the new catalog position.
+        try mounted.catalog_mutation_mutex.lockShared(io);
+        defer mounted.catalog_mutation_mutex.unlockShared(io);
+        const request: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = antfly.platform_time.monotonicNs() + 2 * std.time.ns_per_s,
+        };
+        try std.testing.expectError(error.PrefixChanged, adapter.runCatalogRequest(catalog.ReadCut, &mounted, request, Group.commitStoreReportAfter, .{ &mounted, stale, update }));
+    }
+    try std.testing.expectEqualDeep(current, try mounted.readCut());
+}
+
 test "QuePaxa HTTP managed publication requires an authorized cut and every voter decoder" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -413,6 +457,54 @@ test "QuePaxa HTTP graph journal readiness certifies the current voter set and r
     cluster.stop(2);
     first.max_rounds = 2;
     try std.testing.expectError(error.MetadataSnapshotUnavailable, source.ensureGraphPublicationJournalReadiness(.{}));
+}
+
+test "QuePaxa HTTP store readiness can report a committed floor during an outage but cannot enroll one" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const wire = antfly.metadata.topology_protocol;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/store-readiness", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = antfly.metadata.quepaxa_catalog_http.adminSource(&first);
+    for (&cluster.peers, 0..) |*peer, i| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = if (i == 2) catalog.restore_activation_decoder_version - 1 else wire.split_vector_bootstrap_version;
+    }
+    const route = &cluster.peers[0].config.endpoints[2];
+    const endpoint = route.*;
+    route.* = "";
+    try std.testing.expectError(error.MetadataMutationNotApplied, source.ensureStoreRootReadiness(.{}));
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+    route.* = endpoint;
+    const lower = try source.ensureStoreRootReadiness(.{});
+    try std.testing.expectEqual(wire.privacy_version, lower.activated_version);
+    const cut = try first.readCut();
+    route.* = "";
+    try std.testing.expectEqualDeep(lower, try source.ensureStoreRootReadiness(.{}));
+    try std.testing.expectEqual(cut.index, (try first.readCut()).index);
+    try std.testing.expectEqualDeep(first.topologyActivation(wire.privacy_version), (try store.topologyActivation(group)).?);
+    {
+        const last = &cluster.peers[2];
+        last.mutex.lockUncancelable(last.io);
+        defer last.mutex.unlock(last.io);
+        last.config.decoder_version = wire.split_vector_bootstrap_version;
+    }
+    route.* = endpoint;
+    const upgraded = try source.ensureStoreRootReadiness(.{});
+    try std.testing.expectEqual(wire.split_vector_bootstrap_version, upgraded.activated_version);
+    cluster.stop(1);
+    cluster.stop(2);
+    first.max_rounds = 2;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, source.ensureStoreRootReadiness(.{}));
 }
 
 test "QuePaxa HTTP managed routing and enrollment reads require admin and a live quorum" {
@@ -1345,9 +1437,27 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     const next_key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdee";
     next.compare_and_set_job_state.key = next_key;
     try std.testing.expectError(error.NotLeader, first.proposeAfterObserved(owner, current, 81, next, &submitted));
+    // A logical compare may follow unrelated slots, never a worker
+    // handoff. Reject the assignment or cut before decoding the payload.
+    try std.testing.expectError(error.NotLeader, first.proposeComparedAtApply(owner, current, 81, .{ .checkpoint_publication = "" }, &submitted));
     var forged = current;
     forged.prefix[0] ^= 1;
     try std.testing.expectError(error.WrongCatalogCut, first.proposeAfterObserved(returned, forged, 81, next, &submitted));
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeComparedAtApply(null, forged, 81, .{ .checkpoint_publication = "" }, &submitted));
+    var foreign = current;
+    foreign.incarnation[0] ^= 1;
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeComparedAtApply(null, foreign, 81, .{ .checkpoint_publication = "" }, &submitted));
+    const Command = antfly.metadata.quepaxa_catalog_http.TestDriver.CheckpointCommand;
+    const probe: Command = .{ .inspect = .{ .ref = .{ .data_group = 2, .operation = @splat(1) } } };
+    const inspection = try std.json.Stringify.valueAlloc(tmp, probe, .{});
+    try std.testing.expectError(error.CheckpointActivationChanged, first.proposeComparedAtApply(null, current, 81, .{ .checkpoint_publication = inspection }, &submitted));
+    // This group has no checkpoint decoder activation. Admission must
+    // validate the historic prefix before reaching that decoder check.
+    // No decision contents are authoritative before activation.
+    var publish = std.mem.zeroes(@FieldType(Command, "publish"));
+    publish.ref = probe.inspect.ref;
+    const unactivated = try std.json.Stringify.valueAlloc(tmp, Command{ .publish = publish }, .{});
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeComparedAtApply(null, paused, 81, .{ .checkpoint_publication = unactivated }, &submitted));
     try std.testing.expect(!submitted);
     try std.testing.expectEqual(null, try first_store.getJobState(tmp, group, next_key));
     const receipt = try first.proposeAfterObserved(returned, current, 81, next, &submitted);
@@ -1901,6 +2011,44 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
     try std.testing.expectEqualStrings(first_job, try jobs.create(tmp, key, try encode(tmp, 1, 2), owner.generation));
     try std.testing.expectError(error.RestoreJobCommitNotApplied, jobs.create(tmp, fresh, invalid, owner.generation));
     try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
+}
+
+test "QuePaxa HTTP catalog retries only fresh observations and preserves capability requirements" {
+    const read = antfly.metadata.quepaxa_catalog_http.TestDriver.readQuorum;
+    const Group = struct {
+        peer: struct { io: std.Io = std.testing.io } = .{},
+        reads: usize = 0,
+        failures: []const anyerror,
+
+        pub fn readBarrierWithCapabilities(self: *@This(), required: u64) !u64 {
+            try std.testing.expectEqual(@as(u64, 91), required);
+            defer self.reads += 1;
+            if (self.reads < self.failures.len) return self.failures[self.reads];
+            return 71;
+        }
+    };
+    var group: Group = .{ .failures = &.{ error.ReadSlotUnavailable, error.PayloadUnavailable } };
+    try std.testing.expectError(error.DeadlineExceeded, read(&group, .{ .deadline_ns = 0 }, 91));
+    try std.testing.expectEqual(@as(usize, 0), group.reads);
+    try std.testing.expectEqual(@as(u64, 71), try read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+
+    group = .{ .failures = &.{ error.QuorumUnavailable, error.QuorumUnavailable, error.QuorumUnavailable } };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+    for ([_]anyerror{ error.NoSpaceLeft, error.DiskQuota, error.ConfigurationSealed, error.RecoveryRequired, error.CatalogGenerationChanged }) |failure| {
+        group = .{ .failures = &.{failure} };
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, read(&group, .{}, 91));
+        try std.testing.expectEqual(@as(usize, 1), group.reads);
+    }
+    group = .{ .failures = &.{error.ReadCapabilityUnavailable} };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 1), group.reads);
+    for ([_]anyerror{ error.Canceled, error.NotLeader, error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown }) |failure| {
+        group = .{ .failures = &.{failure} };
+        try std.testing.expectError(failure, read(&group, .{}, 91));
+        try std.testing.expectEqual(@as(usize, 1), group.reads);
+    }
 }
 
 test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
@@ -5337,7 +5485,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const refreshed = (try hosts[1].?.voter.catalog.store.readStoreGroupFacts(a, group, registration.store_id)).?;
     defer antfly.metadata.table_manager.freeStore(a, refreshed);
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
-    phase.* = "surviving roster registration proof";
+    phase.* = "store readiness on a surviving quorum";
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
     // The voter that limited store enrollment is offline. Its approval for privacy
     // survives, but the majority cannot approve a higher enrollment.

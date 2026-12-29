@@ -172,6 +172,19 @@ pub fn Replica(comptime voters: usize) type {
         pub const LogConfig = Log.Config;
         pub const voter_count = voters;
 
+        /// Preflight and the eventual mount must advertise the same decoder.
+        pub fn configuredPeer(base: Peer.Config, projection: *ApplyStore) Peer.Config {
+            var configured = base;
+            if (comptime linked_storage) {
+                configured.read_capabilities |= table.linked_storage_capabilities;
+                if (projection.snapshot_transfer_configured) {
+                    configured.maintenance_decoder_version = configured.decoder_version;
+                    configured.decoder_version = @max(configured.decoder_version, table.generation_successor_decoder_version);
+                }
+            }
+            return configured;
+        }
+
         pub const Options = struct {
             root: []const u8,
             mode: Genesis.Mode,
@@ -809,12 +822,7 @@ pub fn Replica(comptime voters: usize) type {
             defer if (!staged) self.discardGeneration(generation);
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
-            {
-                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
-                defer file.close(io);
-                if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
-                try file.sync(io);
-            }
+            try donor.stageSnapshot(a, io, root, dir);
             const key = self.peer.config.key;
             const pinned = pinned: {
                 try self.peer.mutex.lock(io);
@@ -947,7 +955,13 @@ pub fn Replica(comptime voters: usize) type {
 
         /// Called with the host's reconciliation lock held. Repeated calls
         /// recover the same terminal slot after lost replies.
-        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, known_seal: ?successor_plan.ReadyCut, context: operation.RequestContext) !successor_plan.ReadyCut {
+        pub fn sealSuccessor(
+            self: *Self,
+            plan: successor_plan.Plan,
+            known_seal: ?successor_plan.ReadyCut,
+            context: operation.RequestContext,
+            destination_probe: ?@import("../replication/quepaxa_successor_control.zig").DestinationProbe,
+        ) !successor_plan.ReadyCut {
             const cfg = self.log.config;
             if (plan.group != cfg.group or plan.predecessor_epoch != cfg.epoch or plan.application != cfg.application or
                 !std.meta.eql(cfg.incarnation, @as(?[32]u8, plan.metadata_incarnation)) or plan.predecessor.len != voters or plan.successor.len != voters)
@@ -968,23 +982,12 @@ pub fn Replica(comptime voters: usize) type {
                 };
                 // A durable seal keeps its original authorization on retry.
                 if (!sealed) {
-                    var retained: [voters]u64 = undefined;
-                    var count: usize = 0;
-                    for (plan.predecessor) |prior| {
-                        for (plan.successor) |next| {
-                            if (!std.meta.eql(prior, next)) continue;
-                            retained[count] = prior.node_id;
-                            count += 1;
-                            break;
-                        }
-                    }
-                    // The seal is irreversible. Require a retained majority
-                    // that can issue hybrid receipts even if the spare fails.
                     const minimum = if (plan.restore_origin != null or plan.fk_reservation != null)
                         table.generation_successor_decoder_version
                     else
                         table.consensus_proof_decoder_version;
-                    try self.peer.requireDecoderQuorumAmong(minimum, retained[0..count]);
+                    try @import("quepaxa_successor_admission.zig").requireSupport(voters, &self.peer, plan, digest, minimum, destination_probe);
+                    try context.ensureActive();
                 }
             }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
@@ -1149,12 +1152,7 @@ pub fn Replica(comptime voters: usize) type {
             errdefer a.free(self.root_path);
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
-            var peer_config = options.peer;
-            if (comptime linked_storage) peer_config.read_capabilities |= table.linked_storage_capabilities;
-            if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
-                peer_config.maintenance_decoder_version = peer_config.decoder_version;
-                peer_config.decoder_version = @max(peer_config.decoder_version, table.generation_successor_decoder_version);
-            };
+            var peer_config = configuredPeer(options.peer, options.projection);
             var initialized_endpoints: usize = 0;
             errdefer for (peer_config.endpoints[0..initialized_endpoints]) |endpoint| a.free(endpoint);
             for (&peer_config.endpoints) |*endpoint| {

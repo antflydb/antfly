@@ -308,7 +308,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store-root readiness returns only an exact durable v17 activation",
             "store registration preserves physical replica root identity",
             "store root readiness accepts only authenticated complete decoder proof",
-            "store-root enrollment status is a body-bound admin read and preserves absent identity",
+            "store-root enrollment status is a body-bound admin read and preserves pending and conflicting identities",
             "metadata server can expose admin listener endpoints",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

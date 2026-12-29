@@ -29,9 +29,9 @@ import test_backup_restore as backups
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
+from replication_recovery_workload import assert_generated_coverage
 from test_encrypted_mixed_rejoin import (
     _POSTING_UNAVAILABLE,
-    _check_generated_coverage,
     _interrupt_journal_publication,
     _check_local_postings,
     _owned,
@@ -536,7 +536,7 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
     query = {"indices": [7], "values": [1.0]}
 
     def coverage(api, ranges):
-        _check_generated_coverage(
+        assert_generated_coverage(
             session,
             api,
             table,
@@ -774,7 +774,7 @@ def _merge_and_rejoin(
             }
             for group, bounds in ranges.items()
         }
-        _check_generated_coverage(
+        assert_generated_coverage(
             session,
             api,
             table,

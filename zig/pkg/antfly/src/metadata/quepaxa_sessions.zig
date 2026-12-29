@@ -25,25 +25,7 @@ const runCatalogRequest = catalog_http.runCatalogRequest;
 const WorkToken = @import("job_state.zig").WorkToken;
 const records = @import("transaction_session_record.zig");
 
-// A busy read slot or a transient quorum repair can interrupt BEGIN before
-// it has acquired a snapshot. Retry just that observation, within the same
-// deadline. A changed owner, or any failure during publication, escapes.
-fn sessionOwner(group: anytype, context: Context) !WorkToken {
-    const pauses_ms = [_]u32{ 5, 15 };
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        try context.ensureActive();
-        return catalog_http.readWorkOwner(group, context) catch |err| {
-            if (err != error.MetadataSnapshotUnavailable or attempt == pauses_ms.len) return err;
-            const pause = pauses_ms[attempt];
-            if (try context.remainingTimeoutMs()) |remaining| {
-                if (remaining <= pause) return err;
-            }
-            try group.peer.io.sleep(.fromMilliseconds(pause), .awake);
-            continue;
-        };
-    }
-}
+const sessionOwner = catalog_http.readWorkOwner;
 
 pub fn host(group: anytype) Host {
     const Group = @TypeOf(group.*);
