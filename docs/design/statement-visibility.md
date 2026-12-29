@@ -1899,6 +1899,22 @@ the source as its single predecessor. A frozen merge image keeps
 its full published interval and its native seal. A split image with
 a shortened interval needs its separate split journal.
 
+Copied documents are outside the serving range until the receiver
+installs the successor. A replay worker would skip these rows and still
+advance its cursor. Only cleanup deletions enter replay during copy.
+The receiver reuses its donor proof scan to stage bounded key pages
+in the same native transaction as the union, primary source revision,
+coverage metadata and applied receipt. The primary keys and versions
+are the source of truth. No additional document snapshot is needed.
+
+Reserve journal and replay memory for each page. A failed page, digest
+mismatch or preflight abort releases all reservations. With no catalog
+consumers, CREATE INDEX can scan the installed range later. After commit
+the receiver adopts the bounds, retires prior cuts and transfers each
+reservation to ordinary replay. Workers receive the new target after
+apply admission is released. Recovery reads the journal without relying
+on any notification. A duplicate receipt creates no new target.
+
 Publication reserves the retired group ID with the decision digest
 in the same metadata transaction that removes its placements. This
 record survives table deletion. An incoming snapshot cannot erase

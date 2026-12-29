@@ -7,6 +7,32 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m30 and 2127m31
+
+On main `c34162a6ca` (m30), the stripped serial build passed 44 frontier
+checks, 12 worker checks, 239 statement checks, 31 pooled reader checks
+and both ranked groups (19 and 128). The local server passed the single
+Raft shard hourly case, two sorted-first-page cases and six standalone
+checks for retained cursors and failed reranking. The longer replay test
+from `b4b0aa7f25` passed on QuePaxa. A Raft continuation returned an
+unrequested field after coordinator movement. A remote owner producing
+the complete page must receive the final projection and aggregations.
+
+All ten merge scenarios reached the successor on m30. Reads on an older
+route repeatedly requested a retired donor. A separate read found five
+primary rows and only three indexed rows. The copy had advanced replay
+while those keys lay outside the receiver's serving range. Reproduce
+with `test_statement_merge.py`, both receiver ordinals and the receipt,
+ineligible-page and parked-copy variants in the qualification ladder.
+
+Run m31 (`b4b0aa7f25`) built the production simulation targets after
+correcting the test root import. Baseline exact replay failed at scheduler
+choice 18,721 (24 passed, one failed). The public document suite passed
+20 of 31. Nine write failures reported missing settings authority.
+The new displacement test used an invalid metadata incarnation and
+failed before performing route validation. The other 128 checks in that
+group passed. These results do not establish a production cause.
+
 ## Main run 2127m28
 
 The stripped build at `449de37174` passed the frontier, lineage, data,

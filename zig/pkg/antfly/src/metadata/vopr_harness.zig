@@ -15940,6 +15940,8 @@ const PublicDocumentScenario = struct {
                 .api_server_cfg = .{
                     .internal_service_secret = vopr_internal_service_secret,
                     .internal_service_issuer = "metadata-vopr",
+                    .setting_authority_secret = Fixture.settings_key,
+                    .setting_authority_issuer = Fixture.settings_issuer,
                 },
                 .metadata_request_executors = &executors,
                 .data_raft_request_executor = fixture.raft_executor.executor(),

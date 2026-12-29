@@ -58,6 +58,7 @@ if [[ "$stage" == release ]]; then
     release_checks+=(
         "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
+        "db ordered timeline merge charges both replay pages and recovers every donor row"
         "db ordered timeline merge rejects physical row keys before cleanup or copy can change retained documents"
         "db ordered timeline merge cancellation releases only the matching unsealed copy"
         "db ordered timeline merge resumes only beyond the durable cursor and restarts cleanup on a new attempt"

@@ -3758,8 +3758,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // instead, same as before this change.
                 record_matches_replay_payload = false;
             }
-            const append_derived_replay = !opts.suppress_derived_replay_append and
-                !elide_semantic_noop_replay;
+            // A copied row is outside the serving range. Replaying it here
+            // could advance an index cursor without indexing the document.
+            // The successor publishes the verified keys with the new bounds.
+            // Scrub deletes still clear obsolete entries from prior ranges.
+            const append_derived_replay = !(timeline_merge and req.writes.len != 0) and
+                !opts.suppress_derived_replay_append and !elide_semantic_noop_replay;
             if (append_derived_replay) {
                 try appendSourceRevisionWritesForEffects(
                     S.ownerField(self, "alloc").*,

@@ -46,12 +46,17 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Run 2127m27](published-search-reads-evidence.md#main-run-2127m27)
-passed sorted first pages on both engines, retained snapshots and
-joins. The gate is still open for cold merge publication, lost
-acknowledgments, interrupted copy, rollback and donor retirement.
-Repeat metadata restore and schema checks, parent deadline handling
-and deterministic replay on the same revision.
+[Runs 2127m30 and 2127m31](published-search-reads-evidence.md#main-runs-2127m30-and-2127m31)
+passed sorted first-page reads on both engines and six standalone retention
+checks. The expanded replay test exposed a remote projection failure. Both
+engines reached merge publication but failed discovery or text retrieval.
+
+Keep these checks open on the next candidate.
+
+- [ ] Reject unmarked physical document tables on every CREATE, schema and restore path. Only one current decoder proof is needed for each admission.
+- [ ] Reopen a retained sort after update, delete and coordinator replacement with the same fields and ordering. A missing lease must fail explicitly.
+- [ ] Publish both parent cuts and the verified donor replay keys atomically. Recover the same receipt through a cold restart, retire the donor and verify every key in primary and text search in both directions. A failed reservation must leave zero charges.
+- [ ] Exercise split, membership, clock, replicated WAL and deterministic replay tests, including a restart between CREATE and initial timeline installation.
 
 The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
 are reference results. Requalify the native build with the standard test

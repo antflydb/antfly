@@ -14927,7 +14927,7 @@ test "retained read client search cohort rechecks displacement outside the captu
         }
     };
     const a = std.testing.allocator;
-    const incarnation: [32]u8 = @splat('m');
+    const incarnation: [32]u8 = @splat('a');
     const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
     var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .statement_timeline = timeline }};
     var ranges = [_]metadata_table_manager.RangeRecord{
@@ -22088,12 +22088,16 @@ fn queryResponseRemote(
     try checkQueryDeadline(req);
     var cancellation = queryRequestCancellation(req);
     const cancellation_ptr = if (req.cancellation != null) &cancellation else null;
-    const vector_body = if (req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
+    // A retained carrier owns the whole original cover and finalizes the
+    // page itself. Candidate-only encodings may omit the public projection
+    // (including exclusions) and aggregations for a later coordinator.
+    const complete_page = usesRetainedQueryCarrier(req);
+    const vector_body = if (complete_page or req.privacy_policy_version != null and !std.mem.allEqual(u8, &req.privacy_policy_version.?, 0)) null else try encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(alloc, req);
     var result = if (vector_body) |body| vector: {
         defer alloc.free(body);
         break :vector try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     } else query: {
-        const body = try encodeQueryRequest(alloc, req);
+        const body = try local_query_contract.encodeQueryRequestWithOptions(alloc, req, complete_page, complete_page);
         defer alloc.free(body);
         break :query try client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, try queryRemainingTimeoutMs(req), cancellation_ptr);
     };

@@ -12303,8 +12303,8 @@ pub const MetadataHttpService = struct {
             installer: StatementInstaller,
             cancellation: api_operation.CancellationToken,
 
-            fn now(_: @This()) u64 {
-                return platform_time.monotonicNs();
+            fn now(attempt: @This()) u64 {
+                return platform_time.awakeNs(attempt.owner.statementIo());
             }
 
             fn step(attempt: @This(), position: *ActivationCursor) !bool {

@@ -290,15 +290,6 @@ fn upgradeLegacyReplayJournal(txn: anytype, keep_base_layout: bool) !void {
     }
 }
 
-/// Whether this store's appends keep the base revision's layout (every hint
-/// lane, the base `next_sequence` key): every backend whose readers use
-/// per-hint lanes. This selects the lane layout independently of the
-/// credit ledger encoding.
-fn keepsBaseReplayLayout(txn: anytype) bool {
-    const owner = txn.owner orelse return true;
-    return !owner.sharedReplayLane();
-}
-
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
     // DB writers reserve and commit under the apply lock. Failed reservations
     // may leave holes, but a late writer must never fill a hole below an
@@ -308,7 +299,10 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // A journal the base revision initialized is upgraded in this append's
     // own transaction (open normally already did it), before its
     // `next_sequence` is read from the current key; a fresh one is stamped.
-    const keep_base_layout = keepsBaseReplayLayout(txn);
+    // A native transaction and a write batch have different ownership
+    // fields but use the same on-disk lanes and journal credit ledger.
+    const store = if (@TypeOf(txn) == *DocStore.Txn) txn.columnar_owner else txn.owner;
+    const keep_base_layout = if (store) |owner| !owner.sharedReplayLane() else true;
     const journal_state = try replay_journal_format.state(txn);
     if (journal_state == .legacy) try upgradeLegacyReplayJournal(txn, keep_base_layout);
     const already_initialized = journal_state != .absent;
@@ -358,7 +352,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     // unrelated replay-journal keys), so the bytes read here are still
     // exactly what a second read would return.
     var reserved_ledger: ?internal_keys.JournalCreditLedger = null;
-    if (txn.owner) |owner| {
+    if (store) |owner| {
         const ledger = try loadJournalCreditLedger(txn);
         const admissible = owner.journal_credit_capacity_bytes -| owner.journal_credit_progress_reserve_bytes;
         if (upper_bound_charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
@@ -422,7 +416,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
         }
     }
 
-    if (txn.owner != null) {
+    if (store != null) {
         var ledger = reserved_ledger.?;
         ledger = ledger.charged(charged_bytes, charged_records);
         if (keep_base_layout) {
@@ -1248,6 +1242,22 @@ pub const DocStore = struct {
             stats.primary_lookup_ns += primary_done -| started;
             stats.payload_consume_ns += platform_time.monotonicNs() -| primary_done;
             return stats;
+        }
+
+        /// Requires the owner's exclusive apply admission. Read the durable
+        /// cursor through this transaction, respecting outstanding reservations
+        /// without making a reservation during a rollback-only preflight.
+        pub fn nextReplaySequence(self: *Txn) !u64 {
+            const owner = self.columnar_owner orelse return error.ReadOnly;
+            return @max(1, try replayCreditNextSequence(self), owner.next_replay_sequence_cached.load(.acquire));
+        }
+
+        /// Stage a replay record atomically with the caller's native writes.
+        /// The owner publishes the high water mark with observeExternalReplayCommit
+        /// only after commit and after installing its matching in-memory range.
+        pub fn stageReplayOpaque(self: *Txn, sequence: u64, payload: []const u8) !void {
+            if (self.write == null or self.columnar_owner == null) return error.ReadOnly;
+            try writeReplayEntries(self.alloc, self, sequence, payload);
         }
 
         pub fn put(self: *Txn, key: []const u8, value: []const u8) anyerror!void {

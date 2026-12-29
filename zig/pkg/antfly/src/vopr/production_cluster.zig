@@ -167,6 +167,10 @@ const PublicAuthorizationExecutor = struct {
 };
 
 pub const Fixture = struct {
+    // The public document workload consults the system catalog on writes.
+    // Exercise the normal signed settings path on every simulated member.
+    pub const settings_issuer = "statement-simulation";
+    pub const settings_key = "production-cluster-vopr-local-settings";
     pub const FaultMode = enum {
         clean,
         graph_transport_failure,
@@ -1541,7 +1545,11 @@ pub const Fixture = struct {
             self.metadata_sources[index] = .{ .node = self.metadata.?.cluster.node(index) };
             self.metadata_servers[index] = metadata_http_server.MetadataHttpServer.init(
                 alloc,
-                .{ .internal_service_auth_capability = @import("../api/internal_service_auth.zig").capability(.enforce, false) },
+                .{
+                    .internal_service_auth_capability = @import("../api/internal_service_auth.zig").capability(.enforce, false),
+                    .setting_authority_secret = settings_key,
+                    .setting_authority_issuer = settings_issuer,
+                },
                 self.metadata_sources[index].iface(),
             );
             self.metadata_server_count += 1;
@@ -1778,6 +1786,8 @@ pub const Fixture = struct {
                 .user_manager = if (self.liveAuthorizationEnabled()) &self.auth_manager else null,
                 .internal_service_secret = internal_service_secret,
                 .internal_service_issuer = internal_service_issuer,
+                .setting_authority_secret = settings_key,
+                .setting_authority_issuer = settings_issuer,
                 .distributed_join_lifecycle_hook = .{
                     .ptr = &self.join_lifecycle_observers[index],
                     .reach_fn = observeDistributedJoinLifecycle,

@@ -10327,7 +10327,7 @@ pub const DB = struct {
                 .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
             });
             if (checkpoint.kind == .bootstrap_complete)
-                _ = try verifyTimelineMergeRows(self.alloc, &txn, next, active);
+                _ = try verifyTimelineMergeRows(self.alloc, &txn, next, active, null);
             try next.store(self.alloc, &txn);
         }
         for (writes) |write| try txn.put(write.key, write.value);
@@ -86569,14 +86569,97 @@ fn timelineVersionFloor(txn: *docstore_mod.DocStore.Txn) !u64 {
     return std.mem.readInt(u64, raw[0..8], .little);
 }
 
-/// Verify the actual primary rows, not the sender's page count or log
-/// watermark. A missed delete, an orphan or a changed byte fails the cut.
-fn verifyTimelineMergeRows(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, copy: TimelineCopy, active: types.ByteRange) !u64 {
+/// Reservations belong to the successor until its primary, range and
+/// journal transaction commits. A failed page or probe releases the lot.
+const MergeReplay = struct {
+    const Page = struct { sequence: u64, admission: derived_executor_mod.BacklogAdmission };
+    db: *DB,
+    pages: std.ArrayListUnmanaged(Page) = .empty,
+    committed: ?u64 = null,
+
+    fn finish(self: *MergeReplay) void {
+        for (self.pages.items) |*page| page.admission.cancel();
+        self.pages.deinit(self.db.alloc);
+        // Notify only after releasing apply and snapshot mutation admission.
+        const sequence = self.committed orelse return;
+        DB.notifyQueryVisibilityTargetAdvanced(self.db.async_context, sequence);
+        self.db.executor.notifySequence(sequence);
+        if (self.db.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
+        self.db.notifyResolverReplayRuntimes(sequence);
+    }
+
+    fn publish(self: *MergeReplay) void {
+        const last = self.pages.getLastOrNull() orelse return;
+        for (self.pages.items) |*page| self.db.executor.commitBacklogAdmission(page.sequence, &page.admission);
+        self.db.core.store.observeExternalReplayCommit(last.sequence);
+        self.committed = last.sequence;
+    }
+
+    fn forConsumers(self: *MergeReplay) ?*MergeReplay {
+        const core = self.db.core;
+        // With no catalog consumers there is no replay worker to release
+        // the charge. A later CREATE INDEX scans the entire installed range.
+        if (!core.hasManagedIndexes() and !core.hasGeneratedEnrichmentTargets() and
+            core.index_manager.enrichments.items.len == 0 and !self.db.hasConfiguredResolvers()) return null;
+        return self;
+    }
+
+    fn payloadFor(alloc: Allocator, sequence: u64, keys: []const []const u8) ![]u8 {
+        return change_journal_mod.encodeRecord(alloc, .{
+            .sequence = sequence,
+            .changed_doc_keys = keys,
+            .target_hints = &.{ .full_text, .sparse_vector, .dense_vector, .graph, .algebraic, .enrichment },
+        });
+    }
+
+    fn stage(self: *MergeReplay, alloc: Allocator, txn: *docstore_mod.DocStore.Txn, keys: []const []const u8) !void {
+        if (keys.len == 0) return;
+        // Apply admission orders this transaction. A preflight abort must
+        // neither reserve a sequence nor notify a worker.
+        const sequence = if (self.pages.getLastOrNull()) |last| try std.math.add(u64, last.sequence, 1) else try txn.nextReplaySequence();
+        const payload = try payloadFor(alloc, sequence, keys);
+        defer alloc.free(payload);
+        try self.pages.ensureUnusedCapacity(self.db.alloc, 1);
+        var admission = try self.db.executor.admitBacklogBytes(@intCast(payload.len));
+        errdefer admission.cancel();
+        try txn.stageReplayOpaque(sequence, payload);
+        self.pages.appendAssumeCapacity(.{ .sequence = sequence, .admission = admission });
+    }
+};
+
+/// Reuse the donor verification pass for bounded, key-only projection
+/// records. Never write to the native transaction with a cursor open.
+/// A bad digest aborts the range change, receipts and all replay work.
+fn verifyTimelineMergeRows(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, copy: TimelineCopy, active: types.ByteRange, replay: ?*MergeReplay) !u64 {
     var hash = @import("merge_contract.zig").CopyHasher.init();
-    try scanTimelineMergeRows(alloc, txn, try copy.donorRange(active), null, .{
-        .proof = .{ .hasher = &hash, .last = copy.last_key },
-    });
+    const range = try copy.donorRange(active);
+    var after: ?[]const u8 = null;
+    defer if (after) |key| alloc.free(key);
+    while (true) {
+        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        try scanTimelineMergeRows(alloc, txn, range, after, .{
+            .proof = .{ .hasher = &hash, .last = copy.last_key, .keys = if (replay != null) &keys else null },
+        });
+        const journal = replay orelse break;
+        if (keys.items.len == 0) break;
+        try journal.stage(alloc, txn, keys.items);
+        const last = keys.items[keys.items.len - 1];
+        if (std.mem.eql(u8, copy.last_key.?, last)) break;
+        if (after) |key| alloc.free(key);
+        after = keys.pop().?;
+    }
     if (!std.meta.eql(hash.final(copy.version_floor), copy.donor_copy)) return error.InvalidTimelineBaseline;
+    // Copied primary rows were intentionally outside the serving range.
+    // Bind their source revision to the last page of the verified cut.
+    if (replay) |journal| if (journal.pages.getLastOrNull()) |last| {
+        var raw: [8]u8 = undefined;
+        std.mem.writeInt(u64, &raw, last.sequence, .big);
+        try txn.put(&internal_keys.primary_source_revision_key, &raw);
+    };
     return @max(hash.max_version, copy.version_floor);
 }
 
@@ -86589,7 +86672,7 @@ fn scanTimelineMergeRows(
     after_key: ?[]const u8,
     output: union(enum) {
         image: struct { hasher: *@import("merge_contract.zig").CopyHasher, deadline_ns: u64 },
-        proof: struct { hasher: *@import("merge_contract.zig").CopyHasher, last: ?[]const u8 },
+        proof: struct { hasher: *@import("merge_contract.zig").CopyHasher, last: ?[]const u8, keys: ?*std.ArrayListUnmanaged([]const u8) },
         page: *std.ArrayListUnmanaged(TimelineDocument),
     },
 ) !void {
@@ -86629,6 +86712,16 @@ fn scanTimelineMergeRows(
             .proof => |proof| {
                 const last = proof.last orelse return error.InvalidTimelineBaseline;
                 if (reached_last) return error.InvalidTimelineBaseline;
+                if (proof.keys) |keys| {
+                    if (keys.items.len == TimelineDocument.max_rows or bytes +| document.len > TimelineDocument.max_bytes) {
+                        if (keys.items.len == 0) return error.InvalidMergePage;
+                        return;
+                    }
+                    const key = try alloc.dupe(u8, document);
+                    errdefer alloc.free(key);
+                    try keys.append(alloc, key);
+                    bytes += document.len;
+                }
                 reached_last = std.mem.eql(u8, last, document);
                 proof.hasher.document(document, row.value);
             },
@@ -86677,9 +86770,11 @@ const SourceRebase = struct {
     parents: []const apply_receipts.visibility.Progress,
     receiver: apply_receipts.visibility.Receiver,
     progress: ?apply_receipts.visibility.Progress = null,
-    merge: ?struct { copy: *const TimelineCopy, catalog: *table_catalog_mod.Catalog } = null,
+    merge: ?struct { copy: *const TimelineCopy, catalog: *table_catalog_mod.Catalog, replay: *MergeReplay } = null,
 
     fn install(self: *@This(), db: *DB, checking: bool) !apply_receipts.visibility.InstalledBaseline {
+        var replay = MergeReplay{ .db = db };
+        defer replay.finish();
         var mutation = if (checking)
             db.core.snapshot_admission.tryAcquireMutation() orelse return error.RaftApplyWriterUnavailable
         else
@@ -86692,7 +86787,7 @@ const SourceRebase = struct {
         const binding = db.statementBinding();
         if (!std.meta.eql(self.entry.owner.incarnation, binding.domain() orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
-        if (self.receiver == .retained) return self.installMerge(db, checking, binding);
+        if (self.receiver == .retained) return self.installMerge(db, checking, binding, &replay);
         const source = self.receiver.split_source;
         const active = db.core.byteRange();
         const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
@@ -86719,7 +86814,7 @@ const SourceRebase = struct {
         return .{ .binding = binding, .progress = self.progress.? };
     }
 
-    fn installMerge(self: *@This(), db: *DB, checking: bool, binding: apply_receipts.visibility.Binding) !apply_receipts.visibility.InstalledBaseline {
+    fn installMerge(self: *@This(), db: *DB, checking: bool, binding: apply_receipts.visibility.Binding, replay: *MergeReplay) !apply_receipts.visibility.InstalledBaseline {
         const active = db.core.byteRange();
         var copy = proof: {
             var probe = try db.core.store.beginWriteTxn();
@@ -86736,7 +86831,7 @@ const SourceRebase = struct {
             try staged.verifyParents(active, self.bounds, self.parents, self.receiver.retained);
             if (checking) {
                 try db.core.index_manager.validateRangeTransition(staged.state.merged_range.?);
-                _ = try verifyTimelineMergeRows(db.alloc, &probe, staged, active);
+                _ = try verifyTimelineMergeRows(db.alloc, &probe, staged, active, replay.forConsumers());
                 _ = try timelineVersionFloor(&probe);
                 const progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner);
                 staged.deinit(db.alloc);
@@ -86748,7 +86843,7 @@ const SourceRebase = struct {
         const range = copy.state.merged_range.?;
         const encoded = try range_state_mod.encodeRangeAlloc(db.alloc, range);
         defer db.alloc.free(encoded);
-        self.merge = .{ .copy = &copy, .catalog = &db.core.table_catalog };
+        self.merge = .{ .copy = &copy, .catalog = &db.core.table_catalog, .replay = replay };
         defer self.merge = null;
         try commitRangeCoverage(db.alloc, db.core.store, db.core.index_manager, range, &.{.{
             .key = range_state_mod.range_key,
@@ -86759,6 +86854,7 @@ const SourceRebase = struct {
         copy.state.merged_range = null;
         db.core.adoptRangeInMemoryOwned(@constCast(range.start), @constCast(range.end));
         db.retireTimelineCutsLocked();
+        replay.publish();
         db.noteGeneratedRangeCut() catch |err| std.log.warn("dense merge projection discovery deferred err={s}", .{@errorName(err)});
         return .{ .binding = binding, .progress = self.progress.? };
     }
@@ -86993,7 +87089,7 @@ fn commitRangeCoverage(
             const active = try range_state_mod.loadRangeTxn(alloc, &txn);
             defer range_state_mod.freeRange(alloc, active);
             try copy.verifyParents(active, source.bounds, source.parents, source.receiver.retained);
-            const incoming_floor = try verifyTimelineMergeRows(alloc, &txn, copy, active);
+            const incoming_floor = try verifyTimelineMergeRows(alloc, &txn, copy, active, merge.replay.forConsumers());
             // Absence has a version history too. A newer receiver write,
             // deleted donor or higher legacy live version must all survive.
             const local_floor = try timelineVersionFloor(&txn);
@@ -182098,6 +182194,17 @@ const TimelineMergeTest = struct {
         try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, receipt, clock, false, true) == null);
     }
 
+    fn expectDonorIndexed(f: @This(), db: *DB) !void {
+        try db.runUntilIdle();
+        var hits = try db.search(std.testing.allocator, .{
+            .index_name = "ft",
+            .full_text = .{ .match = .{ .field = "title", .text = "donor" } },
+        });
+        defer hits.deinit();
+        try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+        try std.testing.expectEqualStrings(f.doc, hits.hits[0].id);
+    }
+
     fn floor(db: *DB) !u64 {
         var txn = try db.core.store.beginReadTxn();
         defer txn.abort();
@@ -182186,7 +182293,8 @@ test "db ordered timeline merge pages enforce byte and row bounds with exclusive
 test "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;
-    for ([_]bool{ true, false }) |retain_left| {
+    for ([_]bool{ true, false, true }, 0..) |retain_left, scenario| {
+        const indexed = scenario != 2;
         var dir = try TestDirectory.init("timeline-merge");
         defer dir.cleanup();
         const f = F.init(retain_left);
@@ -182207,6 +182315,7 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             var db = try DB.open(a, dir.path(), F.options);
             defer db.close();
             // Retained physical rows left by a prior split are not a copy.
+            if (indexed) try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
             try db.batch(.{ .timestamp_ns = live_floor, .document_version_scheme = .revision_v1, .writes = &.{ .{ .key = live, .value = "{}" }, .{ .key = stale, .value = "{}" } } });
             const initial = try f.start(&db);
             try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
@@ -182225,7 +182334,9 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             try F.apply(&db, 3, cleanup);
             const swept = (try db.timelineMergeProgress(arena.allocator(), f.context.receiver_group_id)).?;
             try std.testing.expect(swept.last_key == null);
+            const original = db.core.nextDerivedSequence();
             try F.apply(&db, 4, page);
+            try std.testing.expectEqual(original, db.core.nextDerivedSequence());
             try std.testing.expectEqual(live_floor, try F.floor(&db));
             break :blk initial;
         };
@@ -182329,19 +182440,27 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
                 try db.core.store.put(ts_key, raw);
                 if (i != 2) try std.testing.expectError(error.InvalidTimelineBaseline, db.checkOrderedTimelineSuccessor(entry, union_digest, &parents, receiver));
             }
+            const before = db.core.nextDerivedSequence();
             try db.checkOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+            try std.testing.expectEqual(before, db.core.nextDerivedSequence());
             try std.testing.expectEqualDeep(f.base, db.getRange());
             try std.testing.expectEqualDeep(frozen, try db.captureOrderedTimelineParent(baseline.owner, seal.bounds));
             try std.testing.expectEqual(live_floor, try F.floor(&db));
             const installed = try db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+            try std.testing.expectEqual(before + @as(u64, @intFromBool(indexed)), db.core.nextDerivedSequence());
+            // Exercise both normal replay and a crash before workers run.
+            if (indexed and retain_left) try f.expectDonorIndexed(&db);
             try std.testing.expectEqual(other.closed, installed.progress.last);
             try std.testing.expectEqual(entry.index, installed.progress.position.index);
         }
         var db = try DB.open(a, dir.path(), F.options);
         defer db.close();
         const recovered = try db.verifyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
+        const committed = db.core.nextDerivedSequence();
         const replay = try db.applyOrderedTimelineSuccessor(entry, union_digest, &parents, receiver);
         try std.testing.expectEqualDeep(recovered.progress, replay.progress);
+        try std.testing.expectEqual(committed, db.core.nextDerivedSequence());
+        if (indexed) try f.expectDonorIndexed(&db);
         try std.testing.expectEqualDeep(types.ByteRange{ .start = "", .end = "" }, db.getRange());
         try std.testing.expectEqual(@as(u64, 2), (try range_cardinality.load(a, db.core.store)).?);
         try std.testing.expectEqual(@as(u64, 2), try db.scanPrimaryDocCount(db.getRange()));
@@ -182354,6 +182473,136 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
         try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
         try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 8, page));
     }
+}
+
+test "db ordered timeline merge charges both replay pages and recovers every donor row" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-replay-pages");
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const page_size = TimelineDocument.max_rows;
+    const count = 2 * page_size;
+    const writes = try scratch.alloc(types.BatchWrite, count);
+    const keys = try scratch.alloc([]const u8, count);
+    const stamps: [page_size]?@TypeOf(F.stamp) = @splat(F.stamp);
+    var hash = @import("merge_contract.zig").CopyHasher.init();
+    for (writes, keys, 0..) |*row, *key, i| {
+        key.* = try std.fmt.allocPrint(scratch, "x{d:0>3}", .{i});
+        row.* = .{ .key = key.*, .value = F.payload };
+        hash.update(.{ .key = row.key, .value = row.value, .timestamp = F.stamp });
+    }
+    var f = F.init(true);
+    f.proof = hash.final(f.version_floor);
+    const seal = try f.seal();
+    const frozen = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+        const baseline = try f.start(&db);
+        try F.apply(&db, 2, f.control(.begin_copy));
+        const before = db.core.nextDerivedSequence();
+        for (0..2) |i| try F.apply(&db, 3 + i, .{
+            .sync_level = .write,
+            .timestamp_ns = 1,
+            .document_version_scheme = .revision_v1,
+            .timeline_merge_timestamps = &stamps,
+            .merge_replication = f.context,
+            .writes = writes[i * page_size ..][0..page_size],
+        });
+        try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+        try F.apply(&db, 5, f.control(.bootstrap_complete));
+        break :blk (try db.applyOrderedTimelineSeal(.{ .owner = baseline.owner, .term = 2, .index = 6, .predecessor = 5 }, 2, .freeze, seal)).progress;
+    };
+    const parents = [_]F.visibility.Progress{ frozen, .{
+        .owner = .{ .lineage = frozen.owner.lineage, .incarnation = @splat(4) },
+        .position = F.donor_position,
+        .last = F.time.tick(80),
+        .closed = F.time.tick(90),
+        .seal = .{ .plan = F.plan, .bounds = F.digest(f.donor.start, f.donor.end), .copy = f.proof },
+    } };
+    const receiver = F.visibility.Receiver{ .retained = 0 };
+    const entry = F.visibility.Entry{ .owner = frozen.owner, .term = 3, .index = 7, .predecessor = 6 };
+    const bounds = F.digest("", "");
+    const tip = blk: {
+        var budgets = resource_manager_mod.Options.defaultBudgets();
+        budgets[@backingInt(resource_manager_mod.Slice.derived_backlog)] = .{ .hard_limit_bytes = 65536 };
+        var resources = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+        defer resources.deinit(a);
+        var options = F.options;
+        options.resource_manager = &resources;
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        const before = db.core.nextDerivedSequence();
+        const next = db.core.nextDerivedAppendSequence();
+        const used = resources.sliceStats(.derived_backlog).used_bytes;
+        // Leave room for one record. The second must roll back the first.
+        {
+            const encoded = try MergeReplay.payloadFor(scratch, next, keys[0..page_size]);
+            var sample = try db.executor.admitBacklogBytes(encoded.len);
+            const charge = sample.retained_bytes;
+            sample.cancel();
+            var occupied = try resources.reserveImmediate(.derived_backlog, resources.availableAdmissionBytes(.derived_backlog) - charge);
+            defer occupied.release();
+            try std.testing.expectError(error.ResourceBudgetExceeded, db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
+            try std.testing.expectError(error.ResourceBudgetExceeded, db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
+        }
+        {
+            db.core.store.setJournalCreditPolicy(1, 0);
+            defer db.core.store.setJournalCreditPolicy(std.math.maxInt(u64), 0);
+            try std.testing.expectError(error.JournalCreditCapacityExceeded, db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
+            try std.testing.expectError(error.JournalCreditCapacityExceeded, db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
+        }
+        try std.testing.expectEqual(used, resources.sliceStats(.derived_backlog).used_bytes);
+        try std.testing.expectEqual(before, db.core.nextDerivedSequence());
+        try std.testing.expectEqual(next, db.core.nextDerivedAppendSequence());
+        try std.testing.expectEqualDeep(f.base, db.getRange());
+        try std.testing.expectEqualDeep(frozen, try db.captureOrderedTimelineParent(frozen.owner, seal.bounds));
+        try db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+        try std.testing.expectEqual(used, resources.sliceStats(.derived_backlog).used_bytes);
+        try std.testing.expectEqual(next, db.core.nextDerivedAppendSequence());
+        _ = try db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+        try std.testing.expectEqual(next + 1, db.core.nextDerivedSequence());
+        try std.testing.expect(resources.sliceStats(.derived_backlog).used_bytes > used);
+        break :blk next + 1;
+    };
+    // Inspect the durable journal before either replay or retirement runs.
+    {
+        var options = F.options;
+        options.defer_derived_replay_on_open = true;
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        _ = try db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+        try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+        const primary = try db.core.store.get(scratch, &internal_keys.primary_source_revision_key);
+        try std.testing.expectEqual(tip, std.mem.readInt(u64, primary[0..8], .big));
+        const entries = try db.core.store.iterateReplayFrom(scratch, tip - 1);
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        for (entries, 0..) |record, i| {
+            var decoded = try change_journal_mod.decodeRecord(a, record.payload);
+            defer decoded.deinit();
+            try std.testing.expectEqual(tip - 1 + i, record.sequence);
+            try std.testing.expectEqual(record.sequence, decoded.record.sequence);
+            try std.testing.expect(std.mem.indexOfScalar(change_journal_mod.TargetHint, decoded.record.target_hints, .full_text) != null);
+            try std.testing.expectEqualDeep(@as([]const []const u8, keys[i * page_size ..][0..page_size]), decoded.record.changed_doc_keys);
+        }
+    }
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try db.runUntilIdle();
+    var hits = try db.search(a, .{
+        .index_name = "ft",
+        .limit = count,
+        .full_text = .{ .match = .{ .field = "title", .text = "donor" } },
+    });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, count), hits.hits.len);
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(a);
+    for (hits.hits) |hit| try seen.put(a, hit.id, {});
+    for (keys) |key| try std.testing.expect(seen.contains(key));
 }
 
 test "db ordered timeline merge rejects physical row keys before cleanup or copy can change retained documents" {
