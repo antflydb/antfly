@@ -23327,7 +23327,7 @@ pub const IndexManager = struct {
     fn scanStatementLeann(ctx: *anyopaque, a: Allocator, scoring: *leann_store_mod.LeannStore.StatementScoring) !void {
         const session = try statementLeannSession(ctx);
         const txn = &session.read_txn.?;
-        const range = try @import("../range_state.zig").loadRangeTxn(a, txn);
+        var range = try @import("../range_state.zig").loadRangeTxn(a, txn);
         defer range.deinit(a);
         const lower = try internal_keys.documentRangeLowerAlloc(a, range.start);
         defer a.free(lower);
