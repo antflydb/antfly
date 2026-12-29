@@ -251,6 +251,7 @@ class TestPressure(unittest.TestCase):
 
     def test_no_launch_without_verified_control(self):
         args = mock.Mock(
+            study=None,
             rows=65536,
             queries=96,
             callers=1,
@@ -271,3 +272,97 @@ class TestPressure(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.run(args)
             launch.assert_not_called()
+
+    def test_study_requires_executed_treatment_in_every_phase(self):
+        def probes(mode, adaptive, scale, reordered, refined):
+            return [
+                "passage_probe "
+                + json.dumps(
+                    {
+                        "phase": p,
+                        "study": mode,
+                        "counters": {
+                            "adaptive": adaptive,
+                            "four_bit_scale": scale,
+                            "reordered": reordered,
+                            "refined": refined,
+                            "checked": 100,
+                            "outside": 4,
+                        },
+                    }
+                )
+                for p in bench.PHASES
+            ]
+
+        adaptive = probes("adaptive", True, 1, 200, 1000)
+        self.assertEqual(bench.study_evidence(adaptive, "adaptive")["name"], "adaptive")
+        for arm in (
+            adaptive[:-1],
+            probes("adaptive", True, 1, 0, 1000),
+            probes("tight50", False, 0.5, 0, 0),
+            probes("tight75", False, 0.5, 0, 1000),
+        ):
+            with self.assertRaises(ValueError):
+                bench.study_evidence(arm, json.loads(arm[0].split(" ", 1)[1])["study"])
+
+    def test_route_sweep_requires_every_scorer_and_filter(self):
+        events = {
+            "route": [
+                {
+                    "eligible": n,
+                    "requested": m,
+                    "exact": m == "exact",
+                    "reads": 1,
+                    "bytes": 4096,
+                    "reranked": 2,
+                    "us": 11,
+                }
+                for m in ("auto", "hbc", "exact")
+                for n in bench.POPULATIONS
+                for _ in range(4)
+            ],
+            "overlap": [
+                {"eligible": n, "requested": m, "total": 400, "matches": 321}
+                for m in ("auto", "hbc")
+                for n in bench.POPULATIONS
+            ],
+        }
+        result = bench.route_evidence(events)
+        self.assertEqual(len(result), 21)
+        self.assertEqual(result[2]["exact"], 4)
+        self.assertEqual(result[0]["reads"], 4)
+        for field, value in (
+            ("exact", False),
+            ("eligible", 101),
+            ("requested", "auto"),
+        ):
+            bad = copy.deepcopy(events)
+            bad["route"][-1][field] = value
+            with self.assertRaises(ValueError):
+                bench.route_evidence(bad)
+
+    def test_certificate_coverage_does_not_imply_a_stop(self):
+        broad = {
+            "ordered": self.control["ordered"],
+            "work": {
+                "hbc_subgroup_leaves_scored": 0,
+                "hbc_traversal_bound_resolutions": 0,
+                "hbc_subgroup_vectors_skipped": 0,
+            },
+        }
+        self.control["study"] = {"name": "baseline", "unfiltered": broad}
+        candidate = copy.deepcopy(self.control)
+        candidate["study"]["name"] = "certified"
+        self.assertIn(
+            "certificates_bypassed", bench.treatment_evidence(self.control, candidate)
+        )
+        other = candidate["study"]["unfiltered"]
+        other["work"].update(
+            hbc_subgroup_leaves_scored=8, hbc_traversal_bound_resolutions=64
+        )
+        self.assertEqual(bench.treatment_evidence(self.control, candidate), [])
+        other["ordered"] = "changed"
+        self.assertIn(
+            "unfiltered_order_changed",
+            bench.treatment_evidence(self.control, candidate),
+        )

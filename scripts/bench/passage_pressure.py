@@ -24,6 +24,8 @@ import sys
 from pathlib import Path
 
 PHASES = ("indexed", "settled", "reopened", "repeat")
+STUDIES = ("baseline", "adaptive", "tight75", "tight50", "certified", "routing")
+POPULATIONS = (256, 512, 1024, 2048, 4096, 8192, 16384)
 # Lower envelope of six slow 408-query, 6000-IOPS first dense passes.
 MIN_CAP_MS = 1000 * 839041 / (6000 * 408)
 MIN_MEDIAN_RATIO = 0.22746964820953283
@@ -200,6 +202,88 @@ def summary(lines, setup):
     }
 
 
+def study_evidence(lines, study):
+    """Check actual treatment coverage independently of elapsed time."""
+    events = {}
+    for line in lines:
+        match = re.search(r"passage_(probe|unfiltered|route|overlap) (\{.*\})$", line)
+        if match:
+            events.setdefault(match[1], []).append(json.loads(match[2]))
+    probes = events.get("probe", [])
+    if tuple(p["phase"] for p in probes) != PHASES:
+        raise ValueError("missing study phase")
+    scale = {"tight75": 0.75, "tight50": 0.50}.get(study, 1)
+    counters = {}
+    for p in probes:
+        c = p["counters"]
+        if (
+            p["study"] != study
+            or c["four_bit_scale"] != scale
+            or c["adaptive"] is not (study == "adaptive")
+            or bool(integer(c["reordered"])) != (study == "adaptive")
+            or integer(c["outside"]) > integer(c["checked"])
+        ):
+            raise ValueError("wrong reranking treatment")
+        integer(c["refined"], 1 if study in ("tight75", "tight50") else 0)
+        counters[p["phase"]] = c
+    result = {"name": study, "probes": counters}
+    if study in ("baseline", "certified"):
+        (broad,) = events.get("unfiltered", [])
+        if not re.fullmatch("[0-9a-f]{64}", broad["ordered"]):
+            raise ValueError("invalid broad ranking digest")
+        integer(broad["work"]["hbc_leaves_explored"], 1)
+        result["unfiltered"] = broad
+    if study == "routing":
+        result["routing"] = route_evidence(events)
+    return result
+
+
+def route_evidence(events):
+    routes = events.get("route", [])
+    overlaps = events.get("overlap", [])
+    if len(routes) != len(POPULATIONS) * 12 or len(overlaps) != len(POPULATIONS) * 2:
+        raise ValueError("incomplete routing sweep")
+    if any(
+        (r["requested"] == "auto") != (i < len(POPULATIONS) * 4)
+        for i, r in enumerate(routes)
+    ):
+        raise ValueError("automatic choices must precede forced scans")
+    result = []
+    for eligible in POPULATIONS:
+        for mode in ("auto", "hbc", "exact"):
+            samples = [
+                r
+                for r in routes
+                if r["eligible"] == eligible and r["requested"] == mode
+            ]
+            if len(samples) != 4 or any(
+                type(r["exact"]) is not bool
+                or (mode != "auto" and r["exact"] != (mode == "exact"))
+                for r in samples
+            ):
+                raise ValueError("unexpected scorer")
+            item = {
+                "eligible": eligible,
+                "requested": mode,
+                "exact": sum(r["exact"] for r in samples),
+                "elapsed_us": sum(integer(r["us"], 1) for r in samples),
+                "reads": sum(integer(r["reads"]) for r in samples),
+                "read_bytes": sum(integer(r["bytes"]) for r in samples),
+                "reranked": sum(integer(r["reranked"]) for r in samples),
+            }
+            if mode != "exact":
+                (o,) = [
+                    v
+                    for v in overlaps
+                    if v["eligible"] == eligible and v["requested"] == mode
+                ]
+                if o["total"] != 400 or integer(o["matches"]) > o["total"]:
+                    raise ValueError("invalid overlap")
+                item.update(matches=o["matches"], total=o["total"])
+            result.append(item)
+    return result
+
+
 def pressure(data):
     """Score only the control. A fix should be allowed to remove pressure."""
     q = integer(data["config"]["queries"], 20)
@@ -232,6 +316,10 @@ def pressure(data):
 def validate_control(control, setup):
     if control["setup"] != setup or control["flags"]:
         raise ValueError("a matched, unmodified control is required")
+    if control.get("study", {}).get("name") != (
+        "baseline" if setup.get("study_control") else None
+    ):
+        raise ValueError("wrong study control")
     if (
         not control["work"]["indexed"]["hbc_leaves_explored"]
         or not control["work"]["indexed"]["hbc_approx_vectors_scored"]
@@ -305,6 +393,15 @@ def treatment_evidence(control, data):
     missing = []
     local = data["locality"]["indexed"]
     flags = data["flags"]
+    if data.get("study", {}).get("name") == "certified":
+        broad = data["study"]["unfiltered"]
+        if (
+            not broad["work"]["hbc_subgroup_leaves_scored"]
+            or not broad["work"]["hbc_traversal_bound_resolutions"]
+        ):
+            missing.append("certificates_bypassed")
+        if broad["ordered"] != control["study"]["unfiltered"]["ordered"]:
+            missing.append("unfiltered_order_changed")
     if "ANTFLY_EXPERIMENT_ALIGN_EXACT_ARENA" in flags:
         baseline = control["locality"]["indexed"]
         before = baseline["blocks"] - baseline["cache_hits"]
@@ -370,6 +467,23 @@ def run(args):
         "callers": args.callers,
     }
     flags, overrides = settings_for(args.enable, args.guard_exact, args.io_aware)
+    if args.study:
+        if (
+            args.callers != 1
+            or args.schedule != "controlled"
+            or args.route != "hbc"
+            or args.enable
+            or args.rows != 65536
+        ):
+            raise ValueError(
+                "use single-caller controlled HBC at 65,536 rows without storage overrides"
+            )
+        setup["study_control"] = args.study != "routing"
+        if args.study == "certified":
+            overrides["ANTFLY_EXPERIMENT_SUBGROUPS_8"] = "1"
+            overrides["ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"] = "1"
+        if args.study not in ("baseline", "routing"):
+            flags = ["study:" + args.study]
     control = None
     if bool(flags) != bool(args.control):
         raise ValueError("treatment flags and a verified control are required together")
@@ -412,6 +526,8 @@ def run(args):
         "FLAGS": json.dumps(overrides, sort_keys=True),
         **overrides,
     }
+    if args.study:
+        settings["ANTFLY_BENCH_PASSAGE_STUDY"] = args.study
     for key, value in settings.items():
         cmd.extend(["--env", f"{key}={value}"])
     cmd.extend([image, "python3", "-c", BOOT])
@@ -422,7 +538,10 @@ def run(args):
         )
     if status.returncode:
         raise RuntimeError(f"fixture exited {status.returncode}, inspect {log.name}")
-    data = summary(log.read_text().splitlines(), setup)
+    lines = log.read_text().splitlines()
+    data = summary(lines, setup)
+    if args.study:
+        data["study"] = study_evidence(lines, args.study)
     data.update(setup=setup, flags=flags)
     data["totals"] = {
         phase: phase_totals(data, phase) for phase in ("load", "maintenance", *PHASES)
@@ -479,6 +598,11 @@ if __name__ == "__main__":
     parser.add_argument("--device-id", default="253:16")
     parser.add_argument("--image", default="python:3.12-alpine")
     parser.add_argument("--control", type=Path)
+    parser.add_argument(
+        "--study",
+        choices=STUDIES,
+        help="Four-bit benchmark only. Use baseline as the control except for the standalone routing sweep.",
+    )
     parser.add_argument(
         "--guard-exact",
         action="store_true",
