@@ -8532,7 +8532,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         "testPerShardSnapshotsAcrossGraphPhases",
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
-                    ("table_reads.zig", "consumerTests"): 30,
+                    # Includes the four mainline hierarchy and vector
+                    # routing fixtures in consumerTests, not live callers.
+                    ("table_reads.zig", "consumerTests"): 34,
                     ("table_reads.zig", "implementationTests"): 12,
                     ("table_reads/graph.zig", "consumerTests"): 2,
                 }
@@ -11819,6 +11821,121 @@ class ScratchPolicy(unittest.TestCase):
         self.assertEqual(
             actual, expected, f"Review filesystem access {actual - expected}"
         )
+
+    def test_artifact_unit_and_sweep_turns_inherit_the_mounted_store(self):
+        # A targeted turn runs after the readiness transaction closes. It must
+        # keep the same enrollment and receipt path as the ordinary work page.
+        db = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
+        page = function_flow(db, "advanceArtifactProducerWorkPageWithAllocator")
+        for document in ("document", "item.document"):
+            self.assertIn(
+                f"tryself.advanceArtifactProducerDocument(scratch,{document},plan.plan())",
+                page,
+            )
+        work = function_flow(db, "advanceArtifactProducerDocument")
+        self.assertIn(
+            '@import("artifact_native_stream.zig").advance('
+            "scratch,self.core.store,self.root_incarnation,document,plan)",
+            work,
+        )
+        self.assertIn("tryself.advanceArtifactUnitReceiptPage(", work)
+
+    def test_lake_sparse_scores_inherit_authenticated_private_runs(self):
+        # Lake chooses an I/O context and directory. Private runs always
+        # authenticate their pages, even without a table wrapping key.
+        embedded = ROOT / "antfly-embedded/src"
+        query = (ROOT / "antfly/src/api/lake_index_text_query.zig").read_text()
+        self.assertIn(".score_spill=.{", function_flow(query, "searchSparsePart"))
+        search = (embedded / "storage/db/query/search_exec.zig").read_text()
+        self.assertIn(
+            ".score_spill=executor.score_spill", function_flow(search, "searchSparse")
+        )
+        sparse = (embedded / "sparse/sparse.zig").read_text()
+        scores = sparse.split("const ScoreAccumulator = struct", 1)[1]
+        self.assertIn(
+            ".options=score_spill,", function_flow(sparse, "searchConstrained")
+        )
+        self.assertIn("tryspill.Sorter.init(", function_flow(scores, "add"))
+        sort = (embedded / "spill_sort.zig").read_text()
+        sorter = sort.split("pub const Sorter = struct", 1)[1]
+        self.assertIn(".run=tryoptions.openRun(", function_flow(sorter, "init"))
+        self.assertIn("returnlocation.open(", function_flow(sort, "openRun"))
+        runs = (embedded / "postings_run.zig").read_text()
+        self.assertIn("returnRun.createWithResources(", function_flow(runs, "open"))
+        native = runs.split("const NativeRun = struct", 1)[1]
+        self.assertIn(
+            "trycrypto_spool.TemporaryRun.create(",
+            function_flow(native, "createWithResources"),
+        )
+        spool = (embedded / "storage/artifact_spool.zig").read_text()
+        code = "".join(t.value for t in tokens(spool))
+        self.assertIn('constscratch=@import("antfly_platform").scratch;', code)
+        self.assertIn("pubconstTemporaryRun=scratch.TemporaryFile(", code)
+
+    def test_deferred_hierarchy_reads_keep_the_pinned_lake_runtime(self):
+        api = ROOT / "antfly/src/api"
+        query = (api / "lake_index_text_query.zig").read_text()
+        # A fused result can mix archive and multiple WAL partitions with
+        # identical index names. Select the member's parent before reopening.
+        self.assertIn(
+            "tryself.payloadBinding(index_name,public_parent)",
+            function_flow(query, "planUnit"),
+        )
+        units = function_flow(query, "readUnits")
+        acquired = units.index("tryself.payloadRuntime(binding)")
+        self.assertIn(
+            "plan[end].binding.declaration==binding.declaration", units[:acquired]
+        )
+        self.assertIn("construntime=selected.entry;", units[acquired:])
+        self.assertEqual(units[acquired:].count("tryself.readUnitRun("), 2)
+        active = (
+            "if(self.active_recent)if(self.recent_run)|run|run.cloud_generationselse"
+        )
+        generation = {
+            "denseIndex": active,
+            "sparseIndex": active,
+            "payloadRuntime": "if(run)|value|value.cloud_generationselseif(recent)",
+        }
+        self.assertCountEqual(
+            operations(query, {"acquire"}, receiver="lake_native_runtimes"),
+            [(name, "acquire") for name in generation],
+        )
+        for name, branch in generation.items():
+            flow = function_flow(query, name)
+            call = flow.partition("lake_native_runtimes.acquire(")[2].partition(";")[0]
+            self.assertIn(
+                f",self.store.cache_identity,self.context,{branch}"
+                "self.recent_cloudelseself.cloud_generations)",
+                call,
+            )
+        provider = function_flow(
+            (api / "lake_index_store.zig").read_text(), "openProvider"
+        )
+        self.assertIn("hash.update(&namespace);hash.final(&cache_identity)", provider)
+        cache = (api / "lake_index_native_runtime_cache.zig").read_text()
+        lookup = function_flow(cache, "acquire")
+        for identity in (
+            "&scope",
+            "&domain",
+            "declaration.artifact.artifact_id",
+            "binding.root.artifact_id",
+            "binding.root.generation",
+        ):
+            self.assertIn(
+                f"hash.update({identity});", lookup[: lookup.index("hash.final(")]
+            )
+        self.assertLess(
+            lookup.index("entry.bind(context)"), lookup.index("returnentry;")
+        )
+        opened = function_flow(cache, "open")
+        validate = opened.index(
+            "if(!std.mem.eql(u8,&self.store.cache_identity,&scope))returnerror.ExternalLakeIndexStoreChanged;"
+        )
+        self.assertIn("tryself.store.bindGenerationMap(cloud,", opened[:validate])
+        self.assertLess(validate, opened.index("self.store.artifactStore()"))
+        # Vectors, HBC and sparse storage must all read through the provider.
+        self.assertEqual(opened.count("=reader.storage()"), 3)
+        self.assertEqual(opened.count(".read_only=true,.create_if_missing=false"), 3)
 
     def test_portable_cohort_export_uses_private_decoder(self):
         db = ROOT / "antfly-embedded/src/storage/db"
