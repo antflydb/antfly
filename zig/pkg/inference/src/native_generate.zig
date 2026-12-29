@@ -86,6 +86,14 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
+/// Opted-in planned rounds of a Gemma 4 assistant take auto speculation on
+/// their own (an adaptive draft length, down to plain planned greedy steps):
+/// the unplanned rounds' auto gates do not skip loading the assistant.
+fn adaptivePlannedRounds(draft_cfg: gpt_mod.Config) bool {
+    return draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
+        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+}
+
 /// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
 /// drafts only as opted-in planned rounds; otherwise the request decodes as planned
 /// greedy steps and the assistant is not loaded at all.
@@ -451,11 +459,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
         const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
-        // Opted-in planned rounds take auto on their own (adaptive draft
-        // length): the unplanned rounds' auto gates do not skip the load.
-        const adaptive_planned_rounds = draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
-            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
-        if ((metal_auto and !adaptive_planned_rounds and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+        if ((metal_auto and !adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
             shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
         {
             preflight_draft_gpt_config = draft_cfg;
@@ -661,7 +665,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
             defer draft_manifest.deinit();
             const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-            if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
+            if (!adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) {
                 draft_gpt_config = draft_cfg;
                 break :blk null;
             }
