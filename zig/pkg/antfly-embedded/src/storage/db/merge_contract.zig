@@ -911,6 +911,29 @@ pub fn planCheckpointApply(
     }
 }
 
+test "db ordered timeline merge preserves retired vector bytes without promoting generated output to authored" {
+    const a = std.testing.allocator;
+    const keys = @import("../internal_keys.zig");
+    const codec = @import("enrichment/artifact_codec.zig");
+    const key = try keys.embeddingArtifactKeyForDocumentAlloc(a, "doc", "retired");
+    defer a.free(key);
+    const value = try codec.encodeProducedDenseEmbeddingAlloc(a, 12, true, &.{ 1, 2 });
+    defer a.free(value);
+    const old: TimelineVector = .{ .key = key, .value = value };
+    const row: TimelineDocument = .{ .key = "doc", .value = "{}", .timestamp = null, .vectors = &.{old} };
+    try row.validateVectors(a);
+    var catalog: TimelineVectorCatalog = .{};
+    defer catalog.targets.deinit(a);
+    try std.testing.expect(!try catalog.authored(a, old));
+    var preserved = CopyHasher.init();
+    preserved.update(row);
+    var stripped = CopyHasher.init();
+    stripped.update(.{ .key = row.key, .value = row.value, .timestamp = null });
+    try std.testing.expect(!std.meta.eql(preserved.final(1), stripped.final(1)));
+    try catalog.targets.put(a, "retired", .{ .dense = 2 });
+    try std.testing.expectError(error.UnsupportedTimelineEffect, catalog.authored(a, old));
+}
+
 test "merge cutover qualification binds to the finalized copy attempt" {
     const alloc = std.testing.allocator;
     const base: db_types.ByteRange = .{ .start = "m", .end = "" };

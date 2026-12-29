@@ -7,6 +7,31 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m57
+
+On `3c42f63662`, all four targeted recovery cases passed, including
+loss of a merge reply with two leader transfers. Follow up by discarding
+the coordinator's volatile state and requiring the original installation
+receipt, a rotated receiving leader, decision cleanup and HTTP 201.
+Both partitioned split tests failed. One reported canceled teardown I/O
+after the scenario completed. The other encountered storage admission
+pressure while applying the split. Recheck the public contract and
+resource cleanup separately. A passing split on an earlier build
+cannot clear either failure.
+
+- Both direct-vector cold restarts passed. Raft mixed generation and
+  rollback with retry passed. Both QuePaxa mixed rejoins reached the
+  retained inventory check but failed validation of secondary files.
+  Require authenticated recovery record validation, with incomplete
+  publications still rejected.
+- Two QuePaxa fault scenarios waited on a native producer before
+  transfer. They did not prove rollback. Generated-source authorization
+  passed on Raft but timed out on QuePaxa.
+- Both member sort replays and online restore merges and all three
+  PDF projection cases passed. The embedded vector suite passed 259
+  cases and failed one on initial fence acquisition. Keep the fence
+  admission wait bounded and require the first execution to succeed.
+
 ## Main run 2127m54
 
 On `b508dbf2ca`, the two partitioned split scenarios passed, along

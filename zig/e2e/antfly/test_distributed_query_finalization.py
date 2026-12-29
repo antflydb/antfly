@@ -685,6 +685,34 @@ def test_distributed_sorted_first_page_uses_typed_statement_window(
         assert page["live_read"] and not page.get("remote_snapshot")
         assert rows(page) == original[1:3]
 
+    # Both complete-domain and page metrics must see private rank values.
+    # A hidden field must not force a second read or a retained cursor.
+    for predicate, field, prefix, subtotal in (
+        ({"query": {"match_all": {}}}, "_id", ["a", "b"], 12),
+        (QUERY, "rank", ["b", "Ö"], 4),
+    ):
+        reduced = _query(
+            api,
+            table,
+            {
+                **predicate,
+                "order_by": [{"field": field}],
+                "limit": 2,
+                "fields": [],
+                "aggregations": {
+                    "total": {"type": "sum", "field": "rank"},
+                    "page": {"type": "sum", "field": "rank", "from": "$hits"},
+                },
+            },
+        )
+        statement_read_time(reduced, 2, "published")
+        assert reduced["live_read"] and not reduced.get("remote_snapshot")
+        hits = reduced["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == prefix
+        assert all(not hit.get("_source") for hit in hits)
+        assert reduced["aggregations"]["total"]["value"] == 34
+        assert reduced["aggregations"]["page"]["value"] == subtotal
+
     by_id = {"query": {"doc_id": {"ids": ["a", "b", "missing"]}}}
     page = _query(api, table, {**window, **by_id, "offset": 0})
     statement_read_time(page, 2, "published")

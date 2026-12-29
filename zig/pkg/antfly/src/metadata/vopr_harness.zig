@@ -12314,6 +12314,7 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello clustered world","status":"published"},"doc:b":{"title":"beta","body":"secondary clustered document","status":"draft"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":2") != null);
 
     var query = try client.fetchQuery(client_base, "docs",
@@ -12333,6 +12334,7 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
         \\{"deletes":["doc:a"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
     try expectDeletedDocument(&client, client_base, "doc:a");
 
@@ -16103,6 +16105,7 @@ const PublicDocumentScenario = struct {
         if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
         var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", split_seed_batch_body);
         defer seed.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 201), seed.status);
         if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > previous_delays);
         try std.testing.expect(std.mem.indexOf(u8, seed.body, "\"inserted\":3") != null);
         if (cfg.ensure_source_group_text_index_before_transition) try self.maintainAll();
@@ -16178,6 +16181,7 @@ const PublicDocumentScenario = struct {
         stage = .write;
         var inserted = try client.fetchBatch(base, "docs", split_post_batch_body);
         defer inserted.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 201), inserted.status);
         try expectBodyContainsAll(inserted.body, &.{"\"inserted\":2"});
         stage = .maintenance;
         try self.publishAfterBatch();
@@ -16196,7 +16200,7 @@ const PublicDocumentScenario = struct {
         metadata_index: usize = undefined,
         replacement_term: u64 = 0,
         next_epoch: u64 = 0,
-        activation: StatementActivation.Receipt.Encoded = undefined,
+        activation: [32]u8 = undefined,
         term: u64 = 0,
         digest: [32]u8 = @splat(0),
         lost: ?StatementActivation.Split.Installed = null,
@@ -16270,7 +16274,7 @@ const PublicDocumentScenario = struct {
                 const parents = try StatementActivation.Split.Parents.select(&plan, self.receiver, &decision, point.parent_key, point.other_parent_key);
                 try first.verifyPair(&plan, 0, parents.proofs[0..2].*, parents.keys, parents.sequence, signer);
                 self.next_epoch = plan.next_epoch;
-                self.activation = StatementActivation.Receipt.from(plan.next).encode();
+                self.activation = plan.next.logicalDigest();
             }
             const store = owner.projectedStore() orelse return error.MissingMetadataStore;
             if (try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
@@ -16333,12 +16337,19 @@ const PublicDocumentScenario = struct {
             const successor = (old + 1) % VoprPublicClusterFixture.node_count;
             const raft = fixture.data_servers[old].data_raft orelse return error.MissingDataRaft;
             const target = fixture.data_servers[successor].data_raft orelse return error.MissingDataRaft;
+            const outgoing = raft.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+            if (outgoing.soft.role != .leader) return error.MergeReceiverChangedBeforeTransfer;
             const status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
             try raft.host.http_host.transferLeader(self.receiver, status.id);
             for (0..128) |_| {
                 if (scenario.groupLeader(self.receiver, 3) == successor) {
                     const receiver_status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
-                    if (receiver_status.applied_index >= first.ack.index) break;
+                    // The recovered entry retains its original term. The live
+                    // receiver must have won a newer election with that entry.
+                    if (receiver_status.hard.current_term <= outgoing.hard.current_term)
+                        return error.MergeReceiverTermDidNotAdvance;
+                    if (receiver_status.hard.commit_index >= first.ack.index and
+                        receiver_status.applied_index >= first.ack.index) break;
                 }
                 try fixture.sim.io().sleep(.fromMilliseconds(10), .awake);
             } else return error.MergeReceiverTransferTimeout;
@@ -16364,7 +16375,20 @@ const PublicDocumentScenario = struct {
             if (owner.node.index == self.metadata_index) return error.MergePublicationOnOldCoordinator;
             try owner.ensureLinearizableReadWithContext(StatementService.statementRound(owner.statementIo(), .none));
             const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-            try store.verifyMergePublicationForTest(owner.metadata_group_id, table, self.receiver, self.receiver + 1, self.digest, self.next_epoch, self.activation);
+            // Go through the same metadata projection as a replacement
+            // coordinator. A pending decision cannot yield a fresh basis.
+            const group = owner.metadata_group_id;
+            if (!try store.statementSplitPublished(group, table, self.digest, .{}))
+                return error.MergeReplayNotPublished;
+            const basis = try store.statementSplitBasis(group, table, .{}) orelse return error.MergeDecisionStillPending;
+            if (basis.ranges != 1 or !std.meta.eql(basis.activation, self.activation))
+                return error.MergeActivationMismatch;
+            if (!try store.quepaxaPlacementReserved(group, self.receiver + 1))
+                return error.MergeDonorNotRetired;
+            if (try store.getRange(owner.alloc, group, self.receiver + 1)) |present| {
+                defer metadata_table_manager.freeRange(owner.alloc, present);
+                return error.MergeDonorStillRouted;
+            }
             const index: usize = @intCast(second.mounted.placement.node - 1);
             if (self.scenario.groupLeader(self.receiver, 3) != index) return error.MergeReplayWrongReceiver;
             return index;
@@ -16521,7 +16545,7 @@ const PublicDocumentScenario = struct {
             if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
             var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", merge_seed_batch_body);
             defer seed.deinit(std.heap.page_allocator);
-            if (cfg.failure_mode == .replace_after_lost_reply) try std.testing.expectEqual(@as(u16, 201), seed.status);
+            try std.testing.expectEqual(@as(u16, 201), seed.status);
             try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
             if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > delays);
             try self.publishAfterBatch();
@@ -16573,10 +16597,8 @@ const PublicDocumentScenario = struct {
         if (replace) try loss.verifyRoute(cfg.table_id, writer);
         var inserted = try client.fetchBatch(fixture.data_api_uris[writer], "docs", merge_post_batch_body);
         defer inserted.deinit(std.heap.page_allocator);
-        if (replace) {
-            try std.testing.expectEqual(@as(u16, 201), inserted.status);
-            try loss.verifyRoute(cfg.table_id, writer);
-        }
+        try std.testing.expectEqual(@as(u16, 201), inserted.status);
+        if (replace) try loss.verifyRoute(cfg.table_id, writer);
         try expectBodyContainsAll(inserted.body, &.{"\"inserted\":1"});
         try self.publishAfterBatch();
         try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &merge_query_needles, cfg.verify.lookup_rounds));
@@ -16898,6 +16920,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
     var client = scenario.publicClient();
     var seed = try client.fetchBatch(base, "docs", merge_seed_batch_body);
     defer seed.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), seed.status);
     try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
     try scenario.publishAfterBatch();
     try expectHelloCountProfile(&client, base, "docs", 2, 2, true);
@@ -16945,6 +16968,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
         \\{"inserts":{"doc:z":{"title":"zeta","body":"hello merged remote"}},"sync_level":"full_text"}
     );
     defer batch.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), batch.status);
     try expectBodyContainsAll(batch.body, &.{"\"inserted\":1"});
     try scenario.publishAfterBatch();
     var lookup = try client.fetchLookup(base, "docs", "doc:z", null);
@@ -16959,6 +16983,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
         \\{"deletes":["doc:z"]}
     );
     defer deleted.deinit(std.heap.page_allocator);
+    try std.testing.expectEqual(@as(u16, 201), deleted.status);
     try expectBodyContainsAll(deleted.body, &.{"\"deleted\":1"});
     try expectDeletedDocument(&client, base, "doc:z");
 }

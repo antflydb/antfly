@@ -46,11 +46,12 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m54](published-search-reads-evidence.md#main-run-2127m54)
-includes upstream through `a41203f0dc`. Both partitioned split checks
-and Raft generated-page rollback passed. Requalify the two-leader handoff,
-remote page reclamation, encrypted vector rejoin, scoped generated reads
-and all public lifecycle statuses on the same build.
+[Main run 2127m57](published-search-reads-evidence.md#main-run-2127m57)
+includes upstream through `a41203f0dc`. Four recovery cases, direct
+vector cold restart and Raft generated-page rollback passed. Two split
+cases failed. Require fresh coordinator recovery after losing both
+leaders, complete encrypted inventory after cold rejoin, and a successful
+retry after editing a rejected donor on the same candidate.
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.

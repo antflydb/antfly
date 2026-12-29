@@ -48540,7 +48540,7 @@ pub const ApplyStore = struct {
 
     /// Verify the committed merge and donor retirement in one snapshot,
     /// including after removal of the terminal transition marker.
-    pub fn verifyMergePublicationForTest(self: *ApplyStore, group: u64, table: u64, receiver: u64, donor: u64, decision: [32]u8, epoch: u64, expected: StatementActivationReceipt.Encoded) !void {
+    fn verifyMergePublicationForTest(self: *ApplyStore, group: u64, table: u64, receiver: u64, donor: u64, decision: [32]u8, epoch: u64, expected: StatementActivationReceipt.Encoded) !void {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var key: [192]u8 = undefined;
@@ -81977,6 +81977,7 @@ fn checkPublishedStatementDonor(
     // A new node has fence zero. The original node can present the exact
     // current removal fence. Neither may recreate the retired group.
     for ([_]*ApplyStore{ &source, &target }) |store| {
+        try store.verifyMergePublicationForTest(group, request.prior.table, plan.destination, plan.source, digest, plan.next_epoch, StatementActivationReceipt.from(plan.next).encode());
         try std.testing.expect(try store.quepaxaPlacementReserved(group, plan.source));
         try std.testing.expect(try store.getRange(a, group, plan.source) == null);
         var late = proposal;

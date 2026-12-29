@@ -656,6 +656,92 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
     installed.timestamp(row.timestamp);
     installed.generated(key, value, verified.witness);
     try testing.expectEqualDeep(copied.final(7), installed.final(7));
+    // The primary has three adjacent records. Only the generated one
+    // acquires a witness. Neither authored sibling is a producer input.
+    {
+        const dense: contract.TimelineVector = .{
+            .key = try keys.embeddingArtifactKeyForDocumentAlloc(a, document, "dense"),
+            .value = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &.{ 4, 5 }),
+        };
+        const sparse: contract.TimelineVector = .{
+            .key = try keys.embeddingArtifactKeyForDocumentAlloc(a, document, "sparse"),
+            .value = try codec.encodeAuthoredSparseEmbeddingAlloc(a, &.{ 7, 1, 7 }, &.{ 1, 3, 2 }),
+        };
+        var mixed = row;
+        mixed.vectors = &.{ dense, row.vectors[0], sparse };
+        try mixed.validateVectors(a);
+        var authored: contract.TimelineVectorCatalog = .{};
+        try authored.targets.put(a, "dense", .{ .dense = 2 });
+        try authored.targets.put(a, "model", .guarded);
+        try authored.targets.put(a, "sparse", .sparse);
+        for ([_]contract.TimelineVector{ dense, sparse }) |sidecar| {
+            try testing.expect(try authored.authored(a, sidecar));
+            try testing.expect(!try sidecar.progressive());
+            try testing.expect(try inspect(a, &store, prepared.catalog, prepared.cut, sidecar.key, sidecar.value, document, digest(json), 7) == null);
+        }
+        try testing.expectError(error.UnsupportedTimelineEffect, authored.authored(a, .{ .key = key, .value = dense.value }));
+        try testing.expectError(error.InvalidMergePage, authored.authored(a, .{ .key = sparse.key, .value = dense.value }));
+        var page = contract.CopyHasher.init();
+        page.update(mixed);
+        var scan = contract.CopyHasher.init();
+        scan.document(document, json);
+        scan.timestamp(row.timestamp);
+        scan.vector(dense);
+        scan.generated(key, value, verified.witness);
+        scan.vector(sparse);
+        try testing.expectEqualDeep(page.final(7), scan.final(7));
+        mixed.vectors = &.{ dense, row.vectors[0], row.vectors[0], sparse };
+        try testing.expectError(error.InvalidMergePage, mixed.validateVectors(a));
+    }
+
+    // An abandoned receiver can still have its hidden proof. An edit to
+    // a non-model field changes the donor cut, even when the output bytes
+    // are unchanged. A new adoption must supersede both old references.
+    const edited = "{\"body\":\"example\",\"revision\":2}";
+    var changed = command;
+    changed.sources = &.{.{
+        .document_key = document,
+        .content_digest = digest(edited),
+        .timestamp = 8,
+        .input_position = .{ .raft = .{ .term = 2, .index = 10 } },
+    }};
+    changed.mutation_preconditions = &.{.{
+        .key = key,
+        .source_index = 0,
+        .input_position = .{ .raft = .{ .term = 1, .index = 5 } },
+        .content_digest = digest(value),
+    }};
+    changed.publication_digest = changed.digest();
+    var next = try provenance.fromPreparedCommand(a, changed);
+    defer next.deinit();
+    const next_proof = try provenance.encodeAlloc(a, next.proof);
+    var next_witness = witness;
+    next_witness.checksum = next_proof[next_proof.len - 32 ..][0..32].*;
+    const next_raw = try (Frame{ .witness = next_witness, .proof = next_proof, .value = value }).encode(a);
+    var replacement = row;
+    replacement.value = edited;
+    replacement.timestamp = contract.TimelineTimestamp.init(8, 20);
+    try testing.expectError(error.InvalidMergePage, replacement.validateVectors(a));
+    replacement.vectors = &.{.{ .key = key, .value = next_raw }};
+    try replacement.validateVectors(a);
+    var retry: Prepared = .{ .alloc = a, .catalog = prepared.catalog, .sequence = 15, .cut = other };
+    try testing.expectError(error.InvalidMergePage, retry.add(a, replacement, row.vectors[0]));
+    try testing.expectEqualSlices(u8, value, try retry.add(a, replacement, replacement.vectors[0]));
+    const retry_position: publication.Position = .{ .raft = .{ .term = 4, .index = 15 } };
+    const retry_encoded = try retry_position.encode();
+    try store.put(try keys.documentKeyAlloc(a, document), edited);
+    try store.put(try keys.ttlKeyAlloc(a, document), try @import("../ttl.zig").encodeTimestampAlloc(a, 8, 20));
+    try store.put(&publication.inputRevisionKey(receiver, document), &retry_encoded);
+    const retry_participant = retry.participant();
+    // An unchanged payload with the old revision is not the new afterimage.
+    try testing.expectError(error.EnrichmentSourceChanged, retry_participant.stage(retry_participant.ptr, view, &retry_encoded));
+    try store.put(&publication.artifactRevisionKey(receiver, key), &retry_encoded);
+    try retry_participant.stage(retry_participant.ptr, view, &retry_encoded);
+    try retry_participant.stage(retry_participant.ptr, view, &retry_encoded);
+    try testing.expectError(error.NotFound, store.get(&provenance.key(receiver, adopted.proof.publication_digest)));
+    const latest = (try inspect(a, &store, retry.catalog, retry.cut, key, value, document, digest(edited), 8)).?;
+    try testing.expectEqualDeep(next_witness, latest.witness);
+    try testing.expectError(error.InvalidMergePage, inspect(a, &store, retry.catalog, prepared.cut, key, value, document, digest(edited), 8));
     try store.delete(&provenance.referenceKey(adopted.proof.inputCommand(), adopted.proof.sources[0]));
-    try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7));
+    try testing.expectError(error.InvalidMergePage, inspect(a, &store, retry.catalog, retry.cut, key, value, document, digest(edited), 8));
 }
