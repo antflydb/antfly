@@ -814,6 +814,8 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         proposals: usize = 0,
         waits: usize = 0,
         wait_failure: bool = false,
+        observation_failure: bool = false,
+        observations: usize = 0,
         cancel_on_validate: ?*std.atomic.Value(bool) = null,
         fail_reply: ?*t.FailingAllocator = null,
         pub fn ensureSqlSequenceDecoderReadyWithContext(_: *@This(), _: operation.RequestContext) !void {}
@@ -831,6 +833,10 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         }
         pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
             try t.expect(!self.locked);
+            if (self.waits != 0) {
+                self.observations += 1;
+                if (self.observation_failure) return error.MetadataSnapshotUnavailable;
+            }
         }
         pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, ready: bool) !void {
             try t.expect(ready and self.locked);
@@ -898,10 +904,33 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         try t.expectError(error.CatalogGenerationChanged, parsed.value.result());
         try t.expectEqual(@as(usize, 1), svc.proposals);
     }
+    // A lost apply acknowledgment permits one linearizable observation
+    // of this admission. The preflight identity is never evidence of success.
     svc = .{ .wait_failure = true };
-    try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
-    try t.expectEqual(@as(usize, 1), svc.proposals);
-    try t.expectEqual(@as(usize, 0), svc.store.reads);
+    {
+        const bytes = try mutateSqlSequence(&svc, t.allocator, context, request);
+        defer t.allocator.free(bytes);
+        var parsed = try std.json.parseFromSlice(sequence.Outcome, t.allocator, bytes, .{});
+        defer parsed.deinit();
+        try t.expectEqualDeep(svc.store.observed, parsed.value);
+        try t.expectEqual(@as(usize, 1), svc.proposals);
+        try t.expectEqual(@as(usize, 1), svc.waits);
+        try t.expectEqual(@as(usize, 1), svc.observations);
+        try t.expectEqual(@as(usize, 1), svc.store.reads);
+    }
+    for ([_]Svc{
+        .{ .wait_failure = true, .observation_failure = true },
+        .{ .wait_failure = true, .store = .{ .missing = true } },
+        .{ .wait_failure = true, .store = .{ .unavailable = true } },
+    }) |initial| {
+        svc = initial;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
+        try t.expectEqual(@as(usize, 1), svc.proposals);
+        try t.expectEqual(@as(usize, 1), svc.waits);
+        try t.expectEqual(@as(usize, 1), svc.observations);
+        try t.expectEqual(@as(usize, @intFromBool(!svc.observation_failure)), svc.store.reads);
+        try t.expect(!svc.locked);
+    }
     svc = .{ .store = .{ .missing = true } };
     try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
     try t.expectEqual(@as(usize, 1), svc.proposals);

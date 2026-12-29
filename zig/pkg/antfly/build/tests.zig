@@ -850,12 +850,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = hidden_quepaxa_placement_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    // Both runners exercise testInitialFkHiddenPlacement. Debug retains
-    // the catalog, cold owners and hybrid receipts in the same stack frame.
-    if (optimize == .debug) {
-        initial_fk_admission_tests.stack_size = 32 * 1024 * 1024;
-        hidden_quepaxa_placement_tests.stack_size = 32 * 1024 * 1024;
-    }
     const hidden_quepaxa_placement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hidden_quepaxa_placement_tests, hidden_quepaxa_placement_filters);
     hidden_quepaxa_placement_run.addArg("--require-no-skips");
     b.step("quepaxa-hidden-fk-placement-test", "Verify private QuePaxa placement admission and recovery").dependOn(&hidden_quepaxa_placement_run.step);
@@ -1185,6 +1179,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = metadata_unit_baseline_mods[8],
         .filters = &.{ "metadata raft apply store", "metadata replay", "system catalog", "row-policy publication", "metadata.table storage extension", "relational integrity restore staging", "FK generation publication", "policy definition command serializes", "standalone metadata" },
     });
+    // These filters all include testInitialFkHiddenPlacement. Debug keeps
+    // the catalog, cold owners and hybrid receipts in the same stack frame.
+    if (optimize == .debug) {
+        for ([_]*std.Build.Step.Compile{
+            initial_fk_admission_tests,
+            hidden_quepaxa_placement_tests,
+            relation_namespace_tests,
+            system_catalog_store_tests,
+        }) |suite| suite.stack_size = 32 * 1024 * 1024;
+    }
     const alias_receipt_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = metadata_unit_baseline_mods[8],
