@@ -252,7 +252,7 @@ The work has two related objectives:
 - The product remains a modular monolith delivered as one executable.
 - `ReleaseFast` is the target configuration. `ReleaseSmall` is not the desired
   release mode.
-- Standalone always includes embedded inference.
+- Standalone includes embedded inference by default.
 - Normal compiler concurrency remains enabled. `-j1` is not the architecture.
 - Data, metadata, serverless, standalone, Lite, API, CLI, and inference remain
   independently testable commands or modes even when some are co-generated.
@@ -692,13 +692,16 @@ for every linked product.
 
 #### Embedded inference
 
-`libantfly` embeds native inference in-process through the inference package's
+By default, `libantfly` embeds native inference in-process through the inference package's
 host exports. The server runtime uses the same implementation through its own
 entry point. Local inference remains available to Lite hosts and the public C
 ABI without a server binary. Opening a Lite handle with the local-runtime
 configured flag reports `inference_mode: "local_embedded"` and
 `local_inference_runtime: true` (see LITE.md's "Local Embedded Inference"
-section). There is no inference-free `libantfly` product.
+section). With `-Dlocal-inference=false`, native server and library links omit
+the inference runtime and core archives. Lite reports the runtime as
+unavailable and the inference open function returns unsupported. The
+provider protocol, remote clients and shared preprocessing remain available.
 
 ELF builds select LLVM for the C API, both Lite CLI build definitions, and their
 embedded inference and enrichment archives. The final export boundary requires LLD, which cannot link Zig's
