@@ -101,17 +101,17 @@ pub const activation_bf16_entries = .{
 };
 pub const activation_bf16 = nativeProfile("activation_bf16", "lighton_activation.ptx", "bf16_activation_programs.cu", 80, activation_bf16_entries, &.{});
 pub const paged_attention_bf16_entries = .{
-    .chunks_d128 = "lighton_attention_chunks",
+    .chunks_d128 = "antfly_paged_attention_chunks32_d256",
     .combine_partials = "antfly_paged_attention_combine_partials_d256",
-    .write_suffix = "lighton_attention_write_suffix",
-    .chunks128_d128 = "lighton_attention_chunks128",
-    .advance_graph = "lighton_graph_advance",
-    .grouped_chunks32_d128 = "lighton_attention_grouped_chunks32",
-    .grouped_chunks128_d128 = "lighton_attention_grouped_chunks128",
+    .write_suffix = "antfly_paged_kv_write_f32_f16",
+    .chunks128_d128 = "antfly_paged_attention_chunks128_d256",
+    .advance_graph = "antfly_decode_graph_advance_positions",
+    .grouped_chunks32_d128 = "antfly_paged_gqa4_chunks32_d256",
+    .grouped_chunks128_d128 = "antfly_paged_gqa4_chunks128_d256",
     .grouped_pair_chunks32_d256 = "antfly_paged_gqa_pair_chunks32_d256",
     .write_pair_suffix = "antfly_paged_kv_write_pair_f32_f16",
 };
-pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "lighton_attention.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
+pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "paged_attention_bf16.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const gated_delta_entries = .{
     .causal_conv = "antfly_gdn_causal_conv",
     .normalize_qk = "lighton_normalize",

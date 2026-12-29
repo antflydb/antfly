@@ -178,7 +178,7 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/encoder_decoder_fusions.zig",
         "src/ops/cuda/encoder_multimodal.zig",
         "src/ops/cuda/lighton_recurrent.ptx",
-        "src/ops/cuda/lighton_attention.ptx",
+        "src/ops/cuda/paged_attention_bf16.ptx",
         "src/ops/cuda/lighton_activation.ptx",
         "src/ops/cuda/vision_projection_bf16.ptx",
         "src/ops/cuda/florence_fused.ptx",

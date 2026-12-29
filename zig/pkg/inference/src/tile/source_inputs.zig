@@ -63,6 +63,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/native_sampling.zig",
     "../../lib/tile/src/native_statistics.zig",
     "../../lib/tile/src/norm.zig",
+    "../../lib/tile/src/paged_attention_bf16.zig",
     "../../lib/tile/src/parallel.zig",
     "../../lib/tile/src/patch_transformer_bf16.zig",
     "../../lib/tile/src/prefill_attention.zig",

@@ -10,25 +10,25 @@
 .target sm_75
 .address_size 64
 
-	// .globl	lighton_attention_write_suffix
+	// .globl	antfly_paged_kv_write_f32_f16
 // _ZZ44antfly_paged_attention_combine_partials_d256E7maximum has been demoted
 // _ZZ44antfly_paged_attention_combine_partials_d256E11denominator has been demoted
 // _ZZ44antfly_paged_attention_combine_partials_d256E6scales has been demoted
-// _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores has been demoted
-// _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE7maximum has been demoted
-// _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE11denominator has been demoted
-// _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE6scores has been demoted
-// _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE7maximum has been demoted
-// _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE11denominator has been demoted
-// _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE6scores has been demoted
-// _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE5bases has been demoted
-// _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE6scores has been demoted
-// _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE5bases has been demoted
-// _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE6scores has been demoted
-// _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE5bases has been demoted
+// _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores has been demoted
+// _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE7maximum has been demoted
+// _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE11denominator has been demoted
+// _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE6scores has been demoted
+// _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE7maximum has been demoted
+// _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE11denominator has been demoted
+// _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE6scores has been demoted
+// _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE5bases has been demoted
+// _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE6scores has been demoted
+// _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE5bases has been demoted
+// _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE6scores has been demoted
+// _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE5bases has been demoted
 
-.visible .entry lighton_attention_write_suffix(
-	.param .align 8 .b8 lighton_attention_write_suffix_param_0[17520]
+.visible .entry antfly_paged_kv_write_f32_f16(
+	.param .align 8 .b8 antfly_paged_kv_write_f32_f16_param_0[17520]
 )
 {
 	.reg .pred 	%p<25>;
@@ -38,16 +38,16 @@
 	.reg .b64 	%rd<52>;
 
 
-	mov.b64 	%rd20, lighton_attention_write_suffix_param_0;
+	mov.b64 	%rd20, antfly_paged_kv_write_f32_f16_param_0;
 	mov.u32 	%r11, %ntid.x;
 	mov.u32 	%r12, %ctaid.x;
 	mov.u32 	%r13, %tid.x;
 	mad.lo.s32 	%r1, %r12, %r11, %r13;
 	add.s64 	%rd2, %rd20, 64;
-	ld.param.u32 	%r14, [lighton_attention_write_suffix_param_0+64];
+	ld.param.u32 	%r14, [antfly_paged_kv_write_f32_f16_param_0+64];
 	mov.u32 	%r2, %ctaid.y;
 	setp.ge.u32 	%p1, %r2, %r14;
-	ld.param.u32 	%r15, [lighton_attention_write_suffix_param_0+84];
+	ld.param.u32 	%r15, [antfly_paged_kv_write_f32_f16_param_0+84];
 	setp.ge.u32 	%p2, %r1, %r15;
 	or.pred  	%p3, %p1, %p2;
 	@%p3 bra 	$L__BB0_21;
@@ -374,9 +374,9 @@ $L__BB1_22:
 	ret;
 
 }
-	// .globl	lighton_attention_chunks
-.visible .entry lighton_attention_chunks(
-	.param .align 8 .b8 lighton_attention_chunks_param_0[17520]
+	// .globl	antfly_paged_attention_chunks32_d256
+.visible .entry antfly_paged_attention_chunks32_d256(
+	.param .align 8 .b8 antfly_paged_attention_chunks32_d256_param_0[17520]
 )
 {
 	.reg .pred 	%p<383>;
@@ -385,19 +385,19 @@ $L__BB1_22:
 	.reg .b32 	%r<907>;
 	.reg .b64 	%rd<637>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores[128];
+	.shared .align 4 .b8 _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores[128];
 	// demoted variable
-	.shared .align 4 .f32 _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE7maximum;
+	.shared .align 4 .f32 _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE7maximum;
 	// demoted variable
-	.shared .align 4 .f32 _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE11denominator;
+	.shared .align 4 .f32 _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE11denominator;
 
-	mov.b64 	%rd23, lighton_attention_chunks_param_0;
+	mov.b64 	%rd23, antfly_paged_attention_chunks32_d256_param_0;
 	mov.u32 	%r1, %ctaid.x;
 	add.s64 	%rd2, %rd23, 64;
 	.pragma "used_bytes_mask 15";
-	ld.param.v2.u32 	{%r147, %r148}, [lighton_attention_chunks_param_0+64];
+	ld.param.v2.u32 	{%r147, %r148}, [antfly_paged_attention_chunks32_d256_param_0+64];
 	.pragma "used_bytes_mask 240";
-	ld.param.v2.u32 	{%r150, %r151}, [lighton_attention_chunks_param_0+72];
+	ld.param.v2.u32 	{%r150, %r151}, [antfly_paged_attention_chunks32_d256_param_0+72];
 	mov.u32 	%r153, %ctaid.y;
 	div.u32 	%r2, %r153, %r151;
 	mul.lo.s32 	%r154, %r2, %r151;
@@ -593,14 +593,14 @@ $L__BB2_17:
 	@%p27 bra 	$L__BB2_28;
 
 	add.s64 	%rd562, %rd635, 1024;
-	mov.b64 	%rd561, lighton_attention_chunks_param_0;
+	mov.b64 	%rd561, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd560, %rd561, 1116;
 	mov.u32 	%r880, %tid.x;
 	shr.u32 	%r898, %r880, 5;
 	cvta.param.u64 	%rd54, %rd560;
 	selp.b64 	%rd18, %rd54, %rd562, %p6;
 	shl.b32 	%r183, %r898, 2;
-	mov.u32 	%r184, _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r184, _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r894, %r184, %r183;
 
 $L__BB2_20:
@@ -787,7 +787,7 @@ $L__BB2_28:
 	setp.ge.u32 	%p46, %r36, %r225;
 	@%p46 bra 	$L__BB2_32;
 
-	mov.b64 	%rd558, lighton_attention_chunks_param_0;
+	mov.b64 	%rd558, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd557, %rd558, 1116;
 	add.s64 	%rd535, %rd635, 1024;
 	cvta.param.u64 	%rd75, %rd557;
@@ -920,12 +920,12 @@ $L__BB2_34:
 	mov.b32 	%f267, %r257;
 	add.rn.f32 	%f14, %f266, %f267;
 	shl.b32 	%r258, %r898, 2;
-	mov.u32 	%r259, _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r259, _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r40, %r259, %r258;
 	setp.ne.s32 	%p54, %r5, 0;
 	@%p54 bra 	$L__BB2_36;
 
-	mov.b64 	%rd634, lighton_attention_chunks_param_0;
+	mov.b64 	%rd634, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd633, %rd634, 64;
 	mul.rn.f32 	%f268, %f14, 0f3D800000;
 	ld.param.u32 	%r260, [%rd633+24];
@@ -934,7 +934,7 @@ $L__BB2_34:
 	st.shared.f32 	[%r40], %f269;
 
 $L__BB2_36:
-	mov.b64 	%rd626, lighton_attention_chunks_param_0;
+	mov.b64 	%rd626, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd625, %rd626, 64;
 	add.s32 	%r41, %r35, 4;
 	.pragma "used_bytes_mask 15";
@@ -950,9 +950,9 @@ $L__BB2_36:
 	setp.ge.u32 	%p59, %r42, %r265;
 	@%p59 bra 	$L__BB2_39;
 
-	mov.b64 	%rd632, lighton_attention_chunks_param_0;
+	mov.b64 	%rd632, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd631, %rd632, 64;
-	mov.b64 	%rd556, lighton_attention_chunks_param_0;
+	mov.b64 	%rd556, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd555, %rd556, 1116;
 	add.s64 	%rd534, %rd635, 1024;
 	cvta.param.u64 	%rd97, %rd555;
@@ -967,14 +967,14 @@ $L__BB2_36:
 	mad.lo.s32 	%r900, %r268, %r269, %r270;
 
 $L__BB2_39:
-	mov.b64 	%rd628, lighton_attention_chunks_param_0;
+	mov.b64 	%rd628, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd627, %rd628, 64;
 	ld.param.u32 	%r271, [%rd627+24];
 	setp.ge.u32 	%p61, %r900, %r271;
 	mov.f32 	%f692, 0f00000000;
 	@%p61 bra 	$L__BB2_41;
 
-	mov.b64 	%rd630, lighton_attention_chunks_param_0;
+	mov.b64 	%rd630, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd629, %rd630, 64;
 	mov.u32 	%r892, %tid.x;
 	and.b32  	%r891, %r892, 31;
@@ -1094,7 +1094,7 @@ $L__BB2_41:
 	add.rn.f32 	%f17, %f301, %f302;
 	@%p54 bra 	$L__BB2_43;
 
-	mov.b64 	%rd624, lighton_attention_chunks_param_0;
+	mov.b64 	%rd624, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd623, %rd624, 64;
 	mul.rn.f32 	%f303, %f17, 0f3D800000;
 	ld.param.u32 	%r298, [%rd623+24];
@@ -1103,7 +1103,7 @@ $L__BB2_41:
 	st.shared.f32 	[%r40+16], %f304;
 
 $L__BB2_43:
-	mov.b64 	%rd616, lighton_attention_chunks_param_0;
+	mov.b64 	%rd616, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd615, %rd616, 64;
 	add.s32 	%r46, %r35, 8;
 	.pragma "used_bytes_mask 15";
@@ -1119,9 +1119,9 @@ $L__BB2_43:
 	setp.ge.u32 	%p72, %r47, %r303;
 	@%p72 bra 	$L__BB2_46;
 
-	mov.b64 	%rd622, lighton_attention_chunks_param_0;
+	mov.b64 	%rd622, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd621, %rd622, 64;
-	mov.b64 	%rd554, lighton_attention_chunks_param_0;
+	mov.b64 	%rd554, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd553, %rd554, 1116;
 	add.s64 	%rd533, %rd635, 1024;
 	cvta.param.u64 	%rd119, %rd553;
@@ -1136,14 +1136,14 @@ $L__BB2_43:
 	mad.lo.s32 	%r901, %r306, %r307, %r308;
 
 $L__BB2_46:
-	mov.b64 	%rd618, lighton_attention_chunks_param_0;
+	mov.b64 	%rd618, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd617, %rd618, 64;
 	ld.param.u32 	%r309, [%rd617+24];
 	setp.ge.u32 	%p74, %r901, %r309;
 	mov.f32 	%f693, 0f00000000;
 	@%p74 bra 	$L__BB2_48;
 
-	mov.b64 	%rd620, lighton_attention_chunks_param_0;
+	mov.b64 	%rd620, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd619, %rd620, 64;
 	mov.u32 	%r888, %tid.x;
 	and.b32  	%r887, %r888, 31;
@@ -1263,7 +1263,7 @@ $L__BB2_48:
 	add.rn.f32 	%f20, %f336, %f337;
 	@%p54 bra 	$L__BB2_50;
 
-	mov.b64 	%rd614, lighton_attention_chunks_param_0;
+	mov.b64 	%rd614, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd613, %rd614, 64;
 	mul.rn.f32 	%f338, %f20, 0f3D800000;
 	ld.param.u32 	%r336, [%rd613+24];
@@ -1272,7 +1272,7 @@ $L__BB2_48:
 	st.shared.f32 	[%r40+32], %f339;
 
 $L__BB2_50:
-	mov.b64 	%rd606, lighton_attention_chunks_param_0;
+	mov.b64 	%rd606, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd605, %rd606, 64;
 	add.s32 	%r51, %r35, 12;
 	.pragma "used_bytes_mask 15";
@@ -1288,9 +1288,9 @@ $L__BB2_50:
 	setp.ge.u32 	%p85, %r52, %r341;
 	@%p85 bra 	$L__BB2_53;
 
-	mov.b64 	%rd612, lighton_attention_chunks_param_0;
+	mov.b64 	%rd612, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd611, %rd612, 64;
-	mov.b64 	%rd546, lighton_attention_chunks_param_0;
+	mov.b64 	%rd546, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd545, %rd546, 1116;
 	add.s64 	%rd532, %rd635, 1024;
 	cvta.param.u64 	%rd141, %rd545;
@@ -1305,14 +1305,14 @@ $L__BB2_50:
 	mad.lo.s32 	%r902, %r344, %r345, %r346;
 
 $L__BB2_53:
-	mov.b64 	%rd608, lighton_attention_chunks_param_0;
+	mov.b64 	%rd608, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd607, %rd608, 64;
 	ld.param.u32 	%r347, [%rd607+24];
 	setp.ge.u32 	%p87, %r902, %r347;
 	mov.f32 	%f694, 0f00000000;
 	@%p87 bra 	$L__BB2_55;
 
-	mov.b64 	%rd610, lighton_attention_chunks_param_0;
+	mov.b64 	%rd610, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd609, %rd610, 64;
 	mov.u32 	%r884, %tid.x;
 	and.b32  	%r883, %r884, 31;
@@ -1432,7 +1432,7 @@ $L__BB2_55:
 	add.rn.f32 	%f23, %f371, %f372;
 	@%p54 bra 	$L__BB2_57;
 
-	mov.b64 	%rd604, lighton_attention_chunks_param_0;
+	mov.b64 	%rd604, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd603, %rd604, 64;
 	mul.rn.f32 	%f373, %f23, 0f3D800000;
 	ld.param.u32 	%r374, [%rd603+24];
@@ -1441,7 +1441,7 @@ $L__BB2_55:
 	st.shared.f32 	[%r40+48], %f374;
 
 $L__BB2_57:
-	mov.b64 	%rd596, lighton_attention_chunks_param_0;
+	mov.b64 	%rd596, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd595, %rd596, 64;
 	add.s32 	%r56, %r35, 16;
 	.pragma "used_bytes_mask 15";
@@ -1457,9 +1457,9 @@ $L__BB2_57:
 	setp.ge.u32 	%p98, %r57, %r379;
 	@%p98 bra 	$L__BB2_60;
 
-	mov.b64 	%rd602, lighton_attention_chunks_param_0;
+	mov.b64 	%rd602, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd601, %rd602, 64;
-	mov.b64 	%rd544, lighton_attention_chunks_param_0;
+	mov.b64 	%rd544, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd543, %rd544, 1116;
 	add.s64 	%rd531, %rd635, 1024;
 	cvta.param.u64 	%rd163, %rd543;
@@ -1474,14 +1474,14 @@ $L__BB2_57:
 	mad.lo.s32 	%r903, %r382, %r383, %r384;
 
 $L__BB2_60:
-	mov.b64 	%rd598, lighton_attention_chunks_param_0;
+	mov.b64 	%rd598, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd597, %rd598, 64;
 	ld.param.u32 	%r385, [%rd597+24];
 	setp.ge.u32 	%p100, %r903, %r385;
 	mov.f32 	%f695, 0f00000000;
 	@%p100 bra 	$L__BB2_62;
 
-	mov.b64 	%rd600, lighton_attention_chunks_param_0;
+	mov.b64 	%rd600, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd599, %rd600, 64;
 	mov.u32 	%r876, %tid.x;
 	and.b32  	%r875, %r876, 31;
@@ -1601,7 +1601,7 @@ $L__BB2_62:
 	add.rn.f32 	%f26, %f406, %f407;
 	@%p54 bra 	$L__BB2_64;
 
-	mov.b64 	%rd594, lighton_attention_chunks_param_0;
+	mov.b64 	%rd594, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd593, %rd594, 64;
 	mul.rn.f32 	%f408, %f26, 0f3D800000;
 	ld.param.u32 	%r412, [%rd593+24];
@@ -1610,7 +1610,7 @@ $L__BB2_62:
 	st.shared.f32 	[%r40+64], %f409;
 
 $L__BB2_64:
-	mov.b64 	%rd586, lighton_attention_chunks_param_0;
+	mov.b64 	%rd586, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd585, %rd586, 64;
 	add.s32 	%r61, %r35, 20;
 	.pragma "used_bytes_mask 15";
@@ -1626,9 +1626,9 @@ $L__BB2_64:
 	setp.ge.u32 	%p111, %r62, %r417;
 	@%p111 bra 	$L__BB2_67;
 
-	mov.b64 	%rd592, lighton_attention_chunks_param_0;
+	mov.b64 	%rd592, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd591, %rd592, 64;
-	mov.b64 	%rd542, lighton_attention_chunks_param_0;
+	mov.b64 	%rd542, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd541, %rd542, 1116;
 	add.s64 	%rd530, %rd635, 1024;
 	cvta.param.u64 	%rd185, %rd541;
@@ -1643,14 +1643,14 @@ $L__BB2_64:
 	mad.lo.s32 	%r904, %r420, %r421, %r422;
 
 $L__BB2_67:
-	mov.b64 	%rd588, lighton_attention_chunks_param_0;
+	mov.b64 	%rd588, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd587, %rd588, 64;
 	ld.param.u32 	%r423, [%rd587+24];
 	setp.ge.u32 	%p113, %r904, %r423;
 	mov.f32 	%f696, 0f00000000;
 	@%p113 bra 	$L__BB2_69;
 
-	mov.b64 	%rd590, lighton_attention_chunks_param_0;
+	mov.b64 	%rd590, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd589, %rd590, 64;
 	mov.u32 	%r872, %tid.x;
 	and.b32  	%r871, %r872, 31;
@@ -1770,7 +1770,7 @@ $L__BB2_69:
 	add.rn.f32 	%f29, %f441, %f442;
 	@%p54 bra 	$L__BB2_71;
 
-	mov.b64 	%rd584, lighton_attention_chunks_param_0;
+	mov.b64 	%rd584, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd583, %rd584, 64;
 	mul.rn.f32 	%f443, %f29, 0f3D800000;
 	ld.param.u32 	%r450, [%rd583+24];
@@ -1779,7 +1779,7 @@ $L__BB2_69:
 	st.shared.f32 	[%r40+80], %f444;
 
 $L__BB2_71:
-	mov.b64 	%rd576, lighton_attention_chunks_param_0;
+	mov.b64 	%rd576, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd575, %rd576, 64;
 	add.s32 	%r66, %r35, 24;
 	.pragma "used_bytes_mask 15";
@@ -1795,9 +1795,9 @@ $L__BB2_71:
 	setp.ge.u32 	%p124, %r67, %r455;
 	@%p124 bra 	$L__BB2_74;
 
-	mov.b64 	%rd582, lighton_attention_chunks_param_0;
+	mov.b64 	%rd582, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd581, %rd582, 64;
-	mov.b64 	%rd540, lighton_attention_chunks_param_0;
+	mov.b64 	%rd540, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd539, %rd540, 1116;
 	add.s64 	%rd529, %rd635, 1024;
 	cvta.param.u64 	%rd207, %rd539;
@@ -1812,14 +1812,14 @@ $L__BB2_71:
 	mad.lo.s32 	%r905, %r458, %r459, %r460;
 
 $L__BB2_74:
-	mov.b64 	%rd578, lighton_attention_chunks_param_0;
+	mov.b64 	%rd578, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd577, %rd578, 64;
 	ld.param.u32 	%r461, [%rd577+24];
 	setp.ge.u32 	%p126, %r905, %r461;
 	mov.f32 	%f697, 0f00000000;
 	@%p126 bra 	$L__BB2_76;
 
-	mov.b64 	%rd580, lighton_attention_chunks_param_0;
+	mov.b64 	%rd580, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd579, %rd580, 64;
 	mov.u32 	%r868, %tid.x;
 	and.b32  	%r867, %r868, 31;
@@ -1939,7 +1939,7 @@ $L__BB2_76:
 	add.rn.f32 	%f32, %f476, %f477;
 	@%p54 bra 	$L__BB2_78;
 
-	mov.b64 	%rd574, lighton_attention_chunks_param_0;
+	mov.b64 	%rd574, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd573, %rd574, 64;
 	mul.rn.f32 	%f478, %f32, 0f3D800000;
 	ld.param.u32 	%r488, [%rd573+24];
@@ -1948,7 +1948,7 @@ $L__BB2_76:
 	st.shared.f32 	[%r40+96], %f479;
 
 $L__BB2_78:
-	mov.b64 	%rd566, lighton_attention_chunks_param_0;
+	mov.b64 	%rd566, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd565, %rd566, 64;
 	add.s32 	%r71, %r35, 28;
 	.pragma "used_bytes_mask 15";
@@ -1964,9 +1964,9 @@ $L__BB2_78:
 	setp.ge.u32 	%p137, %r72, %r493;
 	@%p137 bra 	$L__BB2_81;
 
-	mov.b64 	%rd572, lighton_attention_chunks_param_0;
+	mov.b64 	%rd572, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd571, %rd572, 64;
-	mov.b64 	%rd538, lighton_attention_chunks_param_0;
+	mov.b64 	%rd538, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd537, %rd538, 1116;
 	add.s64 	%rd528, %rd635, 1024;
 	cvta.param.u64 	%rd229, %rd537;
@@ -1981,14 +1981,14 @@ $L__BB2_78:
 	mad.lo.s32 	%r906, %r496, %r497, %r498;
 
 $L__BB2_81:
-	mov.b64 	%rd568, lighton_attention_chunks_param_0;
+	mov.b64 	%rd568, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd567, %rd568, 64;
 	ld.param.u32 	%r499, [%rd567+24];
 	setp.ge.u32 	%p139, %r906, %r499;
 	mov.f32 	%f698, 0f00000000;
 	@%p139 bra 	$L__BB2_83;
 
-	mov.b64 	%rd570, lighton_attention_chunks_param_0;
+	mov.b64 	%rd570, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd569, %rd570, 64;
 	mov.u32 	%r864, %tid.x;
 	and.b32  	%r863, %r864, 31;
@@ -2108,7 +2108,7 @@ $L__BB2_83:
 	add.rn.f32 	%f35, %f511, %f512;
 	@%p54 bra 	$L__BB2_85;
 
-	mov.b64 	%rd564, lighton_attention_chunks_param_0;
+	mov.b64 	%rd564, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd563, %rd564, 64;
 	mul.rn.f32 	%f513, %f35, 0f3D800000;
 	ld.param.u32 	%r526, [%rd563+24];
@@ -2126,7 +2126,7 @@ $L__BB2_85:
 	mov.u32 	%r858, %tid.x;
 	and.b32  	%r857, %r858, 31;
 	shl.b32 	%r527, %r857, 2;
-	mov.u32 	%r528, _ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r528, _ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r76, %r528, %r527;
 	mov.u32 	%r529, 2;
 	ld.shared.f32 	%f516, [%r76];
@@ -2213,14 +2213,14 @@ $L__BB2_88:
 	setp.ne.s32 	%p160, %r859, 0;
 	@%p160 bra 	$L__BB2_90;
 
-	st.shared.u32 	[_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE7maximum], %r77;
-	st.shared.f32 	[_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE11denominator], %f39;
+	st.shared.u32 	[_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE7maximum], %r77;
+	st.shared.f32 	[_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE11denominator], %f39;
 
 $L__BB2_90:
-	mov.b64 	%rd548, lighton_attention_chunks_param_0;
+	mov.b64 	%rd548, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd547, %rd548, 64;
 	mov.u32 	%r850, %tid.x;
-	mov.b64 	%rd536, lighton_attention_chunks_param_0;
+	mov.b64 	%rd536, antfly_paged_attention_chunks32_d256_param_0;
 	bar.sync 	0;
 	add.s64 	%rd20, %rd536, 1116;
 	ld.param.v2.u32 	{%r567, %r568}, [%rd547+16];
@@ -2230,7 +2230,7 @@ $L__BB2_90:
 	cvta.to.global.u64 	%rd22, %rd251;
 	shl.b32 	%r569, %r18, 8;
 	add.s32 	%r81, %r569, %r850;
-	ld.shared.f32 	%f40, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores];
+	ld.shared.f32 	%f40, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores];
 	setp.eq.f32 	%p161, %f40, 0f00000000;
 	mov.f32 	%f702, 0f00000000;
 	mov.f32 	%f703, 0f00000000;
@@ -2276,7 +2276,7 @@ $L__BB2_93:
 	setp.ge.u32 	%p164, %r83, %r14;
 	setp.ge.u32 	%p165, %r15, %r16;
 	or.pred  	%p166, %p164, %p165;
-	ld.shared.f32 	%f45, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+4];
+	ld.shared.f32 	%f45, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+4];
 	setp.eq.f32 	%p167, %f45, 0f00000000;
 	or.pred  	%p168, %p166, %p167;
 	@%p168 bra 	$L__BB2_96;
@@ -2321,7 +2321,7 @@ $L__BB2_96:
 	setp.ge.u32 	%p171, %r85, %r14;
 	setp.gt.u32 	%p172, %r85, %r16;
 	or.pred  	%p173, %p171, %p172;
-	ld.shared.f32 	%f50, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+8];
+	ld.shared.f32 	%f50, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+8];
 	setp.eq.f32 	%p174, %f50, 0f00000000;
 	or.pred  	%p175, %p173, %p174;
 	@%p175 bra 	$L__BB2_99;
@@ -2366,7 +2366,7 @@ $L__BB2_99:
 	setp.ge.u32 	%p178, %r87, %r14;
 	setp.gt.u32 	%p179, %r87, %r16;
 	or.pred  	%p180, %p178, %p179;
-	ld.shared.f32 	%f55, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+12];
+	ld.shared.f32 	%f55, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+12];
 	setp.eq.f32 	%p181, %f55, 0f00000000;
 	or.pred  	%p182, %p180, %p181;
 	@%p182 bra 	$L__BB2_102;
@@ -2411,7 +2411,7 @@ $L__BB2_102:
 	setp.ge.u32 	%p185, %r89, %r14;
 	setp.gt.u32 	%p186, %r89, %r16;
 	or.pred  	%p187, %p185, %p186;
-	ld.shared.f32 	%f60, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+16];
+	ld.shared.f32 	%f60, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+16];
 	setp.eq.f32 	%p188, %f60, 0f00000000;
 	or.pred  	%p189, %p187, %p188;
 	@%p189 bra 	$L__BB2_105;
@@ -2456,7 +2456,7 @@ $L__BB2_105:
 	setp.ge.u32 	%p192, %r91, %r14;
 	setp.gt.u32 	%p193, %r91, %r16;
 	or.pred  	%p194, %p192, %p193;
-	ld.shared.f32 	%f65, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+20];
+	ld.shared.f32 	%f65, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+20];
 	setp.eq.f32 	%p195, %f65, 0f00000000;
 	or.pred  	%p196, %p194, %p195;
 	@%p196 bra 	$L__BB2_108;
@@ -2501,7 +2501,7 @@ $L__BB2_108:
 	setp.ge.u32 	%p199, %r93, %r14;
 	setp.gt.u32 	%p200, %r93, %r16;
 	or.pred  	%p201, %p199, %p200;
-	ld.shared.f32 	%f70, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+24];
+	ld.shared.f32 	%f70, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+24];
 	setp.eq.f32 	%p202, %f70, 0f00000000;
 	or.pred  	%p203, %p201, %p202;
 	@%p203 bra 	$L__BB2_111;
@@ -2546,7 +2546,7 @@ $L__BB2_111:
 	setp.ge.u32 	%p206, %r95, %r14;
 	setp.gt.u32 	%p207, %r95, %r16;
 	or.pred  	%p208, %p206, %p207;
-	ld.shared.f32 	%f75, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+28];
+	ld.shared.f32 	%f75, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+28];
 	setp.eq.f32 	%p209, %f75, 0f00000000;
 	or.pred  	%p210, %p208, %p209;
 	@%p210 bra 	$L__BB2_114;
@@ -2591,7 +2591,7 @@ $L__BB2_114:
 	setp.ge.u32 	%p213, %r97, %r14;
 	setp.gt.u32 	%p214, %r97, %r16;
 	or.pred  	%p215, %p213, %p214;
-	ld.shared.f32 	%f80, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+32];
+	ld.shared.f32 	%f80, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+32];
 	setp.eq.f32 	%p216, %f80, 0f00000000;
 	or.pred  	%p217, %p215, %p216;
 	@%p217 bra 	$L__BB2_117;
@@ -2636,7 +2636,7 @@ $L__BB2_117:
 	setp.ge.u32 	%p220, %r99, %r14;
 	setp.gt.u32 	%p221, %r99, %r16;
 	or.pred  	%p222, %p220, %p221;
-	ld.shared.f32 	%f85, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+36];
+	ld.shared.f32 	%f85, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+36];
 	setp.eq.f32 	%p223, %f85, 0f00000000;
 	or.pred  	%p224, %p222, %p223;
 	@%p224 bra 	$L__BB2_120;
@@ -2681,7 +2681,7 @@ $L__BB2_120:
 	setp.ge.u32 	%p227, %r101, %r14;
 	setp.gt.u32 	%p228, %r101, %r16;
 	or.pred  	%p229, %p227, %p228;
-	ld.shared.f32 	%f90, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+40];
+	ld.shared.f32 	%f90, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+40];
 	setp.eq.f32 	%p230, %f90, 0f00000000;
 	or.pred  	%p231, %p229, %p230;
 	@%p231 bra 	$L__BB2_123;
@@ -2726,7 +2726,7 @@ $L__BB2_123:
 	setp.ge.u32 	%p234, %r103, %r14;
 	setp.gt.u32 	%p235, %r103, %r16;
 	or.pred  	%p236, %p234, %p235;
-	ld.shared.f32 	%f95, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+44];
+	ld.shared.f32 	%f95, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+44];
 	setp.eq.f32 	%p237, %f95, 0f00000000;
 	or.pred  	%p238, %p236, %p237;
 	@%p238 bra 	$L__BB2_126;
@@ -2771,7 +2771,7 @@ $L__BB2_126:
 	setp.ge.u32 	%p241, %r105, %r14;
 	setp.gt.u32 	%p242, %r105, %r16;
 	or.pred  	%p243, %p241, %p242;
-	ld.shared.f32 	%f100, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+48];
+	ld.shared.f32 	%f100, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+48];
 	setp.eq.f32 	%p244, %f100, 0f00000000;
 	or.pred  	%p245, %p243, %p244;
 	@%p245 bra 	$L__BB2_129;
@@ -2816,7 +2816,7 @@ $L__BB2_129:
 	setp.ge.u32 	%p248, %r107, %r14;
 	setp.gt.u32 	%p249, %r107, %r16;
 	or.pred  	%p250, %p248, %p249;
-	ld.shared.f32 	%f105, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+52];
+	ld.shared.f32 	%f105, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+52];
 	setp.eq.f32 	%p251, %f105, 0f00000000;
 	or.pred  	%p252, %p250, %p251;
 	@%p252 bra 	$L__BB2_132;
@@ -2861,7 +2861,7 @@ $L__BB2_132:
 	setp.ge.u32 	%p255, %r109, %r14;
 	setp.gt.u32 	%p256, %r109, %r16;
 	or.pred  	%p257, %p255, %p256;
-	ld.shared.f32 	%f110, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+56];
+	ld.shared.f32 	%f110, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+56];
 	setp.eq.f32 	%p258, %f110, 0f00000000;
 	or.pred  	%p259, %p257, %p258;
 	@%p259 bra 	$L__BB2_135;
@@ -2906,7 +2906,7 @@ $L__BB2_135:
 	setp.ge.u32 	%p262, %r111, %r14;
 	setp.gt.u32 	%p263, %r111, %r16;
 	or.pred  	%p264, %p262, %p263;
-	ld.shared.f32 	%f115, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+60];
+	ld.shared.f32 	%f115, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+60];
 	setp.eq.f32 	%p265, %f115, 0f00000000;
 	or.pred  	%p266, %p264, %p265;
 	@%p266 bra 	$L__BB2_138;
@@ -2951,7 +2951,7 @@ $L__BB2_138:
 	setp.ge.u32 	%p269, %r113, %r14;
 	setp.gt.u32 	%p270, %r113, %r16;
 	or.pred  	%p271, %p269, %p270;
-	ld.shared.f32 	%f120, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+64];
+	ld.shared.f32 	%f120, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+64];
 	setp.eq.f32 	%p272, %f120, 0f00000000;
 	or.pred  	%p273, %p271, %p272;
 	@%p273 bra 	$L__BB2_141;
@@ -2996,7 +2996,7 @@ $L__BB2_141:
 	setp.ge.u32 	%p276, %r115, %r14;
 	setp.gt.u32 	%p277, %r115, %r16;
 	or.pred  	%p278, %p276, %p277;
-	ld.shared.f32 	%f125, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+68];
+	ld.shared.f32 	%f125, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+68];
 	setp.eq.f32 	%p279, %f125, 0f00000000;
 	or.pred  	%p280, %p278, %p279;
 	@%p280 bra 	$L__BB2_144;
@@ -3041,7 +3041,7 @@ $L__BB2_144:
 	setp.ge.u32 	%p283, %r117, %r14;
 	setp.gt.u32 	%p284, %r117, %r16;
 	or.pred  	%p285, %p283, %p284;
-	ld.shared.f32 	%f130, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+72];
+	ld.shared.f32 	%f130, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+72];
 	setp.eq.f32 	%p286, %f130, 0f00000000;
 	or.pred  	%p287, %p285, %p286;
 	@%p287 bra 	$L__BB2_147;
@@ -3086,7 +3086,7 @@ $L__BB2_147:
 	setp.ge.u32 	%p290, %r119, %r14;
 	setp.gt.u32 	%p291, %r119, %r16;
 	or.pred  	%p292, %p290, %p291;
-	ld.shared.f32 	%f135, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+76];
+	ld.shared.f32 	%f135, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+76];
 	setp.eq.f32 	%p293, %f135, 0f00000000;
 	or.pred  	%p294, %p292, %p293;
 	@%p294 bra 	$L__BB2_150;
@@ -3131,7 +3131,7 @@ $L__BB2_150:
 	setp.ge.u32 	%p297, %r121, %r14;
 	setp.gt.u32 	%p298, %r121, %r16;
 	or.pred  	%p299, %p297, %p298;
-	ld.shared.f32 	%f140, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+80];
+	ld.shared.f32 	%f140, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+80];
 	setp.eq.f32 	%p300, %f140, 0f00000000;
 	or.pred  	%p301, %p299, %p300;
 	@%p301 bra 	$L__BB2_153;
@@ -3176,7 +3176,7 @@ $L__BB2_153:
 	setp.ge.u32 	%p304, %r123, %r14;
 	setp.gt.u32 	%p305, %r123, %r16;
 	or.pred  	%p306, %p304, %p305;
-	ld.shared.f32 	%f145, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+84];
+	ld.shared.f32 	%f145, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+84];
 	setp.eq.f32 	%p307, %f145, 0f00000000;
 	or.pred  	%p308, %p306, %p307;
 	@%p308 bra 	$L__BB2_156;
@@ -3221,7 +3221,7 @@ $L__BB2_156:
 	setp.ge.u32 	%p311, %r125, %r14;
 	setp.gt.u32 	%p312, %r125, %r16;
 	or.pred  	%p313, %p311, %p312;
-	ld.shared.f32 	%f150, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+88];
+	ld.shared.f32 	%f150, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+88];
 	setp.eq.f32 	%p314, %f150, 0f00000000;
 	or.pred  	%p315, %p313, %p314;
 	@%p315 bra 	$L__BB2_159;
@@ -3266,7 +3266,7 @@ $L__BB2_159:
 	setp.ge.u32 	%p318, %r127, %r14;
 	setp.gt.u32 	%p319, %r127, %r16;
 	or.pred  	%p320, %p318, %p319;
-	ld.shared.f32 	%f155, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+92];
+	ld.shared.f32 	%f155, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+92];
 	setp.eq.f32 	%p321, %f155, 0f00000000;
 	or.pred  	%p322, %p320, %p321;
 	@%p322 bra 	$L__BB2_162;
@@ -3311,7 +3311,7 @@ $L__BB2_162:
 	setp.ge.u32 	%p325, %r129, %r14;
 	setp.gt.u32 	%p326, %r129, %r16;
 	or.pred  	%p327, %p325, %p326;
-	ld.shared.f32 	%f160, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+96];
+	ld.shared.f32 	%f160, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+96];
 	setp.eq.f32 	%p328, %f160, 0f00000000;
 	or.pred  	%p329, %p327, %p328;
 	@%p329 bra 	$L__BB2_165;
@@ -3356,7 +3356,7 @@ $L__BB2_165:
 	setp.ge.u32 	%p332, %r131, %r14;
 	setp.gt.u32 	%p333, %r131, %r16;
 	or.pred  	%p334, %p332, %p333;
-	ld.shared.f32 	%f165, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+100];
+	ld.shared.f32 	%f165, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+100];
 	setp.eq.f32 	%p335, %f165, 0f00000000;
 	or.pred  	%p336, %p334, %p335;
 	@%p336 bra 	$L__BB2_168;
@@ -3401,7 +3401,7 @@ $L__BB2_168:
 	setp.ge.u32 	%p339, %r133, %r14;
 	setp.gt.u32 	%p340, %r133, %r16;
 	or.pred  	%p341, %p339, %p340;
-	ld.shared.f32 	%f170, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+104];
+	ld.shared.f32 	%f170, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+104];
 	setp.eq.f32 	%p342, %f170, 0f00000000;
 	or.pred  	%p343, %p341, %p342;
 	@%p343 bra 	$L__BB2_171;
@@ -3446,7 +3446,7 @@ $L__BB2_171:
 	setp.ge.u32 	%p346, %r135, %r14;
 	setp.gt.u32 	%p347, %r135, %r16;
 	or.pred  	%p348, %p346, %p347;
-	ld.shared.f32 	%f175, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+108];
+	ld.shared.f32 	%f175, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+108];
 	setp.eq.f32 	%p349, %f175, 0f00000000;
 	or.pred  	%p350, %p348, %p349;
 	@%p350 bra 	$L__BB2_174;
@@ -3491,7 +3491,7 @@ $L__BB2_174:
 	setp.ge.u32 	%p353, %r137, %r14;
 	setp.gt.u32 	%p354, %r137, %r16;
 	or.pred  	%p355, %p353, %p354;
-	ld.shared.f32 	%f180, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+112];
+	ld.shared.f32 	%f180, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+112];
 	setp.eq.f32 	%p356, %f180, 0f00000000;
 	or.pred  	%p357, %p355, %p356;
 	@%p357 bra 	$L__BB2_177;
@@ -3536,7 +3536,7 @@ $L__BB2_177:
 	setp.ge.u32 	%p360, %r139, %r14;
 	setp.gt.u32 	%p361, %r139, %r16;
 	or.pred  	%p362, %p360, %p361;
-	ld.shared.f32 	%f185, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+116];
+	ld.shared.f32 	%f185, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+116];
 	setp.eq.f32 	%p363, %f185, 0f00000000;
 	or.pred  	%p364, %p362, %p363;
 	@%p364 bra 	$L__BB2_180;
@@ -3581,7 +3581,7 @@ $L__BB2_180:
 	setp.ge.u32 	%p367, %r141, %r14;
 	setp.gt.u32 	%p368, %r141, %r16;
 	or.pred  	%p369, %p367, %p368;
-	ld.shared.f32 	%f190, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+120];
+	ld.shared.f32 	%f190, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+120];
 	setp.eq.f32 	%p370, %f190, 0f00000000;
 	or.pred  	%p371, %p369, %p370;
 	@%p371 bra 	$L__BB2_183;
@@ -3626,7 +3626,7 @@ $L__BB2_183:
 	setp.ge.u32 	%p374, %r143, %r14;
 	setp.gt.u32 	%p375, %r143, %r16;
 	or.pred  	%p376, %p374, %p375;
-	ld.shared.f32 	%f195, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE6scores+124];
+	ld.shared.f32 	%f195, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE6scores+124];
 	setp.eq.f32 	%p377, %f195, 0f00000000;
 	or.pred  	%p378, %p376, %p377;
 	@%p378 bra 	$L__BB2_186;
@@ -3667,7 +3667,7 @@ $L__BB2_183:
 	add.rn.f32 	%f703, %f703, %f685;
 
 $L__BB2_186:
-	mov.b64 	%rd550, lighton_attention_chunks_param_0;
+	mov.b64 	%rd550, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd549, %rd550, 64;
 	mul.lo.s32 	%r855, %r2, %r151;
 	mov.u32 	%r854, %ctaid.y;
@@ -3692,25 +3692,25 @@ $L__BB2_186:
 	setp.ne.s32 	%p381, %r852, 0;
 	@%p381 bra 	$L__BB2_190;
 
-	mov.b64 	%rd552, lighton_attention_chunks_param_0;
+	mov.b64 	%rd552, antfly_paged_attention_chunks32_d256_param_0;
 	add.s64 	%rd551, %rd552, 64;
-	ld.shared.f32 	%f686, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE7maximum];
+	ld.shared.f32 	%f686, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE7maximum];
 	ld.param.u64 	%rd514, [%rd551+-24];
 	cvta.to.global.u64 	%rd515, %rd514;
 	shl.b32 	%r832, %r145, 1;
 	mul.wide.u32 	%rd516, %r832, 4;
 	add.s64 	%rd517, %rd515, %rd516;
 	st.global.f32 	[%rd517], %f686;
-	ld.shared.f32 	%f687, [_ZZ16attention_chunksILj32EEvRK22LightOnAttentionParamsE11denominator];
+	ld.shared.f32 	%f687, [_ZZ16attention_chunksILj32EEvRK20PagedAttentionParamsE11denominator];
 	st.global.f32 	[%rd517+4], %f687;
 
 $L__BB2_190:
 	ret;
 
 }
-	// .globl	lighton_attention_chunks128
-.visible .entry lighton_attention_chunks128(
-	.param .align 8 .b8 lighton_attention_chunks128_param_0[17520]
+	// .globl	antfly_paged_attention_chunks128_d256
+.visible .entry antfly_paged_attention_chunks128_d256(
+	.param .align 8 .b8 antfly_paged_attention_chunks128_d256_param_0[17520]
 )
 {
 	.reg .pred 	%p<66>;
@@ -3719,19 +3719,19 @@ $L__BB2_190:
 	.reg .b32 	%r<203>;
 	.reg .b64 	%rd<108>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE6scores[512];
+	.shared .align 4 .b8 _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE6scores[512];
 	// demoted variable
-	.shared .align 4 .f32 _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE7maximum;
+	.shared .align 4 .f32 _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE7maximum;
 	// demoted variable
-	.shared .align 4 .f32 _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE11denominator;
+	.shared .align 4 .f32 _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE11denominator;
 
-	mov.b64 	%rd22, lighton_attention_chunks128_param_0;
+	mov.b64 	%rd22, antfly_paged_attention_chunks128_d256_param_0;
 	mov.u32 	%r1, %ctaid.x;
 	add.s64 	%rd3, %rd22, 64;
 	.pragma "used_bytes_mask 15";
-	ld.param.v2.u32 	{%r54, %r55}, [lighton_attention_chunks128_param_0+64];
+	ld.param.v2.u32 	{%r54, %r55}, [antfly_paged_attention_chunks128_d256_param_0+64];
 	.pragma "used_bytes_mask 240";
-	ld.param.v2.u32 	{%r57, %r58}, [lighton_attention_chunks128_param_0+72];
+	ld.param.v2.u32 	{%r57, %r58}, [antfly_paged_attention_chunks128_d256_param_0+72];
 	mov.u32 	%r60, %ctaid.y;
 	div.u32 	%r2, %r60, %r58;
 	mul.lo.s32 	%r61, %r2, %r58;
@@ -3920,7 +3920,7 @@ $L__BB3_17:
 	add.s64 	%rd55, %rd106, 1024;
 	selp.b64 	%rd18, %rd54, %rd55, %p6;
 	shl.b32 	%r85, %r6, 2;
-	mov.u32 	%r86, _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r86, _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r194, %r86, %r85;
 	mov.u32 	%r195, %r6;
 
@@ -4088,7 +4088,7 @@ $L__BB3_27:
 	@%p41 bra 	$L__BB3_36;
 
 	shl.b32 	%r124, %r5, 2;
-	mov.u32 	%r125, _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r125, _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r199, %r125, %r124;
 	mov.f32 	%f112, 0fFF800000;
 	mov.u32 	%r197, %r199;
@@ -4202,8 +4202,8 @@ $L__BB3_33:
 	setp.ne.s32 	%p56, %r5, 0;
 	@%p56 bra 	$L__BB3_36;
 
-	st.shared.u32 	[_ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE7maximum], %r37;
-	st.shared.f32 	[_ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE11denominator], %f20;
+	st.shared.u32 	[_ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE7maximum], %r37;
+	st.shared.f32 	[_ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE11denominator], %f20;
 
 $L__BB3_36:
 	bar.sync 	0;
@@ -4219,7 +4219,7 @@ $L__BB3_36:
 	add.s64 	%rd79, %rd106, 1024;
 	selp.b64 	%rd21, %rd78, %rd79, %p6;
 	mov.f32 	%f118, 0f00000000;
-	mov.u32 	%r201, _ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r201, _ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE6scores;
 	mov.f32 	%f117, %f118;
 
 $L__BB3_37:
@@ -4291,14 +4291,14 @@ $L__BB3_41:
 	setp.ne.s32 	%p64, %r4, 0;
 	@%p64 bra 	$L__BB3_46;
 
-	ld.shared.f32 	%f109, [_ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE7maximum];
+	ld.shared.f32 	%f109, [_ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE7maximum];
 	ld.param.u64 	%rd92, [%rd3+-24];
 	cvta.to.global.u64 	%rd93, %rd92;
 	shl.b32 	%r183, %r52, 1;
 	mul.wide.u32 	%rd94, %r183, 4;
 	add.s64 	%rd95, %rd93, %rd94;
 	st.global.f32 	[%rd95], %f109;
-	ld.shared.f32 	%f110, [_ZZ16attention_chunksILj128EEvRK22LightOnAttentionParamsE11denominator];
+	ld.shared.f32 	%f110, [_ZZ16attention_chunksILj128EEvRK20PagedAttentionParamsE11denominator];
 	st.global.f32 	[%rd95+4], %f110;
 
 $L__BB3_46:
@@ -4657,11 +4657,11 @@ $L__BB4_24:
 	ret;
 
 }
-	// .globl	lighton_graph_advance
-.visible .entry lighton_graph_advance(
-	.param .u64 lighton_graph_advance_param_0,
-	.param .u64 lighton_graph_advance_param_1,
-	.param .u32 lighton_graph_advance_param_2
+	// .globl	antfly_decode_graph_advance_positions
+.visible .entry antfly_decode_graph_advance_positions(
+	.param .u64 antfly_decode_graph_advance_positions_param_0,
+	.param .u64 antfly_decode_graph_advance_positions_param_1,
+	.param .u32 antfly_decode_graph_advance_positions_param_2
 )
 {
 	.reg .pred 	%p<8>;
@@ -4669,9 +4669,9 @@ $L__BB4_24:
 	.reg .b64 	%rd<7>;
 
 
-	ld.param.u64 	%rd1, [lighton_graph_advance_param_0];
-	ld.param.u64 	%rd2, [lighton_graph_advance_param_1];
-	ld.param.u32 	%r2, [lighton_graph_advance_param_2];
+	ld.param.u64 	%rd1, [antfly_decode_graph_advance_positions_param_0];
+	ld.param.u64 	%rd2, [antfly_decode_graph_advance_positions_param_1];
+	ld.param.u32 	%r2, [antfly_decode_graph_advance_positions_param_2];
 	mov.u32 	%r3, %ctaid.x;
 	setp.ne.s32 	%p1, %r3, 0;
 	mov.u32 	%r4, %ntid.x;
@@ -4706,9 +4706,9 @@ $L__BB5_5:
 	ret;
 
 }
-	// .globl	lighton_attention_grouped_chunks32
-.visible .entry lighton_attention_grouped_chunks32(
-	.param .align 8 .b8 lighton_attention_grouped_chunks32_param_0[17520]
+	// .globl	antfly_paged_gqa4_chunks32_d256
+.visible .entry antfly_paged_gqa4_chunks32_d256(
+	.param .align 8 .b8 antfly_paged_gqa4_chunks32_d256_param_0[17520]
 )
 {
 	.reg .pred 	%p<68>;
@@ -4717,14 +4717,14 @@ $L__BB5_5:
 	.reg .b32 	%r<221>;
 	.reg .b64 	%rd<79>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE6scores[512];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE6scores[512];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE5bases[128];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE5bases[128];
 
-	mov.b64 	%rd27, lighton_attention_grouped_chunks32_param_0;
+	mov.b64 	%rd27, antfly_paged_gqa4_chunks32_d256_param_0;
 	add.s64 	%rd2, %rd27, 72;
 	.pragma "used_bytes_mask 240";
-	ld.param.v2.u32 	{%r53, %r54}, [lighton_attention_grouped_chunks32_param_0+72];
+	ld.param.v2.u32 	{%r53, %r54}, [antfly_paged_gqa4_chunks32_d256_param_0+72];
 	mov.u32 	%r56, %ctaid.y;
 	div.u32 	%r1, %r56, %r54;
 	mul.lo.s32 	%r57, %r1, %r54;
@@ -4735,7 +4735,7 @@ $L__BB5_5:
 	mov.u32 	%r6, %ctaid.x;
 	shl.b32 	%r58, %r6, 2;
 	add.s32 	%r7, %r58, %r5;
-	ld.param.v2.u32 	{%r59, %r60}, [lighton_attention_grouped_chunks32_param_0+64];
+	ld.param.v2.u32 	{%r59, %r60}, [antfly_paged_gqa4_chunks32_d256_param_0+64];
 	setp.ge.u32 	%p2, %r1, %r59;
 	setp.ge.u32 	%p3, %r7, %r60;
 	or.pred  	%p4, %p2, %p3;
@@ -4885,7 +4885,7 @@ $L__BB6_17:
 	add.s64 	%rd42, %rd77, 1024;
 	selp.b64 	%rd16, %rd41, %rd42, %p9;
 	shl.b32 	%r75, %r211, 2;
-	mov.u32 	%r76, _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r76, _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE5bases;
 	add.s32 	%r210, %r76, %r75;
 	add.s64 	%rd17, %rd2, 8;
 
@@ -4952,10 +4952,10 @@ $L__BB6_24:
 	cvta.to.global.u64 	%rd20, %rd19;
 	cvt.u64.u32 	%rd21, %r96;
 	shl.b32 	%r98, %r5, 7;
-	mov.u32 	%r99, _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r99, _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r218, %r99, %r98;
 	mov.u32 	%r215, 0;
-	mov.u32 	%r214, _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r214, _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE5bases;
 	mov.u32 	%r213, %r218;
 
 $L__BB6_25:
@@ -5244,7 +5244,7 @@ $L__BB6_38:
 	ld.param.u64 	%rd24, [%rd2+-56];
 	cvta.to.global.u64 	%rd25, %rd24;
 	mov.f32 	%f237, 0f00000000;
-	mov.u32 	%r219, _ZZ24attention_grouped_chunksILj32ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r219, _ZZ24attention_grouped_chunksILj32ELj1EEvRK20PagedAttentionParamsE5bases;
 	mov.f32 	%f238, %f237;
 	mov.f32 	%f239, %f237;
 	mov.f32 	%f240, %f237;
@@ -5418,9 +5418,9 @@ $L__BB6_50:
 	ret;
 
 }
-	// .globl	lighton_attention_grouped_chunks128
-.visible .entry lighton_attention_grouped_chunks128(
-	.param .align 8 .b8 lighton_attention_grouped_chunks128_param_0[17520]
+	// .globl	antfly_paged_gqa4_chunks128_d256
+.visible .entry antfly_paged_gqa4_chunks128_d256(
+	.param .align 8 .b8 antfly_paged_gqa4_chunks128_d256_param_0[17520]
 )
 {
 	.reg .pred 	%p<69>;
@@ -5429,14 +5429,14 @@ $L__BB6_50:
 	.reg .b32 	%r<213>;
 	.reg .b64 	%rd<79>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE6scores[2048];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE6scores[2048];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE5bases[512];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE5bases[512];
 
-	mov.b64 	%rd27, lighton_attention_grouped_chunks128_param_0;
+	mov.b64 	%rd27, antfly_paged_gqa4_chunks128_d256_param_0;
 	add.s64 	%rd2, %rd27, 72;
 	.pragma "used_bytes_mask 240";
-	ld.param.v2.u32 	{%r46, %r47}, [lighton_attention_grouped_chunks128_param_0+72];
+	ld.param.v2.u32 	{%r46, %r47}, [antfly_paged_gqa4_chunks128_d256_param_0+72];
 	mov.u32 	%r49, %ctaid.y;
 	div.u32 	%r1, %r49, %r47;
 	mul.lo.s32 	%r50, %r1, %r47;
@@ -5447,7 +5447,7 @@ $L__BB6_50:
 	mov.u32 	%r6, %ctaid.x;
 	shl.b32 	%r51, %r6, 2;
 	add.s32 	%r7, %r51, %r5;
-	ld.param.v2.u32 	{%r52, %r53}, [lighton_attention_grouped_chunks128_param_0+64];
+	ld.param.v2.u32 	{%r52, %r53}, [antfly_paged_gqa4_chunks128_d256_param_0+64];
 	setp.ge.u32 	%p2, %r1, %r52;
 	setp.ge.u32 	%p3, %r7, %r53;
 	or.pred  	%p4, %p2, %p3;
@@ -5634,7 +5634,7 @@ $L__BB7_19:
 
 $L__BB7_23:
 	shl.b32 	%r82, %r19, 2;
-	mov.u32 	%r83, _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r83, _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE5bases;
 	add.s32 	%r84, %r83, %r82;
 	st.shared.u32 	[%r84], %r206;
 	add.s32 	%r205, %r19, 128;
@@ -5664,10 +5664,10 @@ $L__BB7_24:
 	cvta.to.global.u64 	%rd20, %rd19;
 	cvt.u64.u32 	%rd21, %r90;
 	shl.b32 	%r92, %r5, 9;
-	mov.u32 	%r93, _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r93, _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r210, %r93, %r92;
 	mov.u32 	%r209, 0;
-	mov.u32 	%r208, _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r208, _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE5bases;
 	mov.u32 	%r207, %r210;
 
 $L__BB7_25:
@@ -6024,7 +6024,7 @@ $L__BB7_41:
 	ld.param.u64 	%rd24, [%rd2+-56];
 	cvta.to.global.u64 	%rd25, %rd24;
 	mov.f32 	%f304, 0f00000000;
-	mov.u32 	%r211, _ZZ24attention_grouped_chunksILj128ELj1EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r211, _ZZ24attention_grouped_chunksILj128ELj1EEvRK20PagedAttentionParamsE5bases;
 	mov.f32 	%f305, %f304;
 	mov.f32 	%f306, %f304;
 	mov.f32 	%f307, %f304;
@@ -6209,9 +6209,9 @@ $L__BB7_52:
 	.reg .b32 	%r<227>;
 	.reg .b64 	%rd<79>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE6scores[1024];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE6scores[1024];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE5bases[128];
+	.shared .align 4 .b8 _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE5bases[128];
 
 	mov.b64 	%rd26, antfly_paged_gqa_pair_chunks32_d256_param_0;
 	add.s64 	%rd2, %rd26, 72;
@@ -6383,7 +6383,7 @@ $L__BB8_18:
 	add.s64 	%rd41, %rd77, 1024;
 	selp.b64 	%rd16, %rd40, %rd41, %p10;
 	shl.b32 	%r80, %r217, 2;
-	mov.u32 	%r81, _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r81, _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE5bases;
 	add.s32 	%r216, %r81, %r80;
 	add.s64 	%rd17, %rd2, 8;
 
@@ -6452,10 +6452,10 @@ $L__BB8_25:
 	cvta.to.global.u64 	%rd20, %rd19;
 	cvt.u64.u32 	%rd21, %r101;
 	shl.b32 	%r104, %r5, 7;
-	mov.u32 	%r105, _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE6scores;
+	mov.u32 	%r105, _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE6scores;
 	add.s32 	%r224, %r105, %r104;
 	mov.u32 	%r221, 0;
-	mov.u32 	%r220, _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r220, _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE5bases;
 	mov.u32 	%r219, %r224;
 
 $L__BB8_26:
@@ -6746,7 +6746,7 @@ $L__BB8_39:
 	ld.param.u64 	%rd23, [%rd2+-56];
 	cvta.to.global.u64 	%rd24, %rd23;
 	mov.f32 	%f237, 0f00000000;
-	mov.u32 	%r225, _ZZ24attention_grouped_chunksILj32ELj2EEvRK22LightOnAttentionParamsE5bases;
+	mov.u32 	%r225, _ZZ24attention_grouped_chunksILj32ELj2EEvRK20PagedAttentionParamsE5bases;
 	mov.f32 	%f238, %f237;
 	mov.f32 	%f239, %f237;
 	mov.f32 	%f240, %f237;
