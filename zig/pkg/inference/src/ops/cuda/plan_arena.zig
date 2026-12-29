@@ -211,7 +211,25 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
     if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
+    if (planner.recording()) dropIdleArenaForRecording(self);
     return !planner.recording();
+}
+
+/// A recorded forward allocates its whole working set as usual, beside the
+/// arena: a new shape's recording held both (GLiNER2.5's 8×384 batch: 170
+/// MB recorded beside a 198 MB arena). With nothing placed in the arena and
+/// the stream idle, its buffer is freed for the recording; the next replay
+/// grows it again. A recording queued behind running work (a decode step)
+/// keeps the arena: freeing would wait for that work.
+fn dropIdleArenaForRecording(self: *CudaCompute) void {
+    const state = &self.plan_arena;
+    const planner = &state.planner.?;
+    if (state.buffer.ptr == 0 or planner.busy() or !streamIdle(self)) return;
+    planner.dropBuffer();
+    noteGrow(state.buffer.len, 0, self.temp_buffers.bytes, self.temp_buffers.bytes);
+    cuda_compute.deferFreeWithoutWait(self, &state.buffer);
+    state.buffer = .{};
+    cuda_compute.synchronizeAndDrainDeferredDeviceFrees(self) catch {};
 }
 
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first forwards whose layout

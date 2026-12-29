@@ -17792,6 +17792,42 @@ test "a CUDA plan arena serves a result its recording kept past the forward from
     releaseDeviceBuffer(&compute, &other);
 }
 
+test "a CUDA plan arena idle on an idle stream gives its buffer up while a new forward is recorded" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const forward = struct {
+        fn run(c: *CudaCompute, bytes: usize) !void {
+            var a = try allocDeviceBuffer(c, bytes);
+            var b = try allocDeviceBuffer(c, bytes);
+            releaseDeviceBuffer(c, &a);
+            releaseDeviceBuffer(c, &b);
+        }
+    }.run;
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0xa1));
+    try forward(&compute, 8 << 20);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xa1));
+    try forward(&compute, 8 << 20);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(compute.plan_arena.buffer.len >= 16 << 20);
+    // Another shape's recording on an idle stream: the arena goes.
+    try compute.ctx.synchronize();
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0xa2));
+    try std.testing.expectEqual(@as(u64, 0), compute.plan_arena.buffer.ptr);
+    try forward(&compute, 4 << 20);
+    plan_arena.endForward(ctx, true);
+    // The first shape's replay grows it again and still places.
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xa1));
+    var placed = try allocDeviceBuffer(&compute, 8 << 20);
+    try std.testing.expect(compute.plan_arena.planner.?.owns(placed.ptr));
+    releaseDeviceBuffer(&compute, &placed);
+    var second = try allocDeviceBuffer(&compute, 8 << 20);
+    releaseDeviceBuffer(&compute, &second);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
